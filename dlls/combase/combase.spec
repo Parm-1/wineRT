@@ -289,7 +289,7 @@
 @ stub ReleaseFuncDescs
 @ stdcall RoActivateInstance(ptr ptr)
 @ stub RoCaptureErrorContext
-@ stub RoClearError
+@ stdcall RoClearError()
 @ stdcall RoFailFastWithErrorContext(long)
 @ stub RoFreeParameterizedTypeExtra
 @ stub RoGetActivatableClassRegistration

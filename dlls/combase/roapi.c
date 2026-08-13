@@ -788,6 +788,26 @@ HRESULT WINAPI SetRestrictedErrorInfo(IRestrictedErrorInfo *info)
 }
 
 /***********************************************************************
+ *      RoClearError (combase.@)
+ */
+void WINAPI RoClearError(void)
+{
+    struct tlsdata *tlsdata = NtCurrentTeb()->ReservedForOle;
+    IErrorInfo *error_info;
+
+    TRACE("()\n");
+
+    if (!tlsdata)
+        return;
+
+    error_info = tlsdata->errorinfo;
+    tlsdata->errorinfo = NULL;
+
+    if (error_info)
+        IErrorInfo_Release(error_info);
+}
+
+/***********************************************************************
  *      RoOriginateLanguageException (combase.@)
  */
 BOOL WINAPI RoOriginateLanguageException(HRESULT error, HSTRING message, IUnknown *language_exception)
