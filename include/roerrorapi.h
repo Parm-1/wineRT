@@ -40,6 +40,7 @@ typedef enum
 #define EXCEPTION_RO_TRANSFORMERROR 0x40080202
 
 HRESULT WINAPI GetRestrictedErrorInfo(IRestrictedErrorInfo **info);
+void    WINAPI RoClearError(void);
 void    WINAPI RoFailFastWithErrorContext(HRESULT hr);
 HRESULT WINAPI RoGetErrorReportingFlags(UINT32 *flags);
 BOOL    WINAPI RoOriginateError(HRESULT error, HSTRING message);
