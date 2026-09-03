@@ -817,6 +817,69 @@ void WINAPI RoClearError(void)
 }
 
 /***********************************************************************
+ *      RoGetMatchingRestrictedErrorInfo (combase.@)
+ */
+HRESULT WINAPI RoGetMatchingRestrictedErrorInfo(HRESULT error, IRestrictedErrorInfo **info)
+{
+    IRestrictedErrorInfo *current = NULL;
+    BSTR description = NULL, restricted_description = NULL, capability_sid = NULL;
+    HRESULT hr, current_error = S_OK;
+
+    TRACE("%#lx, %p.\n", error, info);
+
+    if (!info)
+        return E_POINTER;
+
+    *info = NULL;
+
+    hr = GetRestrictedErrorInfo(&current);
+    if (FAILED(hr))
+        return hr;
+
+    if (current)
+    {
+        hr = IRestrictedErrorInfo_GetErrorDetails(current, &description,
+                &current_error, &restricted_description, &capability_sid);
+
+        SysFreeString(description);
+        SysFreeString(restricted_description);
+        SysFreeString(capability_sid);
+
+        if (SUCCEEDED(hr) && current_error == error)
+        {
+            hr = SetRestrictedErrorInfo(current);
+            if (FAILED(hr))
+            {
+                IRestrictedErrorInfo_Release(current);
+                return hr;
+            }
+
+            *info = current;
+            return S_OK;
+        }
+
+        IRestrictedErrorInfo_Release(current);
+    }
+
+    if (!RoOriginateError(error, NULL))
+        return E_FAIL;
+
+    hr = GetRestrictedErrorInfo(&current);
+    if (hr != S_OK)
+        return FAILED(hr) ? hr : E_FAIL;
+
+    hr = SetRestrictedErrorInfo(current);
+    if (FAILED(hr))
+    {
+        IRestrictedErrorInfo_Release(current);
+        return hr;
+    }
+
+    *info = current;
+    return S_OK;
+}
+
+/***********************************************************************
  *      RoOriginateLanguageException (combase.@)
  */
 BOOL WINAPI RoOriginateLanguageException(HRESULT error, HSTRING message, IUnknown *language_exception)
