@@ -673,6 +673,23 @@ static inline struct restricted_error_info *impl_from_IErrorInfo(IErrorInfo *ifa
     return CONTAINING_RECORD(iface, struct restricted_error_info, IErrorInfo_iface);
 }
 
+static void copy_restricted_error_context(IErrorInfo *dst_iface,
+        IRestrictedErrorInfo *src_iface)
+{
+    struct restricted_error_info *dst, *src;
+
+    if (!src_iface || src_iface->lpVtbl != &restricted_error_info_vtbl)
+        return;
+
+    dst = impl_from_IErrorInfo(dst_iface);
+    src = impl_from_IRestrictedErrorInfo(src_iface);
+
+    dst->context_captured = src->context_captured;
+    dst->stack_frame_count = src->stack_frame_count;
+    memcpy(dst->stack_frames, src->stack_frames, sizeof(dst->stack_frames));
+    dst->stack_hash = src->stack_hash;
+}
+
 static HRESULT WINAPI error_info_QueryInterface(IErrorInfo *iface, REFIID iid, void **out)
 {
     struct restricted_error_info *impl = impl_from_IErrorInfo(iface);
@@ -958,6 +975,14 @@ static LONG WINAPI rooriginate_handler(EXCEPTION_POINTERS *ptrs)
     return (rec->ExceptionCode == EXCEPTION_RO_ORIGINATEERROR) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH;
 }
 
+static LONG WINAPI rotransform_handler(EXCEPTION_POINTERS *ptrs)
+{
+    EXCEPTION_RECORD *rec = ptrs->ExceptionRecord;
+
+    return rec->ExceptionCode == EXCEPTION_RO_TRANSFORMERROR
+            ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH;
+}
+
 /***********************************************************************
  *      RoOriginateErrorW (combase.@)
  */
@@ -1030,6 +1055,150 @@ BOOL WINAPI RoOriginateErrorW(HRESULT error, UINT max_len, const WCHAR *message)
     }
 
     return ret;
+}
+
+/***********************************************************************
+ *      RoTransformErrorW (combase.@)
+ */
+BOOL WINAPI RoTransformErrorW(HRESULT old_error, HRESULT new_error,
+        UINT max_len, const WCHAR *message)
+{
+    IRestrictedErrorInfo *old_info = NULL;
+    IErrorInfo *new_info = NULL;
+    BSTR old_desc = NULL, old_restricted_desc = NULL, old_sid = NULL;
+    BOOL set_error, raise_exception, ret = TRUE;
+    UINT32 flags, len_msg = 0, len_desc;
+    HRESULT hr, old_code = S_OK;
+    WCHAR desc[512];
+
+    TRACE("%#lx, %#lx, %u, %p.\n", old_error, new_error, max_len, message);
+
+    if (old_error == new_error)
+        return FALSE;
+
+    if (SUCCEEDED(old_error) && SUCCEEDED(new_error))
+        return FALSE;
+
+    if (message)
+    {
+        max_len = max_len ? min(max_len, 512) : 512;
+
+        while (len_msg < max_len && message[len_msg])
+            len_msg++;
+    }
+
+    RoGetErrorReportingFlags(&flags);
+
+    set_error = flags & RO_ERROR_REPORTING_USESETERRORINFO
+            && !(flags & RO_ERROR_REPORTING_SUPPRESSSETERRORINFO);
+
+    raise_exception = (IsDebuggerPresent()
+            && !(flags & RO_ERROR_REPORTING_SUPPRESSEXCEPTIONS))
+            || (flags & RO_ERROR_REPORTING_FORCEEXCEPTIONS);
+
+    if (set_error || raise_exception)
+    {
+        if (!(len_desc = FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM, NULL,
+                new_error, 0, desc, ARRAY_SIZE(desc), NULL)))
+            len_desc = swprintf(desc, ARRAY_SIZE(desc),
+                    L"Error code '%#lx'.\r\n", new_error);
+    }
+
+    if (set_error)
+    {
+        hr = GetRestrictedErrorInfo(&old_info);
+        if (hr == S_OK)
+        {
+            hr = IRestrictedErrorInfo_GetErrorDetails(old_info, &old_desc,
+                    &old_code, &old_restricted_desc, &old_sid);
+
+            SysFreeString(old_desc);
+            SysFreeString(old_restricted_desc);
+            SysFreeString(old_sid);
+
+            if (FAILED(hr) || old_code != old_error)
+            {
+                IRestrictedErrorInfo_Release(old_info);
+                old_info = NULL;
+            }
+        }
+        else
+        {
+            old_info = NULL;
+        }
+
+        if (FAILED(restricted_error_info_create(new_error, len_msg, message,
+                len_desc, desc, &new_info)))
+        {
+            ret = FALSE;
+        }
+        else
+        {
+            if (old_info)
+                copy_restricted_error_context(new_info, old_info);
+
+            if (FAILED(hr = set_error_info(new_info)))
+            {
+                FIXME("Failed to set current error: %#lx\n", hr);
+                ret = FALSE;
+            }
+        }
+
+        if (old_info)
+            IRestrictedErrorInfo_Release(old_info);
+    }
+
+    if (raise_exception)
+    {
+        const WCHAR *src = len_msg ? message : desc;
+        ULONG len = len_msg ? len_msg : len_desc;
+        WCHAR *str;
+
+        if (!(str = malloc(sizeof(WCHAR) * (len + 1))))
+            return FALSE;
+
+        memcpy(str, src, len * sizeof(WCHAR));
+        str[len] = L'\0';
+
+        __TRY
+        {
+            ULONG_PTR args[4];
+
+            args[0] = old_error;
+            args[1] = new_error;
+            args[2] = len;
+            args[3] = (ULONG_PTR)str;
+
+            RaiseException(EXCEPTION_RO_TRANSFORMERROR, 0, 4, args);
+        }
+        __EXCEPT(rotransform_handler)
+        {
+        }
+        __ENDTRY;
+
+        free(str);
+    }
+
+    return ret;
+}
+
+/***********************************************************************
+ *      RoTransformError (combase.@)
+ */
+BOOL WINAPI RoTransformError(HRESULT old_error, HRESULT new_error,
+        HSTRING message)
+{
+    const WCHAR *buf;
+    UINT32 len;
+
+    TRACE("%#lx, %#lx, %s.\n",
+            old_error, new_error, debugstr_hstring(message));
+
+    if (!message)
+        return RoTransformErrorW(old_error, new_error, 0, NULL);
+
+    buf = WindowsGetStringRawBuffer(message, &len);
+    return RoTransformErrorW(old_error, new_error, len, buf);
 }
 
 /***********************************************************************
