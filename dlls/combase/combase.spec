@@ -289,7 +289,7 @@
 @ stdcall PropVariantCopy(ptr ptr)
 @ stub ReleaseFuncDescs
 @ stdcall RoActivateInstance(ptr ptr)
-@ stub RoCaptureErrorContext
+@ stdcall RoCaptureErrorContext(long)
 @ stdcall RoClearError()
 @ stdcall RoFailFastWithErrorContext(long)
 @ stub RoFreeParameterizedTypeExtra
