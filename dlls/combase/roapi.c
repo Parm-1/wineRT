@@ -548,6 +548,11 @@ struct restricted_error_info
     BSTR restricted_description;
     HRESULT code;
     LONG ref;
+
+    BOOL context_captured;
+    USHORT stack_frame_count;
+    void *stack_frames[32];
+    ULONG stack_hash;
 };
 
 static inline struct restricted_error_info *impl_from_IRestrictedErrorInfo(IRestrictedErrorInfo *iface)
@@ -643,6 +648,25 @@ static const IRestrictedErrorInfoVtbl restricted_error_info_vtbl =
     restricted_error_info_GetErrorDetails,
     restricted_error_info_GetReference,
 };
+
+static HRESULT capture_restricted_error_context(IRestrictedErrorInfo *iface)
+{
+    struct restricted_error_info *impl;
+    ULONG hash = 0;
+
+    if (iface->lpVtbl != &restricted_error_info_vtbl)
+        return E_NOINTERFACE;
+
+    impl = impl_from_IRestrictedErrorInfo(iface);
+
+    memset(impl->stack_frames, 0, sizeof(impl->stack_frames));
+    impl->stack_frame_count = RtlCaptureStackBackTrace(1,
+            ARRAY_SIZE(impl->stack_frames), impl->stack_frames, &hash);
+    impl->stack_hash = hash;
+    impl->context_captured = TRUE;
+
+    return S_OK;
+}
 
 static inline struct restricted_error_info *impl_from_IErrorInfo(IErrorInfo *iface)
 {
@@ -877,6 +901,32 @@ HRESULT WINAPI RoGetMatchingRestrictedErrorInfo(HRESULT error, IRestrictedErrorI
 
     *info = current;
     return S_OK;
+}
+
+/***********************************************************************
+ *      RoCaptureErrorContext (combase.@)
+ */
+HRESULT WINAPI RoCaptureErrorContext(HRESULT error)
+{
+    IRestrictedErrorInfo *info = NULL;
+    HRESULT hr;
+
+    TRACE("%#lx.\n", error);
+
+    if (!FAILED(error))
+        return S_OK;
+
+    hr = RoGetMatchingRestrictedErrorInfo(error, &info);
+    if (FAILED(hr))
+        return hr;
+
+    if (!info)
+        return E_FAIL;
+
+    hr = capture_restricted_error_context(info);
+    IRestrictedErrorInfo_Release(info);
+
+    return hr;
 }
 
 /***********************************************************************
