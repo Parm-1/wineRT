@@ -53,6 +53,32 @@ interface IWineDXGICompositionSwapChain : IUnknown
 [
     object,
     local,
+    uuid(ec52c786-7d90-4275-877b-1c2b1d4a060d)
+]
+interface IWineDXGICompositionSubscription : IUnknown
+{
+    /* Returns a caller-owned, wait-only handle. Retain the subscription while
+     * waiting. Notifications coalesce and describe publication, not GPU completion. */
+    HRESULT get_event([out] HANDLE *event);
+    /* Acquires a coherent frame and sequence, acknowledging this subscription's
+     * notification only on success. Other subscriptions are unaffected. */
+    HRESULT acquire_frame([in] REFIID iid, [out, iid_is(iid)] void **frame, [out] UINT64 *sequence);
+}
+
+[
+    object,
+    local,
+    uuid(b72d8ad6-c5de-4173-8685-f615c4a41482)
+]
+interface IWineDXGICompositionSwapChain2 : IWineDXGICompositionSwapChain
+{
+    /* A subscription retains the chain and starts signaled if a frame exists. */
+    HRESULT subscribe([out] IWineDXGICompositionSubscription **subscription);
+}
+
+[
+    object,
+    local,
     uuid(3e1ff30b-c951-48c3-b010-0fb49f3dca71)
 ]
 interface IWineDXGIDevice : IDXGIDevice3

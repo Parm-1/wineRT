@@ -22,37 +22,138 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(dxgi);
 
-static struct d3d11_swapchain *impl_from_IWineDXGICompositionSwapChain(IWineDXGICompositionSwapChain *iface)
+struct frame_subscription
 {
-    return CONTAINING_RECORD(iface, struct d3d11_swapchain, IWineDXGICompositionSwapChain_iface);
+    IWineDXGICompositionSubscription IWineDXGICompositionSubscription_iface;
+    LONG refcount;
+    struct list entry;
+    struct d3d11_swapchain *swapchain;
+    HANDLE event;
+};
+
+static struct frame_subscription *subscription_from_iface(IWineDXGICompositionSubscription *iface)
+{
+    return CONTAINING_RECORD(iface, struct frame_subscription, IWineDXGICompositionSubscription_iface);
 }
 
-static HRESULT STDMETHODCALLTYPE composition_QueryInterface(IWineDXGICompositionSwapChain *iface,
+static HRESULT STDMETHODCALLTYPE subscription_QueryInterface(IWineDXGICompositionSubscription *iface,
         REFIID iid, void **object)
 {
-    struct d3d11_swapchain *swapchain = impl_from_IWineDXGICompositionSwapChain(iface);
+    if (!object) return E_POINTER;
+    *object = NULL;
+    if (!IsEqualGUID(iid, &IID_IUnknown) && !IsEqualGUID(iid, &IID_IWineDXGICompositionSubscription))
+        return E_NOINTERFACE;
+    IWineDXGICompositionSubscription_AddRef(iface);
+    *object = iface;
+    return S_OK;
+}
+
+static ULONG STDMETHODCALLTYPE subscription_AddRef(IWineDXGICompositionSubscription *iface)
+{
+    return InterlockedIncrement(&subscription_from_iface(iface)->refcount);
+}
+
+static ULONG STDMETHODCALLTYPE subscription_Release(IWineDXGICompositionSubscription *iface)
+{
+    struct frame_subscription *subscription = subscription_from_iface(iface);
+    ULONG refcount = InterlockedDecrement(&subscription->refcount);
+
+    if (!refcount)
+    {
+        struct d3d11_swapchain *swapchain = subscription->swapchain;
+
+        wined3d_mutex_lock();
+        list_remove(&subscription->entry);
+        CloseHandle(subscription->event);
+        wined3d_mutex_unlock();
+        free(subscription);
+        IDXGISwapChain4_Release(&swapchain->IDXGISwapChain4_iface);
+    }
+    return refcount;
+}
+
+static HRESULT STDMETHODCALLTYPE subscription_get_event(IWineDXGICompositionSubscription *iface, HANDLE *event)
+{
+    struct frame_subscription *subscription = subscription_from_iface(iface);
+    HANDLE handle;
+
+    if (!event) return E_POINTER;
+    *event = NULL;
+    if (!DuplicateHandle(GetCurrentProcess(), subscription->event, GetCurrentProcess(),
+            &handle, SYNCHRONIZE, FALSE, 0))
+        return HRESULT_FROM_WIN32(GetLastError());
+    *event = handle;
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE subscription_acquire_frame(IWineDXGICompositionSubscription *iface,
+        REFIID iid, void **frame, UINT64 *sequence)
+{
+    struct frame_subscription *subscription = subscription_from_iface(iface);
+    struct d3d11_swapchain *swapchain = subscription->swapchain;
+    HRESULT hr = S_FALSE;
+
+    if (frame) *frame = NULL;
+    if (sequence) *sequence = 0;
+    if (!frame || !sequence) return E_POINTER;
+
+    wined3d_mutex_lock();
+    if (swapchain->presented_texture
+            && SUCCEEDED(hr = ID3D11Texture2D_QueryInterface(swapchain->presented_texture, iid, frame)))
+    {
+        if (ResetEvent(subscription->event))
+            *sequence = swapchain->frame_sequence;
+        else
+        {
+            hr = HRESULT_FROM_WIN32(GetLastError());
+            IUnknown_Release((IUnknown *)*frame);
+            *frame = NULL;
+        }
+    }
+    wined3d_mutex_unlock();
+    return hr;
+}
+
+static const struct IWineDXGICompositionSubscriptionVtbl subscription_vtbl =
+{
+    subscription_QueryInterface,
+    subscription_AddRef,
+    subscription_Release,
+    subscription_get_event,
+    subscription_acquire_frame,
+};
+
+static struct d3d11_swapchain *impl_from_IWineDXGICompositionSwapChain2(IWineDXGICompositionSwapChain2 *iface)
+{
+    return CONTAINING_RECORD(iface, struct d3d11_swapchain, IWineDXGICompositionSwapChain2_iface);
+}
+
+static HRESULT STDMETHODCALLTYPE composition_QueryInterface(IWineDXGICompositionSwapChain2 *iface,
+        REFIID iid, void **object)
+{
+    struct d3d11_swapchain *swapchain = impl_from_IWineDXGICompositionSwapChain2(iface);
 
     return IDXGISwapChain4_QueryInterface(&swapchain->IDXGISwapChain4_iface, iid, object);
 }
 
-static ULONG STDMETHODCALLTYPE composition_AddRef(IWineDXGICompositionSwapChain *iface)
+static ULONG STDMETHODCALLTYPE composition_AddRef(IWineDXGICompositionSwapChain2 *iface)
 {
-    struct d3d11_swapchain *swapchain = impl_from_IWineDXGICompositionSwapChain(iface);
+    struct d3d11_swapchain *swapchain = impl_from_IWineDXGICompositionSwapChain2(iface);
 
     return IDXGISwapChain4_AddRef(&swapchain->IDXGISwapChain4_iface);
 }
 
-static ULONG STDMETHODCALLTYPE composition_Release(IWineDXGICompositionSwapChain *iface)
+static ULONG STDMETHODCALLTYPE composition_Release(IWineDXGICompositionSwapChain2 *iface)
 {
-    struct d3d11_swapchain *swapchain = impl_from_IWineDXGICompositionSwapChain(iface);
+    struct d3d11_swapchain *swapchain = impl_from_IWineDXGICompositionSwapChain2(iface);
 
     return IDXGISwapChain4_Release(&swapchain->IDXGISwapChain4_iface);
 }
 
-static HRESULT STDMETHODCALLTYPE composition_get_frame(IWineDXGICompositionSwapChain *iface,
+static HRESULT STDMETHODCALLTYPE composition_get_frame(IWineDXGICompositionSwapChain2 *iface,
         REFIID iid, void **frame)
 {
-    struct d3d11_swapchain *swapchain = impl_from_IWineDXGICompositionSwapChain(iface);
+    struct d3d11_swapchain *swapchain = impl_from_IWineDXGICompositionSwapChain2(iface);
     HRESULT hr = S_FALSE;
 
     TRACE("iface %p, iid %s, frame %p.\n", iface, debugstr_guid(iid), frame);
@@ -66,17 +167,48 @@ static HRESULT STDMETHODCALLTYPE composition_get_frame(IWineDXGICompositionSwapC
     return hr;
 }
 
-static const struct IWineDXGICompositionSwapChainVtbl composition_vtbl =
+static HRESULT STDMETHODCALLTYPE composition_subscribe(IWineDXGICompositionSwapChain2 *iface,
+        IWineDXGICompositionSubscription **out)
+{
+    struct d3d11_swapchain *swapchain = impl_from_IWineDXGICompositionSwapChain2(iface);
+    struct frame_subscription *subscription;
+    HRESULT hr;
+
+    if (!out) return E_POINTER;
+    *out = NULL;
+    if (!(subscription = calloc(1, sizeof(*subscription)))) return E_OUTOFMEMORY;
+    if (!(subscription->event = CreateEventW(NULL, TRUE, FALSE, NULL)))
+    {
+        hr = HRESULT_FROM_WIN32(GetLastError());
+        free(subscription);
+        return hr;
+    }
+    subscription->IWineDXGICompositionSubscription_iface.lpVtbl = &subscription_vtbl;
+    subscription->refcount = 1;
+    subscription->swapchain = swapchain;
+
+    wined3d_mutex_lock();
+    if (swapchain->presented_texture) SetEvent(subscription->event);
+    IDXGISwapChain4_AddRef(&swapchain->IDXGISwapChain4_iface);
+    list_add_tail(&swapchain->frame_subscriptions, &subscription->entry);
+    wined3d_mutex_unlock();
+    *out = &subscription->IWineDXGICompositionSubscription_iface;
+    return S_OK;
+}
+
+static const struct IWineDXGICompositionSwapChain2Vtbl composition_vtbl =
 {
     composition_QueryInterface,
     composition_AddRef,
     composition_Release,
     composition_get_frame,
+    composition_subscribe,
 };
 
 void d3d11_composition_swapchain_init(struct d3d11_swapchain *swapchain)
 {
-    swapchain->IWineDXGICompositionSwapChain_iface.lpVtbl = &composition_vtbl;
+    swapchain->IWineDXGICompositionSwapChain2_iface.lpVtbl = &composition_vtbl;
+    list_init(&swapchain->frame_subscriptions);
 }
 
 static void unbind_back_buffer(ID3D11DeviceContext *context, ID3D11Texture2D *back)
@@ -116,6 +248,7 @@ HRESULT d3d11_composition_swapchain_present(struct d3d11_swapchain *swapchain,
     ID3D11DeviceContext *context = NULL;
     ID3D11Device *device = NULL;
     D3D11_TEXTURE2D_DESC desc;
+    struct frame_subscription *subscription;
     HRESULT hr;
 
     if (sync_interval > 4) return DXGI_ERROR_INVALID_CALL;
@@ -142,9 +275,14 @@ HRESULT d3d11_composition_swapchain_present(struct d3d11_swapchain *swapchain,
     unbind_back_buffer(context, back);
     previous = swapchain->presented_texture;
     swapchain->presented_texture = frame;
+    ++swapchain->frame_sequence;
     frame = NULL;
     if (previous) ID3D11Texture2D_Release(previous);
     InterlockedIncrement(&swapchain->present_count);
+    /* Subscription state and the matching frame are published together. No
+     * consumer code runs under the graphics lock or on the Present thread. */
+    LIST_FOR_EACH_ENTRY(subscription, &swapchain->frame_subscriptions, struct frame_subscription, entry)
+        SetEvent(subscription->event);
 done:
     if (frame) ID3D11Texture2D_Release(frame);
     if (back) ID3D11Texture2D_Release(back);

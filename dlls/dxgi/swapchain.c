@@ -229,9 +229,10 @@ static HRESULT STDMETHODCALLTYPE d3d11_swapchain_QueryInterface(IDXGISwapChain4 
         return S_OK;
     }
 
-    if (swapchain->composition && IsEqualGUID(riid, &IID_IWineDXGICompositionSwapChain))
+    if (swapchain->composition && (IsEqualGUID(riid, &IID_IWineDXGICompositionSwapChain)
+            || IsEqualGUID(riid, &IID_IWineDXGICompositionSwapChain2)))
     {
-        *object = &swapchain->IWineDXGICompositionSwapChain_iface;
+        *object = &swapchain->IWineDXGICompositionSwapChain2_iface;
         IUnknown_AddRef(iface);
         return S_OK;
     }
