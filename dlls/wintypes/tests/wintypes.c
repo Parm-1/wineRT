@@ -866,6 +866,15 @@ static void test_IApiInformationStatics(void)
     RoUninitialize();
 }
 
+static void free_property_value_array(enum PropertyType type, unsigned int count, void *array)
+{
+    unsigned int i;
+
+    if (type == PropertyType_StringArray)
+        for (i = 0; i < count; ++i) WindowsDeleteString(((HSTRING *)array)[i]);
+    CoTaskMemFree(array);
+}
+
 static void test_IPropertyValueStatics(void)
 {
     static const WCHAR *class_name = L"Windows.Foundation.PropertyValue";
@@ -1024,6 +1033,7 @@ static void test_IPropertyValueStatics(void)
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
 
     IPropertyValue_Release(value);
+    CoTaskMemFree(ptr_byte);
 
     /* PropertyType_Empty */
     hr = IPropertyValueStatics_CreateEmpty(statics, NULL);
@@ -1092,7 +1102,8 @@ static void test_IPropertyValueStatics(void)
 #define TEST_PROPERTY_VALUE_ARRAY(PROPERTY_TYPE, TYPE, VALUE)                                   \
     do                                                                                          \
     {                                                                                           \
-        TYPE values[TEST_PROPERTY_COUNT], *expected_values;                                     \
+        TYPE values[TEST_PROPERTY_COUNT], *expected_values, *other_values = NULL;               \
+        unsigned int other_count = 0;                                                           \
                                                                                                 \
         for (i = 0; i < TEST_PROPERTY_COUNT; i++)                                               \
             memcpy(&values[i], &VALUE, sizeof(VALUE));                                          \
@@ -1129,7 +1140,29 @@ static void test_IPropertyValueStatics(void)
         for (i = 0; i < TEST_PROPERTY_COUNT; i++)                                               \
             ok(!memcmp(&VALUE, &expected_values[i], sizeof(VALUE)), "Got unexpected value.\n"); \
                                                                                                 \
+        hr = IPropertyValue_Get##PROPERTY_TYPE(value, &other_count, &other_values);             \
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);                                        \
+        if (FAILED(hr)) { IPropertyValue_Release(value); break; }                                \
+        ok(other_count == TEST_PROPERTY_COUNT, "Got unexpected count %u.\n", other_count);      \
+        ok(other_values != expected_values, "Getter returned the same array buffer.\n");        \
+        /* Avoid freeing an internal buffer in broken implementations. */                       \
+        if (other_values == expected_values)                                                    \
+        {                                                                                       \
+            IPropertyValue_Release(value);                                                      \
+            break;                                                                              \
+        }                                                                                       \
+        free_property_value_array(type, count, expected_values);                                \
         IPropertyValue_Release(value);                                                          \
+        for (i = 0; i < other_count; i++)                                                       \
+        {                                                                                       \
+            if (type == PropertyType_StringArray)                                               \
+                ok(!wcscmp(WindowsGetStringRawBuffer(((HSTRING *)other_values)[i], NULL),        \
+                        class_name), "String did not survive release.\n");                     \
+            else                                                                                \
+                ok(!memcmp(&VALUE, &other_values[i], sizeof(VALUE)),                             \
+                        "Array did not survive release.\n");                                   \
+        }                                                                                       \
+        free_property_value_array(type, other_count, other_values);                             \
     } while (0);
 
     TEST_PROPERTY_VALUE_ARRAY(UInt8Array, BYTE, byte_value)
