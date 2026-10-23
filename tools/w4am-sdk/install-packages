@@ -1,0 +1,31 @@
+#!/bin/sh
+# SPDX-License-Identifier: LGPL-2.1-or-later
+set -eu
+
+download()
+{
+    attempt=1
+    while ! "$@"; do
+        if [ "$attempt" -ge 3 ]; then return 1; fi
+        echo "Download attempt $attempt failed; retrying the same pinned inputs" >&2
+        attempt=$((attempt + 1))
+    done
+}
+
+printf 'Server = https://archive.archlinux.org/repos/2026/10/21/$repo/os/$arch\n' > /etc/pacman.d/mirrorlist
+pacman-key --init
+pacman-key --populate archlinux
+download pacman -Syy --noconfirm
+cd /var/lib/pacman/sync
+sha256sum -c /tmp/w4am-sdk/repositories.sha256
+
+# The cache is only an optimization. Pacman still checks the database hashes
+# and package signatures; the installed package list is checked by the recipe.
+set -- $(cat /tmp/w4am-sdk/packages)
+download pacman -Swuu --needed --noconfirm "$@"
+pacman -Suu --needed --noconfirm "$@"
+install -d /usr/share/w4am-sdk
+pacman -Q > /tmp/installed-packages
+LC_ALL=C sort /tmp/installed-packages > /usr/share/w4am-sdk/packages.lock
+cp /tmp/w4am-sdk/repositories.sha256 /usr/share/w4am-sdk/
+rm -rf /etc/pacman.d/gnupg /tmp/w4am-sdk /tmp/installed-packages

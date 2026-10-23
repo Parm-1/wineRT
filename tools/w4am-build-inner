@@ -1,0 +1,25 @@
+#!/bin/sh
+# Internal build body; run only in the environment created by w4am-build.
+# SPDX-License-Identifier: LGPL-2.1-or-later
+set -eu
+umask 022
+gcc --version
+x86_64-w64-mingw32-gcc --version
+bison --version
+flex --version
+printf '#include <CL/cl.h>\n' | gcc -x c -fsyntax-only -
+export CFLAGS="-O2 -g -ffile-prefix-map=/src=/usr/src/wine-w4am -ffile-prefix-map=/build=/usr/src/wine-w4am/build"
+export CROSSCFLAGS="$CFLAGS"
+/src/configure --enable-win64 --prefix=/opt/wine-w4am \
+    --with-x --with-wayland --with-gstreamer --with-pulse --with-alsa \
+    --with-opengl --with-vulkan --with-gnutls --with-fontconfig --with-freetype
+make -j "$W4AM_BUILD_JOBS"
+make DESTDIR=/stage install
+install -d /stage/opt/wine-w4am/share/doc/wine-w4am
+install -m 644 /src/LICENSE /src/COPYING.LIB /src/AUTHORS /src/NOTICES.md \
+    /src/documentation/w4am-distribution.md /src/documentation/w4am-install.md \
+    /src/documentation/w4am-verified-fixes.md \
+    /stage/opt/wine-w4am/share/doc/wine-w4am/
+tar --sort=name --mtime="@$SOURCE_DATE_EPOCH" --owner=0 --group=0 --numeric-owner \
+    -C /stage -cf /build/w4am-binary.tar .
+gzip -n /build/w4am-binary.tar

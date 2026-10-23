@@ -1,0 +1,130 @@
+#!/bin/sh
+# Build a source-only W4AM candidate without access to the development lab.
+# SPDX-License-Identifier: LGPL-2.1-or-later
+set -eu
+umask 022
+export LC_ALL=C TZ=UTC
+
+host_sdk=false
+if [ "${1:-}" = --host-sdk ]; then
+    host_sdk=true
+    shift
+fi
+if [ "$#" -lt 1 ] || [ "$#" -gt 2 ]; then
+    echo "Usage: $0 [--host-sdk] NEW_OUTPUT_DIRECTORY [JOBS]" >&2
+    exit 2
+fi
+
+source_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
+output_dir=$(realpath -m -- "$1")
+jobs=${2:-2}
+case "$jobs" in ''|*[!0-9]*) echo "JOBS must be a positive integer" >&2; exit 2;; esac
+if [ "$jobs" -eq 0 ]; then
+    echo "JOBS must be a positive integer" >&2
+    exit 2
+fi
+case "$output_dir/" in "$source_dir/"*)
+    echo "Output must be outside the source checkout" >&2; exit 2;;
+esac
+if [ -e "$output_dir" ] || [ -L "$output_dir" ]; then
+    echo "Output directory already exists; choose a new directory" >&2
+    exit 2
+fi
+
+for tool in git tar gzip sha256sum; do
+    command -v "$tool" >/dev/null
+done
+if "$host_sdk"; then
+    command -v bwrap >/dev/null
+else
+    command -v podman >/dev/null
+    if [ "$(podman info --format '{{.Host.Security.Rootless}}')" != true ]; then
+        echo "Run this build as a user with rootless Podman configured" >&2
+        exit 2
+    fi
+fi
+if [ -n "$(git -C "$source_dir" status --porcelain --untracked-files=normal)" ]; then
+    echo "Commit source changes before building; the checkout must be clean" >&2
+    exit 2
+fi
+revision=$(git -C "$source_dir" rev-parse HEAD)
+base=1012f3d99507b80d4869eabf0853567660a7ecbb
+git -C "$source_dir" merge-base --is-ancestor "$base" "$revision"
+epoch=$(git -C "$source_dir" show -s --format=%ct "$revision")
+
+mkdir -- "$output_dir"
+mkdir -- "$output_dir/source" "$output_dir/build" "$output_dir/stage"
+git -C "$source_dir" archive --format=tar --output="$output_dir/source.tar" "$revision"
+tar -xf "$output_dir/source.tar" -C "$output_dir/source"
+gzip -n "$output_dir/source.tar"
+printf '%s\n' "Wine base: $base" "Source revision: $revision" \
+    "SOURCE_DATE_EPOCH: $epoch" "Architecture: x86_64" > "$output_dir/build-info.txt"
+
+# A fixed /src and /build layout avoids embedding checkout-specific paths.
+# No home, lab, prefix, network, host display or host temporary directory is mounted.
+if "$host_sdk"; then
+    echo "Toolchain: host /usr; this is not a pinned SDK image" >> "$output_dir/build-info.txt"
+    set -- bwrap --unshare-all --die-with-parent --new-session \
+        --ro-bind /usr /usr --symlink usr/bin /bin \
+        --symlink usr/lib /lib --symlink usr/lib /lib64 \
+        --proc /proc --dev /dev --tmpfs /tmp --dir /home \
+        --ro-bind "$output_dir/source" /src \
+        --bind "$output_dir/build" /build --bind "$output_dir/stage" /stage \
+        --clearenv --setenv PATH /usr/bin --setenv HOME /tmp \
+        --setenv LC_ALL C --setenv TZ UTC --setenv SOURCE_DATE_EPOCH "$epoch" \
+        --setenv W4AM_BUILD_JOBS "$jobs" --chdir /build
+else
+    sdk_dir="$output_dir/source/tools/w4am-sdk"
+    sdk_tree=$(git -C "$source_dir" rev-parse "$revision:tools/w4am-sdk")
+    cleanup()
+    {
+        status=$?
+        trap - 0
+        if [ -f "$output_dir/build-container-id" ]; then
+            if ! podman rm --force --ignore --cidfile "$output_dir/build-container-id" >/dev/null; then
+                echo "Could not remove build container recorded in $output_dir/build-container-id" >&2
+                status=1
+            fi
+        fi
+        exit "$status"
+    }
+    trap cleanup 0
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    if ! podman build --pull=missing --layers --force-rm --iidfile "$output_dir/sdk-image-id" \
+        --file "$sdk_dir/Containerfile" "$sdk_dir" > "$output_dir/sdk-build.log" 2>&1; then
+        echo "SDK preparation failed; retained $output_dir/sdk-build.log" >&2
+        exit 1
+    fi
+    sdk_image=$(cat "$output_dir/sdk-image-id")
+    sdk_packages=$(sha256sum "$sdk_dir/packages.lock")
+    printf '%s\n' "SDK recipe tree: $sdk_tree" \
+        "SDK packages: ${sdk_packages%% *}" \
+        >> "$output_dir/build-info.txt"
+    cp "$sdk_dir/packages.lock" "$output_dir/sdk-packages.lock"
+    set -- podman run --rm --cidfile "$output_dir/build-container-id" \
+        --pull=never --network=none --read-only \
+        --userns=keep-id --cap-drop=all --security-opt=no-new-privileges \
+        --hostname=w4am-build --no-hosts \
+        --pids-limit=512 --tmpfs /tmp:rw,nosuid,nodev,mode=1777 \
+        --volume "$output_dir/source:/src:ro" \
+        --volume "$output_dir/build:/build:rw" --volume "$output_dir/stage:/stage:rw" \
+        --env PATH=/usr/bin --env HOME=/tmp --env LC_ALL=C --env TZ=UTC \
+        --env SOURCE_DATE_EPOCH="$epoch" --env W4AM_BUILD_JOBS="$jobs" \
+        --workdir /build "$sdk_image"
+fi
+if "$@" /bin/sh /src/tools/w4am-build-inner > "$output_dir/build.log" 2>&1; then
+    :
+else
+    status=$?
+    echo "Build failed ($status); retained $output_dir/build.log" >&2
+    exit "$status"
+fi
+
+mv -- "$output_dir/build/w4am-binary.tar.gz" "$output_dir/binary.tar.gz"
+(cd -- "$output_dir" && sha256sum source.tar.gz binary.tar.gz build-info.txt > SHA256SUMS)
+if ! "$host_sdk"; then
+    (cd -- "$output_dir" && sha256sum sdk-packages.lock >> SHA256SUMS)
+fi
+echo "Candidate artifacts: $output_dir"
+echo "These artifacts do not establish Apple Music compatibility or release acceptance."
