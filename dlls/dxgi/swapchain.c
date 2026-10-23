@@ -564,8 +564,23 @@ static HRESULT STDMETHODCALLTYPE d3d11_swapchain_GetDesc(IDXGISwapChain4 *iface,
     return S_OK;
 }
 
-static HRESULT d3d11_swapchain_create_d3d11_textures(struct d3d11_swapchain *swapchain,
-        IWineDXGIDevice *device, struct wined3d_swapchain_desc *desc);
+struct d3d11_swapchain_texture_context
+{
+    IWineDXGIDeviceParent *device_parent;
+    unsigned int flags;
+};
+
+static HRESULT CDECL d3d11_swapchain_init_texture(struct wined3d_texture *texture, void *context)
+{
+    struct d3d11_swapchain_texture_context *texture_context = context;
+    IDXGISurface *surface;
+    HRESULT hr;
+
+    if (SUCCEEDED(hr = IWineDXGIDeviceParent_register_swapchain_texture(texture_context->device_parent,
+            texture, texture_context->flags, &surface)))
+        IDXGISurface_Release(surface);
+    return hr;
+}
 
 static HRESULT STDMETHODCALLTYPE d3d11_swapchain_ResizeBuffers(IDXGISwapChain4 *iface,
         UINT buffer_count, UINT width, UINT height, DXGI_FORMAT format, UINT flags)
@@ -574,6 +589,7 @@ static HRESULT STDMETHODCALLTYPE d3d11_swapchain_ResizeBuffers(IDXGISwapChain4 *
             | DXGI_SWAP_CHAIN_FLAG_GDI_COMPATIBLE
             | DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
     struct d3d11_swapchain *swapchain = d3d11_swapchain_from_IDXGISwapChain4(iface);
+    struct d3d11_swapchain_texture_context texture_context;
     struct wined3d_swapchain_desc wined3d_desc;
     struct wined3d_texture *texture;
     IUnknown *parent;
@@ -623,16 +639,18 @@ static HRESULT STDMETHODCALLTYPE d3d11_swapchain_ResizeBuffers(IDXGISwapChain4 *
         wined3d_desc.backbuffer_format = wined3dformat_from_dxgi_format(format);
     wined3d_desc.flags = wined3d_swapchain_flags_from_dxgi(flags);
     if (swapchain->composition) wined3d_desc.flags |= WINED3D_SWAPCHAIN_COMPOSITION;
-    hr = wined3d_swapchain_resize_buffers(swapchain->wined3d_swapchain, buffer_count, width, height,
-            wined3d_desc.backbuffer_format, wined3d_desc.multisample_type,
-            wined3d_desc.multisample_quality, wined3d_desc.flags);
-    /* wined3d_swapchain_resize_buffers() may recreate swapchain textures.
-     * We do not need to remove the reference to the wined3d swapchain from the
-     * old d3d11 textures: we just validated above that they have 0 references,
-     * and therefore they are not actually holding a reference to the wined3d
-     * swapchain, and will not do anything with it when they are destroyed. */
-    if (SUCCEEDED(hr))
-        hr = d3d11_swapchain_create_d3d11_textures(swapchain, swapchain->device, &wined3d_desc);
+    if (SUCCEEDED(hr = IWineDXGIDevice_QueryInterface(swapchain->device,
+            &IID_IWineDXGIDeviceParent, (void **)&texture_context.device_parent)))
+    {
+        texture_context.flags = wined3d_desc.flags & WINED3D_SWAPCHAIN_GDI_COMPATIBLE
+                ? WINED3D_TEXTURE_CREATE_GET_DC : 0;
+        /* The old parents have no application references, and therefore do
+         * not retain the swapchain. Register new parents before committing. */
+        hr = wined3d_swapchain_resize_buffers_ex(swapchain->wined3d_swapchain, buffer_count, width, height,
+                wined3d_desc.backbuffer_format, wined3d_desc.multisample_type,
+                wined3d_desc.multisample_quality, wined3d_desc.flags, d3d11_swapchain_init_texture, &texture_context);
+        IWineDXGIDeviceParent_Release(texture_context.device_parent);
+    }
     if (SUCCEEDED(hr) && swapchain->composition)
     {
         swapchain->composition_desc.Width = width;
@@ -1066,35 +1084,30 @@ static const struct wined3d_swapchain_state_parent_ops d3d11_swapchain_state_par
 static HRESULT d3d11_swapchain_create_d3d11_textures(struct d3d11_swapchain *swapchain,
         IWineDXGIDevice *device, struct wined3d_swapchain_desc *desc)
 {
-    IWineDXGIDeviceParent *dxgi_device_parent;
-    unsigned int texture_flags = 0;
+    struct d3d11_swapchain_texture_context context;
     unsigned int i;
     HRESULT hr;
 
     if (FAILED(hr = IWineDXGIDevice_QueryInterface(device,
-            &IID_IWineDXGIDeviceParent, (void **)&dxgi_device_parent)))
+            &IID_IWineDXGIDeviceParent, (void **)&context.device_parent)))
     {
         ERR("Device should implement IWineDXGIDeviceParent.\n");
         return E_FAIL;
     }
 
-    if (desc->flags & WINED3D_SWAPCHAIN_GDI_COMPATIBLE)
-        texture_flags |= WINED3D_TEXTURE_CREATE_GET_DC;
+    context.flags = desc->flags & WINED3D_SWAPCHAIN_GDI_COMPATIBLE ? WINED3D_TEXTURE_CREATE_GET_DC : 0;
 
     for (i = 0; i < desc->backbuffer_count; ++i)
     {
-        IDXGISurface *surface;
-
-        if (FAILED(hr = IWineDXGIDeviceParent_register_swapchain_texture(dxgi_device_parent,
-                wined3d_swapchain_get_back_buffer(swapchain->wined3d_swapchain, i), texture_flags, &surface)))
+        if (FAILED(hr = d3d11_swapchain_init_texture(
+                wined3d_swapchain_get_back_buffer(swapchain->wined3d_swapchain, i), &context)))
         {
             ERR("Failed to create parent swapchain texture, hr %#lx.\n", hr);
             break;
         }
-        IDXGISurface_Release(surface);
     }
 
-    IWineDXGIDeviceParent_Release(dxgi_device_parent);
+    IWineDXGIDeviceParent_Release(context.device_parent);
     return hr;
 }
 

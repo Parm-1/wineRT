@@ -1575,9 +1575,8 @@ static HRESULT wined3d_swapchain_state_init(struct wined3d_swapchain_state *stat
 }
 
 static HRESULT swapchain_create_texture(struct wined3d_swapchain *swapchain,
-        bool front, bool depth, struct wined3d_texture **texture)
+        const struct wined3d_swapchain_desc *swapchain_desc, bool front, bool depth, struct wined3d_texture **texture)
 {
-    const struct wined3d_swapchain_desc *swapchain_desc = &swapchain->state.desc;
     struct wined3d_device *device = swapchain->device;
     struct wined3d_resource_desc texture_desc;
     uint32_t texture_flags = 0;
@@ -1706,7 +1705,7 @@ static HRESULT wined3d_swapchain_init(struct wined3d_swapchain *swapchain, struc
 
     TRACE("Creating front buffer.\n");
 
-    if (FAILED(hr = swapchain_create_texture(swapchain, true, false, &swapchain->front_buffer)))
+    if (FAILED(hr = swapchain_create_texture(swapchain, &swapchain->state.desc, true, false, &swapchain->front_buffer)))
     {
         WARN("Failed to create front buffer, hr %#lx.\n", hr);
         goto err;
@@ -1746,7 +1745,8 @@ static HRESULT wined3d_swapchain_init(struct wined3d_swapchain *swapchain, struc
         for (i = 0; i < swapchain->state.desc.backbuffer_count; ++i)
         {
             TRACE("Creating back buffer %u.\n", i);
-            if (FAILED(hr = swapchain_create_texture(swapchain, false, false, &swapchain->back_buffers[i])))
+            if (FAILED(hr = swapchain_create_texture(swapchain, &swapchain->state.desc, false, false,
+                    &swapchain->back_buffers[i])))
             {
                 WARN("Failed to create back buffer %u, hr %#lx.\n", i, hr);
                 swapchain->state.desc.backbuffer_count = i;
@@ -1764,7 +1764,7 @@ static HRESULT wined3d_swapchain_init(struct wined3d_swapchain *swapchain, struc
             struct wined3d_view_desc desc;
             struct wined3d_texture *ds;
 
-            if (FAILED(hr = swapchain_create_texture(swapchain, false, true, &ds)))
+            if (FAILED(hr = swapchain_create_texture(swapchain, &swapchain->state.desc, false, true, &ds)))
             {
                 WARN("Failed to create the auto depth/stencil surface, hr %#lx.\n", hr);
                 goto err;
@@ -2079,8 +2079,21 @@ HRESULT CDECL wined3d_swapchain_resize_buffers(struct wined3d_swapchain *swapcha
         enum wined3d_multisample_type multisample_type, unsigned int multisample_quality,
         unsigned int flags)
 {
-    struct wined3d_swapchain_desc *desc = &swapchain->state.desc;
+    return wined3d_swapchain_resize_buffers_ex(swapchain, buffer_count, width, height, format_id,
+            multisample_type, multisample_quality, flags ? flags : swapchain->state.desc.flags, NULL, NULL);
+}
+
+HRESULT CDECL wined3d_swapchain_resize_buffers_ex(struct wined3d_swapchain *swapchain, unsigned int buffer_count,
+        unsigned int width, unsigned int height, enum wined3d_format_id format_id,
+        enum wined3d_multisample_type multisample_type, unsigned int multisample_quality,
+        unsigned int flags, HRESULT (CDECL *init_texture)(struct wined3d_texture *, void *), void *context)
+{
+    struct wined3d_swapchain_desc new_desc = swapchain->state.desc, *desc = &new_desc;
+    struct wined3d_texture *front_buffer, **back_buffers = NULL;
+    struct wined3d_texture *old_front, **old_back;
+    unsigned int i;
     bool recreate = false;
+    HRESULT hr;
 
     TRACE("swapchain %p, buffer_count %u, width %u, height %u, format %s, "
             "multisample_type %#x, multisample_quality %#x.\n",
@@ -2143,49 +2156,74 @@ HRESULT CDECL wined3d_swapchain_resize_buffers(struct wined3d_swapchain *swapcha
         recreate = true;
     }
 
-    if (flags)
+    if ((desc->flags ^ flags) & WINED3D_SWAPCHAIN_GDI_COMPATIBLE)
+        recreate = true;
+    desc->flags = flags;
+
+    if (!recreate)
     {
-        if ((desc->flags ^ flags) & WINED3D_SWAPCHAIN_GDI_COMPATIBLE)
-            recreate = true;
-        desc->flags = flags;
+        swapchain->state.desc = *desc;
+        swapchain_update_draw_bindings(swapchain);
+        return WINED3D_OK;
     }
 
-    if (recreate)
+    TRACE("Recreating swapchain textures.\n");
+
+    if (desc->backbuffer_count && !(back_buffers = calloc(desc->backbuffer_count, sizeof(*back_buffers))))
+        return E_OUTOFMEMORY;
+    if (FAILED(hr = swapchain_create_texture(swapchain, desc, true, false, &front_buffer)))
     {
-        struct wined3d_texture *new_texture;
-        HRESULT hr;
-        UINT i;
-
-        TRACE("Recreating swapchain textures.\n");
-
-        if (FAILED(hr = swapchain_create_texture(swapchain, true, false, &new_texture)))
-            return hr;
-        wined3d_texture_set_swapchain(swapchain->front_buffer, NULL);
-        if (wined3d_texture_decref(swapchain->front_buffer))
-            ERR("Something's still holding the front buffer (%p).\n", swapchain->front_buffer);
-        swapchain->front_buffer = new_texture;
-
-        if (!(swapchain->device->wined3d->flags & WINED3D_NO3D)
-                && !(desc->flags & WINED3D_SWAPCHAIN_COMPOSITION))
-        {
-            wined3d_texture_validate_location(swapchain->front_buffer, 0, WINED3D_LOCATION_DRAWABLE);
-            wined3d_texture_invalidate_location(swapchain->front_buffer, 0, ~WINED3D_LOCATION_DRAWABLE);
-        }
-
-        for (i = 0; i < desc->backbuffer_count; ++i)
-        {
-            if (FAILED(hr = swapchain_create_texture(swapchain, false, false, &new_texture)))
-                return hr;
-            wined3d_texture_set_swapchain(swapchain->back_buffers[i], NULL);
-            if (wined3d_texture_decref(swapchain->back_buffers[i]))
-                ERR("Something's still holding back buffer %u (%p).\n", i, swapchain->back_buffers[i]);
-            swapchain->back_buffers[i] = new_texture;
-        }
+        free(back_buffers);
+        return hr;
     }
 
+    /* The old buffers and description remain usable until every replacement,
+     * including its frontend parent, has been constructed successfully. */
+    for (i = 0; i < desc->backbuffer_count; ++i)
+    {
+        if (FAILED(hr = swapchain_create_texture(swapchain, desc, false, false, &back_buffers[i])))
+            goto fail;
+        if (init_texture && FAILED(hr = init_texture(back_buffers[i], context)))
+            goto fail;
+    }
+
+    old_front = swapchain->front_buffer;
+    old_back = swapchain->back_buffers;
+    swapchain->front_buffer = front_buffer;
+    swapchain->back_buffers = back_buffers;
+    swapchain->state.desc = *desc;
+    if (!(swapchain->device->wined3d->flags & WINED3D_NO3D)
+            && !(desc->flags & WINED3D_SWAPCHAIN_COMPOSITION))
+    {
+        wined3d_texture_validate_location(front_buffer, 0, WINED3D_LOCATION_DRAWABLE);
+        wined3d_texture_invalidate_location(front_buffer, 0, ~WINED3D_LOCATION_DRAWABLE);
+    }
     swapchain_update_draw_bindings(swapchain);
 
+    wined3d_texture_set_swapchain(old_front, NULL);
+    if (wined3d_texture_decref(old_front))
+        ERR("Something's still holding the front buffer (%p).\n", old_front);
+    for (i = desc->backbuffer_count; i--;)
+    {
+        wined3d_texture_set_swapchain(old_back[i], NULL);
+        if (wined3d_texture_decref(old_back[i]))
+            ERR("Something's still holding back buffer %u (%p).\n", i, old_back[i]);
+    }
+    free(old_back);
     return WINED3D_OK;
+
+fail:
+    wined3d_texture_set_swapchain(front_buffer, NULL);
+    wined3d_texture_decref(front_buffer);
+    for (i = desc->backbuffer_count; i--;)
+    {
+        if (!back_buffers[i])
+            continue;
+        wined3d_texture_set_swapchain(back_buffers[i], NULL);
+        wined3d_texture_decref(back_buffers[i]);
+    }
+    free(back_buffers);
+    return hr;
 }
 
 static HRESULT wined3d_swapchain_state_set_display_mode(struct wined3d_swapchain_state *state,
