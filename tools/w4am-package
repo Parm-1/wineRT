@@ -1,0 +1,305 @@
+#!/usr/bin/env python3
+"""Package a completed pinned-SDK build for Arch, without installing it."""
+# SPDX-License-Identifier: LGPL-2.1-or-later
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path, PurePosixPath
+import posixpath
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tarfile
+
+
+def run(*args, **kwargs):
+    return subprocess.run(args, check=True, text=True, **kwargs)
+
+
+def digest(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def package_provisions(name, version):
+    """Read the installed provider's ALPM metadata, not formatted pacman output."""
+    path = Path("/var/lib/pacman/local") / f"{name}-{version}" / "desc"
+    fields, field = {}, None
+    for line in path.read_text().splitlines():
+        if re.fullmatch(r"%[A-Z]+%", line):
+            field = line
+            fields[field] = []
+        elif line and field:
+            fields[field].append(line)
+    if fields.get("%NAME%") != [name] or fields.get("%VERSION%") != [version]:
+        raise ValueError(f"Installed package identity mismatch: {name}")
+    return fields.get("%PROVIDES%", [])
+
+
+def library_dependency(library, provisions):
+    """Use only SONAME provisions actually published by the owning package."""
+    dependency = f"lib:{library}"
+    if dependency in provisions:
+        return dependency
+    # The pinned SDK still publishes legacy 64-bit SONAME provisions.
+    match = re.fullmatch(r"(.+\.so)(?:\.([0-9]+(?:\.[0-9]+)*))?", library)
+    if match:
+        dependency = f"{match[1]}={match[2] or library}-64"
+        if dependency in provisions:
+            return dependency
+    return None
+
+
+def validate_binary(archive):
+    """Accept only the staged Wine prefix and its contained relative links."""
+    seen = set()
+    notices = {}
+    for member in archive:
+        path = PurePosixPath(member.name)
+        if path.is_absolute() or ".." in path.parts:
+            raise ValueError(f"Unsafe archive path: {member.name}")
+        name = str(path)
+        if name in seen:
+            raise ValueError(f"Duplicate archive path: {name}")
+        seen.add(name)
+        if name in (".", "opt"):
+            if member.isdir():
+                continue
+        elif name == "opt/wine-w4am" or name.startswith("opt/wine-w4am/"):
+            if member.mode & 0o7000:
+                raise ValueError(f"Privileged archive mode: {name}")
+            if member.isfile():
+                if name.startswith("opt/wine-w4am/share/doc/wine-w4am/") and path.name in (
+                        "LICENSE", "COPYING.LIB", "AUTHORS", "NOTICES.md"):
+                    notices[path.name] = archive.extractfile(member).read()
+                continue
+            if member.isdir():
+                continue
+            if member.issym():
+                target = posixpath.normpath(posixpath.join(str(path.parent), member.linkname))
+                if not member.linkname.startswith("/") and target.startswith("opt/wine-w4am/"):
+                    continue
+        raise ValueError(f"Unsupported archive entry: {name}")
+    return notices
+
+
+def package_inside():
+    root, work = Path("/input"), Path("/work")
+    spec = json.loads((root / "package-input.json").read_text())
+    if (root / "sdk-packages.lock").read_bytes() != Path("/usr/share/w4am-sdk/packages.lock").read_bytes():
+        raise ValueError("The packaging SDK does not match the build's package lock")
+    runtime = work / "runtime"
+    runtime.mkdir()
+    with tarfile.open(root / "binary.tar.gz") as archive:
+        validate_binary(archive)
+        archive.extractall(runtime, filter="data")
+
+    needed, internal, modules = set(), set(), {}
+    for path in sorted(runtime.rglob("*")):
+        if path.is_symlink() or not path.is_file():
+            continue
+        with path.open("rb") as stream:
+            if stream.read(4) != b"\x7fELF":
+                continue
+        dynamic = run("readelf", "-dW", str(path), capture_output=True).stdout
+        libraries = re.findall(r"\(NEEDED\).*\[([^]]+)\]", dynamic)
+        internal.add(path.name)
+        internal.update(re.findall(r"\(SONAME\).*\[([^]]+)\]", dynamic))
+        needed.update(libraries)
+        modules[str(path.relative_to(runtime))] = {"sha256": digest(path), "needed": libraries}
+    configured = set(re.findall(r'^#define SONAME_\w+ "([^"]+)"',
+                                (root / "config.h").read_text(), re.MULTILINE))
+    cache = {}
+    for line in run("ldconfig", "-p", capture_output=True).stdout.splitlines():
+        match = re.match(r"\s*(\S+) \([^)]*x86-64[^)]*\) => (.+)", line)
+        if match:
+            cache[match[1]] = Path(match[2])
+    providers, packages, provisions = {}, {}, {}
+    for library in sorted((needed | configured) - internal):
+        path = cache.get(library, Path("/usr/lib") / library).resolve(strict=True)
+        owner = run("pacman", "-Qqo", str(path), capture_output=True).stdout.strip()
+        if owner not in packages:
+            name, version = run("pacman", "-Q", owner, capture_output=True).stdout.split()
+            packages[name] = version
+            provisions[name] = package_provisions(name, version)
+        version = packages[owner]
+        dependency = library_dependency(library, provisions[owner])
+        providers[library] = {"path": str(path), "sha256": digest(path), "package": owner,
+                              "version": version, "linked": library in needed,
+                              "configured_dlopen": library in configured,
+                              "abi_dependency": dependency}
+    for package in ("bash", "coreutils"):
+        name, version = run("pacman", "-Q", package, capture_output=True).stdout.split()
+        packages[name] = version  # Launchers need /bin/sh and default data-directory creation.
+    dependencies = [f"{name}>={version}" for name, version in sorted(packages.items())]
+    dependencies += sorted({item["abi_dependency"] for item in providers.values()
+                            if item["abi_dependency"]})
+    if not all(re.fullmatch(r"[a-zA-Z0-9_+.:>=-]+", item) for item in dependencies):
+        raise ValueError("Unexpected dependency syntax")
+    run("pacman", "-T", *dependencies, capture_output=True)
+    (work / "runtime-dependencies.json").write_text(json.dumps({
+        "source_revision": spec["revision"], "modules": modules, "providers": providers,
+        "depends": dependencies,
+        "without_abi_dependency": [name for name, item in providers.items()
+                                   if not item["abi_dependency"]],
+        "scope": "Direct ELF dependencies and configured dlopen libraries resolved in the pinned SDK. "
+                 "Versions are the validated build inputs, not inferred minimum API versions. "
+                 "SONAME constraints cover only libraries whose owning packages publish them; "
+                 "other provider updates require target validation. "
+                 "Codec plugins, GPU drivers and Apple functionality need separate target validation.",
+    }, indent=2) + "\n")
+
+    for command in ("wine", "wineserver"):
+        prefix = ('if [ -z "${WINEPREFIX:-}" ]; then\n'
+                  '    case "${XDG_DATA_HOME:-}" in\n'
+                  '        /*) w4am_data_root=$XDG_DATA_HOME;;\n'
+                  '        *) w4am_data_root=$HOME/.local/share;;\n'
+                  '    esac\n'
+                  '    WINEPREFIX=$w4am_data_root/wine-w4am\n')
+        if command == "wine":
+            prefix += '    mkdir -p -- "$w4am_data_root" || exit 1\n'
+        prefix += 'fi\nexport WINEPREFIX\n'
+        (work / f"{command}-w4am").write_text(
+            "#!/bin/sh\n# SPDX-License-Identifier: LGPL-2.1-or-later\n"
+            + prefix + f'exec /opt/wine-w4am/bin/{command} "$@"\n')
+    (work / "source.sha256").write_text(f'{spec["source_sha256"]}  source.tar.gz\n')
+    sources = ["binary.tar.gz", "build-info.txt", "sdk-packages.lock"]
+    for name in sources:
+        (work / name).symlink_to(root / name)
+    sources += ["wine-w4am", "wineserver-w4am", "source.sha256"]
+    quoted = lambda values: " ".join(repr(value) for value in values)
+    (work / "PKGBUILD").write_text(f"""# SPDX-License-Identifier: LGPL-2.1-or-later
+pkgname=wine-w4am-candidate
+pkgver={spec['version']}
+pkgrel={spec['pkgrel']}
+pkgdesc='Wine compatibility candidate; Apple Music support is not release-qualified'
+arch=('x86_64')
+url='https://www.winehq.org/'
+license=('LGPL-2.1-or-later')
+depends=({quoted(dependencies)})
+options=('!strip' 'staticlibs' '!debug' '!zipman' '!purge')
+source=({quoted(sources)})
+noextract=('binary.tar.gz')
+sha256sums=({quoted([digest(work / name) for name in sources])})
+
+package()
+{{
+    tar -xzf "$srcdir/binary.tar.gz" -C "$pkgdir"
+    install -Dm755 "$srcdir/wine-w4am" "$pkgdir/usr/bin/wine-w4am"
+    install -Dm755 "$srcdir/wineserver-w4am" "$pkgdir/usr/bin/wineserver-w4am"
+    install -m644 "$srcdir/build-info.txt" "$srcdir/sdk-packages.lock" "$srcdir/source.sha256" \\
+        "$pkgdir/opt/wine-w4am/share/doc/wine-w4am/"
+}}
+""")
+    (work / "makepkg.conf").write_text(Path("/etc/makepkg.conf").read_text() +
+        "\nPKGEXT='.pkg.tar.zst'\nPACKAGER='Wine4AppleMusic candidate build'\n"
+        "COMPRESSZST=(zstd -c -T1 -10 -)\n")
+    run("makepkg", "--noconfirm", "--nocolor", "--config", str(work / "makepkg.conf"), cwd=work)
+
+
+def package(build, output, pkgrel):
+    build, output = build.resolve(strict=True), output.resolve()
+    if output.exists() or output.is_relative_to(build) or build.is_relative_to(output):
+        raise ValueError("Choose a new output directory outside the build directory")
+    if ":" in str(output):
+        raise ValueError("Podman bind-mount paths cannot contain a colon")
+    expected = {}
+    for line in (build / "SHA256SUMS").read_text().splitlines():
+        match = re.fullmatch(r"([0-9a-f]{64})  ([a-zA-Z0-9.-]+)", line)
+        if not match or match[2] in expected:
+            raise ValueError("Malformed or duplicate build checksum entry")
+        expected[match[2]] = match[1]
+    if set(expected) != {"source.tar.gz", "binary.tar.gz", "build-info.txt", "sdk-packages.lock"}:
+        raise ValueError("A completed pinned-SDK build with all four artifact checksums is required")
+    for name, checksum in expected.items():
+        if digest(build / name) != checksum:
+            raise ValueError(f"Checksum mismatch: {name}")
+    info = dict(line.split(": ", 1) for line in (build / "build-info.txt").read_text().splitlines())
+    if info["Architecture"] != "x86_64":
+        raise ValueError("Only x86-64 candidate builds are supported")
+    revision, epoch = info["Source revision"], info["SOURCE_DATE_EPOCH"]
+    if not re.fullmatch(r"[0-9a-f]{40}", revision) or not epoch.isdecimal() or pkgrel < 1:
+        raise ValueError("Invalid revision, source timestamp or package release")
+    with tarfile.open(build / "binary.tar.gz") as binary:
+        notices = validate_binary(binary)
+    with tarfile.open(build / "source.tar.gz") as archive:
+        if archive.pax_headers.get("comment") != revision:
+            raise ValueError("Source archive does not match the declared revision")
+        version = archive.extractfile("VERSION").read().decode().strip().removeprefix("Wine version ")
+        if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)+", version):
+            raise ValueError("Unsupported Wine version syntax")
+        for name in ("LICENSE", "COPYING.LIB", "AUTHORS", "NOTICES.md"):
+            if archive.extractfile(name).read() != notices[name]:
+                raise ValueError(f"Binary/source notice mismatch: {name}")
+    image = (build / "sdk-image-id").read_text().strip()
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", image):
+        raise ValueError("Invalid SDK image identity")
+    if run("podman", "info", "--format", "{{.Host.Security.Rootless}}", capture_output=True).stdout.strip() != "true":
+        raise ValueError("Rootless Podman is required")
+    output.mkdir()
+    work = output / "work"
+    work.mkdir()
+    for name in expected:
+        shutil.copyfile(build / name, output / name)
+        if digest(output / name) != expected[name]:
+            raise ValueError(f"Copied artifact changed: {name}")
+    shutil.copyfile(build / "build/include/config.h", output / "config.h")
+    shutil.copyfile(__file__, output / "w4am-package")
+    (output / "package-input.json").write_text(json.dumps({
+        "revision": revision, "epoch": int(epoch), "pkgrel": pkgrel,
+        "version": f"{version}.r{epoch}.g{revision[:12]}",
+        "source_sha256": expected["source.tar.gz"], "sdk_image": image,
+    }, indent=2) + "\n")
+    cidfile = output / "container-id"
+    try:
+        with (output / "package.log").open("w") as log:
+            run("podman", "run", "--rm", "--cidfile", str(cidfile), "--pull=never", "--network=none",
+                "--read-only", "--userns=keep-id", "--cap-drop=all", "--security-opt=no-new-privileges",
+                "--hostname=w4am-package", "--no-hosts", "--tmpfs", "/tmp:rw,nosuid,nodev,mode=1777",
+                "--volume", f"{output}:/input:ro", "--volume", f"{work}:/work:rw",
+                "--env", "HOME=/tmp", "--env", "LC_ALL=C", "--env", "TZ=UTC",
+                "--env", f"SOURCE_DATE_EPOCH={epoch}", "--workdir", "/work", image,
+                "python3", "/input/w4am-package", "--inside", stdout=log, stderr=subprocess.STDOUT)
+    finally:
+        if cidfile.exists():
+            run("podman", "rm", "--force", "--ignore", "--cidfile", str(cidfile), stdout=subprocess.DEVNULL)
+    results = list(work.glob("*.pkg.tar.zst"))
+    if len(results) != 1:
+        raise ValueError("Expected exactly one binary package")
+    shutil.copyfile(results[0], output / results[0].name)
+    for name in ("PKGBUILD", "makepkg.conf", "runtime-dependencies.json", "wine-w4am", "wineserver-w4am", "source.sha256"):
+        shutil.copyfile(work / name, output / name)
+    names = sorted([*expected, results[0].name, "PKGBUILD", "makepkg.conf", "runtime-dependencies.json",
+                    "wine-w4am", "wineserver-w4am", "source.sha256", "w4am-package", "config.h", "package-input.json"])
+    (output / "SHA256SUMS").write_text("".join(f"{digest(output / name)}  {name}\n" for name in names))
+    print(f"Candidate package and corresponding source: {output}")
+
+
+def main():
+    if sys.argv[1:] == ["--inside"]:
+        package_inside()
+        return
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("build", type=Path)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--pkgrel", type=int, default=1)
+    args = parser.parse_args()
+    try:
+        package(args.build, args.output, args.pkgrel)
+    except (OSError, ValueError, KeyError, tarfile.TarError, subprocess.CalledProcessError) as error:
+        parser.exit(1, f"Packaging failed: {error}\n")
+
+
+if __name__ == "__main__":
+    def interrupted(signum, frame):
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, interrupted)
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit(130)
