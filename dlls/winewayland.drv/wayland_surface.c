@@ -1316,7 +1316,7 @@ static void wayland_client_surface_present(struct client_surface *client, HDC hd
 
     wayland_win_data_release(data);
 
-    set_client_surface(hwnd, surface);
+    if (client->layer == CLIENT_SURFACE_DIRECT) set_client_surface(hwnd, surface);
 }
 
 static BOOL wayland_client_surface_set_color_space(struct client_surface *client, VkColorSpaceKHR color_space)
