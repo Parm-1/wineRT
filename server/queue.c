@@ -834,6 +834,7 @@ static int merge_mousewheel( struct thread_input *input, const struct message *m
     int delta;
 
     if (!(prev = find_mouse_message( input, msg ))) return 0;
+    if (prev->unique_id) return 0; /* The client already holds the previous delta. */
     if (prev->x != msg->x || prev->y != msg->y) return 0; /* don't merge if cursor has moved */
 
     /* accumulate wheel delta */
