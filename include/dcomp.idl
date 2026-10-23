@@ -1,5 +1,6 @@
 /*
  * Copyright 2023 Zhiyi Zhang for CodeWeavers
+ * Modified 2026-10-23: Declare the visual debug and Visual3 interfaces.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -350,6 +351,40 @@ interface IDCompositionVisual2 : IDCompositionVisual
 {
     HRESULT SetOpacityMode([in] enum DCOMPOSITION_OPACITY_MODE opacity_mode);
     HRESULT SetBackFaceVisibility([in] enum DCOMPOSITION_BACKFACE_VISIBILITY visibility);
+}
+
+[
+    object,
+    uuid(fed2b808-5eb4-43a0-aea3-35f65280f91b),
+    local,
+    pointer_default(unique)
+]
+interface IDCompositionVisualDebug : IDCompositionVisual2
+{
+    /* C++ color reference is represented by a pointer. */
+    HRESULT EnableHeatMap([in] const D2D1_COLOR_F *color);
+    HRESULT DisableHeatMap();
+    HRESULT EnableRedrawRegions();
+    HRESULT DisableRedrawRegions();
+}
+
+[
+    object,
+    uuid(2775f462-b6c1-4015-b0be-b3e7d6a4976d),
+    local,
+    pointer_default(unique)
+]
+interface IDCompositionVisual3 : IDCompositionVisualDebug
+{
+    HRESULT SetDepthMode([in] enum DCOMPOSITION_DEPTH_MODE depth_mode);
+    HRESULT SetOffsetZAnimation([in] IDCompositionAnimation *animation);
+    HRESULT SetOffsetZ([in] float offset_z);
+    HRESULT SetOpacityAnimation([in] IDCompositionAnimation *animation);
+    HRESULT SetOpacity([in] float opacity);
+    HRESULT SetTransform3DObject([in, optional] IDCompositionTransform3D *transform);
+    /* C++ matrix reference is represented by a pointer. */
+    HRESULT SetTransform3D([in] const D2D_MATRIX_4X4_F *matrix);
+    HRESULT SetVisible([in] BOOL visible);
 }
 
 [
