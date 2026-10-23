@@ -3,6 +3,8 @@
  *
  * Copyright 2021 Jacek Caban for CodeWeavers
  *
+ * Modified for W4AM, 2026-10-23: add private composition rendering planes.
+ *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
  * License as published by the Free Software Foundation; either
@@ -1677,6 +1679,10 @@ NTSTATUS WINAPI wow64_NtUserCallHwndParam( UINT *args )
 
     switch (code)
     {
+    case NtUserCallHwndParam_CreateCompositionDC:
+        /* The parameter record contains only fixed-size integers. */
+        return NtUserCallHwndParam( hwnd, (UINT_PTR)UlongToPtr( param ), code );
+
     case NtUserCallHwndParam_GetScrollInfo:
         {
             struct

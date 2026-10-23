@@ -1,6 +1,8 @@
 /*
  * Copyright 2021 Jacek Caban for CodeWeavers
  *
+ * Modified for W4AM, 2026-10-23: add private composition rendering planes.
+ *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
  * License as published by the Free Software Foundation; either
@@ -1423,7 +1425,22 @@ enum
     NtUserCallHwndParam_SetRawWindowPos,
     NtUserCallHwndParam_GetPrivateData,
     NtUserCallHwndParam_SetPrivateData,
+    NtUserCallHwndParam_CreateCompositionDC,
 };
+
+struct create_composition_dc_params
+{
+    INT format;
+    BOOL topmost;
+};
+
+/* Private rendering planes. The compositor is responsible for visible-region
+ * and child-window clipping; this does not implement CreateTargetForHwnd. */
+static inline HDC NtUserCreateCompositionDC( HWND hwnd, INT format, BOOL topmost )
+{
+    struct create_composition_dc_params params = {format, topmost};
+    return UlongToHandle( NtUserCallHwndParam( hwnd, (UINT_PTR)&params, NtUserCallHwndParam_CreateCompositionDC ));
+}
 
 struct get_window_rects_params
 {

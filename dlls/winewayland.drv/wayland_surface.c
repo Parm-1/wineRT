@@ -3,6 +3,8 @@
  *
  * Copyright 2020 Alexandros Frantzis for Collabora Ltd
  *
+ * Modified for W4AM, 2026-10-23: add private composition rendering planes.
+ *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
  * License as published by the Free Software Foundation; either
@@ -1262,10 +1264,11 @@ static void wayland_client_surface_detach(struct client_surface *client)
 
     if ((data = wayland_win_data_get(client->hwnd)))
     {
-        if (data->client_surface == surface) data->client_surface = NULL;
-        wayland_client_surface_attach(surface, NULL, NULL);
+        struct wayland_client_surface **slot = wayland_client_surface_slot(data, client->layer);
+        if (*slot == surface) *slot = NULL;
         wayland_win_data_release(data);
     }
+    wayland_client_surface_attach(surface, NULL, NULL);
 }
 
 static void wayland_client_surface_update(struct client_surface *client)
@@ -1275,7 +1278,11 @@ static void wayland_client_surface_update(struct client_surface *client)
     BOOL visible = FALSE;
 
     TRACE("%s\n", debugstr_client_surface(client));
-
+    if (client->layer != CLIENT_SURFACE_DIRECT)
+    {
+        set_client_surface(hwnd, surface);
+        return;
+    }
     if (toplevel) visible = NtUserIsWindowVisible(hwnd);
 
     if (toplevel && visible)
@@ -1367,12 +1374,14 @@ struct wayland_client_surface *impl_from_client_surface(struct client_surface *c
     return CONTAINING_RECORD(client, struct wayland_client_surface, client);
 }
 
-struct client_surface *WAYLAND_CreateClientSurface(HWND hwnd, int pixel_format, BOOL raw)
+static struct client_surface *create_client_surface(HWND hwnd, int pixel_format, BOOL raw,
+                                                    enum client_surface_layer layer)
 {
     struct wayland_client_surface *client;
     struct wl_region *empty_region;
 
     if (!(client = client_surface_create(&wayland_client_surface_funcs, hwnd, pixel_format, raw))) return NULL;
+    client->client.layer = layer;
 
     client->wl_surface =
         wl_compositor_create_surface(process_wayland.wl_compositor);
@@ -1407,6 +1416,39 @@ struct client_surface *WAYLAND_CreateClientSurface(HWND hwnd, int pixel_format, 
 err:
     client_surface_release(&client->client);
     return NULL;
+}
+
+struct client_surface *WAYLAND_CreateClientSurface(HWND hwnd, int pixel_format, BOOL raw)
+{
+    return create_client_surface(hwnd, pixel_format, raw, CLIENT_SURFACE_DIRECT);
+}
+
+struct client_surface *WAYLAND_CreateCompositionSurface(HWND hwnd, int pixel_format,
+                                                        enum client_surface_layer layer)
+{
+    struct client_surface *surface = create_client_surface(hwnd, pixel_format, FALSE, layer);
+    if (!surface) RtlSetLastWin32Error(ERROR_NO_SYSTEM_RESOURCES);
+    return surface;
+}
+
+/* These planes order content belonging to the same HWND. Windows visible-region
+ * and child-window clipping remain the composition renderer's responsibility. */
+static void restack_client_surfaces(struct wayland_surface *parent, HWND hwnd)
+{
+    struct wayland_win_data *data = wayland_win_data_get(hwnd);
+    struct wl_surface *above = parent->wl_surface;
+    struct wayland_client_surface *client;
+    enum client_surface_layer layer;
+
+    if (!data) return;
+    for (layer = CLIENT_SURFACE_DIRECT; layer <= CLIENT_SURFACE_COMPOSITION_TOP; layer++)
+    {
+        client = *wayland_client_surface_slot(data, layer);
+        if (!client || !client->wl_subsurface || client->toplevel != parent->hwnd) continue;
+        wl_subsurface_place_above(client->wl_subsurface, above);
+        above = client->wl_surface;
+    }
+    wayland_win_data_release(data);
 }
 
 void wayland_client_surface_attach(struct wayland_client_surface *client, HWND toplevel, const RECT *rect)
@@ -1449,6 +1491,7 @@ void wayland_client_surface_attach(struct wayland_client_surface *client, HWND t
     }
 
     wayland_surface_reconfigure_client(surface, client, rect);
+    restack_client_surfaces(surface, client->client.hwnd);
     /* Commit to apply subsurface positioning. */
     wl_surface_commit(surface->wl_surface);
 

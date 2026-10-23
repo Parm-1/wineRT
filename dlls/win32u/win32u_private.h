@@ -5,6 +5,8 @@
  *
  * Modified for W4AM, 2026-10-23: pass pointer state flags separately.
  *
+ * Modified for W4AM, 2026-10-23: add private composition rendering planes.
+ *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
  * License as published by the Free Software Foundation; either
@@ -352,6 +354,11 @@ extern BOOL client_surface_get_size( struct client_surface *surface, SIZE *virtu
 extern void use_window_client_surface( struct client_surface *surface, BOOL use );
 extern struct client_surface *get_unused_client_surface( HWND hwnd, int format, BOOL raw );
 extern SIZE get_client_swapchain_size( HWND toplevel, HWND hwnd );
+extern BOOL add_composition_client_surface( HWND hwnd, struct client_surface *surface );
+extern void detach_client_surface( struct client_surface *surface );
+extern HDC create_composition_dc( HWND hwnd, int format, BOOL topmost );
+struct opengl_drawable;
+extern void release_dc_opengl_drawable( struct opengl_drawable *drawable );
 extern HICON get_window_icon_info( HWND hwnd, UINT type, HICON icon, ICONINFO *ret );
 extern void init_startup_info(void);
 

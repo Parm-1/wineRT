@@ -3,6 +3,8 @@
  *
  * Copyright 1993, 1994 Alexandre Julliard
  *
+ * Modified for W4AM, 2026-10-23: add private composition rendering planes.
+ *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
  * License as published by the Free Software Foundation; either
@@ -508,6 +510,50 @@ void use_window_client_surface( struct client_surface *surface, BOOL use )
         client_surface_add_ref( surface );
     }
 
+    pthread_mutex_unlock( &surfaces_lock );
+}
+
+BOOL add_composition_client_surface( HWND hwnd, struct client_surface *surface )
+{
+    struct client_surface *other;
+    BOOL ret = FALSE;
+    WND *win;
+
+    pthread_mutex_lock( &surfaces_lock );
+    if (!(win = get_win_ptr( hwnd )) || win == WND_OTHER_PROCESS || win == WND_DESKTOP)
+    {
+        RtlSetLastWin32Error( ERROR_INVALID_WINDOW_HANDLE );
+        goto done;
+    }
+    ret = !(win->flags & WIN_DESTROYING);
+    release_win_ptr( win );
+    if (!ret)
+    {
+        RtlSetLastWin32Error( ERROR_INVALID_WINDOW_HANDLE );
+        goto done;
+    }
+
+    LIST_FOR_EACH_ENTRY( other, &client_surfaces, struct client_surface, entry )
+    {
+        if (other->hwnd != hwnd || other->layer != surface->layer) continue;
+        RtlSetLastWin32Error( ERROR_ALREADY_EXISTS );
+        ret = FALSE;
+        goto done;
+    }
+
+    surface->hwnd = hwnd;
+    list_add_tail( &client_surfaces, &surface->entry );
+    client_surface_update_locked( surface );
+
+done:
+    pthread_mutex_unlock( &surfaces_lock );
+    return ret;
+}
+
+void detach_client_surface( struct client_surface *surface )
+{
+    pthread_mutex_lock( &surfaces_lock );
+    client_surface_detach_locked( surface );
     pthread_mutex_unlock( &surfaces_lock );
 }
 
@@ -5521,6 +5567,7 @@ LRESULT destroy_window( HWND hwnd )
     if ((win->dwStyle & (WS_CHILD | WS_POPUP)) != WS_CHILD)
         menu = get_window_menu( hwnd );
     sys_menu = win->hSysMenu;
+    win->flags |= WIN_DESTROYING;
     free_dce( win->dce, hwnd, &drawables );
     win->dce = NULL;
     NtUserDestroyCursor( win->hIconSmall2, 0 );
@@ -6487,6 +6534,17 @@ ULONG_PTR WINAPI NtUserCallHwndParam( HWND hwnd, DWORD_PTR param, DWORD code )
     {
         struct set_private_data_params *params = (void *)param;
         return set_window_long_internal( hwnd, params->offset, params->size, params->value, FALSE, TRUE );
+    }
+
+    case NtUserCallHwndParam_CreateCompositionDC:
+    {
+        const struct create_composition_dc_params *params = (void *)param;
+        if (!params)
+        {
+            RtlSetLastWin32Error( ERROR_INVALID_PARAMETER );
+            return 0;
+        }
+        return HandleToUlong( create_composition_dc( hwnd, params->format, params->topmost ));
     }
 
     default:

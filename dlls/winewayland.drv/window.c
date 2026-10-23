@@ -3,6 +3,8 @@
  *
  * Copyright 2020 Alexandros Frantzis for Collabora Ltd
  *
+ * Modified for W4AM, 2026-10-23: add private composition rendering planes.
+ *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
  * License as published by the Free Software Foundation; either
@@ -812,6 +814,7 @@ void set_client_surface(HWND hwnd, struct wayland_client_surface *new_client)
     HWND toplevel = new_client->client.toplevel;
     RECT rect = new_client->client.monitor_rect;
     struct wayland_client_surface *old_client;
+    struct wayland_client_surface **slot;
     struct wayland_win_data *data;
     BOOL visible = FALSE;
 
@@ -820,19 +823,18 @@ void set_client_surface(HWND hwnd, struct wayland_client_surface *new_client)
     if(toplevel) visible = NtUserIsWindowVisible(hwnd);
     if (!(data = wayland_win_data_get(hwnd))) return;
 
-    if (new_client != data->client_surface)
+    slot = wayland_client_surface_slot(data, new_client->client.layer);
+    if (new_client != *slot)
     {
-        if ((old_client = data->client_surface))
+        if ((old_client = *slot))
             wayland_client_surface_attach(old_client, NULL, NULL);
-
-        if ((data->client_surface = new_client))
-        {
-            if (toplevel && visible)
-                wayland_client_surface_attach(new_client, toplevel, &rect);
-            else
-                wayland_client_surface_attach(new_client, NULL, NULL);
-        }
+        *slot = new_client;
     }
+
+    if (toplevel && visible)
+        wayland_client_surface_attach(new_client, toplevel, &rect);
+    else
+        wayland_client_surface_attach(new_client, NULL, NULL);
 
     wayland_win_data_release(data);
 }

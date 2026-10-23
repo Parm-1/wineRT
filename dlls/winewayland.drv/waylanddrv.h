@@ -3,6 +3,8 @@
  *
  * Copyright 2020 Alexandros Frantzis for Collabora Ltd
  *
+ * Modified for W4AM, 2026-10-23: add private composition rendering planes.
+ *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
  * License as published by the Free Software Foundation; either
@@ -386,6 +388,7 @@ struct wayland_win_data
     struct wayland_surface *wayland_surface;
     /* wayland client surface (if any) for this window */
     struct wayland_client_surface *client_surface;
+    struct wayland_client_surface *composition_surfaces[2];
     /* window rects, relative to parent client area */
     struct window_rects rects;
     BOOL is_fullscreen;
@@ -396,6 +399,13 @@ struct wayland_win_data
 
 struct wayland_win_data *wayland_win_data_get(HWND hwnd);
 void wayland_win_data_release(struct wayland_win_data *data);
+
+static inline struct wayland_client_surface **wayland_client_surface_slot(struct wayland_win_data *data,
+                                                                          enum client_surface_layer layer)
+{
+    if (layer == CLIENT_SURFACE_DIRECT) return &data->client_surface;
+    return &data->composition_surfaces[layer - CLIENT_SURFACE_COMPOSITION_BOTTOM];
+}
 
 struct wayland_client_surface *get_client_surface(HWND hwnd);
 void set_client_surface(HWND hwnd, struct wayland_client_surface *client);
@@ -477,6 +487,7 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
                               const struct window_rects *new_rects, struct window_surface *surface);
 BOOL WAYLAND_WindowPosChanging(HWND hwnd, UINT swp_flags, BOOL shaped, const struct window_rects *rects);
 struct client_surface *WAYLAND_CreateClientSurface(HWND hwnd, int pixel_format, BOOL raw);
+struct client_surface *WAYLAND_CreateCompositionSurface(HWND hwnd, int pixel_format, enum client_surface_layer layer);
 BOOL WAYLAND_CreateWindowSurface(HWND hwnd, BOOL layered, const RECT *surface_rect, struct window_surface **surface);
 UINT WAYLAND_VulkanInit(UINT version, void *vulkan_handle, const struct vulkan_driver_funcs **driver_funcs);
 UINT WAYLAND_OpenGLInit(UINT version, const struct opengl_funcs *opengl_funcs, const struct opengl_driver_funcs **driver_funcs);

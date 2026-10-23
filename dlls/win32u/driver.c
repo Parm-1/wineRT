@@ -4,6 +4,8 @@
  * Copyright 1994 Bob Amstadt
  * Copyright 1996, 2001 Alexandre Julliard
  *
+ * Modified for W4AM, 2026-10-23: add private composition rendering planes.
+ *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
  * License as published by the Free Software Foundation; either
@@ -908,6 +910,13 @@ static struct client_surface *nulldrv_CreateClientSurface( HWND hwnd, int pixel_
     return client_surface_create( &nulldrv_surface_funcs, hwnd, pixel_format, raw );
 }
 
+static struct client_surface *nulldrv_CreateCompositionSurface( HWND hwnd, int pixel_format,
+                                                               enum client_surface_layer layer )
+{
+    RtlSetLastWin32Error( ERROR_NOT_SUPPORTED );
+    return NULL;
+}
+
 static BOOL nulldrv_CreateWindowSurface( HWND hwnd, BOOL layered, const RECT *surface_rect, struct window_surface **surface )
 {
     return FALSE;
@@ -1332,6 +1341,7 @@ static const struct user_driver_funcs lazy_load_driver =
     nulldrv_GetWindowStyleMasks,
     nulldrv_GetWindowStateUpdates,
     nulldrv_CreateClientSurface,
+    nulldrv_CreateCompositionSurface,
     nulldrv_CreateWindowSurface,
     nulldrv_MoveWindowBits,
     nulldrv_WindowPosChanged,
@@ -1432,6 +1442,7 @@ void __wine_set_user_driver( const struct user_driver_funcs *funcs, UINT version
     SET_USER_FUNC(GetWindowStyleMasks);
     SET_USER_FUNC(GetWindowStateUpdates);
     SET_USER_FUNC(CreateClientSurface);
+    SET_USER_FUNC(CreateCompositionSurface);
     SET_USER_FUNC(CreateWindowSurface);
     SET_USER_FUNC(MoveWindowBits);
     SET_USER_FUNC(WindowPosChanged);

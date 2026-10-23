@@ -2,6 +2,8 @@
  * Copyright 2012 Alexandre Julliard
  * Copyright 2025 Rémi Bernon for CodeWeavers
  *
+ * Modified for W4AM, 2026-10-23: add private composition rendering planes.
+ *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
  * License as published by the Free Software Foundation; either
@@ -423,7 +425,8 @@ void opengl_drawable_release( struct opengl_drawable *drawable )
         if (drawable->surface) funcs->p_eglDestroySurface( egl->display, drawable->surface );
         if (drawable->client)
         {
-            use_window_client_surface( drawable->client, FALSE );
+            if (drawable->client->layer == CLIENT_SURFACE_DIRECT)
+                use_window_client_surface( drawable->client, FALSE );
             client_surface_release( drawable->client );
         }
         free( drawable );
@@ -2156,6 +2159,9 @@ void set_window_opengl_drawable( HWND hwnd, struct opengl_drawable *new_drawable
     struct opengl_drawable *old_drawable = NULL;
     WND *win;
 
+    /* Composition planes belong to their DC, never to the window's direct GL slot. */
+    if (new_drawable && new_drawable->client && new_drawable->client->layer != CLIENT_SURFACE_DIRECT) return;
+
     if (hwnd && (win = get_win_ptr( hwnd )) && win != WND_DESKTOP && win != WND_OTHER_PROCESS)
     {
         struct opengl_drawable **ptr = current ? &win->current_drawable : &win->unused_drawable;
@@ -2267,6 +2273,75 @@ static struct opengl_drawable *get_dc_opengl_drawable( HDC hdc )
 
     TRACE( "hdc %p, drawable %s\n", hdc, debugstr_opengl_drawable( drawable ) );
     return drawable;
+}
+
+void release_dc_opengl_drawable( struct opengl_drawable *drawable )
+{
+    /* A current context may outlive its DC, but must not keep the plane attached. */
+    if (drawable->client && drawable->client->layer != CLIENT_SURFACE_DIRECT)
+        detach_client_surface( drawable->client );
+    drawable->owner_hdc = 0;
+    opengl_drawable_release( drawable );
+}
+
+HDC create_composition_dc( HWND hwnd, int format, BOOL topmost )
+{
+    enum client_surface_layer layer = topmost ? CLIENT_SURFACE_COMPOSITION_TOP : CLIENT_SURFACE_COMPOSITION_BOTTOM;
+    struct opengl_drawable *drawable = NULL;
+    struct client_surface *client;
+    const PIXELFORMATDESCRIPTOR *pfd;
+    DWORD process, error;
+    HDC hdc = NULL;
+
+    if (!get_window_thread( hwnd, &process )) return NULL;
+    if (process != GetCurrentProcessId())
+    {
+        RtlSetLastWin32Error( ERROR_ACCESS_DENIED );
+        return NULL;
+    }
+    hwnd = get_full_window_handle( hwnd );
+    if (is_desktop_window( hwnd ))
+    {
+        RtlSetLastWin32Error( ERROR_INVALID_WINDOW_HANDLE );
+        return NULL;
+    }
+    __wine_get_opengl_driver( WINE_OPENGL_DRIVER_VERSION );
+    if (!pixel_formats || format <= 0 || format > onscreen_count) goto invalid_format;
+    pfd = &pixel_formats[format - 1].pfd;
+    if (pfd->iPixelType != PFD_TYPE_RGBA || !pfd->cAlphaBits ||
+        (pfd->dwFlags & (PFD_SUPPORT_OPENGL | PFD_DRAW_TO_WINDOW | PFD_DOUBLEBUFFER)) !=
+                       (PFD_SUPPORT_OPENGL | PFD_DRAW_TO_WINDOW | PFD_DOUBLEBUFFER)) goto invalid_format;
+
+    if (!(client = user_driver->pCreateCompositionSurface( hwnd, format, layer ))) return NULL;
+    if (!driver_funcs->p_surface_create( client, format, &drawable ))
+    {
+        RtlSetLastWin32Error( ERROR_NO_SYSTEM_RESOURCES );
+        goto failed;
+    }
+    if (!(hdc = NtGdiOpenDCW( NULL, NULL, NULL, 0, TRUE, NULL, NULL, NULL )) ||
+        !NtGdiSetPixelFormat( hdc, format ))
+    {
+        RtlSetLastWin32Error( ERROR_NO_SYSTEM_RESOURCES );
+        goto failed;
+    }
+    if (!add_composition_client_surface( hwnd, client )) goto failed;
+
+    set_dc_opengl_drawable( hdc, drawable );
+    opengl_drawable_release( drawable );
+    client_surface_release( client );
+    return hdc;
+
+failed:
+    error = RtlGetLastWin32Error();
+    if (hdc) NtGdiDeleteObjectApp( hdc );
+    if (drawable) opengl_drawable_release( drawable );
+    client_surface_release( client );
+    RtlSetLastWin32Error( error );
+    return NULL;
+
+invalid_format:
+    RtlSetLastWin32Error( ERROR_INVALID_PIXEL_FORMAT );
+    return NULL;
 }
 
 static void pbuffer_destroy( struct pbuffer *pbuffer )
@@ -3181,7 +3256,19 @@ static BOOL win32u_wglSwapBuffers( HDC hdc )
     HWND hwnd;
     BOOL ret;
 
-    if (!(hwnd = NtUserWindowFromDC( hdc ))) return flush_memory_pbuffer( funcs->p_glFlush );
+    if (!(hwnd = NtUserWindowFromDC( hdc )))
+    {
+        if (!(draw = get_dc_opengl_drawable( hdc ))) return flush_memory_pbuffer( funcs->p_glFlush );
+        if (!draw->client || draw->client->layer == CLIENT_SURFACE_DIRECT)
+        {
+            opengl_drawable_release( draw );
+            return flush_memory_pbuffer( funcs->p_glFlush );
+        }
+        opengl_drawable_flush( draw, 0, 0 );
+        ret = opengl_drawable_swap( draw );
+        opengl_drawable_release( draw );
+        return ret;
+    }
 
     interval = get_window_swap_interval( hwnd );
 
