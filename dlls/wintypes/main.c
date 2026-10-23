@@ -2,7 +2,7 @@
  * Copyright 2022-2025 Zhiyi Zhang for CodeWeavers
  *
  * Modified for W4AM, 2026-10-22 and 2026-10-23: return caller-owned arrays
- * and identify the distribution changes.
+ * and handle property-value allocation and string-copy failures.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -979,9 +979,15 @@ static HRESULT _create_primitive_property_value(PropertyType type, void *value,
         unsigned int count, size_t unit_size, IInspectable **property_value)
 {
     struct property_value *impl;
+    size_t size;
 
     if (!value || !property_value)
         return E_POINTER;
+
+    *property_value = NULL;
+    if (unit_size && count > (size_t)-1 / unit_size)
+        return E_OUTOFMEMORY;
+    size = unit_size * count;
 
     impl = calloc(1, sizeof(*impl));
     if (!impl)
@@ -992,13 +998,13 @@ static HRESULT _create_primitive_property_value(PropertyType type, void *value,
     impl->ref = 1;
     if (type != PropertyType_Empty)
     {
-        impl->value = malloc(unit_size * count);
+        impl->value = malloc(size);
         if (!impl->value)
         {
             free(impl);
             return E_OUTOFMEMORY;
         }
-        memcpy(impl->value, value, unit_size * count);
+        memcpy(impl->value, value, size);
         impl->value_size = count;
     }
 
@@ -1526,7 +1532,12 @@ static HRESULT STDMETHODCALLTYPE property_value_statics_CreateString(IPropertyVa
         return hr;
     }
 
-    create_primitive_property_value_iref(PropertyType_String, irefs.hstring_iface.lpVtbl, iref_hstring_vtbl);
+    hr = create_primitive_property_value(PropertyType_String);
+    if (SUCCEEDED(hr))
+        impl_from_IInspectable(*property_value)->irefs.hstring_iface.lpVtbl = &iref_hstring_vtbl;
+    else
+        WindowsDeleteString(value);
+    return hr;
 }
 
 static HRESULT STDMETHODCALLTYPE property_value_statics_CreateInspectable(IPropertyValueStatics *iface,
@@ -1662,12 +1673,14 @@ static HRESULT STDMETHODCALLTYPE property_value_statics_CreateStringArray(IPrope
     struct property_value *impl;
     HSTRING *new_value;
     unsigned int i;
+    HRESULT hr;
 
     TRACE("iface %p, value_size %u, value %p, property_value %p.\n", iface, value_size, value, property_value);
 
     if (!value || !property_value)
         return E_POINTER;
 
+    *property_value = NULL;
     impl = calloc(1, sizeof(*impl));
     if (!impl)
         return E_OUTOFMEMORY;
@@ -1680,7 +1693,15 @@ static HRESULT STDMETHODCALLTYPE property_value_statics_CreateStringArray(IPrope
     }
 
     for (i = 0; i < value_size; i++)
-        WindowsDuplicateString(value[i], &new_value[i]);
+    {
+        if (FAILED(hr = WindowsDuplicateString(value[i], &new_value[i])))
+        {
+            while (i) WindowsDeleteString(new_value[--i]);
+            free(new_value);
+            free(impl);
+            return hr;
+        }
+    }
 
     impl->IPropertyValue_iface.lpVtbl = &property_value_vtbl;
     impl->type = PropertyType_StringArray;
@@ -1690,7 +1711,6 @@ static HRESULT STDMETHODCALLTYPE property_value_statics_CreateStringArray(IPrope
 
     *property_value = (IInspectable *)&impl->IPropertyValue_iface;
     return S_OK;
-
 }
 
 static HRESULT STDMETHODCALLTYPE property_value_statics_CreateInspectableArray(IPropertyValueStatics *iface,
