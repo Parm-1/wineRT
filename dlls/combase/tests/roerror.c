@@ -473,6 +473,346 @@ static void test_error_lifetime(void)
     test_IRestrictedErrorInfo(child, E_FAIL, L"child", NULL);
 }
 
+#define release_current_error(info) release_current_error_(__LINE__, info)
+static void release_current_error_(int line, IRestrictedErrorInfo *info)
+{
+    ULONG count = IRestrictedErrorInfo_Release(info);
+    ok_(__FILE__, line)(!count, "Retrieved error retains %lu references.\n", count);
+}
+
+#define check_matching_error(info, code, rest_desc) \
+    check_matching_error_(__LINE__, info, code, rest_desc)
+
+static void check_matching_error_(int line, IRestrictedErrorInfo *info,
+        HRESULT expected_code, const WCHAR *expected_restricted_desc)
+{
+    BSTR description = NULL, restricted_description = NULL, sid = NULL;
+    HRESULT hr, code = S_OK;
+
+    hr = IRestrictedErrorInfo_GetErrorDetails(info, &description, &code,
+            &restricted_description, &sid);
+    ok_(__FILE__, line)(hr == S_OK, "GetErrorDetails returned %#lx.\n", hr);
+    ok_(__FILE__, line)(code == expected_code,
+            "Got error %#lx, expected %#lx.\n", code, expected_code);
+
+    if (expected_restricted_desc)
+        ok_(__FILE__, line)(restricted_description
+                && !wcscmp(restricted_description, expected_restricted_desc),
+                "Got restricted description %s, expected %s.\n",
+                debugstr_w(restricted_description),
+                debugstr_w(expected_restricted_desc));
+
+    SysFreeString(description);
+    SysFreeString(restricted_description);
+    SysFreeString(sid);
+}
+
+static void test_RoGetMatchingRestrictedErrorInfo(void)
+{
+    static const WCHAR matching_message[] = L"Matching restricted error.";
+    IRestrictedErrorInfo *info;
+    HSTRING_HEADER header;
+    HSTRING message;
+    HRESULT hr;
+    BOOL ret;
+
+    /* No current error: originate restricted error info matching hrIn. */
+    hr = SetErrorInfo(0, NULL);
+    ok(hr == S_OK, "SetErrorInfo returned %#lx.\n", hr);
+
+    info = (IRestrictedErrorInfo *)0xdeadbeef;
+    hr = RoGetMatchingRestrictedErrorInfo(E_INVALIDARG, &info);
+    ok(hr == S_OK, "RoGetMatchingRestrictedErrorInfo returned %#lx.\n", hr);
+    ok(!!info, "Expected info != NULL.\n");
+
+    if (hr == S_OK && info)
+        check_matching_error(info, E_INVALIDARG, NULL);
+
+    hr = SetRestrictedErrorInfo(NULL);
+    ok(hr == S_OK, "SetRestrictedErrorInfo returned %#lx.\n", hr);
+    if (info)
+        release_current_error(info);
+
+    /*
+     * If the current restricted error already matches hrIn, its
+     * existing restricted description should be preserved.
+     */
+    hr = WindowsCreateStringReference(matching_message,
+            ARRAY_SIZE(matching_message) - 1, &header, &message);
+    ok(hr == S_OK, "WindowsCreateStringReference returned %#lx.\n", hr);
+
+    ret = RoOriginateError(E_FAIL, message);
+    ok(ret, "RoOriginateError returned %d.\n", ret);
+
+    info = (IRestrictedErrorInfo *)0xdeadbeef;
+    hr = RoGetMatchingRestrictedErrorInfo(E_FAIL, &info);
+    ok(hr == S_OK, "RoGetMatchingRestrictedErrorInfo returned %#lx.\n", hr);
+    ok(!!info, "Expected info != NULL.\n");
+
+    if (hr == S_OK && info)
+        check_matching_error(info, E_FAIL, matching_message);
+
+    hr = SetRestrictedErrorInfo(NULL);
+    ok(hr == S_OK, "SetRestrictedErrorInfo returned %#lx.\n", hr);
+    if (info)
+        release_current_error(info);
+
+    /*
+     * If the current restricted error has a different HRESULT,
+     * originate error info matching the requested HRESULT.
+     */
+    ret = RoOriginateError(E_FAIL, message);
+    ok(ret, "RoOriginateError returned %d.\n", ret);
+
+    info = (IRestrictedErrorInfo *)0xdeadbeef;
+    hr = RoGetMatchingRestrictedErrorInfo(E_INVALIDARG, &info);
+    ok(hr == S_OK, "RoGetMatchingRestrictedErrorInfo returned %#lx.\n", hr);
+    ok(!!info, "Expected info != NULL.\n");
+
+    if (hr == S_OK && info)
+        check_matching_error(info, E_INVALIDARG, NULL);
+
+    hr = SetRestrictedErrorInfo(NULL);
+    ok(hr == S_OK, "SetRestrictedErrorInfo returned %#lx.\n", hr);
+    if (info)
+        release_current_error(info);
+}
+
+static void test_RoCaptureErrorContext(void)
+{
+    static const WCHAR capture_message[] = L"Captured restricted error.";
+    IRestrictedErrorInfo *info;
+    HSTRING_HEADER header;
+    HSTRING message;
+    HRESULT hr;
+    BOOL ret;
+
+    /*
+     * RoCaptureErrorContext is documented to be used after RoOriginateError.
+     * Capturing the context should preserve the
+     * current restricted error information.
+     */
+    hr = SetRestrictedErrorInfo(NULL);
+    ok(hr == S_OK, "SetRestrictedErrorInfo returned %#lx.\n", hr);
+
+    hr = WindowsCreateStringReference(capture_message,
+            ARRAY_SIZE(capture_message) - 1, &header, &message);
+    ok(hr == S_OK, "WindowsCreateStringReference returned %#lx.\n", hr);
+
+    ret = RoOriginateError(E_FAIL, message);
+    ok(ret, "RoOriginateError returned %d.\n", ret);
+
+    hr = RoCaptureErrorContext(E_FAIL);
+    ok(hr == S_OK, "RoCaptureErrorContext returned %#lx.\n", hr);
+
+    info = (IRestrictedErrorInfo *)0xdeadbeef;
+    hr = GetRestrictedErrorInfo(&info);
+    ok(hr == S_OK, "GetRestrictedErrorInfo returned %#lx.\n", hr);
+    ok(!!info, "Expected info != NULL.\n");
+
+    if (hr == S_OK && info)
+    {
+        check_matching_error(info, E_FAIL, capture_message);
+        release_current_error(info);
+    }
+}
+
+static void test_RoTransformError(void)
+{
+    static const WCHAR original_message[] = L"Original restricted error.";
+    static const WCHAR transform_message[] = L"Transformed restricted error.";
+    static const WCHAR transform_w_message[] = L"Transformed W error.";
+    static const WCHAR embedded_message[] =
+            {'W', 'i', 'n', 'e', '\0', 'H', 'Q'};
+    IRestrictedErrorInfo *info;
+    HSTRING_HEADER original_header, transform_header;
+    HSTRING original, transformed, embedded;
+    HRESULT hr;
+    BOOL ret;
+
+    hr = RoInitialize(RO_INIT_MULTITHREADED);
+    ok(SUCCEEDED(hr), "RoInitialize returned %#lx.\n", hr);
+    if (FAILED(hr))
+        return;
+
+    set_error_reporting_flags(RO_ERROR_REPORTING_USESETERRORINFO);
+
+    hr = SetRestrictedErrorInfo(NULL);
+    ok(hr == S_OK, "SetRestrictedErrorInfo returned %#lx.\n", hr);
+
+    hr = WindowsCreateStringReference(original_message,
+            ARRAY_SIZE(original_message) - 1, &original_header, &original);
+    ok(hr == S_OK, "WindowsCreateStringReference returned %#lx.\n", hr);
+
+    hr = WindowsCreateStringReference(transform_message,
+            ARRAY_SIZE(transform_message) - 1, &transform_header, &transformed);
+    ok(hr == S_OK, "WindowsCreateStringReference returned %#lx.\n", hr);
+
+    /*
+     * Transform an existing failure HRESULT to another failure HRESULT.
+     * The new restricted error object should contain the new HRESULT and
+     * the supplied informative message.
+     */
+    ret = RoOriginateError(E_FAIL, original);
+    ok(ret, "RoOriginateError returned %d.\n", ret);
+
+    ret = RoTransformError(E_FAIL, E_INVALIDARG, transformed);
+    ok(ret, "RoTransformError returned %d.\n", ret);
+
+    info = (IRestrictedErrorInfo *)0xdeadbeef;
+    hr = GetRestrictedErrorInfo(&info);
+    ok(hr == S_OK, "GetRestrictedErrorInfo returned %#lx.\n", hr);
+    ok(!!info, "Expected info != NULL.\n");
+
+    if (hr == S_OK && info)
+    {
+        check_matching_error(info, E_INVALIDARG, transform_message);
+        release_current_error(info);
+    }
+
+    /*
+     * If oldError and newError are identical, RoTransformError has no
+     * effect and returns FALSE. The existing error information remains.
+     */
+    ret = RoOriginateError(E_FAIL, original);
+    ok(ret, "RoOriginateError returned %d.\n", ret);
+
+    ret = RoTransformError(E_FAIL, E_FAIL, transformed);
+    ok(!ret, "RoTransformError returned %d.\n", ret);
+
+    info = (IRestrictedErrorInfo *)0xdeadbeef;
+    hr = GetRestrictedErrorInfo(&info);
+    ok(hr == S_OK, "GetRestrictedErrorInfo returned %#lx.\n", hr);
+    ok(!!info, "Expected info != NULL.\n");
+
+    if (hr == S_OK && info)
+    {
+        check_matching_error(info, E_FAIL, original_message);
+        release_current_error(info);
+    }
+
+    /*
+     * Two success HRESULTs have no effect and return FALSE.
+     */
+    hr = SetRestrictedErrorInfo(NULL);
+    ok(hr == S_OK, "SetRestrictedErrorInfo returned %#lx.\n", hr);
+
+    ret = RoTransformError(S_OK, S_FALSE, transformed);
+    ok(!ret, "RoTransformError returned %d.\n", ret);
+
+    info = (IRestrictedErrorInfo *)0xdeadbeef;
+    hr = GetRestrictedErrorInfo(&info);
+    ok(hr == S_FALSE, "GetRestrictedErrorInfo returned %#lx.\n", hr);
+    ok(!info, "Got unexpected info %p.\n", info);
+
+    /*
+     * A NULL HSTRING returns TRUE, reports a generic message and
+     * associates the transformed error with the COM error channel.
+     */
+    ret = RoTransformError(E_FAIL, E_INVALIDARG, NULL);
+    ok(ret, "RoTransformError returned %d.\n", ret);
+
+    info = (IRestrictedErrorInfo *)0xdeadbeef;
+    hr = GetRestrictedErrorInfo(&info);
+    ok(hr == S_OK, "GetRestrictedErrorInfo returned %#lx.\n", hr);
+    ok(!!info, "Expected info != NULL.\n");
+
+    if (hr == S_OK && info)
+        test_IRestrictedErrorInfo(info, E_INVALIDARG, NULL, NULL);
+
+    /*
+     * An explicitly empty wide-character message reports error information
+     * and returns TRUE.
+     */
+    hr = SetRestrictedErrorInfo(NULL);
+    ok(hr == S_OK, "SetRestrictedErrorInfo returned %#lx.\n", hr);
+
+    ret = RoTransformErrorW(E_FAIL, E_INVALIDARG, 0, L"");
+    ok(ret, "RoTransformErrorW returned %d.\n", ret);
+
+    info = (IRestrictedErrorInfo *)0xdeadbeef;
+    hr = GetRestrictedErrorInfo(&info);
+    ok(hr == S_OK, "GetRestrictedErrorInfo returned %#lx.\n", hr);
+    ok(!!info, "Expected info != NULL.\n");
+
+    if (hr == S_OK && info)
+        release_current_error(info);
+
+    /*
+     * Test the wide-character entry point directly.
+     */
+    ret = RoOriginateError(E_FAIL, original);
+    ok(ret, "RoOriginateError returned %d.\n", ret);
+
+    ret = RoTransformErrorW(E_FAIL, E_ABORT,
+            ARRAY_SIZE(transform_w_message) - 1, transform_w_message);
+    ok(ret, "RoTransformErrorW returned %d.\n", ret);
+
+    info = (IRestrictedErrorInfo *)0xdeadbeef;
+    hr = GetRestrictedErrorInfo(&info);
+    ok(hr == S_OK, "GetRestrictedErrorInfo returned %#lx.\n", hr);
+    ok(!!info, "Expected info != NULL.\n");
+
+    if (hr == S_OK && info)
+    {
+        check_matching_error(info, E_ABORT, transform_w_message);
+        release_current_error(info);
+    }
+
+    /*
+     * RoTransformError does not support embedded NUL characters in an
+     * HSTRING. Only characters before the first NUL are reported.
+     */
+    hr = WindowsCreateString(embedded_message,
+            ARRAY_SIZE(embedded_message), &embedded);
+    ok(hr == S_OK, "WindowsCreateString returned %#lx.\n", hr);
+
+    ret = RoOriginateError(E_FAIL, original);
+    ok(ret, "RoOriginateError returned %d.\n", ret);
+
+    ret = RoTransformError(E_FAIL, E_INVALIDARG, embedded);
+    ok(ret, "RoTransformError returned %d.\n", ret);
+
+    info = (IRestrictedErrorInfo *)0xdeadbeef;
+    hr = GetRestrictedErrorInfo(&info);
+    ok(hr == S_OK, "GetRestrictedErrorInfo returned %#lx.\n", hr);
+    ok(!!info, "Expected info != NULL.\n");
+
+    if (hr == S_OK && info)
+    {
+        check_matching_error(info, E_INVALIDARG, L"Wine");
+        release_current_error(info);
+    }
+
+    WindowsDeleteString(embedded);
+
+    /*
+     * SUPPRESSSETERRORINFO prevents association of the transformed error
+     * object with the COM error channel.
+     */
+    hr = SetRestrictedErrorInfo(NULL);
+    ok(hr == S_OK, "SetRestrictedErrorInfo returned %#lx.\n", hr);
+
+    set_error_reporting_flags(RO_ERROR_REPORTING_USESETERRORINFO
+            | RO_ERROR_REPORTING_SUPPRESSSETERRORINFO
+            | RO_ERROR_REPORTING_SUPPRESSEXCEPTIONS);
+
+    ret = RoTransformErrorW(E_FAIL, E_INVALIDARG,
+            ARRAY_SIZE(transform_w_message) - 1, transform_w_message);
+    ok(ret, "RoTransformErrorW returned %d.\n", ret);
+
+    info = (IRestrictedErrorInfo *)0xdeadbeef;
+    hr = GetRestrictedErrorInfo(&info);
+    ok(hr == S_FALSE, "GetRestrictedErrorInfo returned %#lx.\n", hr);
+    ok(!info, "Got unexpected info %p.\n", info);
+
+    /* Restore the default state for the remaining tests. */
+    set_error_reporting_flags(RO_ERROR_REPORTING_USESETERRORINFO);
+    SetRestrictedErrorInfo(NULL);
+
+    RoUninitialize();
+}
+
 static BOOL exception_caught;
 static HRESULT exp_hresult;
 static ULONG exp_len;
@@ -777,6 +1117,9 @@ START_TEST(roerror)
     test_SetRestrictedErrorInfo();
     if (pRoClearError) test_RoClearError();
     test_error_lifetime();
+    test_RoGetMatchingRestrictedErrorInfo();
+    test_RoCaptureErrorContext();
+    test_RoTransformError();
     test_error_reporting();
 
     hr = SetErrorInfo(0, NULL);
