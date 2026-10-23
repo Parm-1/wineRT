@@ -1,3 +1,21 @@
+<!-- W4AM project introduction added on 2026-10-23; upstream text retained below. -->
+# W4AM Wine integration candidate
+
+This branch reconstructs Apple Music compatibility changes on a pinned Wine
+base, with isolated builds and Arch Linux candidate packages. It does not yet
+provide a qualified Apple Music installation: native Windows comparisons,
+Apple package deployment, application behavior and required review remain
+unfinished.
+
+Start with the [source policy and build instructions](documentation/w4am-distribution.md)
+and [packaging, installation and update notes](documentation/w4am-install.md).
+The candidate includes Wine-built components; obtain Apple software separately
+through its legitimate distribution route. The retained Wine license and
+third-party notices are in [LICENSE](LICENSE), [COPYING.LIB](COPYING.LIB) and
+[NOTICES.md](NOTICES.md).
+
+The upstream Wine documentation follows.
+
 ## INTRODUCTION
 
 Wine is a program which allows running Microsoft Windows programs
