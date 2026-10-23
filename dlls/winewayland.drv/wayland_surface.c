@@ -1283,7 +1283,7 @@ static void wayland_client_surface_update(struct client_surface *client)
     TRACE("%s\n", debugstr_client_surface(client));
     if (client->layer != CLIENT_SURFACE_DIRECT)
     {
-        set_client_surface(hwnd, surface);
+        if (surface->presentation_started) set_client_surface(hwnd, surface);
         return;
     }
     if (toplevel) visible = NtUserIsWindowVisible(hwnd);
@@ -1319,7 +1319,13 @@ static void wayland_client_surface_present(struct client_surface *client, HDC hd
 
     wayland_win_data_release(data);
 
-    if (client->layer == CLIENT_SURFACE_DIRECT) set_client_surface(hwnd, surface);
+    if (client->layer == CLIENT_SURFACE_DIRECT || !surface->presentation_started)
+    {
+        /* An allocated plane need not alter the native surface tree until
+         * its renderer actually attempts to present content. */
+        surface->presentation_started = TRUE;
+        set_client_surface(hwnd, surface);
+    }
 }
 
 static BOOL wayland_client_surface_set_color_space(struct client_surface *client, VkColorSpaceKHR color_space)
@@ -1429,7 +1435,16 @@ struct client_surface *WAYLAND_CreateClientSurface(HWND hwnd, int pixel_format, 
 struct client_surface *WAYLAND_CreateCompositionSurface(HWND hwnd, int pixel_format,
                                                         enum client_surface_layer layer)
 {
-    struct client_surface *surface = create_client_surface(hwnd, pixel_format, FALSE, layer);
+    struct wayland_win_data *data;
+    struct client_surface *surface;
+
+    if (!(data = wayland_win_data_get(hwnd)))
+    {
+        RtlSetLastWin32Error(ERROR_NOT_SUPPORTED);
+        return NULL;
+    }
+    wayland_win_data_release(data);
+    surface = create_client_surface(hwnd, pixel_format, FALSE, layer);
     if (!surface) RtlSetLastWin32Error(ERROR_NO_SYSTEM_RESOURCES);
     return surface;
 }
