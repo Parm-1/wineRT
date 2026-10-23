@@ -1,9 +1,11 @@
+# Modified 2026-10-23: Build restricted error-information tests.
 TESTDLL   = combase.dll
-IMPORTS   = combase uuid user32
+IMPORTS   = combase kernel32 oleaut32 uuid user32
 
 SOURCES = \
 	combase.rc \
 	roapi.c \
+	roerror.c \
 	string.c \
 	wine.combase.test.c \
 	wine.combase.test.spec
