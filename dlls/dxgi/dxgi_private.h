@@ -175,6 +175,7 @@ struct dxgi_adapter *unsafe_impl_from_IDXGIAdapter(IDXGIAdapter *iface);
 struct d3d11_swapchain
 {
     IDXGISwapChain4 IDXGISwapChain4_iface;
+    IWineDXGICompositionSwapChain IWineDXGICompositionSwapChain_iface;
     LONG refcount;
     struct wined3d_private_store private_store;
     struct wined3d_swapchain *wined3d_swapchain;
@@ -186,10 +187,16 @@ struct d3d11_swapchain
     IDXGIOutput *target;
     LONG present_count;
     LONG in_set_fullscreen_state;
+    BOOL composition;
+    DXGI_SWAP_CHAIN_DESC1 composition_desc;
+    ID3D11Texture2D *presented_texture;
 };
 
 HRESULT d3d11_swapchain_init(struct d3d11_swapchain *swapchain, struct dxgi_device *device,
         struct wined3d_swapchain_desc *desc, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *fullscreen_desc);
+void d3d11_composition_swapchain_init(struct d3d11_swapchain *swapchain);
+HRESULT d3d11_composition_swapchain_present(struct d3d11_swapchain *swapchain,
+        unsigned int sync_interval, unsigned int flags, const DXGI_PRESENT_PARAMETERS *parameters);
 
 HRESULT d3d12_swapchain_create(IWineDXGIFactory *factory, ID3D12CommandQueue *queue, HWND window,
         const DXGI_SWAP_CHAIN_DESC1 *swapchain_desc, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *fullscreen_desc,

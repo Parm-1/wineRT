@@ -444,7 +444,9 @@ static HRESULT STDMETHODCALLTYPE dxgi_swapchain_factory_create_swapchain(IWineDX
         return E_FAIL;
     }
 
-    if (FAILED(hr = dxgi_get_output_from_window(&dxgi_factory->IWineDXGIFactory_iface, window, &containing_output)))
+    hr = window ? dxgi_get_output_from_window(&dxgi_factory->IWineDXGIFactory_iface, window, &containing_output)
+            : IWineDXGIAdapter_EnumOutputs(device->adapter, 0, &containing_output);
+    if (FAILED(hr))
     {
         WARN("Failed to get output from window %p, hr %#lx.\n", window, hr);
         return hr;
@@ -462,6 +464,12 @@ static HRESULT STDMETHODCALLTYPE dxgi_swapchain_factory_create_swapchain(IWineDX
         return E_OUTOFMEMORY;
     }
 
+    if (!window)
+    {
+        object->composition = TRUE;
+        object->composition_desc = *desc;
+        wined3d_desc.flags |= WINED3D_SWAPCHAIN_COMPOSITION;
+    }
     if (FAILED(hr = d3d11_swapchain_init(object, device, &wined3d_desc, fullscreen_desc)))
     {
         WARN("Failed to initialise swapchain, hr %#lx.\n", hr);

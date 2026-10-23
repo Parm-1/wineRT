@@ -211,6 +211,8 @@ static inline struct d3d11_swapchain *d3d11_swapchain_from_IDXGISwapChain4(IDXGI
 
 static HRESULT STDMETHODCALLTYPE d3d11_swapchain_QueryInterface(IDXGISwapChain4 *iface, REFIID riid, void **object)
 {
+    struct d3d11_swapchain *swapchain = d3d11_swapchain_from_IDXGISwapChain4(iface);
+
     TRACE("iface %p, riid %s, object %p\n", iface, debugstr_guid(riid), object);
 
     if (IsEqualGUID(riid, &IID_IUnknown)
@@ -224,6 +226,13 @@ static HRESULT STDMETHODCALLTYPE d3d11_swapchain_QueryInterface(IDXGISwapChain4 
     {
         IUnknown_AddRef(iface);
         *object = iface;
+        return S_OK;
+    }
+
+    if (swapchain->composition && IsEqualGUID(riid, &IID_IWineDXGICompositionSwapChain))
+    {
+        *object = &swapchain->IWineDXGICompositionSwapChain_iface;
+        IUnknown_AddRef(iface);
         return S_OK;
     }
 
@@ -256,6 +265,11 @@ static ULONG STDMETHODCALLTYPE d3d11_swapchain_Release(IDXGISwapChain4 *iface)
     if (!refcount)
     {
         IWineDXGIDevice *device = swapchain->device;
+        if (swapchain->presented_texture)
+        {
+            ID3D11Texture2D_Release(swapchain->presented_texture);
+            swapchain->presented_texture = NULL;
+        }
         if (swapchain->target)
         {
             WARN("Releasing fullscreen swapchain.\n");
@@ -328,6 +342,9 @@ static HRESULT d3d11_swapchain_present(struct d3d11_swapchain *swapchain,
 {
     HRESULT hr;
 
+    if (swapchain->composition)
+        return d3d11_composition_swapchain_present(swapchain, sync_interval, flags, NULL);
+
     if (sync_interval > 4)
     {
         WARN("Invalid sync interval %u.\n", sync_interval);
@@ -399,6 +416,8 @@ static HRESULT STDMETHODCALLTYPE DECLSPEC_HOTPATCH d3d11_swapchain_SetFullscreen
     HRESULT hr;
 
     TRACE("iface %p, fullscreen %#x, target %p.\n", iface, fullscreen, target);
+
+    if (swapchain->composition) return DXGI_ERROR_INVALID_CALL;
 
     if (!fullscreen && target)
     {
@@ -568,6 +587,20 @@ static HRESULT STDMETHODCALLTYPE d3d11_swapchain_ResizeBuffers(IDXGISwapChain4 *
         FIXME("Ignoring flags %#x.\n", flags & ~supported_flags);
 
     wined3d_mutex_lock();
+    if (swapchain->composition)
+    {
+        if (!width || !height || (buffer_count && (buffer_count < 2 || buffer_count > DXGI_MAX_SWAP_CHAIN_BUFFERS))
+                || (format != DXGI_FORMAT_UNKNOWN && !dxgi_validate_flip_swap_effect_format(format)))
+        {
+            wined3d_mutex_unlock();
+            return DXGI_ERROR_INVALID_CALL;
+        }
+        if (flags || (buffer_count && buffer_count != swapchain->composition_desc.BufferCount))
+        {
+            wined3d_mutex_unlock();
+            return E_NOTIMPL;
+        }
+    }
     wined3d_swapchain_get_desc(swapchain->wined3d_swapchain, &wined3d_desc);
     if (!(wined3d_desc.flags & WINED3D_SWAPCHAIN_FRAME_LATENCY_WAITABLE_OBJECT)
             != !(flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT))
@@ -589,6 +622,7 @@ static HRESULT STDMETHODCALLTYPE d3d11_swapchain_ResizeBuffers(IDXGISwapChain4 *
     if (format != DXGI_FORMAT_UNKNOWN)
         wined3d_desc.backbuffer_format = wined3dformat_from_dxgi_format(format);
     wined3d_desc.flags = wined3d_swapchain_flags_from_dxgi(flags);
+    if (swapchain->composition) wined3d_desc.flags |= WINED3D_SWAPCHAIN_COMPOSITION;
     hr = wined3d_swapchain_resize_buffers(swapchain->wined3d_swapchain, buffer_count, width, height,
             wined3d_desc.backbuffer_format, wined3d_desc.multisample_type,
             wined3d_desc.multisample_quality, wined3d_desc.flags);
@@ -597,7 +631,14 @@ static HRESULT STDMETHODCALLTYPE d3d11_swapchain_ResizeBuffers(IDXGISwapChain4 *
      * old d3d11 textures: we just validated above that they have 0 references,
      * and therefore they are not actually holding a reference to the wined3d
      * swapchain, and will not do anything with it when they are destroyed. */
-    d3d11_swapchain_create_d3d11_textures(swapchain, swapchain->device, &wined3d_desc);
+    if (SUCCEEDED(hr))
+        hr = d3d11_swapchain_create_d3d11_textures(swapchain, swapchain->device, &wined3d_desc);
+    if (SUCCEEDED(hr) && swapchain->composition)
+    {
+        swapchain->composition_desc.Width = width;
+        swapchain->composition_desc.Height = height;
+        if (format != DXGI_FORMAT_UNKNOWN) swapchain->composition_desc.Format = format;
+    }
     wined3d_mutex_unlock();
 
     return hr;
@@ -611,6 +652,7 @@ static HRESULT STDMETHODCALLTYPE d3d11_swapchain_ResizeTarget(IDXGISwapChain4 *i
 
     TRACE("iface %p, target_mode_desc %p.\n", iface, target_mode_desc);
 
+    if (swapchain->composition) return DXGI_ERROR_INVALID_CALL;
     state = wined3d_swapchain_get_state(swapchain->wined3d_swapchain);
 
     return dxgi_swapchain_resize_target(state, target_mode_desc);
@@ -629,6 +671,7 @@ static HRESULT STDMETHODCALLTYPE d3d11_swapchain_GetContainingOutput(IDXGISwapCh
         return S_OK;
     }
 
+    if (swapchain->composition) return DXGI_ERROR_INVALID_CALL;
     window = d3d11_swapchain_get_hwnd(swapchain);
     return dxgi_get_output_from_window(swapchain->factory, window, output);
 }
@@ -669,6 +712,12 @@ static HRESULT STDMETHODCALLTYPE d3d11_swapchain_GetDesc1(IDXGISwapChain4 *iface
     }
 
     wined3d_mutex_lock();
+    if (swapchain->composition)
+    {
+        *desc = swapchain->composition_desc;
+        wined3d_mutex_unlock();
+        return S_OK;
+    }
     wined3d_swapchain_get_desc(swapchain->wined3d_swapchain, &wined3d_desc);
     wined3d_mutex_unlock();
 
@@ -722,6 +771,7 @@ static HRESULT STDMETHODCALLTYPE d3d11_swapchain_GetHwnd(IDXGISwapChain4 *iface,
 
     TRACE("iface %p, hwnd %p.\n", iface, hwnd);
 
+    if (swapchain->composition) return DXGI_ERROR_INVALID_CALL;
     if (!hwnd)
     {
         WARN("Invalid pointer.\n");
@@ -750,6 +800,9 @@ static HRESULT STDMETHODCALLTYPE d3d11_swapchain_Present1(IDXGISwapChain4 *iface
 
     TRACE("iface %p, sync_interval %u, flags %#x, present_parameters %p.\n",
             iface, sync_interval, flags, present_parameters);
+
+    if (swapchain->composition)
+        return d3d11_composition_swapchain_present(swapchain, sync_interval, flags, present_parameters);
 
     if (present_parameters)
         FIXME("Ignored present parameters %p.\n", present_parameters);
@@ -1064,6 +1117,7 @@ HRESULT d3d11_swapchain_init(struct d3d11_swapchain *swapchain, struct dxgi_devi
     IWineDXGIDevice_AddRef(swapchain->device = &device->IWineDXGIDevice_iface);
 
     swapchain->IDXGISwapChain4_iface.lpVtbl = &d3d11_swapchain_vtbl;
+    d3d11_composition_swapchain_init(swapchain);
     swapchain->state_parent.ops = &d3d11_swapchain_state_parent_ops;
     swapchain->fullscreen_desc = *fullscreen_desc;
     swapchain->refcount = 1;

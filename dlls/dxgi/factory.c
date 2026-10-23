@@ -390,10 +390,33 @@ static void STDMETHODCALLTYPE dxgi_factory_UnregisterOcclusionStatus(IWineDXGIFa
 static HRESULT STDMETHODCALLTYPE dxgi_factory_CreateSwapChainForComposition(IWineDXGIFactory *iface,
         IUnknown *device, const DXGI_SWAP_CHAIN_DESC1 *desc, IDXGIOutput *output, IDXGISwapChain1 **swapchain)
 {
-    FIXME("iface %p, device %p, desc %p, output %p, swapchain %p stub!\n",
+    DXGI_SWAP_CHAIN_FULLSCREEN_DESC fullscreen_desc = {0};
+    IWineDXGISwapChainFactory *factory;
+    ID3D11Device *d3d11_device;
+    HRESULT hr;
+
+    TRACE("iface %p, device %p, desc %p, output %p, swapchain %p.\n",
             iface, device, desc, output, swapchain);
 
-    return E_NOTIMPL;
+    if (!device || !desc || !swapchain) return DXGI_ERROR_INVALID_CALL;
+    *swapchain = NULL;
+    if (!desc->Width || !desc->Height || desc->Format == DXGI_FORMAT_UNKNOWN
+            || desc->SwapEffect != DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL
+            || desc->Scaling != DXGI_SCALING_STRETCH || !dxgi_validate_swapchain_desc(desc))
+        return DXGI_ERROR_INVALID_CALL;
+    if (output || desc->Stereo || desc->Flags
+            || (desc->AlphaMode != DXGI_ALPHA_MODE_PREMULTIPLIED && desc->AlphaMode != DXGI_ALPHA_MODE_IGNORE))
+        return E_NOTIMPL;
+    if (FAILED(hr = IUnknown_QueryInterface(device, &IID_ID3D11Device, (void **)&d3d11_device)))
+        return hr;
+    ID3D11Device_Release(d3d11_device);
+    if (FAILED(hr = IUnknown_QueryInterface(device, &IID_IWineDXGISwapChainFactory, (void **)&factory)))
+        return hr;
+    fullscreen_desc.Windowed = TRUE;
+    hr = IWineDXGISwapChainFactory_create_swapchain(factory, (IDXGIFactory *)iface,
+            NULL, desc, &fullscreen_desc, NULL, swapchain);
+    IWineDXGISwapChainFactory_Release(factory);
+    return hr;
 }
 
 static UINT STDMETHODCALLTYPE dxgi_factory_GetCreationFlags(IWineDXGIFactory *iface)
