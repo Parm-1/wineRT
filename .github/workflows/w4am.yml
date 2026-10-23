@@ -1,0 +1,81 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later
+name: W4AM candidate
+
+on:
+  pull_request:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tooling:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Check build scripts and package boundaries
+        run: |
+          sh -n tools/w4am-build tools/w4am-build-inner tools/w4am-sdk/install-packages
+          python3 tools/w4am-package-tests
+
+  candidate:
+    if: github.event_name == 'workflow_dispatch'
+    needs: tooling
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check runner prerequisites
+        run: |
+          command -v podman newuidmap newgidmap
+          python3 --version
+          podman version
+          test "$(podman info --format '{{.Host.Security.Rootless}}')" = true
+      - name: Build the committed source in the pinned SDK
+        run: ./tools/w4am-build "$RUNNER_TEMP/w4am-build" 4
+      - name: Package the completed build
+        run: ./tools/w4am-package "$RUNNER_TEMP/w4am-build" "$RUNNER_TEMP/w4am-package"
+      - name: Verify candidate files before retention
+        working-directory: ${{ runner.temp }}/w4am-package
+        run: sha256sum -c SHA256SUMS
+      - name: Retain candidate and corresponding source
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: w4am-candidate-${{ github.sha }}-${{ github.run_attempt }}
+          retention-days: 14
+          compression-level: 0
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/w4am-package/*.pkg.tar.zst
+            ${{ runner.temp }}/w4am-package/source.tar.gz
+            ${{ runner.temp }}/w4am-package/binary.tar.gz
+            ${{ runner.temp }}/w4am-package/build-info.txt
+            ${{ runner.temp }}/w4am-package/sdk-packages.lock
+            ${{ runner.temp }}/w4am-package/source.sha256
+            ${{ runner.temp }}/w4am-package/runtime-dependencies.json
+            ${{ runner.temp }}/w4am-package/PKGBUILD
+            ${{ runner.temp }}/w4am-package/config.h
+            ${{ runner.temp }}/w4am-package/makepkg.conf
+            ${{ runner.temp }}/w4am-package/package-input.json
+            ${{ runner.temp }}/w4am-package/wine-w4am
+            ${{ runner.temp }}/w4am-package/wineserver-w4am
+            ${{ runner.temp }}/w4am-package/w4am-package
+            ${{ runner.temp }}/w4am-package/SHA256SUMS
+      - name: Retain build and packaging diagnostics
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: w4am-build-logs-${{ github.sha }}-${{ github.run_attempt }}
+          retention-days: 14
+          if-no-files-found: ignore
+          path: |
+            ${{ runner.temp }}/w4am-build/sdk-build.log
+            ${{ runner.temp }}/w4am-build/build.log
+            ${{ runner.temp }}/w4am-package/package.log
