@@ -1,5 +1,6 @@
 /*
  * Copyright (c) 2018 Alistair Leslie-Hughes
+ * Modified 2026-10-23: Test process-wide error reporting flags.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -866,6 +867,122 @@ static void test_RoGetErrorReportingFlags(void)
     ok(flags == RO_ERROR_REPORTING_USESETERRORINFO, "Got unexpected flag %#x.\n", flags);
 }
 
+static DWORD WINAPI test_error_reporting_flags_thread(void *arg)
+{
+    RO_INIT_TYPE type = *(RO_INIT_TYPE *)arg;
+    UINT32 flags = 0xdeadbeef;
+    HRESULT hr;
+
+    hr = RoInitialize(type);
+    ok(hr == S_OK, "RoInitialize failed, hr %#lx.\n", hr);
+    if (FAILED(hr)) return 1;
+
+    hr = RoGetErrorReportingFlags(&flags);
+    ok(hr == S_OK, "RoGetErrorReportingFlags failed, hr %#lx.\n", hr);
+    ok(flags == RO_ERROR_REPORTING_SUPPRESSEXCEPTIONS, "Got flags %#x.\n", flags);
+
+    hr = RoSetErrorReportingFlags(RO_ERROR_REPORTING_SUPPRESSSETERRORINFO);
+    ok(hr == S_OK, "RoSetErrorReportingFlags failed, hr %#lx.\n", hr);
+    RoUninitialize();
+
+    flags = 0xdeadbeef;
+    hr = RoGetErrorReportingFlags(&flags);
+    ok(hr == S_OK, "RoGetErrorReportingFlags failed, hr %#lx.\n", hr);
+    ok(flags == RO_ERROR_REPORTING_SUPPRESSSETERRORINFO, "Got flags %#x.\n", flags);
+    return 0;
+}
+
+static void test_RoSetErrorReportingFlags(void)
+{
+    static const UINT32 valid_flags[] =
+    {
+        RO_ERROR_REPORTING_NONE,
+        RO_ERROR_REPORTING_SUPPRESSEXCEPTIONS,
+        RO_ERROR_REPORTING_FORCEEXCEPTIONS,
+        RO_ERROR_REPORTING_USESETERRORINFO,
+        RO_ERROR_REPORTING_SUPPRESSSETERRORINFO,
+        RO_ERROR_REPORTING_SUPPRESSEXCEPTIONS | RO_ERROR_REPORTING_FORCEEXCEPTIONS |
+        RO_ERROR_REPORTING_USESETERRORINFO | RO_ERROR_REPORTING_SUPPRESSSETERRORINFO,
+    };
+    static const UINT32 invalid_flags[] = {0x10, 0x80000004};
+    RO_INIT_TYPE parent_type, child_type;
+    UINT32 original_flags, flags;
+    HANDLE thread;
+    DWORD ret, code;
+    HRESULT hr;
+    unsigned int i;
+
+    hr = RoGetErrorReportingFlags(&original_flags);
+    ok(hr == S_OK, "RoGetErrorReportingFlags failed, hr %#lx.\n", hr);
+    if (FAILED(hr)) return;
+
+    for (i = 0; i < ARRAY_SIZE(valid_flags); ++i)
+    {
+        winetest_push_context("flags=%#x", valid_flags[i]);
+        hr = RoSetErrorReportingFlags(valid_flags[i]);
+        ok(hr == S_OK, "RoSetErrorReportingFlags failed, hr %#lx.\n", hr);
+        flags = 0xdeadbeef;
+        hr = RoGetErrorReportingFlags(&flags);
+        ok(hr == S_OK, "RoGetErrorReportingFlags failed, hr %#lx.\n", hr);
+        ok(flags == valid_flags[i], "Got flags %#x.\n", flags);
+        winetest_pop_context();
+    }
+
+    for (i = 0; i < ARRAY_SIZE(invalid_flags); ++i)
+    {
+        winetest_push_context("invalid flags=%#x", invalid_flags[i]);
+        hr = RoSetErrorReportingFlags(invalid_flags[i]);
+        ok(hr == E_INVALIDARG, "Got hr %#lx.\n", hr);
+        flags = 0xdeadbeef;
+        hr = RoGetErrorReportingFlags(&flags);
+        ok(hr == S_OK, "RoGetErrorReportingFlags failed, hr %#lx.\n", hr);
+        ok(flags == valid_flags[ARRAY_SIZE(valid_flags) - 1], "Got flags %#x.\n", flags);
+        winetest_pop_context();
+    }
+
+    for (parent_type = RO_INIT_SINGLETHREADED; parent_type <= RO_INIT_MULTITHREADED; ++parent_type)
+    {
+        winetest_push_context("parent_type=%u", parent_type);
+        hr = RoInitialize(parent_type);
+        ok(hr == S_OK, "RoInitialize failed, hr %#lx.\n", hr);
+        if (SUCCEEDED(hr))
+        {
+            for (child_type = RO_INIT_SINGLETHREADED; child_type <= RO_INIT_MULTITHREADED; ++child_type)
+            {
+                winetest_push_context("child_type=%u", child_type);
+                hr = RoSetErrorReportingFlags(RO_ERROR_REPORTING_SUPPRESSEXCEPTIONS);
+                ok(hr == S_OK, "RoSetErrorReportingFlags failed, hr %#lx.\n", hr);
+                thread = CreateThread(NULL, 0, test_error_reporting_flags_thread, &child_type, 0, NULL);
+                ok(!!thread, "CreateThread failed, error %lu.\n", GetLastError());
+                if (thread)
+                {
+                    ret = WaitForSingleObject(thread, INFINITE);
+                    ok(ret == WAIT_OBJECT_0, "WaitForSingleObject returned %#lx.\n", ret);
+                    code = ~0;
+                    ret = GetExitCodeThread(thread, &code);
+                    ok(ret && !code, "GetExitCodeThread returned %lu, code %lu.\n", ret, code);
+                    CloseHandle(thread);
+
+                    flags = 0xdeadbeef;
+                    hr = RoGetErrorReportingFlags(&flags);
+                    ok(hr == S_OK, "RoGetErrorReportingFlags failed, hr %#lx.\n", hr);
+                    ok(flags == RO_ERROR_REPORTING_SUPPRESSSETERRORINFO, "Got flags %#x.\n", flags);
+                }
+                winetest_pop_context();
+            }
+            RoUninitialize();
+            flags = 0xdeadbeef;
+            hr = RoGetErrorReportingFlags(&flags);
+            ok(hr == S_OK, "RoGetErrorReportingFlags failed, hr %#lx.\n", hr);
+            ok(flags == RO_ERROR_REPORTING_SUPPRESSSETERRORINFO, "Got flags %#x.\n", flags);
+        }
+        winetest_pop_context();
+    }
+
+    hr = RoSetErrorReportingFlags(original_flags);
+    ok(hr == S_OK, "RoSetErrorReportingFlags failed, hr %#lx.\n", hr);
+}
+
 START_TEST(roapi)
 {
     BOOL ret;
@@ -876,6 +993,7 @@ START_TEST(roapi)
     test_ActivationFactories();
     test_RoGetAgileReference();
     test_RoGetErrorReportingFlags();
+    test_RoSetErrorReportingFlags();
 
     SetLastError(0xdeadbeef);
     ret = DeleteFileW(L"wine.combase.test.dll");
