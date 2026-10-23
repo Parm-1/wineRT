@@ -3000,7 +3000,7 @@ static struct pointer *find_pointer( UINT32 id )
     return NULL;
 }
 
-static POINTER_INFO pointer_info_from_msg( const MSG *msg )
+static POINTER_INFO pointer_info_from_msg( const MSG *msg, WORD flags )
 {
     POINT location = { LOWORD( msg->lParam ), HIWORD( msg->lParam ) };
     LARGE_INTEGER counter;
@@ -3014,9 +3014,14 @@ static POINTER_INFO pointer_info_from_msg( const MSG *msg )
         .dwTime = msg->time,
     };
 
-    info.pointerFlags = HIWORD( msg->wParam );
+    info.pointerFlags = flags;
     switch (msg->message)
     {
+    case WM_POINTERWHEEL:
+    case WM_POINTERHWHEEL:
+        info.InputData = (SHORT)HIWORD( msg->wParam );
+        info.pointerFlags |= msg->message == WM_POINTERWHEEL ? POINTER_FLAG_WHEEL : POINTER_FLAG_HWHEEL;
+        break;
     case WM_POINTERUPDATE: info.pointerFlags |= POINTER_FLAG_UPDATE; break;
     case WM_POINTERDOWN: info.pointerFlags |= POINTER_FLAG_DOWN; break;
     case WM_POINTERUP: info.pointerFlags |= POINTER_FLAG_UP; break;
@@ -3058,9 +3063,9 @@ static POINTER_BUTTON_CHANGE_TYPE compare_button( const POINTER_INFO *old, const
     return change;
 }
 
-void update_pointer_from_msg( POINTER_INPUT_TYPE type, const MSG *msg )
+void update_pointer_from_msg( POINTER_INPUT_TYPE type, const MSG *msg, WORD flags )
 {
-    POINTER_INFO info = pointer_info_from_msg( msg );
+    POINTER_INFO info = pointer_info_from_msg( msg, flags );
     POINTER_BUTTON_CHANGE_TYPE buttons;
     struct pointer *pointer;
 
@@ -3093,7 +3098,7 @@ static POINTER_INPUT_TYPE pointer_type_from_hw( const struct hw_msg_source *sour
  */
 BOOL process_pointer_message( MSG *msg, UINT hw_id, const struct hardware_msg_data *msg_data )
 {
-    update_pointer_from_msg( pointer_type_from_hw( &msg_data->source ), msg );
+    update_pointer_from_msg( pointer_type_from_hw( &msg_data->source ), msg, HIWORD( msg->wParam ) );
     msg->pt = point_phys_to_win_dpi( msg->hwnd, msg->pt );
     return TRUE;
 }

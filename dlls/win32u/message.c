@@ -2686,11 +2686,9 @@ static BOOL process_mouse_message( MSG *msg, UINT hw_id, ULONG_PTR extra_info, H
             break;
         case WM_MOUSEWHEEL:
             message = WM_POINTERWHEEL;
-            flags = HIWORD( msg->wParam );
             break;
         case WM_MOUSEHWHEEL:
             message = WM_POINTERHWHEEL;
-            flags = HIWORD( msg->wParam );
             break;
         }
 
@@ -2700,13 +2698,14 @@ static BOOL process_mouse_message( MSG *msg, UINT hw_id, ULONG_PTR extra_info, H
             {
                 .message = message,
                 .lParam = MAKELONG( msg->pt.x, msg->pt.y ),
-                .wParam = MAKELONG( 1, flags ),
+                .wParam = MAKELONG( 1, message == WM_POINTERWHEEL || message == WM_POINTERHWHEEL ?
+                                   HIWORD( msg->wParam ) : flags ),
                 .hwnd = msg->hwnd,
                 .time = msg->time,
                 .pt = msg->pt,
             };
 
-            update_pointer_from_msg( PT_MOUSE, &pointer_msg );
+            update_pointer_from_msg( PT_MOUSE, &pointer_msg, flags );
             send_message( msg->hwnd, message, pointer_msg.wParam, pointer_msg.lParam );
         }
     }
