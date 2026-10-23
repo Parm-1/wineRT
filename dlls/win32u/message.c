@@ -4,6 +4,9 @@
  * Copyright 2001 Alexandre Julliard
  * Copyright 2008 Maarten Lankhorst
  *
+ * Modified for W4AM, 2026-10-22 and 2026-10-23: preserve wheel coordinates
+ * and keep promoted pointer wheel data separate from button state.
+ *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
  * License as published by the Free Software Foundation; either
