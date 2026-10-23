@@ -824,6 +824,7 @@ void set_client_surface(HWND hwnd, struct wayland_client_surface *new_client)
     if (!(data = wayland_win_data_get(hwnd))) return;
 
     slot = wayland_client_surface_slot(data, new_client->client.layer);
+    if (new_client == *slot && new_client->client.layer == CLIENT_SURFACE_DIRECT) goto done;
     if (new_client != *slot)
     {
         if ((old_client = *slot))
@@ -836,6 +837,7 @@ void set_client_surface(HWND hwnd, struct wayland_client_surface *new_client)
     else
         wayland_client_surface_attach(new_client, NULL, NULL);
 
+done:
     wayland_win_data_release(data);
 }
 
