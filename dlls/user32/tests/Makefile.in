@@ -19,6 +19,7 @@ SOURCES = \
 	listbox.c \
 	menu.c \
 	monitor.c \
+	mouse_wheel.c \
 	msg.c \
 	resource.c \
 	resource.rc \
