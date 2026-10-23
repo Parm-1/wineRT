@@ -1,4 +1,5 @@
 /*
+ * Modified 2026-10-23: Share error-slot helpers with restricted error reporting.
  * ErrorInfo API
  *
  * Copyright 2000 Patrik Stridvall, Juergen Schmied

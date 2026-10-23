@@ -1,7 +1,10 @@
 /*
- * Modified 2026-10-23: Backport process-wide error reporting flags.
+ * Modified 2026-10-23: Backport error reporting and repair restricted-error
+ * output initialization, ownership and temporary exception-message storage.
  * Copyright 2014 Martin Storsjo
  * Copyright 2016 Michael Müller
+ * Copyright 2025 Vibhav Pant
+ * Copyright 2026 Anna R Békefi
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -570,7 +573,7 @@ static HRESULT WINAPI restricted_error_info_QueryInterface(IRestrictedErrorInfo 
     }
 
     *out = NULL;
-    FIXME("%s not implemented, returning E_NOINTERFACE.", debugstr_guid(iid));
+    FIXME("%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid));
     return E_NOINTERFACE;
 }
 
@@ -605,7 +608,10 @@ static HRESULT WINAPI restricted_error_info_GetErrorDetails(IRestrictedErrorInfo
 
     TRACE("(%p, %p, %p, %p, %p)\n", iface, ret_desc, code, ret_restricted_desc, sid);
 
-    /* There are no terminating NUL characters, so we can use SysStringLen. */
+    *ret_desc = NULL;
+    *ret_restricted_desc = NULL;
+    *sid = NULL;
+
     if (!(desc = SysAllocStringLen(impl->description, SysStringLen(impl->description)))) return E_OUTOFMEMORY;
     if (!(restricted_desc = SysAllocStringLen(impl->restricted_description, SysStringLen(impl->restricted_description))))
     {
@@ -621,12 +627,13 @@ static HRESULT WINAPI restricted_error_info_GetErrorDetails(IRestrictedErrorInfo
 
 static HRESULT WINAPI restricted_error_info_GetReference(IRestrictedErrorInfo *iface, BSTR *reference)
 {
-    FIXME("(%p, %p): semi-stub!\n", iface, reference);
+    TRACE("(%p, %p)\n", iface, reference);
+    /* These originated errors have no reference string. */
     *reference = NULL;
     return S_OK;
 }
 
-static IRestrictedErrorInfoVtbl restricted_error_info_vtbl =
+static const IRestrictedErrorInfoVtbl restricted_error_info_vtbl =
 {
     /* IUnknown */
     restricted_error_info_QueryInterface,
@@ -715,16 +722,18 @@ static const IErrorInfoVtbl error_info_vtbl =
     error_info_GetHelpContext
 };
 
-HRESULT restricted_error_info_create(HRESULT code, ULONG len_msg, const WCHAR *message, ULONG len_desc,
-                                     const WCHAR *desc, IErrorInfo **info)
+static HRESULT restricted_error_info_create(HRESULT code, ULONG len_msg, const WCHAR *message, ULONG len_desc,
+                                           const WCHAR *desc, IErrorInfo **info)
 {
     struct restricted_error_info *impl;
 
+    *info = NULL;
     if (!(impl = calloc(1, sizeof(*impl)))) return E_OUTOFMEMORY;
 
     impl->IRestrictedErrorInfo_iface.lpVtbl = &restricted_error_info_vtbl;
     impl->IErrorInfo_iface.lpVtbl = &error_info_vtbl;
     impl->code = code;
+    impl->ref = 1;
     if (!(impl->description = SysAllocStringLen(desc, len_desc)))
     {
         free(impl);
@@ -848,7 +857,7 @@ BOOL WINAPI RoOriginateErrorW(HRESULT error, UINT max_len, const WCHAR *message)
     TRACE("%#lx, %u, %p\n", error, max_len, message);
 
     if (SUCCEEDED(error)) return FALSE;
-    RoGetErrorReportingFlags(&flags); /* RoGetErrorReportingFlags is infalliable with a valid pointer. */
+    RoGetErrorReportingFlags(&flags);
     /* We call SetErrorInfo if USESETERRORINFO is set and SUPPRESSSETERRORINFO is *not* set. */
     set_error = flags & RO_ERROR_REPORTING_USESETERRORINFO && !(flags & RO_ERROR_REPORTING_SUPPRESSSETERRORINFO);
     /* We raise a structured exception if a debugger is present and SUPPRESSEXCEPTIONS is not set.
@@ -878,17 +887,17 @@ BOOL WINAPI RoOriginateErrorW(HRESULT error, UINT max_len, const WCHAR *message)
         if (FAILED(hr = set_error_info(info)))
         {
             FIXME("Failed to set current error: %#lx\n", hr);
-            if (info) IErrorInfo_Release(info);
             ret = FALSE;
         }
+        if (info) IErrorInfo_Release(info);
     }
     if (raise_exception)
     {
         const WCHAR *src = len_msg ? message : desc;
         ULONG len = len_msg ? len_msg : len_desc;
-        WCHAR *str;
+        WCHAR str[513];
 
-        if (!(str = malloc(sizeof(WCHAR) * (len + 1)))) return ret;
+        /* The message is bounded above and only borrowed during RaiseException. */
         memcpy(str, src, len * sizeof(WCHAR));
         str[len] = L'\0';
 
@@ -905,7 +914,6 @@ BOOL WINAPI RoOriginateErrorW(HRESULT error, UINT max_len, const WCHAR *message)
         {
         }
         __ENDTRY;
-        free(str);
     }
 
     return ret;
