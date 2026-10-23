@@ -448,10 +448,14 @@ static HRESULT _property_value_get_primitive(IPropertyValue *iface, PropertyType
     return S_OK;
 }
 
-#define property_value_get_primitive_array(type) _property_value_get_primitive_array(iface, type, value_size, (void **)value)
-static HRESULT _property_value_get_primitive_array(IPropertyValue *iface, PropertyType type, unsigned int *value_size, void **value)
+#define property_value_get_primitive_array(type) \
+    _property_value_get_primitive_array(iface, type, value_size, (void **)value, sizeof(**value))
+static HRESULT _property_value_get_primitive_array(IPropertyValue *iface, PropertyType type, unsigned int *value_size,
+        void **value, size_t unit_size)
 {
     struct property_value *impl = impl_from_IPropertyValue(iface);
+    size_t size;
+    void *array;
 
     if (!value_size || !value)
         return E_POINTER;
@@ -459,8 +463,14 @@ static HRESULT _property_value_get_primitive_array(IPropertyValue *iface, Proper
     if (impl->type != type)
         return TYPE_E_TYPEMISMATCH;
 
+    /* The caller owns the returned array and releases it with CoTaskMemFree(). */
+    size = (size_t)impl->value_size * unit_size;
+    if (!(array = CoTaskMemAlloc(size)))
+        return E_OUTOFMEMORY;
+    memcpy(array, impl->value, size);
+
     *value_size = impl->value_size;
-    *value = impl->value;
+    *value = array;
     return S_OK;
 }
 
@@ -852,7 +862,17 @@ static HRESULT STDMETHODCALLTYPE property_value_GetStringArray(IPropertyValue *i
     if (SUCCEEDED(hr))
     {
         for (i = 0; i < *value_size; i++)
-            WindowsDuplicateString((*value)[i], &(*value)[i]);
+        {
+            if (FAILED(hr = WindowsDuplicateString((*value)[i], &(*value)[i])))
+            {
+                while (i--)
+                    WindowsDeleteString((*value)[i]);
+                CoTaskMemFree(*value);
+                *value_size = 0;
+                *value = NULL;
+                return hr;
+            }
+        }
     }
     return hr;
 }
