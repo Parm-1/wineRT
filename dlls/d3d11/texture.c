@@ -984,13 +984,8 @@ HRESULT d3d_texture2d_create(struct d3d_device *device, const D3D11_TEXTURE2D_DE
 
     if (wined3d_texture)
     {
-        wined3d_resource_set_parent(wined3d_texture_get_resource(wined3d_texture),
-                texture, &d3d_texture2d_wined3d_parent_ops);
         wined3d_texture_incref(wined3d_texture);
         texture->wined3d_texture = wined3d_texture;
-
-        if ((texture->swapchain = wined3d_texture_get_swapchain(wined3d_texture)))
-            wined3d_swapchain_incref(texture->swapchain);
     }
     else
     {
@@ -1037,12 +1032,23 @@ HRESULT d3d_texture2d_create(struct d3d_device *device, const D3D11_TEXTURE2D_DE
     {
         ERR("Failed to create DXGI resource, returning %#.lx\n", hr);
         wined3d_texture_decref(texture->wined3d_texture);
+        if (wined3d_texture)
+            free(texture);
         wined3d_mutex_unlock();
         return hr;
     }
-    wined3d_mutex_unlock();
 
     ID3D11Device5_AddRef(texture->device = &device->ID3D11Device5_iface);
+    if (wined3d_texture)
+    {
+        /* Publish only a complete parent. On failure the existing resource
+         * must retain its original parent and swapchain references. */
+        if ((texture->swapchain = wined3d_texture_get_swapchain(wined3d_texture)))
+            wined3d_swapchain_incref(texture->swapchain);
+        wined3d_resource_set_parent(wined3d_texture_get_resource(wined3d_texture),
+                texture, &d3d_texture2d_wined3d_parent_ops);
+    }
+    wined3d_mutex_unlock();
 
     TRACE("Created texture %p.\n", texture);
     *out = texture;
