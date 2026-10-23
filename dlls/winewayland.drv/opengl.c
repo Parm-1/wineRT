@@ -3,6 +3,8 @@
  *
  * Copyright 2020 Alexandros Frantzis for Collabora Ltd.
  *
+ * Modified for W4AM, 2026-10-23: add private composition rendering planes.
+ *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
  * License as published by the Free Software Foundation; either
@@ -87,7 +89,7 @@ static BOOL wayland_opengl_surface_create(struct client_surface *client, int for
     else
     {
         *attrib++ = EGL_PRESENT_OPAQUE_EXT;
-        *attrib++ = EGL_TRUE;
+        *attrib++ = client->layer == CLIENT_SURFACE_DIRECT ? EGL_TRUE : EGL_FALSE;
     }
     if (desc.framebuffer_srgb_capable)
     {
@@ -106,7 +108,7 @@ static BOOL wayland_opengl_surface_create(struct client_surface *client, int for
 
     if (!(gl->wl_egl_window = wl_egl_window_create(surface->wl_surface, size.cx, size.cy))) goto err;
     if (!(gl->base.surface = funcs->p_eglCreateWindowSurface(egl->display, config, gl->wl_egl_window, attribs))) goto err;
-    set_client_surface(hwnd, surface);
+    if (client->layer == CLIENT_SURFACE_DIRECT) set_client_surface(hwnd, surface);
 
     TRACE("Created drawable %s with egl_surface %p\n", debugstr_opengl_drawable(&gl->base), gl->base.surface);
 

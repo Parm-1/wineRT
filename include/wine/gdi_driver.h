@@ -3,6 +3,8 @@
  *
  * Copyright 2011 Alexandre Julliard
  *
+ * Modified for W4AM, 2026-10-23: add private composition rendering planes.
+ *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
  * License as published by the Free Software Foundation; either
@@ -224,7 +226,7 @@ struct gdi_dc_funcs
 };
 
 /* increment this when you change the DC function table */
-#define WINE_GDI_DRIVER_VERSION 110
+#define WINE_GDI_DRIVER_VERSION 111
 
 #define GDI_PRIORITY_NULL_DRV        0  /* null driver */
 #define GDI_PRIORITY_FONT_DRV      100  /* any font driver */
@@ -267,11 +269,19 @@ struct client_surface_funcs
     BOOL (*set_color_space)( struct client_surface *surface, VkColorSpaceKHR color_space );
 };
 
+enum client_surface_layer
+{
+    CLIENT_SURFACE_DIRECT,
+    CLIENT_SURFACE_COMPOSITION_BOTTOM,
+    CLIENT_SURFACE_COMPOSITION_TOP,
+};
+
 struct client_surface
 {
     const struct client_surface_funcs *funcs;
     struct list                        entry;          /* entry in win32u managed list */
     LONG                               ref;            /* reference count */
+    enum client_surface_layer          layer;          /* rendering plane, immutable after creation */
     HWND                               hwnd;           /* window the surface was created for */
     int                                format;         /* pixel format of the surface */
     LONG                               updated;        /* has been moved / resized / reparented */
@@ -436,6 +446,7 @@ struct user_driver_funcs
     BOOL    (*pGetWindowStyleMasks)(HWND,UINT,UINT,UINT*,UINT*);
     BOOL    (*pGetWindowStateUpdates)(HWND,UINT*,UINT*,RECT*,HWND*);
     struct client_surface *(*pCreateClientSurface)(HWND,int,BOOL);
+    struct client_surface *(*pCreateCompositionSurface)(HWND,int,enum client_surface_layer);
     BOOL    (*pCreateWindowSurface)(HWND,BOOL,const RECT *,struct window_surface**);
     void    (*pMoveWindowBits)(HWND,const struct window_rects *,const struct window_rects *,const RECT *);
     void    (*pWindowPosChanged)(HWND,HWND,HWND,UINT,const struct window_rects*,struct window_surface*);

@@ -1,6 +1,8 @@
 /*
  * Copyright 2025 Rémi Bernon for CodeWeavers
  *
+ * Modified for W4AM, 2026-10-23: version composition surface layout changes.
+ *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
  * License as published by the Free Software Foundation; either
@@ -140,7 +142,7 @@ struct opengl_wow64_str
 #include "wine/gdi_driver.h"
 
 /* Wine internal opengl driver version, needs to be bumped upon opengl_funcs changes. */
-#define WINE_OPENGL_DRIVER_VERSION 41
+#define WINE_OPENGL_DRIVER_VERSION 42
 
 struct opengl_drawable;
 
