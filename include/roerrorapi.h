@@ -1,4 +1,5 @@
 /*
+ * Modified 2026-10-23: Declare error-notification constants and RoClearError.
  * Copyright 2020 Jacek Caban for CodeWeavers
  *
  * This library is free software; you can redistribute it and/or

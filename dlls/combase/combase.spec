@@ -1,3 +1,4 @@
+# Modified 2026-10-23: Export RoClearError.
 @ stub ObjectStublessClient3
 @ stub ObjectStublessClient4
 @ stub ObjectStublessClient5
