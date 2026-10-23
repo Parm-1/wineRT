@@ -1269,6 +1269,9 @@ static void wayland_client_surface_detach(struct client_surface *client)
         wayland_win_data_release(data);
     }
     wayland_client_surface_attach(surface, NULL, NULL);
+    /* A deleted DC can leave a current GL context alive, with no later swap
+     * to send the unmap request to the compositor. */
+    wl_display_flush(process_wayland.wl_display);
 }
 
 static void wayland_client_surface_update(struct client_surface *client)
