@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later
+FROM docker.io/library/archlinux@sha256:52dfbd5afb23a220d5ee92dafcb4c788d96c026ed04179890c23adef4c897fa0
+
+COPY repositories.sha256 packages install-packages /tmp/w4am-sdk/
+RUN --mount=type=cache,id=w4am-arch-20261021,target=/var/cache/pacman/pkg,sharing=locked \
+    /bin/sh /tmp/w4am-sdk/install-packages
+
+ENV LC_ALL=C TZ=UTC
+COPY packages.lock /usr/share/w4am-sdk/expected-packages.lock
+RUN cmp /usr/share/w4am-sdk/packages.lock /usr/share/w4am-sdk/expected-packages.lock
