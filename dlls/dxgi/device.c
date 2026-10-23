@@ -432,7 +432,6 @@ static HRESULT STDMETHODCALLTYPE dxgi_swapchain_factory_create_swapchain(IWineDX
     struct wined3d_swapchain_desc wined3d_desc;
     struct IDXGIOutput *containing_output;
     struct dxgi_factory *dxgi_factory;
-    struct d3d11_swapchain *object;
     HRESULT hr;
 
     TRACE("iface %p, factory %p, window %p, desc %p, fullscreen_desc %p, output %p, swapchain %p.\n",
@@ -458,30 +457,9 @@ static HRESULT STDMETHODCALLTYPE dxgi_swapchain_factory_create_swapchain(IWineDX
     if (FAILED(hr))
         return hr;
 
-    if (!(object = calloc(1, sizeof(*object))))
-    {
-        ERR("Failed to allocate swapchain memory.\n");
-        return E_OUTOFMEMORY;
-    }
-
     if (!window)
-    {
-        object->composition = TRUE;
-        object->composition_desc = *desc;
         wined3d_desc.flags |= WINED3D_SWAPCHAIN_COMPOSITION;
-    }
-    if (FAILED(hr = d3d11_swapchain_init(object, device, &wined3d_desc, fullscreen_desc)))
-    {
-        WARN("Failed to initialise swapchain, hr %#lx.\n", hr);
-        free(object);
-        return hr;
-    }
-
-    TRACE("Created swapchain %p.\n", object);
-
-    *swapchain = (IDXGISwapChain1 *)&object->IDXGISwapChain4_iface;
-
-    return S_OK;
+    return d3d11_swapchain_create(device, &wined3d_desc, desc, fullscreen_desc, swapchain);
 }
 
 static const struct IWineDXGISwapChainFactoryVtbl dxgi_swapchain_factory_vtbl =

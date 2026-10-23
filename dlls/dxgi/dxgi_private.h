@@ -192,8 +192,9 @@ struct d3d11_swapchain
     ID3D11Texture2D *presented_texture;
 };
 
-HRESULT d3d11_swapchain_init(struct d3d11_swapchain *swapchain, struct dxgi_device *device,
-        struct wined3d_swapchain_desc *desc, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *fullscreen_desc);
+HRESULT d3d11_swapchain_create(struct dxgi_device *device, struct wined3d_swapchain_desc *desc,
+        const DXGI_SWAP_CHAIN_DESC1 *swapchain_desc, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *fullscreen_desc,
+        IDXGISwapChain1 **out);
 void d3d11_composition_swapchain_init(struct d3d11_swapchain *swapchain);
 HRESULT d3d11_composition_swapchain_present(struct d3d11_swapchain *swapchain,
         unsigned int sync_interval, unsigned int flags, const DXGI_PRESENT_PARAMETERS *parameters);
