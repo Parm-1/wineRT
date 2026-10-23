@@ -48,7 +48,8 @@ void wined3d_swapchain_cleanup(struct wined3d_swapchain *swapchain)
     TRACE("Destroying swapchain %p.\n", swapchain);
 
     wined3d_swapchain_state_cleanup(&swapchain->state);
-    wined3d_swapchain_set_gamma_ramp(swapchain, 0, &swapchain->orig_gamma);
+    if (!(swapchain->state.desc.flags & WINED3D_SWAPCHAIN_COMPOSITION))
+        wined3d_swapchain_set_gamma_ramp(swapchain, 0, &swapchain->orig_gamma);
 
     /* Release the swapchain's draw buffers. Make sure swapchain->back_buffers[0]
      * is the last buffer to be destroyed, FindContext() depends on that. */
@@ -259,7 +260,7 @@ HRESULT CDECL wined3d_swapchain_present(struct wined3d_swapchain *swapchain,
 
     if (!dst_rect)
     {
-        if (!desc->windowed)
+        if (!desc->windowed || (desc->flags & WINED3D_SWAPCHAIN_COMPOSITION))
             SetRect(&d, 0, 0, desc->backbuffer_width, desc->backbuffer_height);
         else
             GetClientRect(swapchain->win_handle, &d);
@@ -636,6 +637,19 @@ static void swapchain_gl_present(struct wined3d_swapchain *swapchain,
     struct wined3d_context_gl *context_gl;
     struct wined3d_context *context;
 
+    if (swapchain->state.desc.flags & WINED3D_SWAPCHAIN_COMPOSITION)
+    {
+        context = context_acquire(swapchain->device, back_buffer, 0);
+        context_gl = wined3d_context_gl(context);
+        if (context_gl->valid)
+        {
+            wined3d_texture_load_location(back_buffer, 0, context, back_buffer->resource.draw_binding);
+            wined3d_swapchain_gl_rotate(swapchain, context);
+            if (context->d3d_info->fences) wined3d_context_gl_submit_command_fence(context_gl);
+        }
+        context_release(context);
+        return;
+    }
     context = context_acquire(swapchain->device, swapchain->front_buffer, 0);
     context_gl = wined3d_context_gl(context);
     if (!context_gl->valid)
@@ -1505,7 +1519,10 @@ static HRESULT wined3d_swapchain_state_init(struct wined3d_swapchain_state *stat
     {
         RECT client_rect;
 
-        GetClientRect(window, &client_rect);
+        if (desc->flags & WINED3D_SWAPCHAIN_COMPOSITION)
+            SetRect(&client_rect, 0, 0, desc->backbuffer_width, desc->backbuffer_height);
+        else
+            GetClientRect(window, &client_rect);
         TRACE("Client rect %s.\n", wine_dbgstr_rect(&client_rect));
 
         if (!state->desc.backbuffer_width)
@@ -1542,7 +1559,10 @@ static HRESULT wined3d_swapchain_state_init(struct wined3d_swapchain_state *stat
         }
     }
 
-    GetWindowRect(window, &state->original_window_rect);
+    if (desc->flags & WINED3D_SWAPCHAIN_COMPOSITION)
+        SetRectEmpty(&state->original_window_rect);
+    else
+        GetWindowRect(window, &state->original_window_rect);
     state->wined3d = wined3d;
     state->device_window = window;
     state->desc.device_window = window;
@@ -1635,7 +1655,8 @@ static HRESULT wined3d_swapchain_init(struct wined3d_swapchain *swapchain, struc
 
     wined3d_mutex_lock();
 
-    window = desc->device_window ? desc->device_window : device->create_parms.focus_window;
+    window = desc->flags & WINED3D_SWAPCHAIN_COMPOSITION ? NULL
+            : (desc->device_window ? desc->device_window : device->create_parms.focus_window);
     TRACE("Using target window %p.\n", window);
 
     if (FAILED(hr = wined3d_swapchain_state_init(&swapchain->state, desc, window, device->wined3d, state_parent)))
@@ -1664,7 +1685,8 @@ static HRESULT wined3d_swapchain_init(struct wined3d_swapchain *swapchain, struc
         goto err;
     }
 
-    if (!(swapchain->dc = GetDCEx(swapchain->win_handle, 0, DCX_USESTYLE | DCX_CACHE)))
+    if (!(desc->flags & WINED3D_SWAPCHAIN_COMPOSITION)
+            && !(swapchain->dc = GetDCEx(swapchain->win_handle, 0, DCX_USESTYLE | DCX_CACHE)))
         WARN("Failed to retrieve device context, trying swapchain backup.\n");
 
     if (!swapchain->state.desc.windowed)
@@ -1690,7 +1712,7 @@ static HRESULT wined3d_swapchain_init(struct wined3d_swapchain *swapchain, struc
         goto err;
     }
 
-    if (!(device->wined3d->flags & WINED3D_NO3D))
+    if (!(device->wined3d->flags & WINED3D_NO3D) && !(desc->flags & WINED3D_SWAPCHAIN_COMPOSITION))
     {
         wined3d_texture_validate_location(swapchain->front_buffer, 0, WINED3D_LOCATION_DRAWABLE);
         wined3d_texture_invalidate_location(swapchain->front_buffer, 0, ~WINED3D_LOCATION_DRAWABLE);
@@ -1765,7 +1787,8 @@ static HRESULT wined3d_swapchain_init(struct wined3d_swapchain *swapchain, struc
         }
     }
 
-    wined3d_swapchain_get_gamma_ramp(swapchain, &swapchain->orig_gamma);
+    if (!(desc->flags & WINED3D_SWAPCHAIN_COMPOSITION))
+        wined3d_swapchain_get_gamma_ramp(swapchain, &swapchain->orig_gamma);
 
     wined3d_mutex_unlock();
 
@@ -1815,6 +1838,7 @@ HRESULT wined3d_swapchain_no3d_init(struct wined3d_swapchain *swapchain_no3d, st
     TRACE("swapchain_no3d %p, device %p, desc %p, state_parent %p, parent %p, parent_ops %p.\n",
             swapchain_no3d, device, desc, state_parent, parent, parent_ops);
 
+    if (desc->flags & WINED3D_SWAPCHAIN_COMPOSITION) return WINED3DERR_NOTAVAILABLE;
     return wined3d_swapchain_init(swapchain_no3d, device, desc, state_parent, parent, parent_ops,
             &swapchain_no3d_ops);
 }
@@ -1839,6 +1863,7 @@ HRESULT wined3d_swapchain_vk_init(struct wined3d_swapchain_vk *swapchain_vk, str
     TRACE("swapchain_vk %p, device %p, desc %p, parent %p, parent_ops %p.\n",
             swapchain_vk, device, desc, parent, parent_ops);
 
+    if (desc->flags & WINED3D_SWAPCHAIN_COMPOSITION) return WINED3DERR_NOTAVAILABLE;
     if (FAILED(hr = wined3d_swapchain_init(&swapchain_vk->s, device, desc, state_parent, parent,
             parent_ops, &swapchain_vk_ops)))
         return hr;
@@ -2140,7 +2165,8 @@ HRESULT CDECL wined3d_swapchain_resize_buffers(struct wined3d_swapchain *swapcha
             ERR("Something's still holding the front buffer (%p).\n", swapchain->front_buffer);
         swapchain->front_buffer = new_texture;
 
-        if (!(swapchain->device->wined3d->flags & WINED3D_NO3D))
+        if (!(swapchain->device->wined3d->flags & WINED3D_NO3D)
+                && !(desc->flags & WINED3D_SWAPCHAIN_COMPOSITION))
         {
             wined3d_texture_validate_location(swapchain->front_buffer, 0, WINED3D_LOCATION_DRAWABLE);
             wined3d_texture_invalidate_location(swapchain->front_buffer, 0, ~WINED3D_LOCATION_DRAWABLE);

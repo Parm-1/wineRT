@@ -40,6 +40,19 @@ interface IWineDXGISwapChainFactory : IUnknown
 [
     object,
     local,
+    uuid(f513ce47-99f9-46da-a6e2-2475a019616e)
+]
+interface IWineDXGICompositionSwapChain : IUnknown
+{
+    /* Returns an owned immutable frame, or S_FALSE before the first present.
+     * Copies are ordered on the producing device's immediate command stream.
+     * Consumers on another GPU context must establish their own synchronization. */
+    HRESULT get_frame([in] REFIID iid, [out, iid_is(iid)] void **frame);
+}
+
+[
+    object,
+    local,
     uuid(3e1ff30b-c951-48c3-b010-0fb49f3dca71)
 ]
 interface IWineDXGIDevice : IDXGIDevice3

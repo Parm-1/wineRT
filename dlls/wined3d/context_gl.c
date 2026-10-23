@@ -2339,7 +2339,7 @@ static void wined3d_context_gl_get_rt_size(const struct wined3d_context_gl *cont
     {
         const struct wined3d_swapchain_desc *desc = &rt->swapchain->state.desc;
 
-        if (!desc->windowed)
+        if (!desc->windowed || (desc->flags & WINED3D_SWAPCHAIN_COMPOSITION))
         {
             size->cx = desc->backbuffer_width;
             size->cy = desc->backbuffer_height;
@@ -4253,7 +4253,8 @@ static void wined3d_context_gl_activate(struct wined3d_context_gl *context_gl,
         struct wined3d_texture *texture, unsigned int sub_resource_idx, bool check_context)
 {
     wined3d_context_gl_enter(context_gl, check_context);
-    if (texture && texture->swapchain && texture->swapchain != context_gl->c.swapchain)
+    if (texture && texture->swapchain && texture->swapchain != context_gl->c.swapchain
+            && !(texture->swapchain->state.desc.flags & WINED3D_SWAPCHAIN_COMPOSITION))
     {
         TRACE("Switching context_gl %p from swapchain %p to swapchain %p.\n",
                 context_gl, context_gl->c.swapchain, texture->swapchain);
