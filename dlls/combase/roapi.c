@@ -1,6 +1,6 @@
 /*
  * Modified 2026-10-23: Backport error reporting and repair restricted-error
- * output initialization, ownership and temporary exception-message storage.
+ * output initialization, ownership, context transfer and exception reporting.
  * Copyright 2014 Martin Storsjo
  * Copyright 2016 Michael Müller
  * Copyright 2025 Vibhav Pant
@@ -21,6 +21,7 @@
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
  */
 #define COBJMACROS
+#include "ntstatus.h"
 #include "objbase.h"
 #include "ctxtcall.h"
 #include "comsvcs.h"
@@ -478,10 +479,19 @@ HRESULT WINAPI RoGetAgileReference(enum AgileReferenceOptions option, REFIID rii
 /***********************************************************************
  *      RoFailFastWithErrorContextInternal2 (combase.@)
  */
-void WINAPI RoFailFastWithErrorContextInternal2(HRESULT error, ULONG exception_count, /* PSTOWED_EXCEPTION_INFORMATION_V2 */void *information)
+void WINAPI RoFailFastWithErrorContextInternal2(HRESULT error, ULONG exception_count, /* pointer array */void *information)
 {
-    FIXME("%#lx, %lu, %p stub.\n", error, exception_count, information);
-    RaiseFailFastException(NULL, NULL, 0);
+    EXCEPTION_RECORD record = {0};
+
+    TRACE("%#lx, %lu, %p.\n", error, exception_count, information);
+
+    record.ExceptionCode = STATUS_STOWED_EXCEPTION;
+    record.ExceptionFlags = EXCEPTION_NONCONTINUABLE;
+    record.ExceptionAddress = __builtin_return_address(0);
+    record.NumberParameters = 2;
+    record.ExceptionInformation[0] = (ULONG_PTR)information;
+    record.ExceptionInformation[1] = exception_count;
+    RaiseFailFastException(&record, NULL, 0);
 }
 
 /***********************************************************************
@@ -540,6 +550,37 @@ HRESULT WINAPI RoRegisterActivationFactories(HSTRING *classes, PFNGETACTIVATIONF
     return S_OK;
 }
 
+struct error_context
+{
+    USHORT frame_count;
+    DWORD thread_id;
+    void *frames[32];
+};
+
+/* Documented STOWED_EXCEPTION_INFORMATION_V2 layout. This type is not in
+ * the public Windows headers, so keep the definition private to combase. */
+struct stowed_exception_information
+{
+    ULONG size, signature;
+    HRESULT result;
+    DWORD thread_id_and_form;
+    union
+    {
+        struct
+        {
+            void *address;
+            ULONG word_size, word_count;
+            void *frames;
+        } binary;
+        WCHAR *text;
+    } data;
+    ULONG nested_type;
+    void *nested;
+};
+
+C_ASSERT(offsetof(struct stowed_exception_information, data) == 16);
+C_ASSERT(sizeof(struct stowed_exception_information) == (sizeof(void *) == 8 ? 56 : 40));
+
 struct restricted_error_info
 {
     IRestrictedErrorInfo IRestrictedErrorInfo_iface;
@@ -549,10 +590,8 @@ struct restricted_error_info
     HRESULT code;
     LONG ref;
 
-    BOOL context_captured;
-    USHORT stack_frame_count;
-    void *stack_frames[32];
-    ULONG stack_hash;
+    SRWLOCK context_lock;
+    struct error_context context;
 };
 
 static inline struct restricted_error_info *impl_from_IRestrictedErrorInfo(IRestrictedErrorInfo *iface)
@@ -649,21 +688,42 @@ static const IRestrictedErrorInfoVtbl restricted_error_info_vtbl =
     restricted_error_info_GetReference,
 };
 
+static HRESULT get_restricted_error_code(IRestrictedErrorInfo *iface, HRESULT *code)
+{
+    BSTR description = NULL, restricted_description = NULL, sid = NULL;
+    HRESULT hr;
+
+    if (iface->lpVtbl == &restricted_error_info_vtbl)
+    {
+        *code = impl_from_IRestrictedErrorInfo(iface)->code;
+        return S_OK;
+    }
+
+    hr = IRestrictedErrorInfo_GetErrorDetails(iface, &description, code, &restricted_description, &sid);
+    SysFreeString(description);
+    SysFreeString(restricted_description);
+    SysFreeString(sid);
+    return hr;
+}
+
 static HRESULT capture_restricted_error_context(IRestrictedErrorInfo *iface)
 {
+    struct error_context context = {0};
     struct restricted_error_info *impl;
-    ULONG hash = 0;
 
     if (iface->lpVtbl != &restricted_error_info_vtbl)
         return E_NOINTERFACE;
 
     impl = impl_from_IRestrictedErrorInfo(iface);
 
-    memset(impl->stack_frames, 0, sizeof(impl->stack_frames));
-    impl->stack_frame_count = RtlCaptureStackBackTrace(1,
-            ARRAY_SIZE(impl->stack_frames), impl->stack_frames, &hash);
-    impl->stack_hash = hash;
-    impl->context_captured = TRUE;
+    context.thread_id = GetCurrentThreadId();
+    context.frame_count = RtlCaptureStackBackTrace(1, ARRAY_SIZE(context.frames), context.frames, NULL);
+    if (!context.frame_count) return E_FAIL;
+
+    /* Walk the stack before taking the lock; publish one complete snapshot. */
+    AcquireSRWLockExclusive(&impl->context_lock);
+    impl->context = context;
+    ReleaseSRWLockExclusive(&impl->context_lock);
 
     return S_OK;
 }
@@ -684,10 +744,10 @@ static void copy_restricted_error_context(IErrorInfo *dst_iface,
     dst = impl_from_IErrorInfo(dst_iface);
     src = impl_from_IRestrictedErrorInfo(src_iface);
 
-    dst->context_captured = src->context_captured;
-    dst->stack_frame_count = src->stack_frame_count;
-    memcpy(dst->stack_frames, src->stack_frames, sizeof(dst->stack_frames));
-    dst->stack_hash = src->stack_hash;
+    /* The destination is still private to its constructor's caller. */
+    AcquireSRWLockShared(&src->context_lock);
+    dst->context = src->context;
+    ReleaseSRWLockShared(&src->context_lock);
 }
 
 static HRESULT WINAPI error_info_QueryInterface(IErrorInfo *iface, REFIID iid, void **out)
@@ -775,6 +835,7 @@ static HRESULT restricted_error_info_create(HRESULT code, ULONG len_msg, const W
     impl->IErrorInfo_iface.lpVtbl = &error_info_vtbl;
     impl->code = code;
     impl->ref = 1;
+    InitializeSRWLock(&impl->context_lock);
     if (!(impl->description = SysAllocStringLen(desc, len_desc)))
     {
         free(impl);
@@ -863,7 +924,6 @@ void WINAPI RoClearError(void)
 HRESULT WINAPI RoGetMatchingRestrictedErrorInfo(HRESULT error, IRestrictedErrorInfo **info)
 {
     IRestrictedErrorInfo *current = NULL;
-    BSTR description = NULL, restricted_description = NULL, capability_sid = NULL;
     HRESULT hr, current_error = S_OK;
 
     TRACE("%#lx, %p.\n", error, info);
@@ -879,14 +939,15 @@ HRESULT WINAPI RoGetMatchingRestrictedErrorInfo(HRESULT error, IRestrictedErrorI
 
     if (current)
     {
-        hr = IRestrictedErrorInfo_GetErrorDetails(current, &description,
-                &current_error, &restricted_description, &capability_sid);
+        hr = get_restricted_error_code(current, &current_error);
+        if (FAILED(hr))
+        {
+            SetRestrictedErrorInfo(current);
+            IRestrictedErrorInfo_Release(current);
+            return hr;
+        }
 
-        SysFreeString(description);
-        SysFreeString(restricted_description);
-        SysFreeString(capability_sid);
-
-        if (SUCCEEDED(hr) && current_error == error)
+        if (current_error == error)
         {
             hr = SetRestrictedErrorInfo(current);
             if (FAILED(hr))
@@ -1065,7 +1126,6 @@ BOOL WINAPI RoTransformErrorW(HRESULT old_error, HRESULT new_error,
 {
     IRestrictedErrorInfo *old_info = NULL;
     IErrorInfo *new_info = NULL;
-    BSTR old_desc = NULL, old_restricted_desc = NULL, old_sid = NULL;
     BOOL set_error, raise_exception, ret = TRUE;
     UINT32 flags, len_msg = 0, len_desc;
     HRESULT hr, old_code = S_OK;
@@ -1109,12 +1169,7 @@ BOOL WINAPI RoTransformErrorW(HRESULT old_error, HRESULT new_error,
         hr = GetRestrictedErrorInfo(&old_info);
         if (hr == S_OK)
         {
-            hr = IRestrictedErrorInfo_GetErrorDetails(old_info, &old_desc,
-                    &old_code, &old_restricted_desc, &old_sid);
-
-            SysFreeString(old_desc);
-            SysFreeString(old_restricted_desc);
-            SysFreeString(old_sid);
+            hr = get_restricted_error_code(old_info, &old_code);
 
             if (FAILED(hr) || old_code != old_error)
             {
@@ -1146,16 +1201,15 @@ BOOL WINAPI RoTransformErrorW(HRESULT old_error, HRESULT new_error,
 
         if (old_info)
             IRestrictedErrorInfo_Release(old_info);
+        if (new_info)
+            IErrorInfo_Release(new_info);
     }
 
     if (raise_exception)
     {
         const WCHAR *src = len_msg ? message : desc;
         ULONG len = len_msg ? len_msg : len_desc;
-        WCHAR *str;
-
-        if (!(str = malloc(sizeof(WCHAR) * (len + 1))))
-            return FALSE;
+        WCHAR str[513];
 
         memcpy(str, src, len * sizeof(WCHAR));
         str[len] = L'\0';
@@ -1175,8 +1229,6 @@ BOOL WINAPI RoTransformErrorW(HRESULT old_error, HRESULT new_error,
         {
         }
         __ENDTRY;
-
-        free(str);
     }
 
     return ret;
@@ -1264,6 +1316,38 @@ HRESULT WINAPI DllGetActivationFactory(HSTRING classid, IActivationFactory **fac
  */
 void WINAPI RoFailFastWithErrorContext(HRESULT hr)
 {
-    FIXME("(0x%08lx)\n", hr);
-    RaiseFailFastException(NULL, NULL, 0);
+    struct stowed_exception_information information = {0}, *information_array[] = {&information};
+    struct tlsdata *tlsdata = NtCurrentTeb()->ReservedForOle;
+    struct error_context context = {0};
+    struct restricted_error_info *impl;
+
+    TRACE("%#lx.\n", hr);
+
+    /* TLS owns this reference. Avoid allocation and arbitrary COM callbacks in
+     * a fatal path; never wait for another thread that may already have failed. */
+    if (tlsdata && tlsdata->errorinfo && tlsdata->errorinfo->lpVtbl == &error_info_vtbl)
+    {
+        impl = impl_from_IErrorInfo(tlsdata->errorinfo);
+        if (impl->code == hr && TryAcquireSRWLockShared(&impl->context_lock))
+        {
+            context = impl->context;
+            ReleaseSRWLockShared(&impl->context_lock);
+        }
+    }
+    if (!context.frame_count)
+    {
+        context.thread_id = GetCurrentThreadId();
+        context.frame_count = RtlCaptureStackBackTrace(1, ARRAY_SIZE(context.frames), context.frames, NULL);
+    }
+
+    information.size = sizeof(information);
+    information.signature = 0x53453032; /* STOWED_EXCEPTION_INFORMATION_V2_SIGNATURE, 'SE02'. */
+    information.result = hr;
+    information.thread_id_and_form = (context.thread_id & ~3u) | 1; /* Binary form. */
+    information.data.binary.address = context.frame_count ? context.frames[0] : __builtin_return_address(0);
+    information.data.binary.word_size = sizeof(void *);
+    information.data.binary.word_count = context.frame_count;
+    information.data.binary.frames = context.frames;
+
+    RoFailFastWithErrorContextInternal2(hr, ARRAY_SIZE(information_array), information_array);
 }
