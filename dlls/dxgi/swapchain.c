@@ -1098,20 +1098,27 @@ static HRESULT d3d11_swapchain_create_d3d11_textures(struct d3d11_swapchain *swa
     return hr;
 }
 
-HRESULT d3d11_swapchain_init(struct d3d11_swapchain *swapchain, struct dxgi_device *device,
-        struct wined3d_swapchain_desc *desc, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *fullscreen_desc)
+HRESULT d3d11_swapchain_create(struct dxgi_device *device, struct wined3d_swapchain_desc *desc,
+        const DXGI_SWAP_CHAIN_DESC1 *swapchain_desc, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *fullscreen_desc,
+        IDXGISwapChain1 **out)
 {
     struct wined3d_swapchain_state *state;
+    struct d3d11_swapchain *swapchain;
     BOOL fullscreen;
     HRESULT hr;
 
+    *out = NULL;
     if (desc->backbuffer_format == WINED3DFMT_UNKNOWN)
         return E_INVALIDARG;
+
+    if (!(swapchain = calloc(1, sizeof(*swapchain))))
+        return E_OUTOFMEMORY;
 
     if (FAILED(hr = IWineDXGIAdapter_GetParent(device->adapter,
             &IID_IWineDXGIFactory, (void **)&swapchain->factory)))
     {
         WARN("Failed to get adapter parent, hr %#lx.\n", hr);
+        free(swapchain);
         return hr;
     }
     IWineDXGIDevice_AddRef(swapchain->device = &device->IWineDXGIDevice_iface);
@@ -1120,6 +1127,9 @@ HRESULT d3d11_swapchain_init(struct d3d11_swapchain *swapchain, struct dxgi_devi
     d3d11_composition_swapchain_init(swapchain);
     swapchain->state_parent.ops = &d3d11_swapchain_state_parent_ops;
     swapchain->fullscreen_desc = *fullscreen_desc;
+    swapchain->composition = !!(desc->flags & WINED3D_SWAPCHAIN_COMPOSITION);
+    if (swapchain->composition)
+        swapchain->composition_desc = *swapchain_desc;
     swapchain->refcount = 1;
     wined3d_mutex_lock();
     wined3d_private_store_init(&swapchain->private_store);
@@ -1144,7 +1154,7 @@ HRESULT d3d11_swapchain_init(struct d3d11_swapchain *swapchain, struct dxgi_devi
     if (FAILED(hr = d3d11_swapchain_create_d3d11_textures(swapchain, &device->IWineDXGIDevice_iface, desc)))
     {
         ERR("Failed to create d3d11 textures, hr %#lx.\n", hr);
-        goto cleanup;
+        goto release_swapchain;
     }
 
     swapchain->target = NULL;
@@ -1156,28 +1166,33 @@ HRESULT d3d11_swapchain_init(struct d3d11_swapchain *swapchain, struct dxgi_devi
                 &swapchain->target)))
         {
             WARN("Failed to get target output for fullscreen swapchain, hr %#lx.\n", hr);
-            wined3d_swapchain_decref(swapchain->wined3d_swapchain);
-            goto cleanup;
+            goto release_swapchain;
         }
 
         if (FAILED(hr = wined3d_swapchain_state_set_fullscreen(state, desc, NULL)))
         {
             WARN("Failed to set fullscreen state, hr %#lx.\n", hr);
-            IDXGIOutput_Release(swapchain->target);
-            wined3d_swapchain_decref(swapchain->wined3d_swapchain);
-            goto cleanup;
+            goto release_swapchain;
         }
 
     }
     wined3d_mutex_unlock();
 
+    TRACE("Created swapchain %p.\n", swapchain);
+    *out = (IDXGISwapChain1 *)&swapchain->IDXGISwapChain4_iface;
     return S_OK;
+
+release_swapchain:
+    wined3d_mutex_unlock();
+    IDXGISwapChain4_Release(&swapchain->IDXGISwapChain4_iface);
+    return hr;
 
 cleanup:
     wined3d_private_store_cleanup(&swapchain->private_store);
     wined3d_mutex_unlock();
     IWineDXGIFactory_Release(swapchain->factory);
     IWineDXGIDevice_Release(swapchain->device);
+    free(swapchain);
     return hr;
 }
 
