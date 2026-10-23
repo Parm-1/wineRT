@@ -1,0 +1,72 @@
+#!/usr/bin/env python3
+"""Regression checks for package archive admission and ABI dependencies."""
+# SPDX-License-Identifier: LGPL-2.1-or-later
+import io
+from pathlib import Path
+import runpy
+import sys
+import tarfile
+import unittest
+
+sys.dont_write_bytecode = True
+package = runpy.run_path(str(Path(__file__).with_name("w4am-package")))
+validate = package["validate_binary"]
+
+
+def check_archive(entries):
+    stream = io.BytesIO()
+    with tarfile.open(fileobj=stream, mode="w") as archive:
+        for name, kind, target, mode in entries:
+            member = tarfile.TarInfo(name)
+            member.type, member.linkname, member.mode = kind, target, mode
+            archive.addfile(member)
+    stream.seek(0)
+    with tarfile.open(fileobj=stream) as archive:
+        return validate(archive)
+
+
+class ArchiveBoundary(unittest.TestCase):
+    def test_contained_wine_files_and_relative_link(self):
+        check_archive([
+            (".", tarfile.DIRTYPE, "", 0o755),
+            ("opt", tarfile.DIRTYPE, "", 0o755),
+            ("opt/wine-w4am/bin/wine", tarfile.REGTYPE, "", 0o755),
+            ("opt/wine-w4am/bin/winecfg", tarfile.SYMTYPE, "wine", 0o777),
+        ])
+
+    def test_rejects_paths_outside_prefix(self):
+        for name in ("../escape", "/etc/escape", "usr/bin/escape"):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                check_archive([(name, tarfile.REGTYPE, "", 0o644)])
+
+    def test_rejects_escaping_links_and_special_files(self):
+        for kind, target in ((tarfile.SYMTYPE, "../../../../tmp/escape"),
+                             (tarfile.LNKTYPE, "opt/wine-w4am/bin/wine"),
+                             (tarfile.CHRTYPE, "")):
+            with self.subTest(kind=kind), self.assertRaises(ValueError):
+                check_archive([("opt/wine-w4am/lib/item", kind, target, 0o644)])
+
+    def test_rejects_privileged_mode(self):
+        with self.assertRaises(ValueError):
+            check_archive([("opt/wine-w4am/bin/item", tarfile.REGTYPE, "", 0o4755)])
+
+    def test_rejects_duplicate_normalized_paths(self):
+        with self.assertRaises(ValueError):
+            check_archive([(name, tarfile.REGTYPE, "", 0o644)
+                           for name in ("opt/wine-w4am/bin/wine", "./opt/wine-w4am/bin/wine")])
+
+
+class DependencyBoundary(unittest.TestCase):
+    def test_requires_the_matching_provider_abi(self):
+        dependency = package["library_dependency"]
+        self.assertEqual(dependency("libavcodec.so.63", ["libavcodec.so=63-64"]),
+                         "libavcodec.so=63-64")
+        self.assertEqual(dependency("libavcodec.so.63", ["lib:libavcodec.so.63"]),
+                         "lib:libavcodec.so.63")
+        for provisions in ([], ["libavcodec.so=64-64"], ["libavcodec.so=63-32"]):
+            with self.subTest(provisions=provisions):
+                self.assertIsNone(dependency("libavcodec.so.63", provisions))
+
+
+if __name__ == "__main__":
+    unittest.main()
