@@ -175,7 +175,7 @@ struct dxgi_adapter *unsafe_impl_from_IDXGIAdapter(IDXGIAdapter *iface);
 struct d3d11_swapchain
 {
     IDXGISwapChain4 IDXGISwapChain4_iface;
-    IWineDXGICompositionSwapChain IWineDXGICompositionSwapChain_iface;
+    IWineDXGICompositionSwapChain2 IWineDXGICompositionSwapChain2_iface;
     LONG refcount;
     struct wined3d_private_store private_store;
     struct wined3d_swapchain *wined3d_swapchain;
@@ -190,6 +190,8 @@ struct d3d11_swapchain
     BOOL composition;
     DXGI_SWAP_CHAIN_DESC1 composition_desc;
     ID3D11Texture2D *presented_texture;
+    UINT64 frame_sequence;
+    struct list frame_subscriptions;
 };
 
 HRESULT d3d11_swapchain_create(struct dxgi_device *device, struct wined3d_swapchain_desc *desc,
