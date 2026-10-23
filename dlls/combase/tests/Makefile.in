@@ -5,6 +5,7 @@ IMPORTS   = combase kernel32 oleaut32 uuid user32
 SOURCES = \
 	combase.rc \
 	roapi.c \
+	rocontext.c \
 	roerror.c \
 	string.c \
 	wine.combase.test.c \
