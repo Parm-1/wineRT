@@ -510,6 +510,9 @@ err:
  */
 void wayland_surface_clear_role(struct wayland_surface *surface)
 {
+    BOOL needs_unmap = surface->xdg_surface || surface->wl_subsurface ||
+                       surface->content_width || surface->content_height;
+
     TRACE("surface=%p\n", surface);
 
     /* some objects are shared between several roles */
@@ -564,9 +567,13 @@ void wayland_surface_clear_role(struct wayland_surface *surface)
     memset(&surface->processing, 0, sizeof(surface->processing));
     memset(&surface->current, 0, sizeof(surface->current));
 
-    /* Ensure no buffer is attached, otherwise future role assignments may fail. */
-    wl_surface_attach(surface->wl_surface, NULL, 0, 0);
-    wl_surface_commit(surface->wl_surface);
+    /* Ensure no buffer is attached, otherwise future role assignments may fail.
+     * Hiding and then destroying a window can clear the same role twice. */
+    if (needs_unmap)
+    {
+        wl_surface_attach(surface->wl_surface, NULL, 0, 0);
+        wl_surface_commit(surface->wl_surface);
+    }
 
     surface->content_width = 0;
     surface->content_height = 0;
