@@ -52,10 +52,16 @@ struct dcomp_scene_node
     enum dcomp_scene_filter filter;
 };
 
+enum dcomp_source_type { DCOMP_SOURCE_SWAPCHAIN, DCOMP_SOURCE_IMAGE };
+
 struct dcomp_scene_source
 {
     IWineDXGICompositionSwapChain2 *source;
     DXGI_ALPHA_MODE alpha_mode;
+    enum dcomp_source_type type;
+    /* An immutable surface snapshot. NULL denotes an uninitialized surface,
+     * which stays transparent even with DXGI_ALPHA_MODE_IGNORE. */
+    IWineDXGICompositionImage *image;
 };
 
 struct dcomp_scene_binding
