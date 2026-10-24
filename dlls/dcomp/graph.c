@@ -1108,6 +1108,9 @@ static HRESULT WINAPI device_Commit(IDCompositionDevice *iface)
     BOOL retry, published;
     HRESULT hr;
 
+    /* Releasing captured resources can call application code which drops the
+     * last external device reference. Keep the device alive across retries. */
+    device_AddRef(iface);
     for (;;)
     {
         garbage_init(&garbage);
@@ -1146,11 +1149,13 @@ static HRESULT WINAPI device_Commit(IDCompositionDevice *iface)
         free(tx.visuals);
         free(tx.targets);
         garbage_destroy(&garbage);
-        if (!retry) return hr;
+        if (!retry) break;
         /* A concurrent successful commit or target release changed the complete
          * scene set during preparation. Recapture; never overwrite that state
          * with a stale batch. No external calls run under graph_lock. */
     }
+    device_Release(iface);
+    return hr;
 }
 
 static HRESULT WINAPI device_WaitForCommitCompletion(IDCompositionDevice *iface)
