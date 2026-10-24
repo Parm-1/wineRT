@@ -26,6 +26,7 @@
 #include "wine/test.h"
 
 static HRESULT (WINAPI *pDCompositionCreateDevice)(IDXGIDevice *, REFIID, void **);
+static HRESULT (WINAPI *pDCompositionCreateDevice2)(IUnknown *, REFIID, void **);
 
 #define check_identity(object, iid) check_identity_(__LINE__, (IUnknown *)(object), iid, TRUE)
 #define observe_identity(object, iid) check_identity_(__LINE__, (IUnknown *)(object), iid, FALSE)
@@ -465,6 +466,166 @@ done:
     if (surface) IDCompositionSurface_Release(surface);
 }
 
+static void draw_d2d_surface(IDCompositionSurface *surface, ID2D1Device *device)
+{
+    ID2D1DeviceContext *context = NULL;
+    ID2D1Device *owner = NULL;
+    ID2D1Image *target = NULL;
+    ID2D1Bitmap1 *bitmap = NULL;
+    IUnknown *identity = NULL, *expected = NULL;
+    D2D1_COLOR_F color = {0.0f, 1.0f, 0.0f, 1.0f};
+    D2D1_RECT_F rect;
+    D2D1_SIZE_U size;
+    POINT offset;
+    BOOL valid;
+    HRESULT hr;
+
+    hr = IDCompositionSurface_BeginDraw(surface, NULL, &IID_ID2D1DeviceContext, (void **)&context, &offset);
+    ok(hr == S_OK && context, "D2D BeginDraw returned %#lx, %p.\n", hr, context);
+    if (FAILED(hr) || !context) return;
+    ID2D1DeviceContext_GetDevice(context, &owner);
+    ok(!!owner, "Missing D2D device.\n");
+    if (owner)
+    {
+        hr = ID2D1Device_QueryInterface(owner, &IID_IUnknown, (void **)&identity);
+        ok(hr == S_OK, "Device identity returned %#lx.\n", hr);
+        hr = ID2D1Device_QueryInterface(device, &IID_IUnknown, (void **)&expected);
+        ok(hr == S_OK && identity == expected, "Got D2D identity %p, expected %p, hr %#lx.\n", identity, expected, hr);
+        ID2D1Device_Release(owner);
+    }
+    ID2D1DeviceContext_GetTarget(context, &target);
+    ok(!!target, "Missing selected drawing target.\n");
+    if (target)
+    {
+        hr = ID2D1Image_QueryInterface(target, &IID_ID2D1Bitmap1, (void **)&bitmap);
+        ok(hr == S_OK && bitmap, "Target bitmap returned %#lx, %p.\n", hr, bitmap);
+        if (bitmap)
+        {
+            size = ID2D1Bitmap1_GetPixelSize(bitmap);
+            valid = offset.x >= 0 && offset.y >= 0 && (UINT64)offset.x + 16 <= size.width
+                    && (UINT64)offset.y + 16 <= size.height;
+            ok(valid, "Update offset %ld,%ld outside %u,%u.\n",
+                    offset.x, offset.y, size.width, size.height);
+            /* BeginDraw has already selected the target and begun the D2D batch.
+             * Initialize the entire update rectangle, honoring atlas offsets. */
+            if (valid)
+            {
+                rect = (D2D1_RECT_F){offset.x, offset.y, offset.x + 16, offset.y + 16};
+                ID2D1DeviceContext_PushAxisAlignedClip(context, &rect, D2D1_ANTIALIAS_MODE_ALIASED);
+                ID2D1DeviceContext_Clear(context, &color);
+                ID2D1DeviceContext_PopAxisAlignedClip(context);
+            }
+            ID2D1Bitmap1_Release(bitmap);
+        }
+        ID2D1Image_Release(target);
+    }
+    if (identity) IUnknown_Release(identity);
+    if (expected) IUnknown_Release(expected);
+    ID2D1DeviceContext_Release(context);
+    hr = IDCompositionSurface_EndDraw(surface);
+    ok(hr == S_OK, "D2D EndDraw returned %#lx.\n", hr);
+}
+
+static void test_device2(IDXGIDevice *dxgi_device)
+{
+    ID2D1Factory1 *factory = NULL;
+    ID2D1Device *d2d_device = NULL;
+    IDCompositionDevice *device = NULL, *empty = NULL;
+    IDCompositionDevice2 *device2 = NULL, *empty2 = NULL;
+    IDCompositionSurfaceFactory *surface_factory = NULL;
+    IDCompositionSurface *surface = NULL, *dxgi_surface = NULL;
+    IDCompositionVisual2 *visual = NULL;
+    ID2D1DeviceContext *context = NULL;
+    POINT offset;
+    HRESULT hr;
+
+    if (!pDCompositionCreateDevice2)
+    {
+        win_skip("DCompositionCreateDevice2 is unavailable.\n");
+        return;
+    }
+    hr = D2D1CreateFactory(D2D1_FACTORY_TYPE_MULTI_THREADED, &IID_ID2D1Factory1, NULL, (void **)&factory);
+    ok(hr == S_OK && factory, "D2D factory returned %#lx, %p.\n", hr, factory);
+    if (FAILED(hr) || !factory) goto done;
+    hr = ID2D1Factory1_CreateDevice(factory, dxgi_device, &d2d_device);
+    ok(hr == S_OK && d2d_device, "D2D device returned %#lx, %p.\n", hr, d2d_device);
+    if (FAILED(hr) || !d2d_device) goto done;
+
+    hr = pDCompositionCreateDevice2((IUnknown *)d2d_device, &IID_IDCompositionDevice, (void **)&device);
+    ok(hr == S_OK && device, "DCompositionCreateDevice2 returned %#lx, %p.\n", hr, device);
+    if (FAILED(hr) || !device) goto done;
+    check_identity(device, &IID_IDCompositionDevice);
+    check_identity(device, &IID_IDCompositionDevice2);
+    check_identity(device, &IID_IDCompositionDesktopDevice);
+    hr = IDCompositionDevice_QueryInterface(device, &IID_IDCompositionDevice2, (void **)&device2);
+    ok(hr == S_OK && device2, "Device2 interface returned %#lx, %p.\n", hr, device2);
+    if (!device2) goto done;
+    hr = IDCompositionDevice2_CreateVisual(device2, &visual);
+    ok(hr == S_OK && visual, "Visual2 returned %#lx, %p.\n", hr, visual);
+    if (visual)
+    {
+        check_identity(visual, &IID_IDCompositionVisual2);
+        check_identity(visual, &IID_IDCompositionVisual);
+    }
+    hr = IDCompositionDevice_CreateSurface(device, 16, 16, DXGI_FORMAT_B8G8R8A8_UNORM,
+            DXGI_ALPHA_MODE_PREMULTIPLIED, &surface);
+    ok(hr == S_OK && surface, "Implicit D2D surface returned %#lx, %p.\n", hr, surface);
+    if (surface) draw_d2d_surface(surface, d2d_device);
+    commit(device);
+
+    hr = IDCompositionDevice2_CreateSurfaceFactory(device2, (IUnknown *)dxgi_device, &surface_factory);
+    ok(hr == S_OK && surface_factory, "DXGI surface factory returned %#lx, %p.\n", hr, surface_factory);
+    if (!surface_factory) goto done;
+    check_identity(surface_factory, &IID_IDCompositionSurfaceFactory);
+    hr = IDCompositionSurfaceFactory_CreateSurface(surface_factory, 16, 16, DXGI_FORMAT_B8G8R8A8_UNORM,
+            DXGI_ALPHA_MODE_PREMULTIPLIED, &dxgi_surface);
+    ok(hr == S_OK && dxgi_surface, "DXGI factory surface returned %#lx, %p.\n", hr, dxgi_surface);
+    IDCompositionSurfaceFactory_Release(surface_factory);
+    surface_factory = NULL;
+    if (dxgi_surface)
+    {
+        hr = IDCompositionSurface_BeginDraw(dxgi_surface, NULL, &IID_ID2D1DeviceContext, (void **)&context, &offset);
+        ok(hr == E_INVALIDARG, "DXGI factory accepted a D2D update, hr %#lx.\n", hr);
+        if (SUCCEEDED(hr)) IDCompositionSurface_EndDraw(dxgi_surface);
+        if (context) ID2D1DeviceContext_Release(context);
+    }
+
+    hr = pDCompositionCreateDevice2(NULL, &IID_IDCompositionDevice, (void **)&empty);
+    ok(hr == S_OK && empty, "Unassociated device returned %#lx, %p.\n", hr, empty);
+    if (!empty) goto done;
+    if (surface) IDCompositionSurface_Release(surface);
+    surface = NULL;
+    hr = IDCompositionDevice_CreateSurface(empty, 16, 16, DXGI_FORMAT_B8G8R8A8_UNORM,
+            DXGI_ALPHA_MODE_PREMULTIPLIED, &surface);
+    ok(hr == E_INVALIDARG, "Unassociated direct surface returned %#lx.\n", hr);
+    if (surface) { IDCompositionSurface_Release(surface); surface = NULL; }
+    hr = IDCompositionDevice_QueryInterface(empty, &IID_IDCompositionDevice2, (void **)&empty2);
+    ok(hr == S_OK && empty2, "Unassociated Device2 returned %#lx, %p.\n", hr, empty2);
+    if (!empty2) goto done;
+    hr = IDCompositionDevice2_CreateSurfaceFactory(empty2, (IUnknown *)d2d_device, &surface_factory);
+    ok(hr == S_OK && surface_factory, "D2D surface factory returned %#lx, %p.\n", hr, surface_factory);
+    if (!surface_factory) goto done;
+    hr = IDCompositionSurfaceFactory_CreateSurface(surface_factory, 16, 16, DXGI_FORMAT_B8G8R8A8_UNORM,
+            DXGI_ALPHA_MODE_PREMULTIPLIED, &surface);
+    ok(hr == S_OK && surface, "Explicit D2D surface returned %#lx, %p.\n", hr, surface);
+    IDCompositionSurfaceFactory_Release(surface_factory);
+    surface_factory = NULL;
+    if (surface) draw_d2d_surface(surface, d2d_device);
+    commit(empty);
+
+done:
+    if (surface) IDCompositionSurface_Release(surface);
+    if (dxgi_surface) IDCompositionSurface_Release(dxgi_surface);
+    if (surface_factory) IDCompositionSurfaceFactory_Release(surface_factory);
+    if (visual) IDCompositionVisual2_Release(visual);
+    if (empty2) IDCompositionDevice2_Release(empty2);
+    if (empty) IDCompositionDevice_Release(empty);
+    if (device2) IDCompositionDevice2_Release(device2);
+    if (device) IDCompositionDevice_Release(device);
+    if (d2d_device) ID2D1Device_Release(d2d_device);
+    if (factory) ID2D1Factory1_Release(factory);
+}
+
 START_TEST(dcomp)
 {
     ID3D11Device *d3d_device = NULL;
@@ -479,6 +640,7 @@ START_TEST(dcomp)
         return;
     }
     pDCompositionCreateDevice = (void *)GetProcAddress(module, "DCompositionCreateDevice");
+    pDCompositionCreateDevice2 = (void *)GetProcAddress(module, "DCompositionCreateDevice2");
     if (!pDCompositionCreateDevice)
     {
         win_skip("DCompositionCreateDevice is unavailable.\n");
@@ -509,6 +671,7 @@ START_TEST(dcomp)
     test_visuals(device, other);
     test_objects(device, other);
     test_surfaces(device, other, d3d_device, dxgi_device);
+    test_device2(dxgi_device);
 
 done:
     if (other) IDCompositionDevice_Release(other);
