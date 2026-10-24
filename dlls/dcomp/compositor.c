@@ -21,6 +21,7 @@
 #include <stdlib.h>
 #include "initguid.h"
 #include "dcomp_private.h"
+#include "d3d11.h"
 #include "wine/debug.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(dcomp);
@@ -29,24 +30,37 @@ WINE_DEFAULT_DEBUG_CHANNEL(dcomp);
 #define TARGET_CHANGED 2
 
 struct frame_job;
+struct frame_source;
 struct frame_wait
 {
     struct frame_job *job;
+    struct frame_source *source;
     PTP_WAIT wait;
     HANDLE event;
     LONG flag;
+};
+
+struct frame_source
+{
+    IUnknown *identity;
+    IWineDXGICompositionSubscription *subscription;
+    struct frame_wait wait;
+    LONG dirty;
+    BOOL pending;
 };
 
 struct frame_job
 {
     struct dcomp_compositor *compositor;
     IWineDXGICompositionTarget3 *target;
-    IWineDXGICompositionSubscription *subscription;
-    IWineDXGICompositionImage *image;
-    struct frame_wait source_wait, target_wait;
-    DXGI_ALPHA_MODE alpha_mode;
+    IWineDXGICompositionTarget4 *geometry_target;
+    struct dcomp_scene *scene;
+    struct frame_source *sources;
+    struct dcomp_scene_frame *frames;
+    unsigned int source_count;
+    struct frame_wait target_wait;
     LONG dirty;
-    BOOL source_pending, render_pending, retired;
+    BOOL render_pending, retired;
     DWORD retry_delay;
     ULONGLONG retry_at;
     HRESULT error;
@@ -75,6 +89,7 @@ static void CALLBACK frame_changed(PTP_CALLBACK_INSTANCE instance, void *context
 {
     struct frame_wait *notification = context;
 
+    if (notification->source) InterlockedExchange(&notification->source->dirty, 1);
     InterlockedOr(&notification->job->dirty, notification->flag);
     SetEvent(notification->job->compositor->wake);
 }
@@ -113,13 +128,13 @@ static HRESULT destroy_batch(struct binding_batch *batch, BOOL clear, const stru
 {
     HRESULT hr = S_OK, status;
     struct frame_job *job;
-    unsigned int i;
+    unsigned int i, j;
 
     if (!batch) return S_OK;
     for (i = 0; i < batch->count; ++i)
     {
         job = &batch->jobs[i];
-        destroy_frame_wait(&job->source_wait);
+        for (j = 0; j < job->source_count; ++j) destroy_frame_wait(&job->sources[j].wait);
         destroy_frame_wait(&job->target_wait);
         if (clear && job->target && !contains_target(replacement, job->target))
         {
@@ -127,8 +142,15 @@ static HRESULT destroy_batch(struct binding_batch *batch, BOOL clear, const stru
             if (FAILED(status) && status != HRESULT_FROM_WIN32(ERROR_INVALID_WINDOW_HANDLE) && SUCCEEDED(hr))
                 hr = status;
         }
-        if (job->image) IWineDXGICompositionImage_Release(job->image);
-        if (job->subscription) IWineDXGICompositionSubscription_Release(job->subscription);
+        for (j = 0; j < job->source_count; ++j)
+        {
+            if (job->frames[j].image) IWineDXGICompositionImage_Release(job->frames[j].image);
+            if (job->sources[j].subscription) IWineDXGICompositionSubscription_Release(job->sources[j].subscription);
+            if (job->sources[j].identity) IUnknown_Release(job->sources[j].identity);
+        }
+        dcomp_scene_destroy(job->scene);
+        free(job->sources); free(job->frames);
+        if (job->geometry_target) IWineDXGICompositionTarget4_Release(job->geometry_target);
         if (job->target) IWineDXGICompositionTarget3_Release(job->target);
     }
     free(batch->jobs);
@@ -136,16 +158,69 @@ static HRESULT destroy_batch(struct binding_batch *batch, BOOL clear, const stru
     return hr;
 }
 
-static HRESULT prepare_batch(struct dcomp_compositor *compositor, const struct dcomp_binding *bindings,
-        unsigned int count, struct binding_batch **out)
+static HRESULT prepare_job(struct frame_job *job, const struct dcomp_scene_binding *binding, BOOL geometry)
 {
+    struct frame_source *source;
+    unsigned int i, j, *map = NULL;
+    IUnknown *identity;
+    HRESULT hr;
+
+    if (!binding->target || (binding->source_count && !binding->sources)) return E_INVALIDARG;
+    if (FAILED(hr = IWineDXGICompositionTarget_QueryInterface(binding->target,
+            &IID_IWineDXGICompositionTarget3, (void **)&job->target))) return hr;
+    if (geometry && FAILED(hr = IWineDXGICompositionTarget_QueryInterface(binding->target,
+            &IID_IWineDXGICompositionTarget4, (void **)&job->geometry_target))) return hr;
+    if (FAILED(hr = IWineDXGICompositionTarget3_get_update_event(job->target, &job->target_wait.event))) return hr;
+    if (FAILED(hr = create_frame_wait(&job->target_wait, job, TARGET_CHANGED))) return hr;
+    if (binding->source_count)
+    {
+        if (!(job->sources = calloc(binding->source_count, sizeof(*job->sources)))
+                || !(job->frames = calloc(binding->source_count, sizeof(*job->frames)))
+                || !(map = calloc(binding->source_count, sizeof(*map)))) { hr = E_OUTOFMEMORY; goto done; }
+    }
+    for (i = 0; i < binding->source_count; ++i)
+    {
+        if (!binding->sources[i].source) { hr = E_INVALIDARG; goto done; }
+        if (binding->sources[i].alpha_mode != DXGI_ALPHA_MODE_PREMULTIPLIED
+                && binding->sources[i].alpha_mode != DXGI_ALPHA_MODE_IGNORE) { hr = E_NOTIMPL; goto done; }
+        if (FAILED(hr = IWineDXGICompositionSwapChain2_QueryInterface(binding->sources[i].source,
+                &IID_IUnknown, (void **)&identity))) goto done;
+        for (j = 0; j < job->source_count; ++j)
+            if (job->sources[j].identity == identity) break;
+        map[i] = j;
+        if (j < job->source_count)
+        {
+            IUnknown_Release(identity);
+            if (job->frames[j].alpha_mode != binding->sources[i].alpha_mode) { hr = E_INVALIDARG; goto done; }
+            continue;
+        }
+        source = &job->sources[job->source_count++];
+        source->identity = identity;
+        source->pending = TRUE;
+        job->frames[j].alpha_mode = binding->sources[i].alpha_mode;
+        if (FAILED(hr = IWineDXGICompositionSwapChain2_subscribe(binding->sources[i].source, &source->subscription))) goto done;
+        if (FAILED(hr = IWineDXGICompositionSubscription_get_event(source->subscription, &source->wait.event))) goto done;
+        source->wait.source = source;
+        if (FAILED(hr = create_frame_wait(&source->wait, job, SOURCE_CHANGED))) goto done;
+    }
+    hr = geometry ? dcomp_scene_create(binding->nodes, binding->node_count, map, binding->source_count, &job->scene) : S_OK;
+done:
+    free(map);
+    return hr;
+}
+
+static HRESULT prepare_batch(struct dcomp_compositor *compositor, const struct dcomp_binding *bindings,
+        const struct dcomp_scene_binding *scenes, unsigned int count, struct binding_batch **out)
+{
+    struct dcomp_scene_binding binding = {0};
+    struct dcomp_scene_source source;
     struct binding_batch *batch;
     struct frame_job *job;
     unsigned int i, j;
     HRESULT hr;
 
     *out = NULL;
-    if (count && !bindings) return E_INVALIDARG;
+    if (count && !bindings && !scenes) return E_INVALIDARG;
     if (!(batch = calloc(1, sizeof(*batch)))) return E_OUTOFMEMORY;
     if (count && !(batch->jobs = calloc(count, sizeof(*job))))
     {
@@ -158,26 +233,19 @@ static HRESULT prepare_batch(struct dcomp_compositor *compositor, const struct d
         job = &batch->jobs[i];
         job->compositor = compositor;
         job->dirty = SOURCE_CHANGED | TARGET_CHANGED;
-        job->alpha_mode = bindings[i].alpha_mode;
-        hr = E_INVALIDARG;
-        if (!bindings[i].target) goto fail;
-        if (job->alpha_mode != DXGI_ALPHA_MODE_PREMULTIPLIED && job->alpha_mode != DXGI_ALPHA_MODE_IGNORE)
+        if (bindings)
         {
-            hr = E_NOTIMPL;
-            goto fail;
+            binding.target = bindings[i].target;
+            source.source = bindings[i].source;
+            source.alpha_mode = bindings[i].alpha_mode;
+            if (source.alpha_mode != DXGI_ALPHA_MODE_PREMULTIPLIED && source.alpha_mode != DXGI_ALPHA_MODE_IGNORE)
+            { hr = E_NOTIMPL; goto fail; }
+            binding.source_count = source.source ? 1 : 0;
+            binding.sources = &source;
         }
-        if (FAILED(hr = IWineDXGICompositionTarget_QueryInterface(bindings[i].target,
-                &IID_IWineDXGICompositionTarget3, (void **)&job->target))) goto fail;
+        if (FAILED(hr = prepare_job(job, bindings ? &binding : &scenes[i], !bindings))) goto fail;
         for (j = 0; j < i; ++j)
             if (batch->jobs[j].target == job->target) { hr = E_INVALIDARG; goto fail; }
-        if (FAILED(hr = IWineDXGICompositionTarget3_get_update_event(job->target, &job->target_wait.event))) goto fail;
-        if (FAILED(hr = create_frame_wait(&job->target_wait, job, TARGET_CHANGED))) goto fail;
-        if (bindings[i].source)
-        {
-            if (FAILED(hr = IWineDXGICompositionSwapChain2_subscribe(bindings[i].source, &job->subscription))) goto fail;
-            if (FAILED(hr = IWineDXGICompositionSubscription_get_event(job->subscription, &job->source_wait.event))) goto fail;
-            if (FAILED(hr = create_frame_wait(&job->source_wait, job, SOURCE_CHANGED))) goto fail;
-        }
     }
     *out = batch;
     return S_OK;
@@ -190,6 +258,7 @@ static void retry_job(struct frame_job *job, HRESULT error)
 {
     HANDLE event;
     HRESULT status;
+    unsigned int i;
 
     if (job->error != error) WARN("Target %p failed, hr %#lx.\n", job->target, error);
     job->error = error;
@@ -198,7 +267,8 @@ static void retry_job(struct frame_job *job, HRESULT error)
     if (status == HRESULT_FROM_WIN32(ERROR_INVALID_WINDOW_HANDLE))
     {
         job->retired = TRUE;
-        if (job->source_wait.wait) SetThreadpoolWait(job->source_wait.wait, NULL, NULL);
+        for (i = 0; i < job->source_count; ++i)
+            if (job->sources[i].wait.wait) SetThreadpoolWait(job->sources[i].wait.wait, NULL, NULL);
         SetThreadpoolWait(job->target_wait.wait, NULL, NULL);
         return;
     }
@@ -209,34 +279,56 @@ static void retry_job(struct frame_job *job, HRESULT error)
     job->retry_at = GetTickCount64() + job->retry_delay;
 }
 
-static DWORD process_job(struct frame_job *job)
+static HRESULT acquire_source(struct frame_job *job, unsigned int index)
 {
+    struct frame_source *source = &job->sources[index];
+    struct dcomp_scene_frame *frame = &job->frames[index];
     IWineDXGICompositionImage *image = NULL;
-    LONG dirty = InterlockedExchange(&job->dirty, 0);
-    ULONGLONG now = GetTickCount64();
+    ID3D11Texture2D *texture;
+    D3D11_TEXTURE2D_DESC desc = {0};
     UINT64 sequence;
     HRESULT hr;
 
-    if (job->retired) return INFINITE;
-    if (dirty & SOURCE_CHANGED) job->source_pending = TRUE;
-    if (dirty) job->render_pending = TRUE;
-    if (!job->source_pending && !job->render_pending) return INFINITE;
-    if (!dirty && job->retry_at > now) return min(job->retry_at - now, 1000);
-    if (job->source_pending)
+    if (FAILED(hr = IWineDXGICompositionSubscription_acquire_frame(source->subscription,
+            &IID_IWineDXGICompositionImage, (void **)&image, &sequence))) return hr;
+    if (image && job->scene)
     {
-        if (job->subscription)
+        if (FAILED(hr = IWineDXGICompositionImage_get_resource(image, &IID_ID3D11Texture2D, (void **)&texture)))
         {
-            hr = IWineDXGICompositionSubscription_acquire_frame(job->subscription,
-                    &IID_IWineDXGICompositionImage, (void **)&image, &sequence);
-            if (FAILED(hr)) goto failed;
+            IWineDXGICompositionImage_Release(image);
+            return hr;
         }
-        if (job->image) IWineDXGICompositionImage_Release(job->image);
-        job->image = image;
-        job->source_pending = FALSE;
-        if (job->source_wait.wait) SetThreadpoolWait(job->source_wait.wait, job->source_wait.event, NULL);
+        ID3D11Texture2D_GetDesc(texture, &desc);
+        ID3D11Texture2D_Release(texture);
     }
-    if (job->image)
-        hr = IWineDXGICompositionTarget3_present(job->target, job->image, job->alpha_mode);
+    if (frame->image) IWineDXGICompositionImage_Release(frame->image);
+    frame->image = image;
+    frame->width = desc.Width; frame->height = desc.Height;
+    source->pending = FALSE;
+    SetThreadpoolWait(source->wait.wait, source->wait.event, NULL);
+    return S_OK;
+}
+
+static DWORD process_job(struct frame_job *job)
+{
+    LONG dirty = InterlockedExchange(&job->dirty, 0);
+    ULONGLONG now = GetTickCount64();
+    unsigned int i;
+    HRESULT hr;
+
+    if (job->retired) return INFINITE;
+    if (dirty) job->render_pending = TRUE;
+    if (!job->render_pending) return INFINITE;
+    if (!dirty && job->retry_at > now) return min(job->retry_at - now, 1000);
+    for (i = 0; i < job->source_count; ++i)
+    {
+        if (InterlockedExchange(&job->sources[i].dirty, 0)) job->sources[i].pending = TRUE;
+        if (job->sources[i].pending && FAILED(hr = acquire_source(job, i))) goto failed;
+    }
+    if (job->scene)
+        hr = dcomp_scene_draw(job->scene, job->geometry_target, job->frames);
+    else if (job->source_count && job->frames[0].image)
+        hr = IWineDXGICompositionTarget3_present(job->target, job->frames[0].image, job->frames[0].alpha_mode);
     else
         hr = IWineDXGICompositionTarget3_clear(job->target);
     if (FAILED(hr)) goto failed;
@@ -334,15 +426,11 @@ failed:
     return hr;
 }
 
-HRESULT dcomp_compositor_commit(struct dcomp_compositor *compositor,
-        const struct dcomp_binding *bindings, unsigned int count, UINT64 *serial)
+static HRESULT submit_batch(struct dcomp_compositor *compositor, struct binding_batch *batch, UINT64 *serial)
 {
-    struct binding_batch *batch, *old = NULL;
-    HRESULT hr;
+    struct binding_batch *old = NULL;
+    HRESULT hr = S_OK;
 
-    if (!serial) return E_POINTER;
-    *serial = 0;
-    if (FAILED(hr = prepare_batch(compositor, bindings, count, &batch))) return hr;
     EnterCriticalSection(&compositor->lock);
     if (compositor->stopping)
         hr = FAILED(compositor->fatal_error) ? compositor->fatal_error : HRESULT_FROM_WIN32(ERROR_CANCELLED);
@@ -360,6 +448,30 @@ HRESULT dcomp_compositor_commit(struct dcomp_compositor *compositor,
     if (FAILED(hr)) destroy_batch(batch, FALSE, NULL);
     destroy_batch(old, FALSE, NULL);
     return hr;
+}
+
+HRESULT dcomp_compositor_commit(struct dcomp_compositor *compositor,
+        const struct dcomp_binding *bindings, unsigned int count, UINT64 *serial)
+{
+    struct binding_batch *batch;
+    HRESULT hr;
+
+    if (!serial) return E_POINTER;
+    *serial = 0;
+    if (FAILED(hr = prepare_batch(compositor, bindings, NULL, count, &batch))) return hr;
+    return submit_batch(compositor, batch, serial);
+}
+
+HRESULT dcomp_compositor_commit_scenes(struct dcomp_compositor *compositor,
+        const struct dcomp_scene_binding *bindings, unsigned int count, UINT64 *serial)
+{
+    struct binding_batch *batch;
+    HRESULT hr;
+
+    if (!serial) return E_POINTER;
+    *serial = 0;
+    if (FAILED(hr = prepare_batch(compositor, NULL, bindings, count, &batch))) return hr;
+    return submit_batch(compositor, batch, serial);
 }
 
 HRESULT dcomp_compositor_wait(struct dcomp_compositor *compositor, UINT64 serial)
