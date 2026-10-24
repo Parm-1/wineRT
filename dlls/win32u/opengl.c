@@ -2696,8 +2696,11 @@ static struct opengl_drawable *get_updated_drawable( HDC hdc, int format, struct
     if (!hdc && drawable) hwnd = drawable->hwnd;
     if (!hwnd) return NULL;
 
-    /* if the drawable we were using is for the same window, keep using it */
-    if (drawable && get_client_surface_window( drawable->client ) == hwnd)
+    /* An explicit window DC selects direct rendering, even if the current
+     * context was drawing to a composition plane for the same window. A sync
+     * without a new DC may keep its existing plane. */
+    if (drawable && get_client_surface_window( drawable->client ) == hwnd
+            && (!hdc || drawable->client->layer == CLIENT_SURFACE_DIRECT))
     {
         opengl_drawable_add_ref( drawable );
         return drawable;
