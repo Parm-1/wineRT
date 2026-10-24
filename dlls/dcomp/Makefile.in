@@ -7,4 +7,5 @@ SOURCES = \
 	device.c \
 	graph.c \
 	guids.c \
+	objects.c \
 	scene.c

@@ -25,6 +25,7 @@
 #include <limits.h>
 #include "dcomp_private.h"
 #include "dcomp.h"
+#include "objects.h"
 #include "d3d11.h"
 #include "wine/debug.h"
 #include "wine/list.h"
@@ -51,6 +52,7 @@ struct visual_state
     enum DCOMPOSITION_BORDER_MODE border;
     enum DCOMPOSITION_COMPOSITE_MODE composite;
     struct content *content;
+    struct dcomp_object *transform, *clip;
     struct dcomp_visual **children;
 };
 
@@ -109,13 +111,15 @@ struct transaction
     unsigned int visual_count, target_count;
     struct visual_snapshot *visuals;
     struct root_snapshot *targets;
+    struct dcomp_object_capture *objects;
+    unsigned int object_count;
 };
 struct garbage
 {
     struct list visuals, states, targets;
 };
 
-static SRWLOCK graph_lock = SRWLOCK_INIT;
+SRWLOCK dcomp_graph_lock = SRWLOCK_INIT;
 static struct list visuals = LIST_INIT(visuals), targets = LIST_INIT(targets);
 static struct dcomp_system *shared_system;
 static struct list transactions = LIST_INIT(transactions);
@@ -176,6 +180,8 @@ static struct visual_state *state_clone(struct visual_state *state)
     copy->child_count = state->child_count;
     if (copy->child_count) memcpy(copy->children, state->children, copy->child_count * sizeof(*copy->children));
     if ((copy->content = state->content)) InterlockedIncrement(&copy->content->refs);
+    if ((copy->transform = state->transform)) dcomp_object_addref(copy->transform);
+    if ((copy->clip = state->clip)) dcomp_object_addref(copy->clip);
     return copy;
 }
 
@@ -265,6 +271,8 @@ static void garbage_destroy(struct garbage *garbage)
     LIST_FOR_EACH_ENTRY_SAFE(state, next_state, &garbage->states, struct visual_state, garbage_entry)
     {
         content_release(state->content);
+        if (state->transform) dcomp_object_release(state->transform);
+        if (state->clip) dcomp_object_release(state->clip);
         free(state->children);
         free(state);
     }
@@ -286,14 +294,14 @@ static HRESULT acquire_system(struct dcomp_system **out)
     struct dcomp_system *system, *unused = NULL;
     HRESULT hr;
 
-    AcquireSRWLockExclusive(&graph_lock);
+    AcquireSRWLockExclusive(&dcomp_graph_lock);
     if ((system = shared_system)) ++system->refs;
-    ReleaseSRWLockExclusive(&graph_lock);
+    ReleaseSRWLockExclusive(&dcomp_graph_lock);
     if (system) { *out = system; return S_OK; }
     if (!(system = calloc(1, sizeof(*system)))) return E_OUTOFMEMORY;
     if (FAILED(hr = dcomp_compositor_create(&system->compositor))) { free(system); return hr; }
     system->refs = 1;
-    AcquireSRWLockExclusive(&graph_lock);
+    AcquireSRWLockExclusive(&dcomp_graph_lock);
     if (shared_system)
     {
         unused = system;
@@ -301,7 +309,7 @@ static HRESULT acquire_system(struct dcomp_system **out)
         ++system->refs;
     }
     else shared_system = system;
-    ReleaseSRWLockExclusive(&graph_lock);
+    ReleaseSRWLockExclusive(&dcomp_graph_lock);
     if (unused) { dcomp_compositor_destroy(unused->compositor); free(unused); }
     *out = system;
     return S_OK;
@@ -318,9 +326,9 @@ static ULONG WINAPI device_Release(IDCompositionDevice *iface)
     BOOL destroy;
 
     if (refs) return refs;
-    AcquireSRWLockExclusive(&graph_lock);
+    AcquireSRWLockExclusive(&dcomp_graph_lock);
     if ((destroy = !--system->refs)) shared_system = NULL;
-    ReleaseSRWLockExclusive(&graph_lock);
+    ReleaseSRWLockExclusive(&dcomp_graph_lock);
     if (destroy)
     {
         dcomp_compositor_destroy(system->compositor);
@@ -348,9 +356,9 @@ static ULONG WINAPI visual_AddRef(IDCompositionVisual *iface)
     struct dcomp_visual *visual = visual_from_iface(iface);
     ULONG refs;
 
-    AcquireSRWLockExclusive(&graph_lock);
+    AcquireSRWLockExclusive(&dcomp_graph_lock);
     refs = ++visual->refs;
-    ReleaseSRWLockExclusive(&graph_lock);
+    ReleaseSRWLockExclusive(&dcomp_graph_lock);
     return refs;
 }
 
@@ -373,9 +381,9 @@ static ULONG WINAPI visual_Release(IDCompositionVisual *iface)
     ULONG refs;
 
     garbage_init(&garbage);
-    AcquireSRWLockExclusive(&graph_lock);
+    AcquireSRWLockExclusive(&dcomp_graph_lock);
     if (!(refs = --visual->refs) && !externally_owned_ancestor(visual)) collect_visuals(&garbage);
-    ReleaseSRWLockExclusive(&graph_lock);
+    ReleaseSRWLockExclusive(&dcomp_graph_lock);
     garbage_destroy(&garbage);
     return refs;
 }
@@ -398,16 +406,16 @@ static struct dcomp_visual *checked_visual(IDCompositionVisual *iface)
 static struct visual_state *lock_state(struct dcomp_visual *visual, struct garbage *garbage)
 {
     garbage_init(garbage);
-    AcquireSRWLockExclusive(&graph_lock);
+    AcquireSRWLockExclusive(&dcomp_graph_lock);
     if (writable_state(visual, garbage)) return visual->pending;
-    ReleaseSRWLockExclusive(&graph_lock);
+    ReleaseSRWLockExclusive(&dcomp_graph_lock);
     garbage_destroy(garbage);
     return NULL;
 }
 
 static void unlock_state(struct garbage *garbage)
 {
-    ReleaseSRWLockExclusive(&graph_lock);
+    ReleaseSRWLockExclusive(&dcomp_graph_lock);
     garbage_destroy(garbage);
 }
 
@@ -435,6 +443,7 @@ static HRESULT WINAPI visual_SetTransform(IDCompositionVisual *iface, const D2D_
     struct garbage garbage;
     struct visual_state *state;
     float values[6];
+    struct dcomp_object *old;
     unsigned int i;
 
     if (!matrix) return E_INVALIDARG;
@@ -442,16 +451,30 @@ static HRESULT WINAPI visual_SetTransform(IDCompositionVisual *iface, const D2D_
     for (i = 0; i < ARRAY_SIZE(values); ++i) if (!isfinite(values[i])) return E_INVALIDARG;
     if (!(state = lock_state(visual_from_iface(iface), &garbage))) return E_OUTOFMEMORY;
     memcpy(state->geometry.matrix, values, sizeof(values));
+    old = state->transform;
+    state->transform = NULL;
     unlock_state(&garbage);
+    if (old) dcomp_object_release(old);
     return S_OK;
 }
 
 static HRESULT WINAPI visual_SetTransformObject(IDCompositionVisual *iface, IDCompositionTransform *transform)
 {
+    struct dcomp_visual *visual = visual_from_iface(iface);
+    struct dcomp_object *object = dcomp_transform_from_iface(transform), *old;
     D2D_MATRIX_3X2_F identity = {.m11 = 1.0f, .m22 = 1.0f};
+    struct visual_state *state;
+    struct garbage garbage;
 
-    if (transform) return E_NOTIMPL;
-    return visual_SetTransform(iface, &identity);
+    if (!transform) return visual_SetTransform(iface, &identity);
+    if (!object || !dcomp_object_has_device(object, &visual->device->IDCompositionDevice_iface)) return E_INVALIDARG;
+    if (!(state = lock_state(visual, &garbage))) return E_OUTOFMEMORY;
+    dcomp_object_addref(object);
+    old = state->transform;
+    state->transform = object;
+    unlock_state(&garbage);
+    if (old) dcomp_object_release(old);
+    return S_OK;
 }
 
 static HRESULT WINAPI visual_SetTransformParent(IDCompositionVisual *iface, IDCompositionVisual *parent)
@@ -517,6 +540,7 @@ static HRESULT WINAPI visual_SetClip(IDCompositionVisual *iface, const D2D_RECT_
     struct garbage garbage;
     struct visual_state *state;
     float values[4];
+    struct dcomp_object *old;
     unsigned int i;
 
     if (!rect) return E_INVALIDARG;
@@ -530,19 +554,29 @@ static HRESULT WINAPI visual_SetClip(IDCompositionVisual *iface, const D2D_RECT_
     if (!(state = lock_state(visual_from_iface(iface), &garbage))) return E_OUTOFMEMORY;
     memcpy(state->geometry.clip, values, sizeof(values));
     state->geometry.has_clip = TRUE;
+    old = state->clip;
+    state->clip = NULL;
     unlock_state(&garbage);
+    if (old) dcomp_object_release(old);
     return S_OK;
 }
 
 static HRESULT WINAPI visual_SetClipObject(IDCompositionVisual *iface, IDCompositionClip *clip)
 {
+    struct dcomp_visual *visual = visual_from_iface(iface);
+    struct dcomp_object *object = dcomp_clip_from_iface(clip), *old;
     struct garbage garbage;
     struct visual_state *state;
 
-    if (clip) return E_NOTIMPL;
-    if (!(state = lock_state(visual_from_iface(iface), &garbage))) return E_OUTOFMEMORY;
-    state->geometry.has_clip = FALSE;
+    if (clip && (!object || !dcomp_object_has_device(object, &visual->device->IDCompositionDevice_iface)))
+        return E_INVALIDARG;
+    if (!(state = lock_state(visual, &garbage))) return E_OUTOFMEMORY;
+    if (object) dcomp_object_addref(object);
+    old = state->clip;
+    state->clip = object;
+    state->geometry.has_clip = !!object;
     unlock_state(&garbage);
+    if (old) dcomp_object_release(old);
     return S_OK;
 }
 
@@ -611,7 +645,7 @@ static HRESULT WINAPI visual_AddVisual(IDCompositionVisual *iface, IDComposition
 
     if (!child || (reference_iface && !reference)) return E_INVALIDARG;
     garbage_init(&garbage);
-    AcquireSRWLockExclusive(&graph_lock);
+    AcquireSRWLockExclusive(&dcomp_graph_lock);
     if (child->parent || child->root_target) goto done;
     for (ancestor = visual; ancestor; ancestor = ancestor->parent) if (ancestor == child) goto done;
     state = visual->pending;
@@ -636,7 +670,7 @@ static HRESULT WINAPI visual_AddVisual(IDCompositionVisual *iface, IDComposition
     child->parent = visual;
     hr = S_OK;
 done:
-    ReleaseSRWLockExclusive(&graph_lock);
+    ReleaseSRWLockExclusive(&dcomp_graph_lock);
     garbage_destroy(&garbage);
     return hr;
 }
@@ -651,7 +685,7 @@ static HRESULT WINAPI visual_RemoveVisual(IDCompositionVisual *iface, IDComposit
 
     if (!child) return E_INVALIDARG;
     garbage_init(&garbage);
-    AcquireSRWLockExclusive(&graph_lock);
+    AcquireSRWLockExclusive(&dcomp_graph_lock);
     if (child->parent != visual) goto done;
     if (!writable_state(visual, &garbage)) { hr = E_OUTOFMEMORY; goto done; }
     state = visual->pending;
@@ -662,7 +696,7 @@ static HRESULT WINAPI visual_RemoveVisual(IDCompositionVisual *iface, IDComposit
     collect_visuals(&garbage);
     hr = S_OK;
 done:
-    ReleaseSRWLockExclusive(&graph_lock);
+    ReleaseSRWLockExclusive(&dcomp_graph_lock);
     garbage_destroy(&garbage);
     return hr;
 }
@@ -697,9 +731,9 @@ static ULONG WINAPI target_AddRef(IDCompositionTarget *iface)
 {
     ULONG refs;
 
-    AcquireSRWLockExclusive(&graph_lock);
+    AcquireSRWLockExclusive(&dcomp_graph_lock);
     refs = ++target_from_iface(iface)->refs;
-    ReleaseSRWLockExclusive(&graph_lock);
+    ReleaseSRWLockExclusive(&dcomp_graph_lock);
     return refs;
 }
 
@@ -712,7 +746,7 @@ static ULONG WINAPI target_Release(IDCompositionTarget *iface)
     HRESULT hr;
 
     garbage_init(&garbage);
-    AcquireSRWLockExclusive(&graph_lock);
+    AcquireSRWLockExclusive(&dcomp_graph_lock);
     if (!(refs = --target->refs))
     {
         if (graph_epoch != ~(UINT64)0) ++graph_epoch;
@@ -725,7 +759,7 @@ static ULONG WINAPI target_Release(IDCompositionTarget *iface)
         if (!target->pins) list_add_tail(&garbage.targets, &target->entry);
         collect_visuals(&garbage);
     }
-    ReleaseSRWLockExclusive(&graph_lock);
+    ReleaseSRWLockExclusive(&dcomp_graph_lock);
     if (retire)
     {
         if (FAILED(hr = IWineDXGICompositionTarget5_retire(retire->target))) WARN("Target retirement failed, hr %#lx.\n", hr);
@@ -754,7 +788,7 @@ static HRESULT WINAPI target_SetRoot(IDCompositionTarget *iface, IDCompositionVi
 
     if (root_iface && !root) return E_INVALIDARG;
     garbage_init(&garbage);
-    AcquireSRWLockExclusive(&graph_lock);
+    AcquireSRWLockExclusive(&dcomp_graph_lock);
     if (root && (root->device != target->device || root->parent || (root->root_target && root->root_target != target)))
         hr = E_INVALIDARG;
     else
@@ -763,7 +797,7 @@ static HRESULT WINAPI target_SetRoot(IDCompositionTarget *iface, IDCompositionVi
         if ((target->pending = root)) root->root_target = target;
         collect_visuals(&garbage);
     }
-    ReleaseSRWLockExclusive(&graph_lock);
+    ReleaseSRWLockExclusive(&dcomp_graph_lock);
     garbage_destroy(&garbage);
     return hr;
 }
@@ -790,9 +824,9 @@ static HRESULT WINAPI device_CreateVisual(IDCompositionDevice *iface, IDComposit
     state->border = DCOMPOSITION_BORDER_MODE_INHERIT;
     state->composite = DCOMPOSITION_COMPOSITE_MODE_INHERIT;
     visual->pending = visual->committed = state;
-    AcquireSRWLockExclusive(&graph_lock);
+    AcquireSRWLockExclusive(&dcomp_graph_lock);
     list_add_tail(&visuals, &visual->entry);
-    ReleaseSRWLockExclusive(&graph_lock);
+    ReleaseSRWLockExclusive(&dcomp_graph_lock);
     *out = &visual->IDCompositionVisual_iface;
     return S_OK;
 }
@@ -821,9 +855,9 @@ static HRESULT WINAPI device_CreateTargetForHwnd(IDCompositionDevice *iface, HWN
     target->device = device;
     device_AddRef(iface);
     target->IDCompositionTarget_iface.lpVtbl = &target_vtbl;
-    AcquireSRWLockExclusive(&graph_lock);
+    AcquireSRWLockExclusive(&dcomp_graph_lock);
     list_add_tail(&targets, &target->entry);
-    ReleaseSRWLockExclusive(&graph_lock);
+    ReleaseSRWLockExclusive(&dcomp_graph_lock);
     *out = &target->IDCompositionTarget_iface;
     return S_OK;
 }
@@ -883,6 +917,8 @@ static HRESULT capture_transaction(struct dcomp_device *device, struct transacti
     memset(inputs, 0, sizeof(*inputs));
     tx->epoch = graph_epoch;
     if (graph_epoch == ~(UINT64)0) return HRESULT_FROM_WIN32(ERROR_ARITHMETIC_OVERFLOW);
+    if (FAILED(hr = dcomp_objects_capture(&device->IDCompositionDevice_iface, &tx->objects, &tx->object_count))) return hr;
+    hr = E_OUTOFMEMORY;
     LIST_FOR_EACH_ENTRY(visual, &visuals, struct dcomp_visual, entry)
     {
         if (node_count == UINT_MAX) return E_OUTOFMEMORY;
@@ -968,6 +1004,9 @@ static HRESULT capture_transaction(struct dcomp_device *device, struct transacti
         {
             state = selected_state(order[i].visual, device);
             scene->nodes[i] = state->geometry;
+            if (state->transform && FAILED(hr = dcomp_transform_get_matrix(state->transform, scene->nodes[i].matrix)))
+                goto done;
+            if (state->clip) dcomp_clip_get_rect(state->clip, &device->IDCompositionDevice_iface, scene->nodes[i].clip);
             scene->nodes[i].parent = order[i].parent;
             scene->nodes[i].source = DCOMP_SCENE_NONE;
             if (!state->content) continue;
@@ -997,6 +1036,7 @@ static void finish_transaction(struct transaction *tx, BOOL adopt, struct garbag
     unsigned int i;
 
     list_remove(&tx->entry);
+    if (adopt) dcomp_objects_adopt(tx->objects, tx->object_count);
     for (i = 0; i < tx->visual_count; ++i)
     {
         visual = tx->visuals[i].visual;
@@ -1032,12 +1072,12 @@ static HRESULT WINAPI device_Commit(IDCompositionDevice *iface)
         garbage_init(&garbage);
         batch = displaced = NULL;
         published = FALSE;
-        AcquireSRWLockExclusive(&graph_lock);
+        AcquireSRWLockExclusive(&dcomp_graph_lock);
         hr = capture_transaction(device, &tx, &inputs);
-        ReleaseSRWLockExclusive(&graph_lock);
+        ReleaseSRWLockExclusive(&dcomp_graph_lock);
         if (SUCCEEDED(hr)) hr = dcomp_compositor_prepare_scenes(device->system->compositor,
                 inputs.bindings, inputs.count, &batch);
-        AcquireSRWLockExclusive(&graph_lock);
+        AcquireSRWLockExclusive(&dcomp_graph_lock);
         retry = tx.epoch != graph_epoch;
         if (!retry && SUCCEEDED(hr))
         {
@@ -1049,10 +1089,11 @@ static HRESULT WINAPI device_Commit(IDCompositionDevice *iface)
             }
         }
         finish_transaction(&tx, published, &garbage);
-        ReleaseSRWLockExclusive(&graph_lock);
+        ReleaseSRWLockExclusive(&dcomp_graph_lock);
         if (!published) dcomp_compositor_discard(batch);
         dcomp_compositor_discard(displaced);
         release_inputs(&inputs);
+        dcomp_objects_release_capture(tx.objects, tx.object_count);
         free(tx.visuals);
         free(tx.targets);
         garbage_destroy(&garbage);
@@ -1068,9 +1109,9 @@ static HRESULT WINAPI device_WaitForCommitCompletion(IDCompositionDevice *iface)
     struct dcomp_device *device = device_from_iface(iface);
     UINT64 serial;
 
-    AcquireSRWLockShared(&graph_lock);
+    AcquireSRWLockShared(&dcomp_graph_lock);
     serial = device->serial;
-    ReleaseSRWLockShared(&graph_lock);
+    ReleaseSRWLockShared(&dcomp_graph_lock);
     return dcomp_compositor_wait(device->system->compositor, serial);
 }
 
@@ -1125,44 +1166,32 @@ static HRESULT WINAPI device_CreateSurfaceFromHwnd(IDCompositionDevice *iface, H
 
 static HRESULT WINAPI device_CreateTranslateTransform(IDCompositionDevice *iface, IDCompositionTranslateTransform **transform)
 {
-    if (!transform) return E_POINTER;
-    *transform = NULL;
-    return E_NOTIMPL;
+    return dcomp_object_create(iface, DCOMP_OBJECT_TRANSLATE, (void **)transform);
 }
 
 static HRESULT WINAPI device_CreateScaleTransform(IDCompositionDevice *iface, IDCompositionScaleTransform **transform)
 {
-    if (!transform) return E_POINTER;
-    *transform = NULL;
-    return E_NOTIMPL;
+    return dcomp_object_create(iface, DCOMP_OBJECT_SCALE, (void **)transform);
 }
 
 static HRESULT WINAPI device_CreateRotateTransform(IDCompositionDevice *iface, IDCompositionRotateTransform **transform)
 {
-    if (!transform) return E_POINTER;
-    *transform = NULL;
-    return E_NOTIMPL;
+    return dcomp_object_create(iface, DCOMP_OBJECT_ROTATE, (void **)transform);
 }
 
 static HRESULT WINAPI device_CreateSkewTransform(IDCompositionDevice *iface, IDCompositionSkewTransform **transform)
 {
-    if (!transform) return E_POINTER;
-    *transform = NULL;
-    return E_NOTIMPL;
+    return dcomp_object_create(iface, DCOMP_OBJECT_SKEW, (void **)transform);
 }
 
 static HRESULT WINAPI device_CreateMatrixTransform(IDCompositionDevice *iface, IDCompositionMatrixTransform **transform)
 {
-    if (!transform) return E_POINTER;
-    *transform = NULL;
-    return E_NOTIMPL;
+    return dcomp_object_create(iface, DCOMP_OBJECT_MATRIX, (void **)transform);
 }
 
 static HRESULT WINAPI device_CreateTransformGroup(IDCompositionDevice *iface, IDCompositionTransform **transforms, UINT elements, IDCompositionTransform **transform_group)
 {
-    if (!transform_group) return E_POINTER;
-    *transform_group = NULL;
-    return E_NOTIMPL;
+    return dcomp_transform_group_create(iface, transforms, elements, transform_group);
 }
 
 static HRESULT WINAPI device_CreateTranslateTransform3D(IDCompositionDevice *iface, IDCompositionTranslateTransform3D **transform_3d)
@@ -1209,9 +1238,7 @@ static HRESULT WINAPI device_CreateEffectGroup(IDCompositionDevice *iface, IDCom
 
 static HRESULT WINAPI device_CreateRectangleClip(IDCompositionDevice *iface, IDCompositionRectangleClip **clip)
 {
-    if (!clip) return E_POINTER;
-    *clip = NULL;
-    return E_NOTIMPL;
+    return dcomp_object_create(iface, DCOMP_OBJECT_CLIP, (void **)clip);
 }
 
 static HRESULT WINAPI device_CreateAnimation(IDCompositionDevice *iface, IDCompositionAnimation **animation)
