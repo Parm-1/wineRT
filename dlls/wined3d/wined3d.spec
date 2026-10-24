@@ -15,6 +15,7 @@
 @ cdecl wined3d_composition_target_get_update_event(ptr ptr)
 @ cdecl wined3d_composition_target_clear(ptr)
 @ cdecl wined3d_composition_target_present(ptr ptr long)
+@ cdecl wined3d_composition_target_present_primitives(ptr long ptr long ptr)
 @ cdecl wined3d_decref(ptr)
 @ cdecl wined3d_get_adapter(ptr long)
 @ cdecl wined3d_get_adapter_count(ptr)
