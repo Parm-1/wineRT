@@ -32,6 +32,50 @@ struct wined3d_device_parent;
 #include "wine/winedxgi.h"
 
 struct dcomp_compositor;
+struct dcomp_scene;
+
+#define DCOMP_SCENE_NONE (~0u)
+enum dcomp_scene_filter { DCOMP_FILTER_INHERIT, DCOMP_FILTER_NEAREST, DCOMP_FILTER_LINEAR };
+
+/* Nodes are in painter order, with each parent preceding its descendants.
+ * The offset is applied before the local row-vector affine matrix and then
+ * the parent transform. Clips are local rectangles and affect descendants.
+ * This is hard-edged, source-over scene geometry, not the public visual API. */
+struct dcomp_scene_node
+{
+    unsigned int parent, source;
+    float offset[2], matrix[6], clip[4];
+    BOOL has_clip;
+    enum dcomp_scene_filter filter;
+};
+
+struct dcomp_scene_source
+{
+    IWineDXGICompositionSwapChain2 *source;
+    DXGI_ALPHA_MODE alpha_mode;
+};
+
+struct dcomp_scene_binding
+{
+    IWineDXGICompositionTarget *target;
+    unsigned int node_count, source_count;
+    const struct dcomp_scene_node *nodes;
+    const struct dcomp_scene_source *sources;
+};
+
+struct dcomp_scene_frame
+{
+    IWineDXGICompositionImage *image;
+    unsigned int width, height;
+    DXGI_ALPHA_MODE alpha_mode;
+};
+
+HRESULT dcomp_scene_create(const struct dcomp_scene_node *nodes, unsigned int count,
+        const unsigned int *source_map, unsigned int source_count, struct dcomp_scene **out);
+void dcomp_scene_destroy(struct dcomp_scene *scene);
+HRESULT dcomp_scene_draw(struct dcomp_scene *scene, IWineDXGICompositionTarget4 *target,
+        const struct dcomp_scene_frame *frames);
+
 struct dcomp_binding
 {
     IWineDXGICompositionTarget *target;
@@ -46,6 +90,10 @@ struct dcomp_binding
 HRESULT dcomp_compositor_create(struct dcomp_compositor **out);
 HRESULT dcomp_compositor_commit(struct dcomp_compositor *compositor,
         const struct dcomp_binding *bindings, unsigned int count, UINT64 *serial);
+/* Copies the complete immutable scene configuration before publication.
+ * Repeated source identities within a target share one subscription/frame. */
+HRESULT dcomp_compositor_commit_scenes(struct dcomp_compositor *compositor,
+        const struct dcomp_scene_binding *bindings, unsigned int count, UINT64 *serial);
 HRESULT dcomp_compositor_wait(struct dcomp_compositor *compositor, UINT64 serial);
 HRESULT dcomp_compositor_get_error(struct dcomp_compositor *compositor);
 /* The owner must stop concurrent API calls before destruction. This drains
