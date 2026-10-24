@@ -1,0 +1,373 @@
+/*
+ * Public DirectComposition contract tests
+ *
+ * Copyright 2026 Parminder Sandhal
+ *
+ * This library is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * This library is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with this library; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+ */
+
+#define COBJMACROS
+#include <math.h>
+#include "initguid.h"
+#include "d3d11.h"
+#include "dcomp.h"
+#include "wine/test.h"
+
+static HRESULT (WINAPI *pDCompositionCreateDevice)(IDXGIDevice *, REFIID, void **);
+
+#define check_identity(object, iid) check_identity_(__LINE__, (IUnknown *)(object), iid, TRUE)
+#define observe_identity(object, iid) check_identity_(__LINE__, (IUnknown *)(object), iid, FALSE)
+static void check_identity_(unsigned int line, IUnknown *object, REFIID iid, BOOL required)
+{
+    IUnknown *identity = NULL, *iface = NULL, *other = NULL;
+    HRESULT hr;
+
+    hr = IUnknown_QueryInterface(object, &IID_IUnknown, (void **)&identity);
+    ok_(__FILE__, line)(hr == S_OK && identity, "IUnknown returned %#lx, %p.\n", hr, identity);
+    hr = IUnknown_QueryInterface(object, iid, (void **)&iface);
+    /* A factory-provided interface is reflexively queryable. Availability of
+     * an abstract base IID is recorded for native comparison, not inferred
+     * solely from the C++ inheritance declaration. */
+    if (!required)
+    {
+        trace("Abstract interface %s returned %#lx.\n", wine_dbgstr_guid(iid), hr);
+        if (hr == E_NOINTERFACE)
+        {
+            ok_(__FILE__, line)(!iface, "Failed query returned %p.\n", iface);
+            if (identity) IUnknown_Release(identity);
+            return;
+        }
+    }
+    ok_(__FILE__, line)(hr == S_OK && iface, "%s returned %#lx, %p.\n", wine_dbgstr_guid(iid), hr, iface);
+    if (iface)
+    {
+        hr = IUnknown_QueryInterface(iface, &IID_IUnknown, (void **)&other);
+        ok_(__FILE__, line)(hr == S_OK && other == identity, "Got identity %p, expected %p, hr %#lx.\n",
+                other, identity, hr);
+        if (other) IUnknown_Release(other);
+        IUnknown_Release(iface);
+    }
+    if (identity) IUnknown_Release(identity);
+}
+
+static void check_transform_identity(void *object, REFIID iid)
+{
+    trace("Factory interface %s.\n", wine_dbgstr_guid(iid));
+    check_identity(object, iid);
+    observe_identity(object, &IID_IDCompositionTransform);
+    observe_identity(object, &IID_IDCompositionTransform3D);
+    observe_identity(object, &IID_IDCompositionEffect);
+}
+
+static IDCompositionVisual *create_visual(IDCompositionDevice *device)
+{
+    IDCompositionVisual *visual = NULL;
+    HRESULT hr;
+
+    hr = IDCompositionDevice_CreateVisual(device, &visual);
+    ok(hr == S_OK && visual, "CreateVisual returned %#lx, %p.\n", hr, visual);
+    return SUCCEEDED(hr) ? visual : NULL;
+}
+
+static void commit(IDCompositionDevice *device)
+{
+    HRESULT hr;
+
+    hr = IDCompositionDevice_Commit(device);
+    ok(hr == S_OK, "Commit returned %#lx.\n", hr);
+    if (FAILED(hr)) return;
+    hr = IDCompositionDevice_WaitForCommitCompletion(device);
+    ok(hr == S_OK, "WaitForCommitCompletion returned %#lx.\n", hr);
+}
+
+static void test_visuals(IDCompositionDevice *device, IDCompositionDevice *other)
+{
+    IDCompositionVisual *parent, *second, *child, *sibling;
+    D2D_MATRIX_3X2_F matrix = {.m11 = 1.0f, .m22 = 1.0f};
+    D2D_RECT_F rect = {0, 0, 64, 64};
+    HRESULT hr;
+
+    parent = create_visual(device);
+    second = create_visual(device);
+    child = create_visual(other);
+    sibling = create_visual(device);
+    if (!parent || !second || !child || !sibling) goto done;
+    check_identity(parent, &IID_IDCompositionVisual);
+
+    hr = IDCompositionVisual_AddVisual(parent, child, FALSE, NULL);
+    ok(hr == S_OK, "Adding a different creator's child returned %#lx.\n", hr);
+    hr = IDCompositionVisual_AddVisual(second, child, FALSE, NULL);
+    ok(FAILED(hr), "Adding a child with another parent returned %#lx.\n", hr);
+    hr = IDCompositionVisual_RemoveVisual(parent, sibling);
+    ok(FAILED(hr), "Removing a nonchild returned %#lx.\n", hr);
+    hr = IDCompositionVisual_AddVisual(second, sibling, TRUE, child);
+    ok(FAILED(hr), "Using a reference outside the parent returned %#lx.\n", hr);
+    hr = IDCompositionVisual_AddVisual(parent, sibling, TRUE, child);
+    ok(hr == S_OK, "Adding a child relative to its sibling returned %#lx.\n", hr);
+    hr = IDCompositionVisual_RemoveAllVisuals(parent);
+    ok(hr == S_OK, "RemoveAllVisuals returned %#lx.\n", hr);
+    hr = IDCompositionVisual_AddVisual(second, child, FALSE, NULL);
+    ok(hr == S_OK, "Reparenting the removed child returned %#lx.\n", hr);
+    hr = IDCompositionVisual_RemoveVisual(second, child);
+    ok(hr == S_OK, "RemoveVisual returned %#lx.\n", hr);
+    hr = IDCompositionVisual_RemoveVisual(second, child);
+    ok(FAILED(hr), "Removing an already removed child returned %#lx.\n", hr);
+
+    hr = IDCompositionVisual_SetOffsetX(parent, 12.5f);
+    ok(hr == S_OK, "SetOffsetX returned %#lx.\n", hr);
+    hr = IDCompositionVisual_SetOffsetY(parent, -4.0f);
+    ok(hr == S_OK, "SetOffsetY returned %#lx.\n", hr);
+    hr = IDCompositionVisual_SetOffsetX(parent, NAN);
+    ok(FAILED(hr), "NaN offset returned %#lx.\n", hr);
+    hr = IDCompositionVisual_SetOffsetY(parent, INFINITY);
+    ok(FAILED(hr), "Infinite offset returned %#lx.\n", hr);
+    hr = IDCompositionVisual_SetTransform(parent, &matrix);
+    ok(hr == S_OK, "SetTransform returned %#lx.\n", hr);
+    matrix.m11 = NAN;
+    hr = IDCompositionVisual_SetTransform(parent, &matrix);
+    ok(FAILED(hr), "NaN matrix returned %#lx.\n", hr);
+    hr = IDCompositionVisual_SetClip(parent, &rect);
+    ok(hr == S_OK, "SetClip returned %#lx.\n", hr);
+    rect.right = -INFINITY;
+    hr = IDCompositionVisual_SetClip(parent, &rect);
+    ok(FAILED(hr), "Infinite clip returned %#lx.\n", hr);
+    hr = IDCompositionVisual_SetTransformObject(parent, NULL);
+    ok(hr == S_OK, "Resetting the transform returned %#lx.\n", hr);
+    hr = IDCompositionVisual_SetClipObject(parent, NULL);
+    ok(hr == S_OK, "Resetting the clip returned %#lx.\n", hr);
+    commit(device);
+    commit(other);
+
+done:
+    if (parent) IDCompositionVisual_Release(parent);
+    if (second) IDCompositionVisual_Release(second);
+    if (child) IDCompositionVisual_Release(child);
+    if (sibling) IDCompositionVisual_Release(sibling);
+}
+
+static void test_objects(IDCompositionDevice *device, IDCompositionDevice *other)
+{
+    IDCompositionTranslateTransform *translate = NULL;
+    IDCompositionScaleTransform *scale = NULL;
+    IDCompositionRotateTransform *rotate = NULL;
+    IDCompositionSkewTransform *skew = NULL;
+    IDCompositionMatrixTransform *matrix = NULL, *foreign_matrix = NULL;
+    IDCompositionRectangleClip *clip = NULL, *foreign_clip = NULL;
+    IDCompositionTransform *group = NULL, *members[2];
+    IDCompositionVisual *first, *second;
+    D2D_MATRIX_3X2_F values = {.m11 = 0.75f, .m12 = 0.25f, .m21 = -0.125f, .m22 = 1.0f, .dx = 8, .dy = 16};
+    D2D_RECT_F rect = {0, 0, 32, 64};
+    HRESULT hr;
+
+    first = create_visual(device);
+    second = create_visual(device);
+    if (!first || !second) goto done;
+
+    hr = IDCompositionDevice_CreateTranslateTransform(device, &translate);
+    ok(hr == S_OK && translate, "CreateTranslateTransform returned %#lx, %p.\n", hr, translate);
+    if (translate)
+    {
+        check_transform_identity(translate, &IID_IDCompositionTranslateTransform);
+        hr = IDCompositionTranslateTransform_SetOffsetX(translate, 12.0f);
+        ok(hr == S_OK, "Translation returned %#lx.\n", hr);
+        hr = IDCompositionTranslateTransform_SetOffsetY(translate, -8.0f);
+        ok(hr == S_OK, "Translation returned %#lx.\n", hr);
+        hr = IDCompositionTranslateTransform_SetOffsetX(translate, NAN);
+        ok(FAILED(hr), "NaN translation returned %#lx.\n", hr);
+    }
+    hr = IDCompositionDevice_CreateScaleTransform(device, &scale);
+    ok(hr == S_OK && scale, "CreateScaleTransform returned %#lx, %p.\n", hr, scale);
+    if (scale)
+    {
+        check_transform_identity(scale, &IID_IDCompositionScaleTransform);
+        hr = IDCompositionScaleTransform_SetScaleX(scale, 0.5f);
+        ok(hr == S_OK, "Scaling returned %#lx.\n", hr);
+        hr = IDCompositionScaleTransform_SetScaleY(scale, -1.0f);
+        ok(hr == S_OK, "Scaling returned %#lx.\n", hr);
+        hr = IDCompositionScaleTransform_SetCenterX(scale, 32.0f);
+        ok(hr == S_OK, "Scale center returned %#lx.\n", hr);
+        hr = IDCompositionScaleTransform_SetScaleX(scale, INFINITY);
+        ok(FAILED(hr), "Infinite scale returned %#lx.\n", hr);
+    }
+    hr = IDCompositionDevice_CreateRotateTransform(device, &rotate);
+    ok(hr == S_OK && rotate, "CreateRotateTransform returned %#lx, %p.\n", hr, rotate);
+    if (rotate)
+    {
+        check_transform_identity(rotate, &IID_IDCompositionRotateTransform);
+        hr = IDCompositionRotateTransform_SetAngle(rotate, 450.0f);
+        ok(hr == S_OK, "Wrapped rotation returned %#lx.\n", hr);
+        hr = IDCompositionRotateTransform_SetCenterY(rotate, 12.0f);
+        ok(hr == S_OK, "Rotation center returned %#lx.\n", hr);
+        hr = IDCompositionRotateTransform_SetAngle(rotate, INFINITY);
+        ok(FAILED(hr), "Infinite rotation returned %#lx.\n", hr);
+    }
+    hr = IDCompositionDevice_CreateSkewTransform(device, &skew);
+    ok(hr == S_OK && skew, "CreateSkewTransform returned %#lx, %p.\n", hr, skew);
+    if (skew)
+    {
+        check_transform_identity(skew, &IID_IDCompositionSkewTransform);
+        hr = IDCompositionSkewTransform_SetAngleX(skew, 380.0f);
+        ok(hr == S_OK, "Wrapped skew returned %#lx.\n", hr);
+        hr = IDCompositionSkewTransform_SetCenterY(skew, 32.0f);
+        ok(hr == S_OK, "Skew center returned %#lx.\n", hr);
+        hr = IDCompositionSkewTransform_SetAngleX(skew, NAN);
+        ok(FAILED(hr), "NaN skew returned %#lx.\n", hr);
+    }
+    hr = IDCompositionDevice_CreateMatrixTransform(device, &matrix);
+    ok(hr == S_OK && matrix, "CreateMatrixTransform returned %#lx, %p.\n", hr, matrix);
+    if (matrix)
+    {
+        check_transform_identity(matrix, &IID_IDCompositionMatrixTransform);
+        hr = IDCompositionMatrixTransform_SetMatrix(matrix, &values);
+        ok(hr == S_OK, "SetMatrix returned %#lx.\n", hr);
+        hr = IDCompositionMatrixTransform_SetMatrixElement(matrix, 2, 1, 24.0f);
+        ok(hr == S_OK, "Setting row2,column1 returned %#lx.\n", hr);
+        hr = IDCompositionMatrixTransform_SetMatrixElement(matrix, 3, 0, 1.0f);
+        ok(FAILED(hr), "Invalid row returned %#lx.\n", hr);
+        hr = IDCompositionMatrixTransform_SetMatrixElement(matrix, 0, 2, 1.0f);
+        ok(FAILED(hr), "Invalid column returned %#lx.\n", hr);
+        hr = IDCompositionMatrixTransform_SetMatrixElement(matrix, 0, 0, NAN);
+        ok(FAILED(hr), "NaN matrix element returned %#lx.\n", hr);
+    }
+    hr = IDCompositionDevice_CreateRectangleClip(device, &clip);
+    ok(hr == S_OK && clip, "CreateRectangleClip returned %#lx, %p.\n", hr, clip);
+    if (clip)
+    {
+        check_identity(clip, &IID_IDCompositionRectangleClip);
+        observe_identity(clip, &IID_IDCompositionClip);
+        hr = IDCompositionRectangleClip_SetLeft(clip, -8.0f);
+        ok(hr == S_OK, "Clip left returned %#lx.\n", hr);
+        hr = IDCompositionRectangleClip_SetRight(clip, 32.0f);
+        ok(hr == S_OK, "Clip right returned %#lx.\n", hr);
+        hr = IDCompositionRectangleClip_SetTopLeftRadiusX(clip, 0.0f);
+        ok(hr == S_OK, "Zero clip radius returned %#lx.\n", hr);
+        hr = IDCompositionRectangleClip_SetLeft(clip, -INFINITY);
+        ok(FAILED(hr), "Infinite clip left returned %#lx.\n", hr);
+        hr = IDCompositionVisual_SetClipObject(first, (IDCompositionClip *)clip);
+        ok(hr == S_OK, "Binding a clip returned %#lx.\n", hr);
+        hr = IDCompositionVisual_SetClipObject(second, (IDCompositionClip *)clip);
+        ok(hr == S_OK, "Sharing a clip returned %#lx.\n", hr);
+    }
+    hr = IDCompositionDevice_CreateMatrixTransform(other, &foreign_matrix);
+    ok(hr == S_OK && foreign_matrix, "Foreign matrix factory returned %#lx, %p.\n", hr, foreign_matrix);
+    if (foreign_matrix)
+    {
+        hr = IDCompositionVisual_SetTransformObject(first, (IDCompositionTransform *)foreign_matrix);
+        ok(FAILED(hr), "Binding a foreign creator's transform returned %#lx.\n", hr);
+    }
+    hr = IDCompositionDevice_CreateRectangleClip(other, &foreign_clip);
+    ok(hr == S_OK && foreign_clip, "Foreign clip factory returned %#lx, %p.\n", hr, foreign_clip);
+    if (foreign_clip)
+    {
+        hr = IDCompositionVisual_SetClipObject(first, (IDCompositionClip *)foreign_clip);
+        ok(FAILED(hr), "Binding a foreign creator's clip returned %#lx.\n", hr);
+    }
+    if (translate && matrix)
+    {
+        members[0] = (IDCompositionTransform *)translate;
+        members[1] = (IDCompositionTransform *)matrix;
+        hr = IDCompositionDevice_CreateTransformGroup(device, members, ARRAY_SIZE(members), &group);
+        ok(hr == S_OK && group, "CreateTransformGroup returned %#lx, %p.\n", hr, group);
+        if (group)
+        {
+            check_transform_identity(group, &IID_IDCompositionTransform);
+            members[0] = members[1] = NULL;
+            hr = IDCompositionVisual_SetTransformObject(first, group);
+            ok(hr == S_OK, "Binding a group returned %#lx.\n", hr);
+            hr = IDCompositionVisual_SetTransformObject(second, group);
+            ok(hr == S_OK, "Sharing a group returned %#lx.\n", hr);
+            IDCompositionTransform_Release(group);
+            group = NULL;
+            hr = IDCompositionTranslateTransform_SetOffsetX(translate, 32.0f);
+            ok(hr == S_OK, "Changing a retained group member returned %#lx.\n", hr);
+        }
+    }
+    commit(device);
+    hr = IDCompositionVisual_SetTransform(first, &values);
+    ok(hr == S_OK, "Replacing an object with a matrix returned %#lx.\n", hr);
+    hr = IDCompositionVisual_SetClip(first, &rect);
+    ok(hr == S_OK, "Replacing an object with a rectangle returned %#lx.\n", hr);
+    hr = IDCompositionVisual_SetTransformObject(first, NULL);
+    ok(hr == S_OK, "Resetting an inline matrix returned %#lx.\n", hr);
+    hr = IDCompositionVisual_SetClipObject(first, NULL);
+    ok(hr == S_OK, "Resetting an inline clip returned %#lx.\n", hr);
+    commit(device);
+
+done:
+    if (first) IDCompositionVisual_Release(first);
+    if (second) IDCompositionVisual_Release(second);
+    if (group) IDCompositionTransform_Release(group);
+    if (translate) IDCompositionTranslateTransform_Release(translate);
+    if (scale) IDCompositionScaleTransform_Release(scale);
+    if (rotate) IDCompositionRotateTransform_Release(rotate);
+    if (skew) IDCompositionSkewTransform_Release(skew);
+    if (matrix) IDCompositionMatrixTransform_Release(matrix);
+    if (foreign_matrix) IDCompositionMatrixTransform_Release(foreign_matrix);
+    if (clip) IDCompositionRectangleClip_Release(clip);
+    if (foreign_clip) IDCompositionRectangleClip_Release(foreign_clip);
+}
+
+START_TEST(dcomp)
+{
+    ID3D11Device *d3d_device = NULL;
+    IDXGIDevice *dxgi_device = NULL;
+    IDCompositionDevice *device = NULL, *other = NULL;
+    HMODULE module;
+    HRESULT hr, init;
+
+    if (!(module = LoadLibraryA("dcomp.dll")))
+    {
+        win_skip("DirectComposition is unavailable.\n");
+        return;
+    }
+    pDCompositionCreateDevice = (void *)GetProcAddress(module, "DCompositionCreateDevice");
+    if (!pDCompositionCreateDevice)
+    {
+        win_skip("DCompositionCreateDevice is unavailable.\n");
+        FreeLibrary(module);
+        return;
+    }
+    init = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    hr = D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            NULL, 0, D3D11_SDK_VERSION, &d3d_device, NULL, NULL);
+    if (FAILED(hr))
+        hr = D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_WARP, NULL, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                NULL, 0, D3D11_SDK_VERSION, &d3d_device, NULL, NULL);
+    if (FAILED(hr))
+    {
+        win_skip("No Direct3D11 device, hr %#lx.\n", hr);
+        goto done;
+    }
+    hr = ID3D11Device_QueryInterface(d3d_device, &IID_IDXGIDevice, (void **)&dxgi_device);
+    ok(hr == S_OK && dxgi_device, "DXGI device returned %#lx, %p.\n", hr, dxgi_device);
+    if (!dxgi_device) goto done;
+    hr = pDCompositionCreateDevice(dxgi_device, &IID_IDCompositionDevice, (void **)&device);
+    ok(hr == S_OK && device, "DCompositionCreateDevice returned %#lx, %p.\n", hr, device);
+    if (!device) goto done;
+    check_identity(device, &IID_IDCompositionDevice);
+    hr = pDCompositionCreateDevice(dxgi_device, &IID_IDCompositionDevice, (void **)&other);
+    ok(hr == S_OK && other, "Second composition device returned %#lx, %p.\n", hr, other);
+    if (!other) goto done;
+    test_visuals(device, other);
+    test_objects(device, other);
+
+done:
+    if (other) IDCompositionDevice_Release(other);
+    if (device) IDCompositionDevice_Release(device);
+    if (dxgi_device) IDXGIDevice_Release(dxgi_device);
+    if (d3d_device) ID3D11Device_Release(d3d_device);
+    if (SUCCEEDED(init)) CoUninitialize();
+    FreeLibrary(module);
+}
