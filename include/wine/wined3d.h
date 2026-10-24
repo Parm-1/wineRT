@@ -2292,6 +2292,15 @@ HRESULT __cdecl wined3d_composition_target_get_update_event(struct wined3d_compo
 HRESULT __cdecl wined3d_composition_target_clear(struct wined3d_composition_target *target);
 HRESULT __cdecl wined3d_composition_target_present(struct wined3d_composition_target *target,
         struct wined3d_composition_image *image, BOOL ignore_alpha);
+struct wined3d_composition_primitive
+{
+    struct wined3d_composition_image *image;
+    BOOL ignore_alpha, linear_filter;
+    unsigned int start_vertex, vertex_count;
+};
+HRESULT __cdecl wined3d_composition_target_present_primitives(struct wined3d_composition_target *target,
+        unsigned int primitive_count, const struct wined3d_composition_primitive *primitives,
+        unsigned int vertex_count, const float *vertices);
 struct wined3d_unordered_access_view;
 struct wined3d_vertex_declaration;
 

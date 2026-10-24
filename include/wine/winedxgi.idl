@@ -127,6 +127,32 @@ interface IWineDXGICompositionTarget3 : IWineDXGICompositionTarget2
     HRESULT clear();
 }
 
+typedef struct wine_dxgi_composition_primitive
+{
+    IWineDXGICompositionImage *image;
+    DXGI_ALPHA_MODE alpha_mode;
+    BOOL linear_filter;
+    UINT start_vertex;
+    UINT vertex_count;
+} wine_dxgi_composition_primitive;
+
+[
+    object,
+    local,
+    uuid(490e3929-f598-4a4a-b2ac-bad3031a3c12)
+]
+interface IWineDXGICompositionTarget4 : IWineDXGICompositionTarget3
+{
+    /* Ordered triangle lists. Each vertex is four floats: client x/y in pixels
+     * and normalized image u/v (origin at top left). Inputs are borrowed only
+     * for this synchronous call. Empty lists clear the target. A failed draw
+     * does not swap a partially rendered backbuffer. This is a raster interface;
+     * the caller resolves visual transforms, clips and subtree effects. */
+    HRESULT present_primitives([in] UINT primitive_count,
+            [in, size_is(primitive_count)] const wine_dxgi_composition_primitive *primitives,
+            [in] UINT vertex_count, [in, size_is(vertex_count * 4)] const float *vertices);
+}
+
 [
     object,
     local,
