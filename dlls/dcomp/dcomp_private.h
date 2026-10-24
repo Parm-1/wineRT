@@ -31,7 +31,10 @@ struct wined3d_texture;
 struct wined3d_device_parent;
 #include "wine/winedxgi.h"
 
+HRESULT dcomp_device_create(IDXGIDevice *dxgi_device, REFIID iid, void **out);
+
 struct dcomp_compositor;
+struct dcomp_batch;
 struct dcomp_scene;
 
 #define DCOMP_SCENE_NONE (~0u)
@@ -94,10 +97,18 @@ HRESULT dcomp_compositor_commit(struct dcomp_compositor *compositor,
  * Repeated source identities within a target share one subscription/frame. */
 HRESULT dcomp_compositor_commit_scenes(struct dcomp_compositor *compositor,
         const struct dcomp_scene_binding *bindings, unsigned int count, UINT64 *serial);
+HRESULT dcomp_compositor_prepare_scenes(struct dcomp_compositor *compositor,
+        const struct dcomp_scene_binding *bindings, unsigned int count, struct dcomp_batch **out);
+/* A successful publish consumes batch and returns the displaced pending batch;
+ * failure leaves ownership with the caller. No external COM calls or disposal occur. */
+HRESULT dcomp_compositor_publish(struct dcomp_compositor *compositor, struct dcomp_batch *batch,
+        UINT64 *serial, struct dcomp_batch **displaced);
+void dcomp_compositor_discard(struct dcomp_batch *batch);
 HRESULT dcomp_compositor_wait(struct dcomp_compositor *compositor, UINT64 serial);
 HRESULT dcomp_compositor_get_error(struct dcomp_compositor *compositor);
 /* The owner must stop concurrent API calls before destruction. This drains
- * callbacks and joins the consumer; it does not leave a detached worker. */
+ * callbacks and joins the consumer. A request from a resource-release callback
+ * on that worker defers final storage cleanup to its exit. */
 HRESULT dcomp_compositor_destroy(struct dcomp_compositor *compositor);
 
 #endif

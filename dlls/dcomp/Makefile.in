@@ -5,4 +5,6 @@ VER_PRODUCTVERSION = 10,0,14393,0
 SOURCES = \
 	compositor.c \
 	device.c \
+	graph.c \
+	guids.c \
 	scene.c
