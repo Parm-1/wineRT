@@ -81,7 +81,7 @@ struct dcomp_compositor
     struct dcomp_batch *pending;
     UINT64 submitted, processed;
     HRESULT fatal_error, render_error;
-    BOOL stopping, destroy_on_exit;
+    BOOL stopping, exited, destroy_on_exit;
     DWORD thread_id;
 };
 
@@ -368,6 +368,7 @@ static DWORD WINAPI compositor_run(void *context)
     HRESULT hr = S_OK, error;
     DWORD timeout, status, delay;
     unsigned int i;
+    BOOL destroy;
 
     SetThreadDescription(GetCurrentThread(), L"dcomp_frame_consumer");
     for (;;)
@@ -416,7 +417,12 @@ static DWORD WINAPI compositor_run(void *context)
     WakeAllConditionVariable(&compositor->processed_event);
     LeaveCriticalSection(&compositor->lock);
     destroy_batch(pending, FALSE, NULL);
-    if (compositor->destroy_on_exit) free_compositor(compositor);
+    EnterCriticalSection(&compositor->lock);
+    compositor->exited = TRUE;
+    destroy = compositor->destroy_on_exit;
+    LeaveCriticalSection(&compositor->lock);
+    /* A destructor observing exited may free the storage immediately. */
+    if (destroy) free_compositor(compositor);
     FreeLibraryAndExitThread(module, 0);
 }
 
@@ -566,4 +572,20 @@ HRESULT dcomp_compositor_destroy(struct dcomp_compositor *compositor)
     hr = compositor->fatal_error;
     free_compositor(compositor);
     return hr;
+}
+
+void dcomp_compositor_destroy_async(struct dcomp_compositor *compositor)
+{
+    BOOL exited;
+
+    EnterCriticalSection(&compositor->lock);
+    compositor->stopping = TRUE;
+    exited = compositor->exited;
+    if (!exited)
+    {
+        compositor->destroy_on_exit = TRUE;
+        SetEvent(compositor->wake);
+    }
+    LeaveCriticalSection(&compositor->lock);
+    if (exited) free_compositor(compositor);
 }

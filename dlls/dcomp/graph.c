@@ -331,7 +331,7 @@ static ULONG WINAPI device_Release(IDCompositionDevice *iface)
     ReleaseSRWLockExclusive(&dcomp_graph_lock);
     if (destroy)
     {
-        dcomp_compositor_destroy(system->compositor);
+        dcomp_compositor_destroy_async(system->compositor);
         free(system);
     }
     IWineDXGICompositionDevice_Release(device->backend);
