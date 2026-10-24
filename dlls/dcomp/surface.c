@@ -31,6 +31,7 @@ struct surface_update
     struct list entry;
     LONG refs;
     ID3D11Texture2D *texture;
+    ID2D1DeviceContext *context;
     RECT rect;
     POINT destination;
 };
@@ -48,13 +49,15 @@ struct dcomp_surface
     LONG refs;
     struct list entry, updates;
     IDCompositionDevice *owner;
+    IDCompositionSurfaceFactory *factory;
+    struct dcomp_rendering_device *rendering;
     struct dcomp_surface_device *device;
     ID3D11Device *graphics;
     IWineDXGICompositionDevice2 *backend;
     unsigned int width, height, update_count, capture_index;
     DXGI_FORMAT format;
     DXGI_ALPHA_MODE alpha;
-    enum { DRAW_IDLE, DRAW_BEGINNING, DRAW_ACTIVE, DRAW_SUSPENDED } state;
+    enum { DRAW_IDLE, DRAW_BEGINNING, DRAW_ACTIVE, DRAW_SUSPENDED, DRAW_ENDING } state;
     BOOL initialized;
     struct surface_update *drawing;
     struct dcomp_surface_frame *committed;
@@ -78,14 +81,33 @@ BOOL dcomp_surface_has_device(struct dcomp_surface *surface, IDCompositionDevice
     return surface->owner == device;
 }
 
+IUnknown *dcomp_surface_device_identity(struct dcomp_surface *surface)
+{
+    return surface->rendering->identity;
+}
+
 DXGI_ALPHA_MODE dcomp_surface_alpha(struct dcomp_surface *surface)
 {
     return surface->alpha;
 }
 
+static HRESULT update_end_drawing(struct surface_update *update)
+{
+    ID2D1DeviceContext *context = update->context;
+    HRESULT hr;
+
+    if (!context) return S_OK;
+    update->context = NULL;
+    hr = ID2D1DeviceContext_EndDraw(context, NULL, NULL);
+    ID2D1DeviceContext_SetTarget(context, NULL);
+    ID2D1DeviceContext_Release(context);
+    return hr;
+}
+
 static void update_release(struct surface_update *update)
 {
     if (!update || InterlockedDecrement(&update->refs)) return;
+    update_end_drawing(update);
     if (update->texture) ID3D11Texture2D_Release(update->texture);
     free(update);
 }
@@ -124,6 +146,8 @@ ULONG dcomp_surface_release(struct dcomp_surface *surface)
     frame_release(surface->committed);
     IWineDXGICompositionDevice2_Release(surface->backend);
     ID3D11Device_Release(surface->graphics);
+    dcomp_rendering_device_release(surface->rendering);
+    if (surface->factory) IDCompositionSurfaceFactory_Release(surface->factory);
     IDCompositionDevice_Release(surface->owner);
     free(surface);
     return 0;
@@ -164,6 +188,35 @@ static HRESULT create_texture(struct dcomp_surface *surface, unsigned int width,
     return ID3D11Device_CreateTexture2D(surface->graphics, &desc, NULL, out);
 }
 
+static HRESULT create_drawing_context(struct dcomp_surface *surface, struct surface_update *update, void **out)
+{
+    D2D1_BITMAP_PROPERTIES1 properties = {{surface->format, surface->alpha == DXGI_ALPHA_MODE_IGNORE
+            ? D2D1_ALPHA_MODE_IGNORE : D2D1_ALPHA_MODE_PREMULTIPLIED}, 96.0f, 96.0f, D2D1_BITMAP_OPTIONS_TARGET, NULL};
+    ID2D1DeviceContext *context;
+    ID2D1Bitmap1 *bitmap;
+    IDXGISurface *dxgi_surface;
+    HRESULT hr;
+
+    if (FAILED(hr = ID2D1Device_CreateDeviceContext(surface->rendering->d2d,
+            D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &context))) return hr;
+    if (SUCCEEDED(hr = ID3D11Texture2D_QueryInterface(update->texture, &IID_IDXGISurface, (void **)&dxgi_surface)))
+    {
+        hr = ID2D1DeviceContext_CreateBitmapFromDxgiSurface(context, dxgi_surface, &properties, &bitmap);
+        IDXGISurface_Release(dxgi_surface);
+        if (SUCCEEDED(hr))
+        {
+            ID2D1DeviceContext_SetTarget(context, (ID2D1Image *)bitmap);
+            ID2D1Bitmap1_Release(bitmap);
+            ID2D1DeviceContext_BeginDraw(context);
+            update->context = context;
+            ID2D1DeviceContext_AddRef(context);
+            *out = context;
+        }
+    }
+    if (FAILED(hr)) ID2D1DeviceContext_Release(context);
+    return hr;
+}
+
 static HRESULT WINAPI surface_BeginDraw(IDCompositionSurface *iface, const RECT *rectangle,
         REFIID iid, void **out, POINT *offset)
 {
@@ -177,9 +230,7 @@ static HRESULT WINAPI surface_BeginDraw(IDCompositionSurface *iface, const RECT 
     if (!out || !offset) return E_POINTER;
     if (!iid || rect.left < 0 || rect.top < 0 || rect.right > full.right || rect.bottom > full.bottom
             || rect.left >= rect.right || rect.top >= rect.bottom) return E_INVALIDARG;
-    /* Device1 is DXGI-associated; a D2D update context requires a D2D-associated
-     * newer device or surface factory, which is a separate creation contract. */
-    if (IsEqualGUID(iid, &IID_ID2D1DeviceContext)) return E_INVALIDARG;
+    if (IsEqualGUID(iid, &IID_ID2D1DeviceContext) && !surface->rendering->d2d) return E_INVALIDARG;
     AcquireSRWLockExclusive(&dcomp_graph_lock);
     if (surface->state != DRAW_IDLE || surface->device->active) hr = DCOMPOSITION_ERROR_SURFACE_BEING_RENDERED;
     else if (!surface->initialized && (rect.left || rect.top || rect.right != full.right || rect.bottom != full.bottom))
@@ -203,7 +254,10 @@ static HRESULT WINAPI surface_BeginDraw(IDCompositionSurface *iface, const RECT 
         update->refs = 1;
         update->rect = rect;
         if (SUCCEEDED(hr = create_texture(surface, rect.right - rect.left, rect.bottom - rect.top, &update->texture)))
-            hr = ID3D11Texture2D_QueryInterface(update->texture, iid, out);
+        {
+            if (IsEqualGUID(iid, &IID_ID2D1DeviceContext)) hr = create_drawing_context(surface, update, out);
+            else hr = ID3D11Texture2D_QueryInterface(update->texture, iid, out);
+        }
     }
     AcquireSRWLockExclusive(&dcomp_graph_lock);
     if (SUCCEEDED(hr))
@@ -225,23 +279,37 @@ static HRESULT WINAPI surface_BeginDraw(IDCompositionSurface *iface, const RECT 
 static HRESULT WINAPI surface_EndDraw(IDCompositionSurface *iface)
 {
     struct dcomp_surface *surface = impl_from_IDCompositionSurface(iface);
+    struct surface_update *update = NULL;
     HRESULT hr = S_OK;
 
     AcquireSRWLockExclusive(&dcomp_graph_lock);
     if (surface->state == DRAW_IDLE) hr = DCOMPOSITION_ERROR_SURFACE_NOT_BEING_RENDERED;
-    else if (surface->state == DRAW_BEGINNING) hr = DCOMPOSITION_ERROR_SURFACE_BEING_RENDERED;
+    else if (surface->state == DRAW_BEGINNING || surface->state == DRAW_ENDING) hr = DCOMPOSITION_ERROR_SURFACE_BEING_RENDERED;
     else
     {
-        /* A suspended update can also end. Do not clear another surface's
-         * active draw when completing this surface's pending update. */
-        if (surface->device->active == surface) surface->device->active = NULL;
-        list_add_tail(&surface->updates, &surface->drawing->entry);
+        surface->state = DRAW_ENDING;
+        update = surface->drawing;
+        dcomp_surface_addref(surface);
+    }
+    ReleaseSRWLockExclusive(&dcomp_graph_lock);
+    if (FAILED(hr)) return hr;
+
+    /* D2D submits its batch and reports deferred errors here. Its callbacks
+     * must see a reserved draw, not a published update or an unlocked owner. */
+    hr = update_end_drawing(update);
+    AcquireSRWLockExclusive(&dcomp_graph_lock);
+    if (surface->device->active == surface) surface->device->active = NULL;
+    surface->drawing = NULL;
+    surface->state = DRAW_IDLE;
+    if (SUCCEEDED(hr))
+    {
+        list_add_tail(&surface->updates, &update->entry);
         ++surface->update_count;
-        surface->drawing = NULL;
-        surface->state = DRAW_IDLE;
         surface->initialized = TRUE;
     }
     ReleaseSRWLockExclusive(&dcomp_graph_lock);
+    if (FAILED(hr)) update_release(update);
+    dcomp_surface_release(surface);
     return hr;
 }
 
@@ -330,8 +398,8 @@ void dcomp_surfaces_init(struct dcomp_surface_device *device)
     device->active = NULL;
 }
 
-HRESULT dcomp_surface_create(IDCompositionDevice *owner, IDXGIDevice *device,
-        struct dcomp_surface_device *state, unsigned int width, unsigned int height,
+HRESULT dcomp_surface_create(IDCompositionDevice *owner, struct dcomp_rendering_device *device,
+        struct dcomp_surface_device *state, IDCompositionSurfaceFactory *factory, unsigned int width, unsigned int height,
         DXGI_FORMAT format, DXGI_ALPHA_MODE alpha, IDCompositionSurface **out)
 {
     struct dcomp_surface *surface;
@@ -349,8 +417,11 @@ HRESULT dcomp_surface_create(IDCompositionDevice *owner, IDXGIDevice *device,
     if (!(surface = calloc(1, sizeof(*surface)))) return E_OUTOFMEMORY;
     surface->owner = owner;
     IDCompositionDevice_AddRef(owner);
-    if (FAILED(hr = IDXGIDevice_QueryInterface(device, &IID_ID3D11Device, (void **)&surface->graphics))) goto failed;
-    if (FAILED(hr = IDXGIDevice_QueryInterface(device, &IID_IWineDXGICompositionDevice2, (void **)&surface->backend))) goto failed;
+    surface->rendering = device;
+    dcomp_rendering_device_addref(device);
+    if ((surface->factory = factory)) IDCompositionSurfaceFactory_AddRef(factory);
+    if (FAILED(hr = IDXGIDevice_QueryInterface(device->dxgi, &IID_ID3D11Device, (void **)&surface->graphics))) goto failed;
+    if (FAILED(hr = IDXGIDevice_QueryInterface(device->dxgi, &IID_IWineDXGICompositionDevice2, (void **)&surface->backend))) goto failed;
     level = ID3D11Device_GetFeatureLevel(surface->graphics);
     limit = level >= D3D_FEATURE_LEVEL_11_0 ? 16384 : level >= D3D_FEATURE_LEVEL_10_0 ? 8192
             : level >= D3D_FEATURE_LEVEL_9_3 ? 4096 : 2048;
@@ -374,6 +445,8 @@ HRESULT dcomp_surface_create(IDCompositionDevice *owner, IDXGIDevice *device,
 failed:
     if (surface->backend) IWineDXGICompositionDevice2_Release(surface->backend);
     if (surface->graphics) ID3D11Device_Release(surface->graphics);
+    dcomp_rendering_device_release(surface->rendering);
+    if (surface->factory) IDCompositionSurfaceFactory_Release(surface->factory);
     IDCompositionDevice_Release(surface->owner);
     free(surface);
     return hr;

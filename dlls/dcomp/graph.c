@@ -67,9 +67,10 @@ struct dcomp_system
 struct dcomp_device
 {
     IDCompositionDevice IDCompositionDevice_iface;
+    IDCompositionDesktopDevice IDCompositionDesktopDevice_iface;
     LONG refs;
-    IDXGIDevice *dxgi_device;
-    IUnknown *identity;
+    unsigned int version;
+    struct dcomp_rendering_device *rendering;
     IWineDXGICompositionDevice *backend;
     struct dcomp_system *system;
     struct dcomp_surface_device surfaces;
@@ -79,6 +80,7 @@ struct dcomp_device
 struct dcomp_visual
 {
     IDCompositionVisual IDCompositionVisual_iface;
+    IDCompositionVisual2 IDCompositionVisual2_iface;
     struct list entry;
     ULONG refs;
     struct dcomp_device *device;
@@ -131,13 +133,19 @@ static struct list transactions = LIST_INIT(transactions);
 static UINT64 graph_epoch;
 static UINT64 visit_serial;
 static const IDCompositionDeviceVtbl device_vtbl;
+static const IDCompositionDesktopDeviceVtbl device2_vtbl;
 static const IDCompositionVisualVtbl visual_vtbl;
+static const IDCompositionVisual2Vtbl visual2_vtbl;
 static const IDCompositionTargetVtbl target_vtbl;
 
 static struct dcomp_device *device_from_iface(IDCompositionDevice *iface)
 { return CONTAINING_RECORD(iface, struct dcomp_device, IDCompositionDevice_iface); }
 static struct dcomp_visual *visual_from_iface(IDCompositionVisual *iface)
 { return CONTAINING_RECORD(iface, struct dcomp_visual, IDCompositionVisual_iface); }
+static struct dcomp_device *device2_from_iface(IDCompositionDesktopDevice *iface)
+{ return CONTAINING_RECORD(iface, struct dcomp_device, IDCompositionDesktopDevice_iface); }
+static struct dcomp_visual *visual2_from_iface(IDCompositionVisual2 *iface)
+{ return CONTAINING_RECORD(iface, struct dcomp_visual, IDCompositionVisual2_iface); }
 static struct dcomp_target *target_from_iface(IDCompositionTarget *iface)
 { return CONTAINING_RECORD(iface, struct dcomp_target, IDCompositionTarget_iface); }
 
@@ -340,20 +348,24 @@ static ULONG WINAPI device_Release(IDCompositionDevice *iface)
         dcomp_compositor_destroy_async(system->compositor);
         free(system);
     }
-    IWineDXGICompositionDevice_Release(device->backend);
-    IUnknown_Release(device->identity);
-    IDXGIDevice_Release(device->dxgi_device);
+    if (device->backend) IWineDXGICompositionDevice_Release(device->backend);
+    dcomp_rendering_device_release(device->rendering);
     free(device);
     return 0;
 }
 
 static HRESULT WINAPI device_QueryInterface(IDCompositionDevice *iface, REFIID iid, void **out)
 {
+    struct dcomp_device *device = device_from_iface(iface);
+
     if (!out) return E_POINTER;
     *out = NULL;
-    if (!IsEqualGUID(iid, &IID_IUnknown) && !IsEqualGUID(iid, &IID_IDCompositionDevice)) return E_NOINTERFACE;
+    if (!iid) return E_INVALIDARG;
+    if (IsEqualGUID(iid, &IID_IUnknown) || IsEqualGUID(iid, &IID_IDCompositionDevice)) *out = iface;
+    else if (device->version >= 2 && (IsEqualGUID(iid, &IID_IDCompositionDevice2)
+            || IsEqualGUID(iid, &IID_IDCompositionDesktopDevice))) *out = &device->IDCompositionDesktopDevice_iface;
+    else return E_NOINTERFACE;
     device_AddRef(iface);
-    *out = iface;
     return S_OK;
 }
 
@@ -396,17 +408,25 @@ static ULONG WINAPI visual_Release(IDCompositionVisual *iface)
 
 static HRESULT WINAPI visual_QueryInterface(IDCompositionVisual *iface, REFIID iid, void **out)
 {
+    struct dcomp_visual *visual = visual_from_iface(iface);
+
     if (!out) return E_POINTER;
     *out = NULL;
-    if (!IsEqualGUID(iid, &IID_IUnknown) && !IsEqualGUID(iid, &IID_IDCompositionVisual)) return E_NOINTERFACE;
+    if (!iid) return E_INVALIDARG;
+    if (IsEqualGUID(iid, &IID_IUnknown) || IsEqualGUID(iid, &IID_IDCompositionVisual)) *out = iface;
+    else if (visual->device->version >= 2 && IsEqualGUID(iid, &IID_IDCompositionVisual2))
+        *out = &visual->IDCompositionVisual2_iface;
+    else return E_NOINTERFACE;
     visual_AddRef(iface);
-    *out = iface;
     return S_OK;
 }
 
 static struct dcomp_visual *checked_visual(IDCompositionVisual *iface)
 {
-    return iface && iface->lpVtbl == &visual_vtbl ? visual_from_iface(iface) : NULL;
+    if (!iface) return NULL;
+    if (iface->lpVtbl == &visual_vtbl) return visual_from_iface(iface);
+    if ((const void *)iface->lpVtbl == &visual2_vtbl) return visual2_from_iface((IDCompositionVisual2 *)iface);
+    return NULL;
 }
 
 static struct visual_state *lock_state(struct dcomp_visual *visual, struct garbage *garbage)
@@ -608,7 +628,7 @@ static HRESULT create_content(struct dcomp_device *owner, IUnknown *object, stru
         content->refs = 1;
         content->surface = impl;
         content->alpha = dcomp_surface_alpha(impl);
-        content->device_identity = owner->identity;
+        content->device_identity = dcomp_surface_device_identity(impl);
         IUnknown_AddRef(content->device_identity);
         *out = content;
         return S_OK;
@@ -760,6 +780,147 @@ static const IDCompositionVisualVtbl visual_vtbl =
     visual_SetContent, visual_AddVisual, visual_RemoveVisual, visual_RemoveAllVisuals, visual_SetCompositeMode,
 };
 
+static HRESULT WINAPI visual2_QueryInterface(IDCompositionVisual2 *iface, REFIID iid, void **out)
+{
+    return visual_QueryInterface(&visual2_from_iface(iface)->IDCompositionVisual_iface, iid, out);
+}
+
+static ULONG WINAPI visual2_AddRef(IDCompositionVisual2 *iface)
+{
+    return visual_AddRef(&visual2_from_iface(iface)->IDCompositionVisual_iface);
+}
+
+static ULONG WINAPI visual2_Release(IDCompositionVisual2 *iface)
+{
+    return visual_Release(&visual2_from_iface(iface)->IDCompositionVisual_iface);
+}
+
+static HRESULT WINAPI visual2_SetOffsetXAnimation(IDCompositionVisual2 *iface, IDCompositionAnimation *animation)
+{
+    return visual_SetOffsetXAnimation(&visual2_from_iface(iface)->IDCompositionVisual_iface, animation);
+}
+
+static HRESULT WINAPI visual2_SetOffsetX(IDCompositionVisual2 *iface, float value)
+{
+    return visual_SetOffsetX(&visual2_from_iface(iface)->IDCompositionVisual_iface, value);
+}
+
+static HRESULT WINAPI visual2_SetOffsetYAnimation(IDCompositionVisual2 *iface, IDCompositionAnimation *animation)
+{
+    return visual_SetOffsetYAnimation(&visual2_from_iface(iface)->IDCompositionVisual_iface, animation);
+}
+
+static HRESULT WINAPI visual2_SetOffsetY(IDCompositionVisual2 *iface, float value)
+{
+    return visual_SetOffsetY(&visual2_from_iface(iface)->IDCompositionVisual_iface, value);
+}
+
+static HRESULT WINAPI visual2_SetTransformObject(IDCompositionVisual2 *iface, IDCompositionTransform *transform)
+{
+    return visual_SetTransformObject(&visual2_from_iface(iface)->IDCompositionVisual_iface, transform);
+}
+
+static HRESULT WINAPI visual2_SetTransform(IDCompositionVisual2 *iface, const D2D_MATRIX_3X2_F *matrix)
+{
+    return visual_SetTransform(&visual2_from_iface(iface)->IDCompositionVisual_iface, matrix);
+}
+
+static HRESULT WINAPI visual2_SetTransformParent(IDCompositionVisual2 *iface, IDCompositionVisual *parent)
+{
+    return visual_SetTransformParent(&visual2_from_iface(iface)->IDCompositionVisual_iface, parent);
+}
+
+static HRESULT WINAPI visual2_SetEffect(IDCompositionVisual2 *iface, IDCompositionEffect *effect)
+{
+    return visual_SetEffect(&visual2_from_iface(iface)->IDCompositionVisual_iface, effect);
+}
+
+static HRESULT WINAPI visual2_SetBitmapInterpolationMode(IDCompositionVisual2 *iface,
+        enum DCOMPOSITION_BITMAP_INTERPOLATION_MODE mode)
+{
+    return visual_SetBitmapInterpolationMode(&visual2_from_iface(iface)->IDCompositionVisual_iface, mode);
+}
+
+static HRESULT WINAPI visual2_SetBorderMode(IDCompositionVisual2 *iface, enum DCOMPOSITION_BORDER_MODE mode)
+{
+    return visual_SetBorderMode(&visual2_from_iface(iface)->IDCompositionVisual_iface, mode);
+}
+
+static HRESULT WINAPI visual2_SetClipObject(IDCompositionVisual2 *iface, IDCompositionClip *clip)
+{
+    return visual_SetClipObject(&visual2_from_iface(iface)->IDCompositionVisual_iface, clip);
+}
+
+static HRESULT WINAPI visual2_SetClip(IDCompositionVisual2 *iface, const D2D_RECT_F *rect)
+{
+    return visual_SetClip(&visual2_from_iface(iface)->IDCompositionVisual_iface, rect);
+}
+
+static HRESULT WINAPI visual2_SetContent(IDCompositionVisual2 *iface, IUnknown *object)
+{
+    return visual_SetContent(&visual2_from_iface(iface)->IDCompositionVisual_iface, object);
+}
+
+static HRESULT WINAPI visual2_AddVisual(IDCompositionVisual2 *iface, IDCompositionVisual *child_iface,
+        BOOL above, IDCompositionVisual *reference_iface)
+{
+    return visual_AddVisual(&visual2_from_iface(iface)->IDCompositionVisual_iface, child_iface, above, reference_iface);
+}
+
+static HRESULT WINAPI visual2_RemoveVisual(IDCompositionVisual2 *iface, IDCompositionVisual *child_iface)
+{
+    return visual_RemoveVisual(&visual2_from_iface(iface)->IDCompositionVisual_iface, child_iface);
+}
+
+static HRESULT WINAPI visual2_RemoveAllVisuals(IDCompositionVisual2 *iface)
+{
+    return visual_RemoveAllVisuals(&visual2_from_iface(iface)->IDCompositionVisual_iface);
+}
+
+static HRESULT WINAPI visual2_SetCompositeMode(IDCompositionVisual2 *iface, enum DCOMPOSITION_COMPOSITE_MODE mode)
+{
+    return visual_SetCompositeMode(&visual2_from_iface(iface)->IDCompositionVisual_iface, mode);
+}
+
+static HRESULT WINAPI visual2_SetOpacityMode(IDCompositionVisual2 *iface, enum DCOMPOSITION_OPACITY_MODE mode)
+{
+    if (mode != DCOMPOSITION_OPACITY_MODE_LAYER && mode != DCOMPOSITION_OPACITY_MODE_MULTIPLY
+            && mode != DCOMPOSITION_OPACITY_MODE_INHERIT) return E_INVALIDARG;
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI visual2_SetBackFaceVisibility(IDCompositionVisual2 *iface, enum DCOMPOSITION_BACKFACE_VISIBILITY visibility)
+{
+    if (visibility != DCOMPOSITION_BACKFACE_VISIBILITY_VISIBLE && visibility != DCOMPOSITION_BACKFACE_VISIBILITY_HIDDEN
+            && visibility != DCOMPOSITION_BACKFACE_VISIBILITY_INHERIT) return E_INVALIDARG;
+    return E_NOTIMPL;
+}
+
+static const IDCompositionVisual2Vtbl visual2_vtbl =
+{
+    visual2_QueryInterface,
+    visual2_AddRef,
+    visual2_Release,
+    visual2_SetOffsetXAnimation,
+    visual2_SetOffsetX,
+    visual2_SetOffsetYAnimation,
+    visual2_SetOffsetY,
+    visual2_SetTransformObject,
+    visual2_SetTransform,
+    visual2_SetTransformParent,
+    visual2_SetEffect,
+    visual2_SetBitmapInterpolationMode,
+    visual2_SetBorderMode,
+    visual2_SetClipObject,
+    visual2_SetClip,
+    visual2_SetContent,
+    visual2_AddVisual,
+    visual2_RemoveVisual,
+    visual2_RemoveAllVisuals,
+    visual2_SetCompositeMode,
+    visual2_SetOpacityMode, visual2_SetBackFaceVisibility,
+};
+
 static ULONG WINAPI target_AddRef(IDCompositionTarget *iface)
 {
     ULONG refs;
@@ -847,6 +1008,7 @@ static HRESULT WINAPI device_CreateVisual(IDCompositionDevice *iface, IDComposit
     if (!(visual = calloc(1, sizeof(*visual)))) return E_OUTOFMEMORY;
     if (!(state = calloc(1, sizeof(*state)))) { free(visual); return E_OUTOFMEMORY; }
     visual->IDCompositionVisual_iface.lpVtbl = &visual_vtbl;
+    visual->IDCompositionVisual2_iface.lpVtbl = &visual2_vtbl;
     visual->refs = 1;
     visual->device = device_from_iface(iface);
     device_AddRef(iface);
@@ -874,6 +1036,7 @@ static HRESULT WINAPI device_CreateTargetForHwnd(IDCompositionDevice *iface, HWN
 
     if (!out) return E_POINTER;
     *out = NULL;
+    if (!device->backend) return E_NOTIMPL;
     if (!(target = calloc(1, sizeof(*target)))) return E_OUTOFMEMORY;
     if (!(backend = calloc(1, sizeof(*backend)))) { free(target); return E_OUTOFMEMORY; }
     if (SUCCEEDED(hr = IWineDXGICompositionDevice_create_target(device->backend, hwnd, topmost, &base)))
@@ -1054,7 +1217,7 @@ static HRESULT capture_transaction(struct dcomp_device *device, struct transacti
             /* The existing image transport is device-local. Cross-creator
              * visuals are supported; cross-DXGI-device images are not yet. */
             hr = E_NOTIMPL;
-            if (state->content->device_identity != target->device->identity) goto done;
+            if (state->content->device_identity != target->device->rendering->identity) goto done;
             j = binding->source_count++;
             scene->nodes[i].source = j;
             if (state->content->surface)
@@ -1187,7 +1350,8 @@ static HRESULT WINAPI device_CheckDeviceState(IDCompositionDevice *iface, BOOL *
 
     if (!valid) return E_POINTER;
     *valid = FALSE;
-    if (FAILED(hr = IDXGIDevice_QueryInterface(device->dxgi_device, &IID_ID3D11Device, (void **)&d3d_device))) return hr;
+    if (!device->rendering) return E_NOTIMPL;
+    if (FAILED(hr = IDXGIDevice_QueryInterface(device->rendering->dxgi, &IID_ID3D11Device, (void **)&d3d_device))) return hr;
     *valid = SUCCEEDED(ID3D11Device_GetDeviceRemovedReason(d3d_device));
     ID3D11Device_Release(d3d_device);
     return S_OK;
@@ -1204,7 +1368,10 @@ static HRESULT WINAPI device_CreateSurface(IDCompositionDevice *iface, UINT widt
 {
     struct dcomp_device *device = device_from_iface(iface);
 
-    return dcomp_surface_create(iface, device->dxgi_device, &device->surfaces, width, height,
+    if (!surface) return E_POINTER;
+    *surface = NULL;
+    if (!device->rendering) return E_INVALIDARG;
+    return dcomp_surface_create(iface, device->rendering, &device->surfaces, NULL, width, height,
             pixel_format, alpha_mode, surface);
 }
 
@@ -1212,6 +1379,7 @@ static HRESULT WINAPI device_CreateVirtualSurface(IDCompositionDevice *iface, UI
 {
     if (!surface) return E_POINTER;
     *surface = NULL;
+    if (!device_from_iface(iface)->rendering) return E_INVALIDARG;
     return E_NOTIMPL;
 }
 
@@ -1339,30 +1507,227 @@ static const IDCompositionDeviceVtbl device_vtbl =
     device_CheckDeviceState,
 };
 
-HRESULT dcomp_device_create(IDXGIDevice *dxgi_device, REFIID iid, void **out)
+static HRESULT WINAPI device2_QueryInterface(IDCompositionDesktopDevice *iface, REFIID iid, void **out)
+{
+    return device_QueryInterface(&device2_from_iface(iface)->IDCompositionDevice_iface, iid, out);
+}
+
+static ULONG WINAPI device2_AddRef(IDCompositionDesktopDevice *iface)
+{
+    return device_AddRef(&device2_from_iface(iface)->IDCompositionDevice_iface);
+}
+
+static ULONG WINAPI device2_Release(IDCompositionDesktopDevice *iface)
+{
+    return device_Release(&device2_from_iface(iface)->IDCompositionDevice_iface);
+}
+
+static HRESULT WINAPI device2_Commit(IDCompositionDesktopDevice *iface)
+{
+    return device_Commit(&device2_from_iface(iface)->IDCompositionDevice_iface);
+}
+
+static HRESULT WINAPI device2_WaitForCommitCompletion(IDCompositionDesktopDevice *iface)
+{
+    return device_WaitForCommitCompletion(&device2_from_iface(iface)->IDCompositionDevice_iface);
+}
+
+static HRESULT WINAPI device2_GetFrameStatistics(IDCompositionDesktopDevice *iface, DCOMPOSITION_FRAME_STATISTICS *statistics)
+{
+    return device_GetFrameStatistics(&device2_from_iface(iface)->IDCompositionDevice_iface, statistics);
+}
+
+static HRESULT WINAPI device2_CreateSurface(IDCompositionDesktopDevice *iface, UINT width, UINT height, DXGI_FORMAT pixel_format, DXGI_ALPHA_MODE alpha_mode, IDCompositionSurface **surface)
+{
+    return device_CreateSurface(&device2_from_iface(iface)->IDCompositionDevice_iface, width, height, pixel_format, alpha_mode, surface);
+}
+
+static HRESULT WINAPI device2_CreateVirtualSurface(IDCompositionDesktopDevice *iface, UINT width, UINT height, DXGI_FORMAT pixel_format, DXGI_ALPHA_MODE alpha_mode, IDCompositionVirtualSurface **surface)
+{
+    return device_CreateVirtualSurface(&device2_from_iface(iface)->IDCompositionDevice_iface, width, height, pixel_format, alpha_mode, surface);
+}
+
+static HRESULT WINAPI device2_CreateTranslateTransform(IDCompositionDesktopDevice *iface, IDCompositionTranslateTransform **transform)
+{
+    return device_CreateTranslateTransform(&device2_from_iface(iface)->IDCompositionDevice_iface, transform);
+}
+
+static HRESULT WINAPI device2_CreateScaleTransform(IDCompositionDesktopDevice *iface, IDCompositionScaleTransform **transform)
+{
+    return device_CreateScaleTransform(&device2_from_iface(iface)->IDCompositionDevice_iface, transform);
+}
+
+static HRESULT WINAPI device2_CreateRotateTransform(IDCompositionDesktopDevice *iface, IDCompositionRotateTransform **transform)
+{
+    return device_CreateRotateTransform(&device2_from_iface(iface)->IDCompositionDevice_iface, transform);
+}
+
+static HRESULT WINAPI device2_CreateSkewTransform(IDCompositionDesktopDevice *iface, IDCompositionSkewTransform **transform)
+{
+    return device_CreateSkewTransform(&device2_from_iface(iface)->IDCompositionDevice_iface, transform);
+}
+
+static HRESULT WINAPI device2_CreateMatrixTransform(IDCompositionDesktopDevice *iface, IDCompositionMatrixTransform **transform)
+{
+    return device_CreateMatrixTransform(&device2_from_iface(iface)->IDCompositionDevice_iface, transform);
+}
+
+static HRESULT WINAPI device2_CreateTransformGroup(IDCompositionDesktopDevice *iface, IDCompositionTransform **transforms, UINT elements, IDCompositionTransform **transform_group)
+{
+    return device_CreateTransformGroup(&device2_from_iface(iface)->IDCompositionDevice_iface, transforms, elements, transform_group);
+}
+
+static HRESULT WINAPI device2_CreateTranslateTransform3D(IDCompositionDesktopDevice *iface, IDCompositionTranslateTransform3D **transform_3d)
+{
+    return device_CreateTranslateTransform3D(&device2_from_iface(iface)->IDCompositionDevice_iface, transform_3d);
+}
+
+static HRESULT WINAPI device2_CreateScaleTransform3D(IDCompositionDesktopDevice *iface, IDCompositionScaleTransform3D **transform_3d)
+{
+    return device_CreateScaleTransform3D(&device2_from_iface(iface)->IDCompositionDevice_iface, transform_3d);
+}
+
+static HRESULT WINAPI device2_CreateRotateTransform3D(IDCompositionDesktopDevice *iface, IDCompositionRotateTransform3D **transform_3d)
+{
+    return device_CreateRotateTransform3D(&device2_from_iface(iface)->IDCompositionDevice_iface, transform_3d);
+}
+
+static HRESULT WINAPI device2_CreateMatrixTransform3D(IDCompositionDesktopDevice *iface, IDCompositionMatrixTransform3D **transform_3d)
+{
+    return device_CreateMatrixTransform3D(&device2_from_iface(iface)->IDCompositionDevice_iface, transform_3d);
+}
+
+static HRESULT WINAPI device2_CreateTransform3DGroup(IDCompositionDesktopDevice *iface, IDCompositionTransform3D **transforms_3d, UINT elements, IDCompositionTransform3D **transform_3d_group)
+{
+    return device_CreateTransform3DGroup(&device2_from_iface(iface)->IDCompositionDevice_iface, transforms_3d, elements, transform_3d_group);
+}
+
+static HRESULT WINAPI device2_CreateEffectGroup(IDCompositionDesktopDevice *iface, IDCompositionEffectGroup **effect_group)
+{
+    return device_CreateEffectGroup(&device2_from_iface(iface)->IDCompositionDevice_iface, effect_group);
+}
+
+static HRESULT WINAPI device2_CreateRectangleClip(IDCompositionDesktopDevice *iface, IDCompositionRectangleClip **clip)
+{
+    return device_CreateRectangleClip(&device2_from_iface(iface)->IDCompositionDevice_iface, clip);
+}
+
+static HRESULT WINAPI device2_CreateAnimation(IDCompositionDesktopDevice *iface, IDCompositionAnimation **animation)
+{
+    return device_CreateAnimation(&device2_from_iface(iface)->IDCompositionDevice_iface, animation);
+}
+
+static HRESULT WINAPI device2_CreateTargetForHwnd(IDCompositionDesktopDevice *iface, HWND hwnd, BOOL topmost, IDCompositionTarget **out)
+{
+    return device_CreateTargetForHwnd(&device2_from_iface(iface)->IDCompositionDevice_iface, hwnd, topmost, out);
+}
+
+static HRESULT WINAPI device2_CreateSurfaceFromHandle(IDCompositionDesktopDevice *iface, HANDLE handle, IUnknown **surface)
+{
+    return device_CreateSurfaceFromHandle(&device2_from_iface(iface)->IDCompositionDevice_iface, handle, surface);
+}
+
+static HRESULT WINAPI device2_CreateSurfaceFromHwnd(IDCompositionDesktopDevice *iface, HWND hwnd, IUnknown **surface)
+{
+    return device_CreateSurfaceFromHwnd(&device2_from_iface(iface)->IDCompositionDevice_iface, hwnd, surface);
+}
+
+static HRESULT WINAPI device2_CreateVisual(IDCompositionDesktopDevice *iface, IDCompositionVisual2 **out)
+{
+    IDCompositionVisual *visual;
+    HRESULT hr;
+
+    if (!out) return E_POINTER;
+    *out = NULL;
+    if (FAILED(hr = device_CreateVisual(&device2_from_iface(iface)->IDCompositionDevice_iface, &visual))) return hr;
+    hr = IDCompositionVisual_QueryInterface(visual, &IID_IDCompositionVisual2, (void **)out);
+    IDCompositionVisual_Release(visual);
+    return hr;
+}
+
+static HRESULT WINAPI device2_CreateSurfaceFactory(IDCompositionDesktopDevice *iface,
+        IUnknown *rendering_device, IDCompositionSurfaceFactory **out)
+{
+    struct dcomp_device *device = device2_from_iface(iface);
+    HRESULT hr;
+
+    device_AddRef(&device->IDCompositionDevice_iface);
+    hr = dcomp_surface_factory_create(&device->IDCompositionDevice_iface, &device->surfaces, rendering_device, out);
+    device_Release(&device->IDCompositionDevice_iface);
+    return hr;
+}
+
+static const IDCompositionDesktopDeviceVtbl device2_vtbl =
+{
+    device2_QueryInterface,
+    device2_AddRef,
+    device2_Release,
+    device2_Commit,
+    device2_WaitForCommitCompletion,
+    device2_GetFrameStatistics,
+    device2_CreateVisual,
+    device2_CreateSurfaceFactory,
+    device2_CreateSurface,
+    device2_CreateVirtualSurface,
+    device2_CreateTranslateTransform,
+    device2_CreateScaleTransform,
+    device2_CreateRotateTransform,
+    device2_CreateSkewTransform,
+    device2_CreateMatrixTransform,
+    device2_CreateTransformGroup,
+    device2_CreateTranslateTransform3D,
+    device2_CreateScaleTransform3D,
+    device2_CreateRotateTransform3D,
+    device2_CreateMatrixTransform3D,
+    device2_CreateTransform3DGroup,
+    device2_CreateEffectGroup,
+    device2_CreateRectangleClip,
+    device2_CreateAnimation,
+    device2_CreateTargetForHwnd,
+    device2_CreateSurfaceFromHandle,
+    device2_CreateSurfaceFromHwnd,
+};
+
+static HRESULT create_device(IUnknown *rendering_device, unsigned int version, REFIID iid, void **out)
 {
     struct dcomp_device *device;
     HRESULT hr;
 
     if (!out) return E_POINTER;
     *out = NULL;
-    if (!dxgi_device || !iid) return E_INVALIDARG;
-    if (!IsEqualGUID(iid, &IID_IUnknown) && !IsEqualGUID(iid, &IID_IDCompositionDevice)) return E_NOINTERFACE;
+    if (!iid || (version == 1 && !rendering_device)) return E_INVALIDARG;
+    if (!IsEqualGUID(iid, &IID_IUnknown) && !IsEqualGUID(iid, &IID_IDCompositionDevice)
+            && !(version >= 2 && (IsEqualGUID(iid, &IID_IDCompositionDevice2)
+            || IsEqualGUID(iid, &IID_IDCompositionDesktopDevice)))) return E_NOINTERFACE;
     if (!(device = calloc(1, sizeof(*device)))) return E_OUTOFMEMORY;
     dcomp_surfaces_init(&device->surfaces);
-    if (FAILED(hr = IDXGIDevice_QueryInterface(dxgi_device, &IID_IWineDXGICompositionDevice, (void **)&device->backend)))
-        goto failed;
-    if (FAILED(hr = IDXGIDevice_QueryInterface(dxgi_device, &IID_IUnknown, (void **)&device->identity))) goto failed;
+    if (rendering_device)
+    {
+        if (FAILED(hr = dcomp_rendering_device_create(rendering_device, version >= 2, &device->rendering))) goto failed;
+        if (FAILED(hr = IDXGIDevice_QueryInterface(device->rendering->dxgi, &IID_IWineDXGICompositionDevice,
+                (void **)&device->backend))) goto failed;
+    }
     if (FAILED(hr = acquire_system(&device->system))) goto failed;
     device->IDCompositionDevice_iface.lpVtbl = &device_vtbl;
+    device->IDCompositionDesktopDevice_iface.lpVtbl = &device2_vtbl;
     device->refs = 1;
-    device->dxgi_device = dxgi_device;
-    IDXGIDevice_AddRef(dxgi_device);
-    *out = &device->IDCompositionDevice_iface;
-    return S_OK;
+    device->version = version;
+    hr = device_QueryInterface(&device->IDCompositionDevice_iface, iid, out);
+    device_Release(&device->IDCompositionDevice_iface);
+    return hr;
 failed:
-    if (device->identity) IUnknown_Release(device->identity);
     if (device->backend) IWineDXGICompositionDevice_Release(device->backend);
+    dcomp_rendering_device_release(device->rendering);
     free(device);
     return hr;
+}
+
+HRESULT dcomp_device_create(IDXGIDevice *dxgi_device, REFIID iid, void **out)
+{
+    return create_device((IUnknown *)dxgi_device, 1, iid, out);
+}
+
+HRESULT dcomp_device_create2(IUnknown *rendering_device, REFIID iid, void **out)
+{
+    return create_device(rendering_device, 2, iid, out);
 }

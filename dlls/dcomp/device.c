@@ -33,9 +33,7 @@ HRESULT WINAPI DCompositionCreateDevice(IDXGIDevice *dxgi_device, REFIID iid, vo
 
 HRESULT WINAPI DCompositionCreateDevice2(IUnknown *rendering_device, REFIID iid, void **device)
 {
-    FIXME("%p, %s, %p.\n", rendering_device, debugstr_guid(iid), device);
-
-    return E_NOTIMPL;
+    return dcomp_device_create2(rendering_device, iid, device);
 }
 
 HRESULT WINAPI DCompositionCreateDevice3(IUnknown *rendering_device, REFIID iid, void **device)

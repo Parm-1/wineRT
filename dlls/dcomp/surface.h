@@ -28,6 +28,16 @@ struct dcomp_surface;
 struct dcomp_surface_frame;
 struct surface_update;
 
+/* Immutable rendering association, shared by the device's implicit factory,
+ * explicit factories and their surfaces. COM callbacks run outside the graph lock. */
+struct dcomp_rendering_device
+{
+    LONG refs;
+    IDXGIDevice *dxgi;
+    ID2D1Device *d2d;
+    IUnknown *identity;
+};
+
 struct dcomp_surface_device
 {
     struct list surfaces;
@@ -50,11 +60,17 @@ struct dcomp_surface_snapshot
 };
 
 void dcomp_surfaces_init(struct dcomp_surface_device *device);
-HRESULT dcomp_surface_create(IDCompositionDevice *owner, IDXGIDevice *device,
-        struct dcomp_surface_device *state, unsigned int width, unsigned int height,
+HRESULT dcomp_rendering_device_create(IUnknown *device, BOOL allow_d2d, struct dcomp_rendering_device **out);
+void dcomp_rendering_device_addref(struct dcomp_rendering_device *device);
+void dcomp_rendering_device_release(struct dcomp_rendering_device *device);
+HRESULT dcomp_surface_factory_create(IDCompositionDevice *owner, struct dcomp_surface_device *state,
+        IUnknown *rendering_device, IDCompositionSurfaceFactory **out);
+HRESULT dcomp_surface_create(IDCompositionDevice *owner, struct dcomp_rendering_device *device,
+        struct dcomp_surface_device *state, IDCompositionSurfaceFactory *factory, unsigned int width, unsigned int height,
         DXGI_FORMAT format, DXGI_ALPHA_MODE alpha, IDCompositionSurface **out);
 struct dcomp_surface *dcomp_surface_from_iface(IDCompositionSurface *iface);
 BOOL dcomp_surface_has_device(struct dcomp_surface *surface, IDCompositionDevice *device);
+IUnknown *dcomp_surface_device_identity(struct dcomp_surface *surface);
 DXGI_ALPHA_MODE dcomp_surface_alpha(struct dcomp_surface *surface);
 ULONG dcomp_surface_addref(struct dcomp_surface *surface);
 ULONG dcomp_surface_release(struct dcomp_surface *surface);
