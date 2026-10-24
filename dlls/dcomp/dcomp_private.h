@@ -32,6 +32,7 @@ struct wined3d_device_parent;
 #include "wine/winedxgi.h"
 
 HRESULT dcomp_device_create(IDXGIDevice *dxgi_device, REFIID iid, void **out);
+HRESULT dcomp_device_create2(IUnknown *rendering_device, REFIID iid, void **out);
 
 struct dcomp_compositor;
 struct dcomp_batch;
