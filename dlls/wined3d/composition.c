@@ -51,10 +51,12 @@ static void composition_image_init(void *object)
     struct composition_image_init *args = object;
     struct wined3d_composition_image *image = args->image;
     struct wined3d_texture *texture = image->texture;
+    struct wined3d_context *context;
     struct wined3d_context_gl *context_gl;
     const struct wined3d_gl_info *gl_info;
 
-    context_gl = wined3d_context_gl(context_acquire(texture->resource.device, texture, 0));
+    if (!(context = context_acquire(texture->resource.device, texture, 0))) return;
+    context_gl = wined3d_context_gl(context);
     gl_info = context_gl->gl_info;
     args->hr = E_FAIL;
     if (!context_gl->valid) goto done;
@@ -68,7 +70,7 @@ static void composition_image_init(void *object)
 
     /* The snapshot copy precedes this callback on the device's command stream.
      * Offscreen textures use its current context. Flush the fence so a different
-     * context in this device's share group can wait without a CPU/GPU stall. */
+     * context in this device's share group can wait on the GPU dependency. */
     image->sync = GL_EXTCALL(glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0));
     gl_info->gl_ops.gl.p_glFlush();
     if (image->sync && gl_info->gl_ops.gl.p_glGetError() == GL_NO_ERROR)
@@ -89,6 +91,8 @@ HRESULT CDECL wined3d_composition_image_create(struct wined3d_texture *texture,
     struct composition_image_init args;
     struct wined3d_composition_image *image;
 
+    TRACE("texture %p, out %p.\n", texture, out);
+
     *out = NULL;
     if (!composition_supported(device)) return WINED3DERR_NOTAVAILABLE;
     if (texture->resource.type != WINED3D_RTYPE_TEXTURE_2D || texture->level_count != 1
@@ -97,6 +101,7 @@ HRESULT CDECL wined3d_composition_image_create(struct wined3d_texture *texture,
     if (!(image = calloc(1, sizeof(*image)))) return E_OUTOFMEMORY;
     image->texture = texture;
     args.image = image;
+    args.hr = E_FAIL;
     wined3d_cs_execute(device->cs, composition_image_init, &args);
     if (FAILED(args.hr))
     {
@@ -112,10 +117,12 @@ HRESULT CDECL wined3d_composition_image_create(struct wined3d_texture *texture,
 static void composition_image_cleanup(void *object)
 {
     struct wined3d_composition_image *image = object;
+    struct wined3d_context *context;
     struct wined3d_context_gl *context_gl;
     const struct wined3d_gl_info *gl_info;
 
-    context_gl = wined3d_context_gl(context_acquire(image->texture->resource.device, NULL, 0));
+    if (!(context = context_acquire(image->texture->resource.device, NULL, 0))) return;
+    context_gl = wined3d_context_gl(context);
     gl_info = context_gl->gl_info;
     /* GL retains the sync and texture storage for already submitted consumers. */
     if (context_gl->valid) GL_EXTCALL(glDeleteSync(image->sync));
@@ -143,10 +150,12 @@ static void composition_target_init(void *object)
 {
     struct composition_target_init *args = object;
     struct wined3d_composition_target *target = args->target;
+    struct wined3d_context *context;
     struct wined3d_context_gl *context_gl;
     DWORD error;
 
-    context_gl = wined3d_context_gl(context_acquire(target->device, NULL, 0));
+    if (!(context = context_acquire(target->device, NULL, 0))) return;
+    context_gl = wined3d_context_gl(context);
     args->hr = E_FAIL;
     if (!context_gl->valid) goto done;
     if (!context_gl->gl_info->supported[ARB_SYNC] || !context_gl->gl_info->fbo_ops.glBlitFramebuffer)
@@ -168,6 +177,8 @@ HRESULT CDECL wined3d_composition_target_create(struct wined3d_device *device, H
     struct wined3d_composition_target *target;
     struct composition_target_init args;
 
+    TRACE("device %p, window %p, topmost %#x, out %p.\n", device, window, topmost, out);
+
     *out = NULL;
     if (!composition_supported(device)) return WINED3DERR_NOTAVAILABLE;
     if (!(target = calloc(1, sizeof(*target)))) return E_OUTOFMEMORY;
@@ -175,6 +186,7 @@ HRESULT CDECL wined3d_composition_target_create(struct wined3d_device *device, H
     target->window = window;
     args.target = target;
     args.topmost = topmost;
+    args.hr = E_FAIL;
     wined3d_cs_execute(device->cs, composition_target_init, &args);
     if (FAILED(args.hr))
     {
@@ -207,6 +219,7 @@ static void composition_present(void *object)
 {
     struct composition_present *args = object;
     struct wined3d_composition_target *target = args->target;
+    struct wined3d_context *context;
     struct wined3d_context_gl *context_gl;
     const struct wined3d_gl_info *gl_info;
     RECT rect;
@@ -221,7 +234,9 @@ static void composition_present(void *object)
         args->hr = S_FALSE;
         return;
     }
-    context_gl = wined3d_context_gl(context_acquire(target->device, NULL, 0));
+    args->hr = E_FAIL;
+    if (!(context = context_acquire(target->device, args->image->texture, 0))) return;
+    context_gl = wined3d_context_gl(context);
     gl_info = context_gl->gl_info;
     args->hr = E_FAIL;
     if (context_gl->valid)
@@ -237,7 +252,7 @@ static void composition_present(void *object)
 HRESULT CDECL wined3d_composition_target_present(struct wined3d_composition_target *target,
         struct wined3d_composition_image *image, BOOL ignore_alpha)
 {
-    struct composition_present args = {target, image, ignore_alpha};
+    struct composition_present args = {target, image, ignore_alpha, E_FAIL};
     struct wined3d_resource *resource = &image->texture->resource;
 
     if (resource->device != target->device) return WINED3DERR_INVALIDCALL;
