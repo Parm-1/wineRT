@@ -478,6 +478,9 @@ struct wined3d_fence
     struct wined3d_context_gl *context_gl;
 };
 
+HRESULT wined3d_context_gl_present_composition(struct wined3d_context_gl *context_gl,
+        HDC dc, struct wined3d_texture *texture, const SIZE *size, BOOL ignore_alpha);
+
 HRESULT wined3d_fence_create(struct wined3d_device *device, struct wined3d_fence **fence);
 void wined3d_fence_destroy(struct wined3d_fence *fence);
 void wined3d_fence_issue(struct wined3d_fence *fence, struct wined3d_device *device);

@@ -3728,6 +3728,7 @@ static inline void wined3d_device_context_unlock(struct wined3d_device_context *
 struct wined3d_cs *wined3d_cs_create(struct wined3d_device *device,
         const enum wined3d_feature_level *levels, unsigned int level_count);
 void wined3d_cs_destroy(struct wined3d_cs *cs);
+void wined3d_cs_execute(struct wined3d_cs *cs, void (*callback)(void *object), void *object);
 void wined3d_cs_destroy_object(struct wined3d_cs *cs,
         void (*callback)(void *object), void *object);
 void wined3d_cs_emit_add_dirty_texture_region(struct wined3d_cs *cs,

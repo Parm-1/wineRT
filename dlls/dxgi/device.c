@@ -61,6 +61,13 @@ static HRESULT STDMETHODCALLTYPE dxgi_device_QueryInterface(IWineDXGIDevice *ifa
         return S_OK;
     }
 
+    if (IsEqualGUID(riid, &IID_IWineDXGICompositionDevice))
+    {
+        IUnknown_AddRef(iface);
+        *object = &device->IWineDXGICompositionDevice_iface;
+        return S_OK;
+    }
+
     if (device->child_layer)
     {
         TRACE("Forwarding to child layer %p.\n", device->child_layer);
@@ -524,6 +531,7 @@ HRESULT dxgi_device_init(struct dxgi_device *device, struct dxgi_device_layer *l
     }
 
     device->IWineDXGIDevice_iface.lpVtbl = &dxgi_device_vtbl;
+    dxgi_composition_device_init(device);
     device->IWineDXGISwapChainFactory_iface.lpVtbl = &dxgi_swapchain_factory_vtbl;
     device->refcount = 1;
     wined3d_mutex_lock();
