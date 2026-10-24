@@ -45,7 +45,7 @@ struct frame_source
     IWineDXGICompositionSubscription *subscription;
     struct frame_wait wait;
     LONG dirty;
-    BOOL pending;
+    BOOL pending, immutable;
 };
 
 struct frame_job
@@ -171,8 +171,25 @@ static HRESULT destroy_batch(struct dcomp_batch *batch, BOOL clear, const struct
     return hr;
 }
 
+static HRESULT image_size(IWineDXGICompositionImage *image, unsigned int *width, unsigned int *height)
+{
+    ID3D11Texture2D *texture;
+    D3D11_TEXTURE2D_DESC desc;
+    HRESULT hr;
+
+    *width = *height = 0;
+    if (!image) return S_OK;
+    if (FAILED(hr = IWineDXGICompositionImage_get_resource(image, &IID_ID3D11Texture2D, (void **)&texture))) return hr;
+    ID3D11Texture2D_GetDesc(texture, &desc);
+    ID3D11Texture2D_Release(texture);
+    *width = desc.Width;
+    *height = desc.Height;
+    return S_OK;
+}
+
 static HRESULT prepare_job(struct frame_job *job, const struct dcomp_scene_binding *binding, BOOL geometry)
 {
+    const struct dcomp_scene_source *input;
     struct frame_source *source;
     unsigned int i, j, *map = NULL;
     IUnknown *identity;
@@ -193,25 +210,45 @@ static HRESULT prepare_job(struct frame_job *job, const struct dcomp_scene_bindi
     }
     for (i = 0; i < binding->source_count; ++i)
     {
-        if (!binding->sources[i].source) { hr = E_INVALIDARG; goto done; }
-        if (binding->sources[i].alpha_mode != DXGI_ALPHA_MODE_PREMULTIPLIED
-                && binding->sources[i].alpha_mode != DXGI_ALPHA_MODE_IGNORE) { hr = E_NOTIMPL; goto done; }
-        if (FAILED(hr = IWineDXGICompositionSwapChain2_QueryInterface(binding->sources[i].source,
-                &IID_IUnknown, (void **)&identity))) goto done;
+        input = &binding->sources[i];
+        if (input->alpha_mode != DXGI_ALPHA_MODE_PREMULTIPLIED
+                && input->alpha_mode != DXGI_ALPHA_MODE_IGNORE) { hr = E_NOTIMPL; goto done; }
+        identity = NULL;
+        if (input->type == DCOMP_SOURCE_SWAPCHAIN)
+        {
+            if (!input->source || input->image) { hr = E_INVALIDARG; goto done; }
+            if (FAILED(hr = IWineDXGICompositionSwapChain2_QueryInterface(input->source,
+                    &IID_IUnknown, (void **)&identity))) goto done;
+        }
+        else if (input->type == DCOMP_SOURCE_IMAGE)
+        {
+            if (input->source) { hr = E_INVALIDARG; goto done; }
+            if (input->image && FAILED(hr = IWineDXGICompositionImage_QueryInterface(input->image,
+                    &IID_IUnknown, (void **)&identity))) goto done;
+        }
+        else { hr = E_INVALIDARG; goto done; }
         for (j = 0; j < job->source_count; ++j)
-            if (job->sources[j].identity == identity) break;
+            if (identity && job->sources[j].identity == identity
+                    && job->sources[j].immutable == (input->type == DCOMP_SOURCE_IMAGE)) break;
         map[i] = j;
         if (j < job->source_count)
         {
             IUnknown_Release(identity);
-            if (job->frames[j].alpha_mode != binding->sources[i].alpha_mode) { hr = E_INVALIDARG; goto done; }
+            if (job->frames[j].alpha_mode != input->alpha_mode) { hr = E_INVALIDARG; goto done; }
             continue;
         }
         source = &job->sources[job->source_count++];
         source->identity = identity;
+        source->immutable = input->type == DCOMP_SOURCE_IMAGE;
+        job->frames[j].alpha_mode = input->alpha_mode;
+        if (source->immutable)
+        {
+            if ((job->frames[j].image = input->image)) IWineDXGICompositionImage_AddRef(input->image);
+            if (FAILED(hr = image_size(input->image, &job->frames[j].width, &job->frames[j].height))) goto done;
+            continue;
+        }
         source->pending = TRUE;
-        job->frames[j].alpha_mode = binding->sources[i].alpha_mode;
-        if (FAILED(hr = IWineDXGICompositionSwapChain2_subscribe(binding->sources[i].source, &source->subscription))) goto done;
+        if (FAILED(hr = IWineDXGICompositionSwapChain2_subscribe(input->source, &source->subscription))) goto done;
         if (FAILED(hr = IWineDXGICompositionSubscription_get_event(source->subscription, &source->wait.event))) goto done;
         source->wait.source = source;
         if (FAILED(hr = create_frame_wait(&source->wait, job, SOURCE_CHANGED))) goto done;
@@ -226,7 +263,7 @@ static HRESULT prepare_batch(struct dcomp_compositor *compositor, const struct d
         const struct dcomp_scene_binding *scenes, unsigned int count, struct dcomp_batch **out)
 {
     struct dcomp_scene_binding binding = {0};
-    struct dcomp_scene_source source;
+    struct dcomp_scene_source source = {0};
     struct dcomp_batch *batch;
     struct frame_job *job;
     unsigned int i, j;
@@ -294,8 +331,7 @@ static HRESULT acquire_source(struct frame_job *job, unsigned int index)
     struct frame_source *source = &job->sources[index];
     struct dcomp_scene_frame *frame = &job->frames[index];
     IWineDXGICompositionImage *image = NULL;
-    ID3D11Texture2D *texture;
-    D3D11_TEXTURE2D_DESC desc = {0};
+    unsigned int width = 0, height = 0;
     UINT64 sequence;
     HRESULT hr;
 
@@ -303,17 +339,15 @@ static HRESULT acquire_source(struct frame_job *job, unsigned int index)
             &IID_IWineDXGICompositionImage, (void **)&image, &sequence))) return hr;
     if (image && job->scene)
     {
-        if (FAILED(hr = IWineDXGICompositionImage_get_resource(image, &IID_ID3D11Texture2D, (void **)&texture)))
+        if (FAILED(hr = image_size(image, &width, &height)))
         {
             IWineDXGICompositionImage_Release(image);
             return hr;
         }
-        ID3D11Texture2D_GetDesc(texture, &desc);
-        ID3D11Texture2D_Release(texture);
     }
     if (frame->image) IWineDXGICompositionImage_Release(frame->image);
     frame->image = image;
-    frame->width = desc.Width; frame->height = desc.Height;
+    frame->width = width; frame->height = height;
     source->pending = FALSE;
     SetThreadpoolWait(source->wait.wait, source->wait.event, NULL);
     return S_OK;

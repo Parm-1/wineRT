@@ -26,6 +26,7 @@
 #include "dcomp_private.h"
 #include "dcomp.h"
 #include "objects.h"
+#include "surface.h"
 #include "d3d11.h"
 #include "wine/debug.h"
 #include "wine/list.h"
@@ -40,6 +41,7 @@ struct content
 {
     LONG refs;
     IWineDXGICompositionSwapChain2 *source;
+    struct dcomp_surface *surface;
     IUnknown *device_identity;
     DXGI_ALPHA_MODE alpha;
 };
@@ -70,6 +72,7 @@ struct dcomp_device
     IUnknown *identity;
     IWineDXGICompositionDevice *backend;
     struct dcomp_system *system;
+    struct dcomp_surface_device surfaces;
     UINT64 serial;
 };
 
@@ -113,6 +116,8 @@ struct transaction
     struct root_snapshot *targets;
     struct dcomp_object_capture *objects;
     unsigned int object_count;
+    struct dcomp_surface_capture *surfaces;
+    unsigned int surface_count;
 };
 struct garbage
 {
@@ -146,7 +151,8 @@ static void garbage_init(struct garbage *garbage)
 static void content_release(struct content *content)
 {
     if (!content || InterlockedDecrement(&content->refs)) return;
-    IWineDXGICompositionSwapChain2_Release(content->source);
+    if (content->source) IWineDXGICompositionSwapChain2_Release(content->source);
+    if (content->surface) dcomp_surface_release(content->surface);
     IUnknown_Release(content->device_identity);
     free(content);
 }
@@ -580,9 +586,11 @@ static HRESULT WINAPI visual_SetClipObject(IDCompositionVisual *iface, IDComposi
     return S_OK;
 }
 
-static HRESULT create_content(IUnknown *object, struct content **out)
+static HRESULT create_content(struct dcomp_device *owner, IUnknown *object, struct content **out)
 {
     struct content *content;
+    IDCompositionSurface *surface;
+    struct dcomp_surface *impl;
     IDXGISwapChain1 *swapchain;
     IDXGIDevice *device;
     DXGI_SWAP_CHAIN_DESC1 desc;
@@ -590,6 +598,21 @@ static HRESULT create_content(IUnknown *object, struct content **out)
 
     *out = NULL;
     if (!object) return S_OK;
+    if (SUCCEEDED(IUnknown_QueryInterface(object, &IID_IDCompositionSurface, (void **)&surface)))
+    {
+        impl = dcomp_surface_from_iface(surface);
+        if (!impl || !dcomp_surface_has_device(impl, &owner->IDCompositionDevice_iface))
+        { IDCompositionSurface_Release(surface); return E_INVALIDARG; }
+        if (!(content = calloc(1, sizeof(*content))))
+        { IDCompositionSurface_Release(surface); return E_OUTOFMEMORY; }
+        content->refs = 1;
+        content->surface = impl;
+        content->alpha = dcomp_surface_alpha(impl);
+        content->device_identity = owner->identity;
+        IUnknown_AddRef(content->device_identity);
+        *out = content;
+        return S_OK;
+    }
     if (FAILED(IUnknown_QueryInterface(object, &IID_IDXGISwapChain1, (void **)&swapchain))) return E_NOTIMPL;
     if (!(content = calloc(1, sizeof(*content)))) { IDXGISwapChain1_Release(swapchain); return E_OUTOFMEMORY; }
     content->refs = 1;
@@ -624,7 +647,7 @@ static HRESULT WINAPI visual_SetContent(IDCompositionVisual *iface, IUnknown *ob
     struct garbage garbage;
     HRESULT hr;
 
-    if (FAILED(hr = create_content(object, &content))) return hr;
+    if (FAILED(hr = create_content(visual_from_iface(iface)->device, object, &content))) return hr;
     if (!(state = lock_state(visual_from_iface(iface), &garbage))) { content_release(content); return E_OUTOFMEMORY; }
     old = state->content;
     state->content = content;
@@ -867,6 +890,7 @@ struct scene_input
     struct dcomp_scene_node *nodes;
     struct dcomp_scene_source *sources;
     struct content **contents;
+    struct dcomp_surface_snapshot *surface_sources;
     unsigned int content_count;
     struct target_backend *backend;
 };
@@ -884,11 +908,16 @@ static void release_inputs(struct scene_inputs *inputs)
 
     for (i = 0; i < inputs->count; ++i)
     {
-        for (j = 0; j < inputs->scenes[i].content_count; ++j) content_release(inputs->scenes[i].contents[j]);
+        for (j = 0; j < inputs->scenes[i].content_count; ++j)
+        {
+            dcomp_surface_release_snapshot(&inputs->scenes[i].surface_sources[j]);
+            content_release(inputs->scenes[i].contents[j]);
+        }
         backend_release(inputs->scenes[i].backend);
         free(inputs->scenes[i].nodes);
         free(inputs->scenes[i].sources);
         free(inputs->scenes[i].contents);
+        free(inputs->scenes[i].surface_sources);
     }
     free(inputs->scenes);
     free(inputs->bindings);
@@ -918,6 +947,7 @@ static HRESULT capture_transaction(struct dcomp_device *device, struct transacti
     tx->epoch = graph_epoch;
     if (graph_epoch == ~(UINT64)0) return HRESULT_FROM_WIN32(ERROR_ARITHMETIC_OVERFLOW);
     if (FAILED(hr = dcomp_objects_capture(&device->IDCompositionDevice_iface, &tx->objects, &tx->object_count))) return hr;
+    if (FAILED(hr = dcomp_surfaces_capture(&device->surfaces, &tx->surfaces, &tx->surface_count))) return hr;
     hr = E_OUTOFMEMORY;
     LIST_FOR_EACH_ENTRY(visual, &visuals, struct dcomp_visual, entry)
     {
@@ -996,6 +1026,7 @@ static HRESULT capture_transaction(struct dcomp_device *device, struct transacti
         hr = E_OUTOFMEMORY;
         if (count && (!(scene->nodes = calloc(count, sizeof(*scene->nodes)))
                 || !(scene->sources = calloc(count, sizeof(*scene->sources)))
+                || !(scene->surface_sources = calloc(count, sizeof(*scene->surface_sources)))
                 || !(scene->contents = calloc(count, sizeof(*scene->contents))))) goto done;
         binding->node_count = count;
         binding->nodes = scene->nodes;
@@ -1016,7 +1047,12 @@ static HRESULT capture_transaction(struct dcomp_device *device, struct transacti
             if (state->content->device_identity != target->device->identity) goto done;
             j = binding->source_count++;
             scene->nodes[i].source = j;
-            scene->sources[j].source = state->content->source;
+            if (state->content->surface)
+            {
+                scene->sources[j].type = DCOMP_SOURCE_IMAGE;
+                dcomp_surface_select(state->content->surface, &device->surfaces, &scene->surface_sources[j]);
+            }
+            else scene->sources[j].source = state->content->source;
             scene->sources[j].alpha_mode = state->content->alpha;
             scene->contents[scene->content_count++] = state->content;
             InterlockedIncrement(&state->content->refs);
@@ -1036,7 +1072,11 @@ static void finish_transaction(struct transaction *tx, BOOL adopt, struct garbag
     unsigned int i;
 
     list_remove(&tx->entry);
-    if (adopt) dcomp_objects_adopt(tx->objects, tx->object_count);
+    if (adopt)
+    {
+        dcomp_objects_adopt(tx->objects, tx->object_count);
+        dcomp_surfaces_adopt(tx->surfaces, tx->surface_count);
+    }
     for (i = 0; i < tx->visual_count; ++i)
     {
         visual = tx->visuals[i].visual;
@@ -1064,6 +1104,7 @@ static HRESULT WINAPI device_Commit(IDCompositionDevice *iface)
     struct transaction tx;
     struct garbage garbage;
     UINT64 serial;
+    unsigned int i, j;
     BOOL retry, published;
     HRESULT hr;
 
@@ -1075,6 +1116,13 @@ static HRESULT WINAPI device_Commit(IDCompositionDevice *iface)
         AcquireSRWLockExclusive(&dcomp_graph_lock);
         hr = capture_transaction(device, &tx, &inputs);
         ReleaseSRWLockExclusive(&dcomp_graph_lock);
+        if (SUCCEEDED(hr)) hr = dcomp_surfaces_prepare(tx.surfaces, tx.surface_count);
+        if (SUCCEEDED(hr))
+            for (i = 0; i < inputs.count; ++i)
+                for (j = 0; j < inputs.bindings[i].source_count; ++j)
+                    if (inputs.scenes[i].sources[j].type == DCOMP_SOURCE_IMAGE)
+                        inputs.scenes[i].sources[j].image = dcomp_surface_image(
+                                &inputs.scenes[i].surface_sources[j], tx.surfaces);
         if (SUCCEEDED(hr)) hr = dcomp_compositor_prepare_scenes(device->system->compositor,
                 inputs.bindings, inputs.count, &batch);
         AcquireSRWLockExclusive(&dcomp_graph_lock);
@@ -1094,6 +1142,7 @@ static HRESULT WINAPI device_Commit(IDCompositionDevice *iface)
         dcomp_compositor_discard(displaced);
         release_inputs(&inputs);
         dcomp_objects_release_capture(tx.objects, tx.object_count);
+        dcomp_surfaces_release_capture(tx.surfaces, tx.surface_count);
         free(tx.visuals);
         free(tx.targets);
         garbage_destroy(&garbage);
@@ -1138,9 +1187,10 @@ static HRESULT WINAPI device_GetFrameStatistics(IDCompositionDevice *iface, DCOM
 
 static HRESULT WINAPI device_CreateSurface(IDCompositionDevice *iface, UINT width, UINT height, DXGI_FORMAT pixel_format, DXGI_ALPHA_MODE alpha_mode, IDCompositionSurface **surface)
 {
-    if (!surface) return E_POINTER;
-    *surface = NULL;
-    return E_NOTIMPL;
+    struct dcomp_device *device = device_from_iface(iface);
+
+    return dcomp_surface_create(iface, device->dxgi_device, &device->surfaces, width, height,
+            pixel_format, alpha_mode, surface);
 }
 
 static HRESULT WINAPI device_CreateVirtualSurface(IDCompositionDevice *iface, UINT width, UINT height, DXGI_FORMAT pixel_format, DXGI_ALPHA_MODE alpha_mode, IDCompositionVirtualSurface **surface)
@@ -1284,6 +1334,7 @@ HRESULT dcomp_device_create(IDXGIDevice *dxgi_device, REFIID iid, void **out)
     if (!dxgi_device || !iid) return E_INVALIDARG;
     if (!IsEqualGUID(iid, &IID_IUnknown) && !IsEqualGUID(iid, &IID_IDCompositionDevice)) return E_NOINTERFACE;
     if (!(device = calloc(1, sizeof(*device)))) return E_OUTOFMEMORY;
+    dcomp_surfaces_init(&device->surfaces);
     if (FAILED(hr = IDXGIDevice_QueryInterface(dxgi_device, &IID_IWineDXGICompositionDevice, (void **)&device->backend)))
         goto failed;
     if (FAILED(hr = IDXGIDevice_QueryInterface(dxgi_device, &IID_IUnknown, (void **)&device->identity))) goto failed;
