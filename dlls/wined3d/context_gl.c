@@ -3351,7 +3351,15 @@ HRESULT wined3d_context_gl_present_composition(struct wined3d_context_gl *contex
 
     if (!wglMakeCurrent(dc, context_gl->gl_ctx)) goto restore;
     context->last_was_blit = FALSE;
-    wined3d_context_gl_apply_blit_state(context_gl, context->device);
+    /* Framebuffer blits do not use shaders or the application's render target.
+     * The latter may no longer exist when presenting a retained image. */
+    gl_info->gl_ops.gl.p_glDisable(GL_SCISSOR_TEST);
+    gl_info->gl_ops.gl.p_glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    if (gl_info->supported[ARB_FRAMEBUFFER_SRGB])
+    {
+        gl_info->gl_ops.gl.p_glDisable(GL_FRAMEBUFFER_SRGB);
+        context_invalidate_state(context, STATE_SHADER(WINED3D_SHADER_TYPE_PIXEL));
+    }
     wined3d_context_gl_apply_fbo_state_explicit(context_gl, GL_READ_FRAMEBUFFER,
             &texture->resource, 0, NULL, 0, WINED3D_LOCATION_TEXTURE_RGB);
     gl_info->gl_ops.gl.p_glReadBuffer(GL_COLOR_ATTACHMENT0);
@@ -3363,6 +3371,7 @@ HRESULT wined3d_context_gl_present_composition(struct wined3d_context_gl *contex
     wined3d_context_gl_apply_draw_buffers(context_gl, context_generate_rt_mask(GL_BACK));
     context_gl->draw_buffers_mask = context_generate_rt_mask(GL_BACK);
     gl_info->gl_ops.gl.p_glViewport(0, 0, size->cx, size->cy);
+    context->viewport_count = WINED3D_MAX_VIEWPORTS;
     if (gl_info->fbo_ops.glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
         goto restore;
 
@@ -3382,14 +3391,12 @@ restore:
     context_invalidate_state(context, STATE_FRAMEBUFFER);
     context_invalidate_state(context, STATE_VIEWPORT);
     context_invalidate_state(context, STATE_BLEND);
+    context_invalidate_state(context, STATE_RASTERIZER);
     context->last_was_blit = FALSE;
     context->last_was_ffp_blit = FALSE;
-    if (!wglMakeCurrent(context_gl->dc, context_gl->gl_ctx))
-    {
-        context_gl->needs_set = 1;
-        wined3d_context_gl_set_current(NULL);
-        hr = E_FAIL;
-    }
+    /* The former swapchain may have released its DC while this image kept the
+     * device alive. Use the normal backup-DC recovery in that case. */
+    if (!wined3d_context_gl_set_gl_context(context_gl)) hr = E_FAIL;
     return hr;
 }
 
