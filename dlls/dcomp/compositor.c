@@ -19,7 +19,6 @@
  */
 
 #include <stdlib.h>
-#include "initguid.h"
 #include "dcomp_private.h"
 #include "d3d11.h"
 #include "wine/debug.h"
@@ -66,7 +65,7 @@ struct frame_job
     HRESULT error;
 };
 
-struct binding_batch
+struct dcomp_batch
 {
     UINT64 serial;
     unsigned int count;
@@ -79,10 +78,11 @@ struct dcomp_compositor
     CONDITION_VARIABLE processed_event;
     HANDLE wake, thread;
     HMODULE module;
-    struct binding_batch *pending;
+    struct dcomp_batch *pending;
     UINT64 submitted, processed;
     HRESULT fatal_error, render_error;
-    BOOL stopping;
+    BOOL stopping, destroy_on_exit;
+    DWORD thread_id;
 };
 
 static void CALLBACK frame_changed(PTP_CALLBACK_INSTANCE instance, void *context, PTP_WAIT wait, TP_WAIT_RESULT result)
@@ -110,11 +110,13 @@ static void destroy_frame_wait(struct frame_wait *notification)
         SetThreadpoolWait(notification->wait, NULL, NULL);
         WaitForThreadpoolWaitCallbacks(notification->wait, TRUE);
         CloseThreadpoolWait(notification->wait);
+        notification->wait = NULL;
     }
     if (notification->event) CloseHandle(notification->event);
+    notification->event = NULL;
 }
 
-static BOOL contains_target(const struct binding_batch *batch, IWineDXGICompositionTarget3 *target)
+static BOOL contains_target(const struct dcomp_batch *batch, IWineDXGICompositionTarget3 *target)
 {
     unsigned int i;
 
@@ -124,7 +126,27 @@ static BOOL contains_target(const struct binding_batch *batch, IWineDXGIComposit
     return FALSE;
 }
 
-static HRESULT destroy_batch(struct binding_batch *batch, BOOL clear, const struct binding_batch *replacement)
+static void release_job(struct frame_job *job)
+{
+    unsigned int i;
+
+    for (i = 0; i < job->source_count; ++i) destroy_frame_wait(&job->sources[i].wait);
+    destroy_frame_wait(&job->target_wait);
+    for (i = 0; i < job->source_count; ++i)
+    {
+        if (job->frames[i].image) IWineDXGICompositionImage_Release(job->frames[i].image);
+        if (job->sources[i].subscription) IWineDXGICompositionSubscription_Release(job->sources[i].subscription);
+        if (job->sources[i].identity) IUnknown_Release(job->sources[i].identity);
+    }
+    dcomp_scene_destroy(job->scene);
+    free(job->sources); free(job->frames);
+    if (job->geometry_target) IWineDXGICompositionTarget4_Release(job->geometry_target);
+    if (job->target) IWineDXGICompositionTarget3_Release(job->target);
+    job->scene = NULL; job->sources = NULL; job->frames = NULL;
+    job->geometry_target = NULL; job->target = NULL; job->source_count = 0;
+}
+
+static HRESULT destroy_batch(struct dcomp_batch *batch, BOOL clear, const struct dcomp_batch *replacement)
 {
     HRESULT hr = S_OK, status;
     struct frame_job *job;
@@ -142,16 +164,7 @@ static HRESULT destroy_batch(struct binding_batch *batch, BOOL clear, const stru
             if (FAILED(status) && status != HRESULT_FROM_WIN32(ERROR_INVALID_WINDOW_HANDLE) && SUCCEEDED(hr))
                 hr = status;
         }
-        for (j = 0; j < job->source_count; ++j)
-        {
-            if (job->frames[j].image) IWineDXGICompositionImage_Release(job->frames[j].image);
-            if (job->sources[j].subscription) IWineDXGICompositionSubscription_Release(job->sources[j].subscription);
-            if (job->sources[j].identity) IUnknown_Release(job->sources[j].identity);
-        }
-        dcomp_scene_destroy(job->scene);
-        free(job->sources); free(job->frames);
-        if (job->geometry_target) IWineDXGICompositionTarget4_Release(job->geometry_target);
-        if (job->target) IWineDXGICompositionTarget3_Release(job->target);
+        release_job(job);
     }
     free(batch->jobs);
     free(batch);
@@ -210,11 +223,11 @@ done:
 }
 
 static HRESULT prepare_batch(struct dcomp_compositor *compositor, const struct dcomp_binding *bindings,
-        const struct dcomp_scene_binding *scenes, unsigned int count, struct binding_batch **out)
+        const struct dcomp_scene_binding *scenes, unsigned int count, struct dcomp_batch **out)
 {
     struct dcomp_scene_binding binding = {0};
     struct dcomp_scene_source source;
-    struct binding_batch *batch;
+    struct dcomp_batch *batch;
     struct frame_job *job;
     unsigned int i, j;
     HRESULT hr;
@@ -258,7 +271,6 @@ static void retry_job(struct frame_job *job, HRESULT error)
 {
     HANDLE event;
     HRESULT status;
-    unsigned int i;
 
     if (job->error != error) WARN("Target %p failed, hr %#lx.\n", job->target, error);
     job->error = error;
@@ -267,9 +279,7 @@ static void retry_job(struct frame_job *job, HRESULT error)
     if (status == HRESULT_FROM_WIN32(ERROR_INVALID_WINDOW_HANDLE))
     {
         job->retired = TRUE;
-        for (i = 0; i < job->source_count; ++i)
-            if (job->sources[i].wait.wait) SetThreadpoolWait(job->sources[i].wait.wait, NULL, NULL);
-        SetThreadpoolWait(job->target_wait.wait, NULL, NULL);
+        release_job(job);
         return;
     }
     /* A failed acquisition may leave its event signaled; a failed presentation
@@ -342,11 +352,19 @@ failed:
     return job->retired ? INFINITE : job->retry_delay;
 }
 
+static void free_compositor(struct dcomp_compositor *compositor)
+{
+    CloseHandle(compositor->thread);
+    CloseHandle(compositor->wake);
+    DeleteCriticalSection(&compositor->lock);
+    free(compositor);
+}
+
 static DWORD WINAPI compositor_run(void *context)
 {
     struct dcomp_compositor *compositor = context;
     HMODULE module = compositor->module;
-    struct binding_batch *current = NULL, *pending;
+    struct dcomp_batch *current = NULL, *pending;
     HRESULT hr = S_OK, error;
     DWORD timeout, status, delay;
     unsigned int i;
@@ -398,6 +416,7 @@ static DWORD WINAPI compositor_run(void *context)
     WakeAllConditionVariable(&compositor->processed_event);
     LeaveCriticalSection(&compositor->lock);
     destroy_batch(pending, FALSE, NULL);
+    if (compositor->destroy_on_exit) free_compositor(compositor);
     FreeLibraryAndExitThread(module, 0);
 }
 
@@ -414,7 +433,7 @@ HRESULT dcomp_compositor_create(struct dcomp_compositor **out)
     if (!(compositor->wake = CreateEventW(NULL, FALSE, FALSE, NULL))) goto failed;
     if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, (const WCHAR *)compositor_run,
             &compositor->module)) goto failed;
-    if (!(compositor->thread = CreateThread(NULL, 0, compositor_run, compositor, 0, NULL))) goto failed;
+    if (!(compositor->thread = CreateThread(NULL, 0, compositor_run, compositor, 0, &compositor->thread_id))) goto failed;
     *out = compositor;
     return S_OK;
 failed:
@@ -426,11 +445,16 @@ failed:
     return hr;
 }
 
-static HRESULT submit_batch(struct dcomp_compositor *compositor, struct binding_batch *batch, UINT64 *serial)
+/* Publication performs no allocation, external COM calls, or batch disposal.
+ * The graph owner can therefore publish and adopt its state under one lock,
+ * then release displaced resources after dropping that lock. */
+HRESULT dcomp_compositor_publish(struct dcomp_compositor *compositor, struct dcomp_batch *batch,
+        UINT64 *serial, struct dcomp_batch **displaced)
 {
-    struct binding_batch *old = NULL;
     HRESULT hr = S_OK;
 
+    *serial = 0;
+    *displaced = NULL;
     EnterCriticalSection(&compositor->lock);
     if (compositor->stopping)
         hr = FAILED(compositor->fatal_error) ? compositor->fatal_error : HRESULT_FROM_WIN32(ERROR_CANCELLED);
@@ -439,21 +463,41 @@ static HRESULT submit_batch(struct dcomp_compositor *compositor, struct binding_
     else
     {
         batch->serial = compositor->submitted + 1;
-        old = compositor->pending;
+        *displaced = compositor->pending;
         compositor->pending = batch;
         compositor->submitted = *serial = batch->serial;
         SetEvent(compositor->wake);
     }
     LeaveCriticalSection(&compositor->lock);
-    if (FAILED(hr)) destroy_batch(batch, FALSE, NULL);
-    destroy_batch(old, FALSE, NULL);
+    return hr;
+}
+
+void dcomp_compositor_discard(struct dcomp_batch *batch)
+{
+    destroy_batch(batch, FALSE, NULL);
+}
+
+HRESULT dcomp_compositor_prepare_scenes(struct dcomp_compositor *compositor,
+        const struct dcomp_scene_binding *bindings, unsigned int count, struct dcomp_batch **out)
+{
+    return prepare_batch(compositor, NULL, bindings, count, out);
+}
+
+static HRESULT submit_batch(struct dcomp_compositor *compositor, struct dcomp_batch *batch, UINT64 *serial)
+{
+    struct dcomp_batch *displaced;
+    HRESULT hr;
+
+    hr = dcomp_compositor_publish(compositor, batch, serial, &displaced);
+    if (FAILED(hr)) dcomp_compositor_discard(batch);
+    dcomp_compositor_discard(displaced);
     return hr;
 }
 
 HRESULT dcomp_compositor_commit(struct dcomp_compositor *compositor,
         const struct dcomp_binding *bindings, unsigned int count, UINT64 *serial)
 {
-    struct binding_batch *batch;
+    struct dcomp_batch *batch;
     HRESULT hr;
 
     if (!serial) return E_POINTER;
@@ -465,12 +509,12 @@ HRESULT dcomp_compositor_commit(struct dcomp_compositor *compositor,
 HRESULT dcomp_compositor_commit_scenes(struct dcomp_compositor *compositor,
         const struct dcomp_scene_binding *bindings, unsigned int count, UINT64 *serial)
 {
-    struct binding_batch *batch;
+    struct dcomp_batch *batch;
     HRESULT hr;
 
     if (!serial) return E_POINTER;
     *serial = 0;
-    if (FAILED(hr = prepare_batch(compositor, NULL, bindings, count, &batch))) return hr;
+    if (FAILED(hr = dcomp_compositor_prepare_scenes(compositor, bindings, count, &batch))) return hr;
     return submit_batch(compositor, batch, serial);
 }
 
@@ -507,17 +551,19 @@ HRESULT dcomp_compositor_get_error(struct dcomp_compositor *compositor)
 
 HRESULT dcomp_compositor_destroy(struct dcomp_compositor *compositor)
 {
+    BOOL self = GetCurrentThreadId() == compositor->thread_id;
     HRESULT hr;
 
     EnterCriticalSection(&compositor->lock);
     compositor->stopping = TRUE;
+    compositor->destroy_on_exit = self;
     SetEvent(compositor->wake);
     LeaveCriticalSection(&compositor->lock);
+    /* Releasing a source's private data can release the last public device on
+     * this worker. It must finish its current callback before freeing itself. */
+    if (self) return S_OK;
     WaitForSingleObject(compositor->thread, INFINITE);
     hr = compositor->fatal_error;
-    CloseHandle(compositor->thread);
-    CloseHandle(compositor->wake);
-    DeleteCriticalSection(&compositor->lock);
-    free(compositor);
+    free_compositor(compositor);
     return hr;
 }
