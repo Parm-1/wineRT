@@ -156,6 +156,19 @@ interface IWineDXGICompositionTarget4 : IWineDXGICompositionTarget3
 [
     object,
     local,
+    uuid(5e01a0e2-0316-4544-8024-278ea6b7f87f)
+]
+interface IWineDXGICompositionTarget5 : IWineDXGICompositionTarget4
+{
+    /* Permanently detach and release the native layer reservation. Existing
+     * references stay valid, but subsequent presentation fails. Idempotent;
+     * serialized with presentation. Duplicated update handles are signaled. */
+    HRESULT retire();
+}
+
+[
+    object,
+    local,
     uuid(2c28dd2e-7cb2-449b-a685-136729c68f1f)
 ]
 interface IWineDXGICompositionDevice : IUnknown
