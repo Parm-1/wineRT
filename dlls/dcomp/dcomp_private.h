@@ -110,5 +110,9 @@ HRESULT dcomp_compositor_get_error(struct dcomp_compositor *compositor);
  * callbacks and joins the consumer. A request from a resource-release callback
  * on that worker defers final storage cleanup to its exit. */
 HRESULT dcomp_compositor_destroy(struct dcomp_compositor *compositor);
+/* Consumes ownership without joining the consumer. Public Release may run
+ * under a graphics lock needed to drain retained resources. As with destroy,
+ * the owner must stop concurrent API calls before transferring ownership. */
+void dcomp_compositor_destroy_async(struct dcomp_compositor *compositor);
 
 #endif
