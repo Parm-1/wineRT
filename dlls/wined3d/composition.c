@@ -22,6 +22,8 @@
 #include "wined3d_gl.h"
 #include "ntuser.h"
 
+WINE_DEFAULT_DEBUG_CHANNEL(d3d);
+
 struct wined3d_composition_image
 {
     struct wined3d_texture *texture;
@@ -207,6 +209,16 @@ void CDECL wined3d_composition_target_destroy(struct wined3d_composition_target 
     free(target);
 }
 
+HRESULT CDECL wined3d_composition_target_get_update_event(struct wined3d_composition_target *target, HANDLE *event)
+{
+    DWORD error;
+
+    SetLastError(0);
+    if ((*event = NtUserGetCompositionUpdateEvent(target->window, target->dc))) return S_OK;
+    error = GetLastError();
+    return error ? HRESULT_FROM_WIN32(error) : E_FAIL;
+}
+
 struct composition_present
 {
     struct wined3d_composition_target *target;
@@ -222,6 +234,9 @@ static void composition_present(void *object)
     struct wined3d_context *context;
     struct wined3d_context_gl *context_gl;
     const struct wined3d_gl_info *gl_info;
+    RGNDATA *data = NULL;
+    DWORD bytes, error;
+    HRGN region;
     RECT rect;
     SIZE size;
 
@@ -229,13 +244,27 @@ static void composition_present(void *object)
     if (!NtUserGetClientRect(target->window, &rect, NtUserGetDpiForWindow(target->window))) return;
     size.cx = rect.right - rect.left;
     size.cy = rect.bottom - rect.top;
+    SetLastError(0);
+    if (!(region = NtUserGetCompositionRegion(target->window, target->dc)))
+    {
+        error = GetLastError();
+        args->hr = error ? HRESULT_FROM_WIN32(error) : E_FAIL;
+        return;
+    }
     if (!size.cx || !size.cy)
     {
         args->hr = S_FALSE;
-        return;
+        goto done;
     }
     args->hr = E_FAIL;
-    if (!(context = context_acquire(target->device, args->image->texture, 0))) return;
+    if (!(bytes = GetRegionData(region, 0, NULL))) goto done;
+    if (!(data = malloc(bytes)))
+    {
+        args->hr = E_OUTOFMEMORY;
+        goto done;
+    }
+    if (!GetRegionData(region, bytes, data)) goto done;
+    if (!(context = context_acquire(target->device, args->image->texture, 0))) goto done;
     context_gl = wined3d_context_gl(context);
     gl_info = context_gl->gl_info;
     args->hr = E_FAIL;
@@ -244,9 +273,12 @@ static void composition_present(void *object)
         GL_EXTCALL(glWaitSync(args->image->sync, 0, GL_TIMEOUT_IGNORED));
         if (gl_info->gl_ops.gl.p_glGetError() == GL_NO_ERROR)
             args->hr = wined3d_context_gl_present_composition(context_gl, target->dc,
-                    args->image->texture, &size, args->ignore_alpha);
+                    args->image->texture, &size, (const RECT *)data->Buffer, data->rdh.nCount, args->ignore_alpha);
     }
     context_release(&context_gl->c);
+done:
+    free(data);
+    DeleteObject(region);
 }
 
 HRESULT CDECL wined3d_composition_target_present(struct wined3d_composition_target *target,

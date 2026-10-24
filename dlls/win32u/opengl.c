@@ -2344,6 +2344,36 @@ invalid_format:
     return NULL;
 }
 
+HRGN get_composition_region( HWND hwnd, HDC hdc )
+{
+    struct opengl_drawable *drawable = get_dc_opengl_drawable( hdc );
+    HRGN region = NULL;
+
+    if (!drawable) RtlSetLastWin32Error( ERROR_INVALID_HANDLE );
+    else
+    {
+        if (drawable->client) region = get_client_surface_region( drawable->client, hwnd );
+        else RtlSetLastWin32Error( ERROR_INVALID_PARAMETER );
+        opengl_drawable_release( drawable );
+    }
+    return region;
+}
+
+HANDLE get_composition_update_event( HWND hwnd, HDC hdc )
+{
+    struct opengl_drawable *drawable = get_dc_opengl_drawable( hdc );
+    HANDLE event = NULL;
+
+    if (!drawable) RtlSetLastWin32Error( ERROR_INVALID_HANDLE );
+    else
+    {
+        if (drawable->client) event = get_client_surface_update_event( drawable->client, hwnd );
+        else RtlSetLastWin32Error( ERROR_INVALID_PARAMETER );
+        opengl_drawable_release( drawable );
+    }
+    return event;
+}
+
 static void pbuffer_destroy( struct pbuffer *pbuffer )
 {
     opengl_drawable_release( pbuffer->drawable );

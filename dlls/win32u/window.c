@@ -301,6 +301,7 @@ static void client_surface_detach_locked( struct client_surface *surface )
 {
     if (!surface->hwnd) return;
 
+    if (surface->update_event) NtSetEvent( surface->update_event, NULL );
     list_remove( &surface->entry );
     surface->funcs->detach( surface );
     surface->toplevel = NULL;
@@ -316,6 +317,7 @@ static void client_surface_release_locked( struct client_surface *surface )
     {
         client_surface_detach_locked( surface );
         surface->funcs->destroy( surface );
+        if (surface->update_event) NtClose( surface->update_event );
         free( surface );
     }
 }
@@ -387,6 +389,7 @@ void update_client_surfaces( HWND hwnd )
     {
         if (NtUserGetAncestor( surface->hwnd, GA_ROOT ) != hwnd) continue;
         client_surface_update_locked( surface );
+        if (surface->update_event) NtSetEvent( surface->update_event, NULL );
     }
 
     /* discard extra unused surfaces when updating window */
@@ -516,6 +519,7 @@ void use_window_client_surface( struct client_surface *surface, BOOL use )
 BOOL add_composition_client_surface( HWND hwnd, struct client_surface *surface )
 {
     struct client_surface *other;
+    NTSTATUS status;
     BOOL ret = FALSE;
     WND *win;
 
@@ -537,6 +541,13 @@ BOOL add_composition_client_surface( HWND hwnd, struct client_surface *surface )
     {
         if (other->hwnd != hwnd || other->layer != surface->layer) continue;
         RtlSetLastWin32Error( ERROR_ALREADY_EXISTS );
+        ret = FALSE;
+        goto done;
+    }
+
+    if ((status = NtCreateEvent( &surface->update_event, EVENT_ALL_ACCESS, NULL, NotificationEvent, TRUE )))
+    {
+        set_ntstatus( status );
         ret = FALSE;
         goto done;
     }
@@ -589,6 +600,92 @@ HWND get_client_surface_window( struct client_surface *surface )
     pthread_mutex_unlock( &surfaces_lock );
 
     return ret;
+}
+
+HANDLE get_client_surface_update_event( struct client_surface *surface, HWND hwnd )
+{
+    HANDLE event = NULL;
+    NTSTATUS status;
+
+    pthread_mutex_lock( &surfaces_lock );
+    if (!hwnd || surface->hwnd != hwnd)
+        RtlSetLastWin32Error( ERROR_INVALID_WINDOW_HANDLE );
+    else if (!surface->update_event)
+        RtlSetLastWin32Error( ERROR_INVALID_PARAMETER );
+    else if ((status = NtDuplicateObject( NtCurrentProcess(), surface->update_event, NtCurrentProcess(),
+                                         &event, SYNCHRONIZE, 0, 0 )))
+        set_ntstatus( status );
+    pthread_mutex_unlock( &surfaces_lock );
+    return event;
+}
+
+HRGN get_client_surface_region( struct client_surface *surface, HWND hwnd )
+{
+    NTSTATUS status = STATUS_SUCCESS;
+    HRGN region = NULL;
+    size_t size = 256;
+    RECT rect;
+
+    pthread_mutex_lock( &surfaces_lock );
+    if (!hwnd || surface->hwnd != hwnd)
+    {
+        RtlSetLastWin32Error( ERROR_INVALID_WINDOW_HANDLE );
+        goto done;
+    }
+    if (!surface->update_event)
+    {
+        RtlSetLastWin32Error( ERROR_INVALID_PARAMETER );
+        goto done;
+    }
+    /* Use the server's window/ancestor regions and visibility. In particular,
+     * a lower composition layer excludes children regardless of DC styles. */
+    do
+    {
+        RGNDATA *data;
+
+        if (size > SIZE_MAX - offsetof(RGNDATA, Buffer)
+                || !(data = malloc( offsetof(RGNDATA, Buffer) + size )))
+        {
+            status = STATUS_NO_MEMORY;
+            break;
+        }
+        SERVER_START_REQ( get_visible_region )
+        {
+            req->window = wine_server_user_handle( hwnd );
+            req->flags = surface->layer == CLIENT_SURFACE_COMPOSITION_BOTTOM ? DCX_CLIPCHILDREN : 0;
+            wine_server_set_reply( req, data->Buffer, size );
+            if (!(status = wine_server_call( req )))
+            {
+                size_t bytes = wine_server_reply_size( reply );
+                data->rdh.dwSize = sizeof(data->rdh);
+                data->rdh.iType = RDH_RECTANGLES;
+                data->rdh.nCount = bytes / sizeof(RECT);
+                data->rdh.nRgnSize = bytes;
+                SetRectEmpty( &data->rdh.rcBound );
+                rect = wine_server_get_rect( reply->win_rect );
+                region = NtGdiExtCreateRegion( NULL, offsetof(RGNDATA, Buffer) + bytes, data );
+                if (!region) status = STATUS_NO_MEMORY;
+            }
+            else size = reply->total_size;
+        }
+        SERVER_END_REQ;
+        free( data );
+    } while (status == STATUS_BUFFER_OVERFLOW);
+
+    if (!status && NtGdiOffsetRgn( region, -rect.left, -rect.top ) == ERROR)
+        status = STATUS_INVALID_PARAMETER;
+    /* Window-change notification uses the same lock. A change after this
+     * snapshot signals again; presentation itself must not signal an update. */
+    if (!status) status = NtResetEvent( surface->update_event, NULL );
+    if (status)
+    {
+        if (region) NtGdiDeleteObjectApp( region );
+        region = NULL;
+        set_ntstatus( status );
+    }
+done:
+    pthread_mutex_unlock( &surfaces_lock );
+    return region;
 }
 
 /*******************************************************************
@@ -856,6 +953,8 @@ HWND WINAPI NtUserSetParent( HWND hwnd, HWND parent )
 
     set_window_pos( &winpos, new_screen_rect.left - old_screen_rect.left,
                     new_screen_rect.top - old_screen_rect.top );
+
+    if (old_toplevel && old_toplevel != new_toplevel) update_client_surfaces( old_toplevel );
 
     if (was_visible) NtUserShowWindow( hwnd, SW_SHOW );
 
@@ -1540,6 +1639,8 @@ UINT set_window_style_bits( HWND hwnd, UINT set_bits, UINT clear_bits )
 
     user_driver->pSetWindowStyle( hwnd, GWL_STYLE, &style );
     if (made_visible) update_window_state( hwnd );
+    if ((style.styleOld ^ style.styleNew) & (WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN))
+        update_client_surfaces( NtUserGetAncestor( hwnd, GA_ROOT ) );
 
     return style.styleOld;
 }
@@ -1711,6 +1812,9 @@ static LONG_PTR set_window_long_internal( HWND hwnd, INT offset, UINT size,
         style.styleNew = newval;
         user_driver->pSetWindowStyle( hwnd, offset, &style );
         if (made_visible || layered) update_window_state( hwnd );
+        if ((style.styleOld ^ style.styleNew) & (offset == GWL_STYLE
+                ? WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN : WS_EX_TRANSPARENT | WS_EX_LAYERED))
+            update_client_surfaces( NtUserGetAncestor( hwnd, GA_ROOT ) );
         send_message( hwnd, WM_STYLECHANGED, offset, (LPARAM)&style );
     }
 
@@ -6546,6 +6650,12 @@ ULONG_PTR WINAPI NtUserCallHwndParam( HWND hwnd, DWORD_PTR param, DWORD code )
         }
         return HandleToUlong( create_composition_dc( hwnd, params->format, params->topmost ));
     }
+
+    case NtUserCallHwndParam_GetCompositionRegion:
+        return HandleToUlong( get_composition_region( hwnd, (HDC)param ));
+
+    case NtUserCallHwndParam_GetCompositionUpdateEvent:
+        return HandleToUlong( get_composition_update_event( hwnd, (HDC)param ));
 
     default:
         FIXME( "invalid code %u\n", code );

@@ -1426,6 +1426,8 @@ enum
     NtUserCallHwndParam_GetPrivateData,
     NtUserCallHwndParam_SetPrivateData,
     NtUserCallHwndParam_CreateCompositionDC,
+    NtUserCallHwndParam_GetCompositionRegion,
+    NtUserCallHwndParam_GetCompositionUpdateEvent,
 };
 
 struct create_composition_dc_params
@@ -1440,6 +1442,20 @@ static inline HDC NtUserCreateCompositionDC( HWND hwnd, INT format, BOOL topmost
 {
     struct create_composition_dc_params params = {format, topmost};
     return UlongToHandle( NtUserCallHwndParam( hwnd, (UINT_PTR)&params, NtUserCallHwndParam_CreateCompositionDC ));
+}
+
+/* Returns an owned region in client pixel coordinates, acknowledging window
+ * changes only after a successful snapshot. The DC must belong to this plane. */
+static inline HRGN NtUserGetCompositionRegion( HWND hwnd, HDC hdc )
+{
+    return UlongToHandle( NtUserCallHwndParam( hwnd, (UINT_PTR)hdc, NtUserCallHwndParam_GetCompositionRegion ));
+}
+
+/* The caller owns this wait-only duplicate and must retain the plane while
+ * waiting. Notifications coalesce; a destroyed window also signals the event. */
+static inline HANDLE NtUserGetCompositionUpdateEvent( HWND hwnd, HDC hdc )
+{
+    return UlongToHandle( NtUserCallHwndParam( hwnd, (UINT_PTR)hdc, NtUserCallHwndParam_GetCompositionUpdateEvent ));
 }
 
 struct get_window_rects_params

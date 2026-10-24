@@ -2288,6 +2288,7 @@ void __cdecl wined3d_composition_image_destroy(struct wined3d_composition_image 
 HRESULT __cdecl wined3d_composition_target_create(struct wined3d_device *device, HWND window,
         BOOL topmost, struct wined3d_composition_target **target);
 void __cdecl wined3d_composition_target_destroy(struct wined3d_composition_target *target);
+HRESULT __cdecl wined3d_composition_target_get_update_event(struct wined3d_composition_target *target, HANDLE *event);
 HRESULT __cdecl wined3d_composition_target_present(struct wined3d_composition_target *target,
         struct wined3d_composition_image *image, BOOL ignore_alpha);
 struct wined3d_unordered_access_view;
