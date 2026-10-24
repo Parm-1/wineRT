@@ -647,13 +647,23 @@ static HRESULT WINAPI visual_SetContent(IDCompositionVisual *iface, IUnknown *ob
     struct garbage garbage;
     HRESULT hr;
 
-    if (FAILED(hr = create_content(visual_from_iface(iface)->device, object, &content))) return hr;
-    if (!(state = lock_state(visual_from_iface(iface), &garbage))) { content_release(content); return E_OUTOFMEMORY; }
+    /* The input object and displaced content can release their owner while
+     * QueryInterface or Release calls back into application code. */
+    visual_AddRef(iface);
+    if (FAILED(hr = create_content(visual_from_iface(iface)->device, object, &content))) goto done;
+    if (!(state = lock_state(visual_from_iface(iface), &garbage)))
+    {
+        content_release(content);
+        hr = E_OUTOFMEMORY;
+        goto done;
+    }
     old = state->content;
     state->content = content;
     unlock_state(&garbage);
     content_release(old);
-    return S_OK;
+done:
+    visual_Release(iface);
+    return hr;
 }
 
 static HRESULT WINAPI visual_AddVisual(IDCompositionVisual *iface, IDCompositionVisual *child_iface,
