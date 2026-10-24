@@ -35,6 +35,7 @@ struct wined3d_composition_target
     struct wined3d_device *device;
     HWND window;
     HDC dc;
+    BOOL retired;
     HGLRC gl_ctx;
     GLuint program, buffer, vao, samplers[2];
     GLint size_location, alpha_location;
@@ -313,12 +314,29 @@ HRESULT CDECL wined3d_composition_target_create(struct wined3d_device *device, H
     return S_OK;
 }
 
+HRESULT CDECL wined3d_composition_target_retire(struct wined3d_composition_target *target)
+{
+    DWORD error;
+
+    target->retired = TRUE;
+    if (!target->dc) return S_OK;
+    /* Presentation and cleanup are synchronous command-stream operations.
+     * Deleting the DC detaches the native plane and signals its update event,
+     * even while an old scene still holds this backend object. */
+    wined3d_cs_execute(target->device->cs, composition_target_cleanup, target);
+    SetLastError(0);
+    if (!DeleteDC(target->dc))
+    {
+        error = GetLastError();
+        return error ? HRESULT_FROM_WIN32(error) : E_FAIL;
+    }
+    target->dc = NULL;
+    return S_OK;
+}
+
 void CDECL wined3d_composition_target_destroy(struct wined3d_composition_target *target)
 {
-    /* Presentation is synchronous with respect to the CPU command stream. No
-     * context remains bound to this DC after a presentation call. */
-    wined3d_cs_execute(target->device->cs, composition_target_cleanup, target);
-    DeleteDC(target->dc);
+    if (FAILED(wined3d_composition_target_retire(target))) WARN("Failed to retire target %p.\n", target);
     wined3d_device_decref(target->device);
     free(target);
 }
@@ -328,6 +346,8 @@ HRESULT CDECL wined3d_composition_target_get_update_event(struct wined3d_composi
     DWORD error;
 
     SetLastError(0);
+    *event = NULL;
+    if (target->retired) return HRESULT_FROM_WIN32(ERROR_INVALID_WINDOW_HANDLE);
     if ((*event = NtUserGetCompositionUpdateEvent(target->window, target->dc))) return S_OK;
     error = GetLastError();
     return error ? HRESULT_FROM_WIN32(error) : E_FAIL;
@@ -338,6 +358,7 @@ HRESULT CDECL wined3d_composition_target_clear(struct wined3d_composition_target
     DWORD error;
 
     SetLastError(0);
+    if (target->retired) return HRESULT_FROM_WIN32(ERROR_INVALID_WINDOW_HANDLE);
     if (NtUserClearCompositionDC(target->window, target->dc)) return S_OK;
     error = GetLastError();
     return error ? HRESULT_FROM_WIN32(error) : E_FAIL;
@@ -424,6 +445,7 @@ static void composition_present(void *object)
     SIZE size;
 
     args->hr = HRESULT_FROM_WIN32(ERROR_INVALID_WINDOW_HANDLE);
+    if (target->retired) return;
     if (!NtUserGetClientRect(target->window, &rect, NtUserGetDpiForWindow(target->window))) return;
     size.cx = rect.right - rect.left;
     size.cy = rect.bottom - rect.top;

@@ -2287,6 +2287,7 @@ HRESULT __cdecl wined3d_composition_image_create(struct wined3d_texture *texture
 void __cdecl wined3d_composition_image_destroy(struct wined3d_composition_image *image);
 HRESULT __cdecl wined3d_composition_target_create(struct wined3d_device *device, HWND window,
         BOOL topmost, struct wined3d_composition_target **target);
+HRESULT __cdecl wined3d_composition_target_retire(struct wined3d_composition_target *target);
 void __cdecl wined3d_composition_target_destroy(struct wined3d_composition_target *target);
 HRESULT __cdecl wined3d_composition_target_get_update_event(struct wined3d_composition_target *target, HANDLE *event);
 HRESULT __cdecl wined3d_composition_target_clear(struct wined3d_composition_target *target);

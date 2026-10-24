@@ -12,6 +12,7 @@
 @ cdecl wined3d_composition_image_destroy(ptr)
 @ cdecl wined3d_composition_target_create(ptr ptr long ptr)
 @ cdecl wined3d_composition_target_destroy(ptr)
+@ cdecl wined3d_composition_target_retire(ptr)
 @ cdecl wined3d_composition_target_get_update_event(ptr ptr)
 @ cdecl wined3d_composition_target_clear(ptr)
 @ cdecl wined3d_composition_target_present(ptr ptr long)
