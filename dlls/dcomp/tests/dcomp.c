@@ -319,6 +319,152 @@ done:
     if (foreign_clip) IDCompositionRectangleClip_Release(foreign_clip);
 }
 
+static IDXGISurface *begin_surface_draw(IDCompositionSurface *surface, ID3D11Device *device,
+        IDXGIDevice *dxgi_device, const RECT *rect)
+{
+    unsigned int width = rect ? rect->right - rect->left : 16, height = rect ? rect->bottom - rect->top : 16;
+    ID3D11Texture2D *texture = NULL;
+    ID3D11DeviceContext *context;
+    IUnknown *owner = NULL, *identity = NULL;
+    D3D11_TEXTURE2D_DESC desc;
+    IDXGISurface *update = NULL;
+    DWORD pixels[16 * 16] = {0};
+    D3D11_BOX box;
+    POINT offset;
+    BOOL fits, matches;
+    HRESULT hr;
+
+    hr = IDCompositionSurface_BeginDraw(surface, rect, &IID_IDXGISurface, (void **)&update, &offset);
+    ok(hr == S_OK && update, "BeginDraw returned %#lx, %p.\n", hr, update);
+    if (FAILED(hr) || !update) return NULL;
+    hr = IDXGISurface_GetDevice(update, &IID_IUnknown, (void **)&owner);
+    ok(hr == S_OK && owner, "Update device returned %#lx, %p.\n", hr, owner);
+    hr = IDXGIDevice_QueryInterface(dxgi_device, &IID_IUnknown, (void **)&identity);
+    matches = hr == S_OK && owner && owner == identity;
+    ok(matches, "Update device identity %p, expected %p, hr %#lx.\n", owner, identity, hr);
+    if (owner) IUnknown_Release(owner);
+    if (identity) IUnknown_Release(identity);
+    if (!matches) goto failed;
+    hr = IDXGISurface_QueryInterface(update, &IID_ID3D11Texture2D, (void **)&texture);
+    ok(hr == S_OK && texture, "Update texture returned %#lx, %p.\n", hr, texture);
+    if (!texture) goto failed;
+    ID3D11Texture2D_GetDesc(texture, &desc);
+    /* Native implementations may use an atlas. Neither the returned offset
+     * nor the backing texture's size must equal the requested rectangle. */
+    fits = offset.x >= 0 && offset.y >= 0 && (UINT)offset.x <= desc.Width && (UINT)offset.y <= desc.Height
+            && width <= desc.Width - offset.x && height <= desc.Height - offset.y;
+    ok(fits, "Update %ux%u at %s does not fit texture %ux%u.\n",
+            width, height, wine_dbgstr_point(&offset), desc.Width, desc.Height);
+    if (!fits) goto failed;
+    ID3D11Device_GetImmediateContext(device, &context);
+    box = (D3D11_BOX){offset.x, offset.y, 0, offset.x + width, offset.y + height, 1};
+    /* Initialize every pixel, including when only API state is being tested. */
+    ID3D11DeviceContext_UpdateSubresource(context, (ID3D11Resource *)texture, 0, &box, pixels, 16 * sizeof(*pixels), 0);
+    ID3D11DeviceContext_Release(context);
+    ID3D11Texture2D_Release(texture);
+    return update;
+
+failed:
+    if (texture) ID3D11Texture2D_Release(texture);
+    IDXGISurface_Release(update);
+    IDCompositionSurface_EndDraw(surface);
+    return NULL;
+}
+
+static void test_surfaces(IDCompositionDevice *device, IDCompositionDevice *other,
+        ID3D11Device *d3d_device, IDXGIDevice *dxgi_device)
+{
+    IDCompositionSurface *surface = NULL, *second = NULL, *foreign = NULL, *floating = NULL;
+    IDCompositionVisual *visual = NULL;
+    IDXGISurface *update = NULL, *unexpected = NULL;
+    DXGI_SURFACE_DESC desc;
+    RECT partial = {4, 4, 12, 12};
+    POINT offset;
+    HRESULT hr;
+
+    hr = IDCompositionDevice_CreateSurface(device, 16, 16, DXGI_FORMAT_R16G16B16A16_FLOAT,
+            DXGI_ALPHA_MODE_PREMULTIPLIED, &floating);
+    todo_wine ok(hr == S_OK && floating, "Float16 surface returned %#lx, %p.\n", hr, floating);
+    if (floating) IDCompositionSurface_Release(floating);
+    hr = IDCompositionDevice_CreateSurface(device, 16, 16, DXGI_FORMAT_B8G8R8A8_UNORM,
+            DXGI_ALPHA_MODE_PREMULTIPLIED, &surface);
+    ok(hr == S_OK && surface, "BGRA surface returned %#lx, %p.\n", hr, surface);
+    if (!surface) return;
+    check_identity(surface, &IID_IDCompositionSurface);
+    hr = IDCompositionDevice_CreateSurface(device, 16, 16, DXGI_FORMAT_R8G8B8A8_UNORM,
+            DXGI_ALPHA_MODE_IGNORE, &second);
+    ok(hr == S_OK && second, "RGBA surface returned %#lx, %p.\n", hr, second);
+    hr = IDCompositionDevice_CreateSurface(other, 16, 16, DXGI_FORMAT_B8G8R8A8_UNORM,
+            DXGI_ALPHA_MODE_UNSPECIFIED, &foreign);
+    ok(hr == S_OK && foreign, "Other creator's surface returned %#lx, %p.\n", hr, foreign);
+    visual = create_visual(device);
+    if (!second || !foreign || !visual) goto done;
+    hr = IDCompositionVisual_SetContent(visual, (IUnknown *)surface);
+    ok(hr == S_OK, "Binding a surface returned %#lx.\n", hr);
+    hr = IDCompositionVisual_SetContent(visual, (IUnknown *)foreign);
+    ok(FAILED(hr), "Binding another creator's surface returned %#lx.\n", hr);
+    hr = IDCompositionVisual_SetContent(visual, NULL);
+    ok(hr == S_OK, "Clearing surface content returned %#lx.\n", hr);
+    hr = IDCompositionSurface_EndDraw(surface);
+    ok(hr == DCOMPOSITION_ERROR_SURFACE_NOT_BEING_RENDERED, "Idle EndDraw returned %#lx.\n", hr);
+    hr = IDCompositionSurface_BeginDraw(surface, &partial, &IID_IDXGISurface, (void **)&unexpected, &offset);
+    ok(FAILED(hr), "Partial initial draw returned %#lx.\n", hr);
+    if (SUCCEEDED(hr))
+    {
+        if (unexpected) IDXGISurface_Release(unexpected);
+        unexpected = NULL;
+        IDCompositionSurface_EndDraw(surface);
+    }
+    if (!(update = begin_surface_draw(surface, d3d_device, dxgi_device, NULL))) goto done;
+    IDXGISurface_Release(update);
+    update = NULL;
+    hr = IDCompositionSurface_BeginDraw(second, NULL, &IID_IDXGISurface, (void **)&unexpected, &offset);
+    ok(hr == DCOMPOSITION_ERROR_SURFACE_BEING_RENDERED, "Second active surface returned %#lx.\n", hr);
+    if (SUCCEEDED(hr))
+    {
+        if (unexpected) IDXGISurface_Release(unexpected);
+        unexpected = NULL;
+        IDCompositionSurface_EndDraw(second);
+    }
+    hr = IDCompositionSurface_ResumeDraw(surface);
+    ok(hr == DCOMPOSITION_ERROR_SURFACE_BEING_RENDERED, "Active ResumeDraw returned %#lx.\n", hr);
+    hr = IDCompositionSurface_SuspendDraw(surface);
+    ok(hr == S_OK, "SuspendDraw returned %#lx.\n", hr);
+    hr = IDCompositionSurface_SuspendDraw(surface);
+    ok(hr == DCOMPOSITION_ERROR_SURFACE_BEING_RENDERED, "Repeated SuspendDraw returned %#lx.\n", hr);
+    if ((update = begin_surface_draw(second, d3d_device, dxgi_device, NULL)))
+    {
+        IDXGISurface_Release(update);
+        update = NULL;
+        hr = IDCompositionSurface_EndDraw(second);
+        ok(hr == S_OK, "Second surface EndDraw returned %#lx.\n", hr);
+    }
+    hr = IDCompositionSurface_ResumeDraw(surface);
+    ok(hr == S_OK, "ResumeDraw returned %#lx.\n", hr);
+    hr = IDCompositionSurface_EndDraw(surface);
+    ok(hr == S_OK, "EndDraw returned %#lx.\n", hr);
+    hr = IDCompositionSurface_EndDraw(surface);
+    ok(hr == DCOMPOSITION_ERROR_SURFACE_NOT_BEING_RENDERED, "Repeated EndDraw returned %#lx.\n", hr);
+    commit(device);
+    if (!(update = begin_surface_draw(surface, d3d_device, dxgi_device, &partial))) goto done;
+    hr = IDCompositionSurface_EndDraw(surface);
+    ok(hr == S_OK, "Partial EndDraw returned %#lx.\n", hr);
+    IDCompositionSurface_Release(surface);
+    surface = NULL;
+    /* The returned interface still has its caller-owned reference. This does
+     * not assert anything about the lifetime or contents of native atlas data. */
+    hr = IDXGISurface_GetDesc(update, &desc);
+    ok(hr == S_OK, "Retained update GetDesc returned %#lx.\n", hr);
+    commit(device);
+
+done:
+    if (update) IDXGISurface_Release(update);
+    if (visual) IDCompositionVisual_Release(visual);
+    if (foreign) IDCompositionSurface_Release(foreign);
+    if (second) IDCompositionSurface_Release(second);
+    if (surface) IDCompositionSurface_Release(surface);
+}
+
 START_TEST(dcomp)
 {
     ID3D11Device *d3d_device = NULL;
@@ -362,6 +508,7 @@ START_TEST(dcomp)
     if (!other) goto done;
     test_visuals(device, other);
     test_objects(device, other);
+    test_surfaces(device, other, d3d_device, dxgi_device);
 
 done:
     if (other) IDCompositionDevice_Release(other);
