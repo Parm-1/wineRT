@@ -1280,6 +1280,14 @@ static void wayland_client_surface_detach(struct client_surface *client)
         wayland_win_data_release(data);
     }
     wayland_client_surface_attach(surface, NULL, NULL);
+    if (client->layer != CLIENT_SURFACE_DIRECT)
+    {
+        surface->presentation_started = FALSE;
+        /* Do not expose the previous EGL buffer when a cleared plane is next
+         * attached, before its renderer submits the replacement buffer. */
+        wl_surface_attach(surface->wl_surface, NULL, 0, 0);
+        wl_surface_commit(surface->wl_surface);
+    }
     /* A deleted DC can leave a current GL context alive, with no later swap
      * to send the unmap request to the compositor. */
     wl_display_flush(process_wayland.wl_display);

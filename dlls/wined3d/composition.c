@@ -219,6 +219,16 @@ HRESULT CDECL wined3d_composition_target_get_update_event(struct wined3d_composi
     return error ? HRESULT_FROM_WIN32(error) : E_FAIL;
 }
 
+HRESULT CDECL wined3d_composition_target_clear(struct wined3d_composition_target *target)
+{
+    DWORD error;
+
+    SetLastError(0);
+    if (NtUserClearCompositionDC(target->window, target->dc)) return S_OK;
+    error = GetLastError();
+    return error ? HRESULT_FROM_WIN32(error) : E_FAIL;
+}
+
 struct composition_present
 {
     struct wined3d_composition_target *target;

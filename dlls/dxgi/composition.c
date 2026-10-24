@@ -123,35 +123,36 @@ static HRESULT acquire_image(IWineDXGICompositionImage *image, REFIID iid, void 
 
 struct composition_target
 {
-    IWineDXGICompositionTarget2 IWineDXGICompositionTarget2_iface;
+    IWineDXGICompositionTarget3 IWineDXGICompositionTarget3_iface;
     LONG refcount;
     IWineDXGIDevice *device;
     struct wined3d_composition_target *wined3d_target;
 };
 
-static struct composition_target *target_from_iface(IWineDXGICompositionTarget2 *iface)
+static struct composition_target *target_from_iface(IWineDXGICompositionTarget3 *iface)
 {
-    return CONTAINING_RECORD(iface, struct composition_target, IWineDXGICompositionTarget2_iface);
+    return CONTAINING_RECORD(iface, struct composition_target, IWineDXGICompositionTarget3_iface);
 }
 
-static HRESULT STDMETHODCALLTYPE target_QueryInterface(IWineDXGICompositionTarget2 *iface, REFIID iid, void **object)
+static HRESULT STDMETHODCALLTYPE target_QueryInterface(IWineDXGICompositionTarget3 *iface, REFIID iid, void **object)
 {
     if (!object) return E_POINTER;
     *object = NULL;
     if (!IsEqualGUID(iid, &IID_IUnknown) && !IsEqualGUID(iid, &IID_IWineDXGICompositionTarget)
-            && !IsEqualGUID(iid, &IID_IWineDXGICompositionTarget2))
+            && !IsEqualGUID(iid, &IID_IWineDXGICompositionTarget2)
+            && !IsEqualGUID(iid, &IID_IWineDXGICompositionTarget3))
         return E_NOINTERFACE;
-    IWineDXGICompositionTarget2_AddRef(iface);
+    IWineDXGICompositionTarget3_AddRef(iface);
     *object = iface;
     return S_OK;
 }
 
-static ULONG STDMETHODCALLTYPE target_AddRef(IWineDXGICompositionTarget2 *iface)
+static ULONG STDMETHODCALLTYPE target_AddRef(IWineDXGICompositionTarget3 *iface)
 {
     return InterlockedIncrement(&target_from_iface(iface)->refcount);
 }
 
-static ULONG STDMETHODCALLTYPE target_Release(IWineDXGICompositionTarget2 *iface)
+static ULONG STDMETHODCALLTYPE target_Release(IWineDXGICompositionTarget3 *iface)
 {
     struct composition_target *target = target_from_iface(iface);
     ULONG refcount = InterlockedDecrement(&target->refcount);
@@ -167,7 +168,7 @@ static ULONG STDMETHODCALLTYPE target_Release(IWineDXGICompositionTarget2 *iface
     return refcount;
 }
 
-static HRESULT STDMETHODCALLTYPE target_present(IWineDXGICompositionTarget2 *iface,
+static HRESULT STDMETHODCALLTYPE target_present(IWineDXGICompositionTarget3 *iface,
         IWineDXGICompositionImage *image, DXGI_ALPHA_MODE alpha_mode)
 {
     HRESULT hr;
@@ -183,7 +184,7 @@ static HRESULT STDMETHODCALLTYPE target_present(IWineDXGICompositionTarget2 *ifa
     return hr;
 }
 
-static HRESULT STDMETHODCALLTYPE target_get_update_event(IWineDXGICompositionTarget2 *iface, HANDLE *event)
+static HRESULT STDMETHODCALLTYPE target_get_update_event(IWineDXGICompositionTarget3 *iface, HANDLE *event)
 {
     HRESULT hr;
 
@@ -195,13 +196,24 @@ static HRESULT STDMETHODCALLTYPE target_get_update_event(IWineDXGICompositionTar
     return hr;
 }
 
-static const struct IWineDXGICompositionTarget2Vtbl target_vtbl =
+static HRESULT STDMETHODCALLTYPE target_clear(IWineDXGICompositionTarget3 *iface)
+{
+    HRESULT hr;
+
+    wined3d_mutex_lock();
+    hr = wined3d_composition_target_clear(target_from_iface(iface)->wined3d_target);
+    wined3d_mutex_unlock();
+    return hr;
+}
+
+static const struct IWineDXGICompositionTarget3Vtbl target_vtbl =
 {
     target_QueryInterface,
     target_AddRef,
     target_Release,
     target_present,
     target_get_update_event,
+    target_clear,
 };
 
 static struct dxgi_device *device_from_iface(IWineDXGICompositionDevice *iface)
@@ -244,10 +256,10 @@ static HRESULT STDMETHODCALLTYPE composition_device_create_target(IWineDXGICompo
         free(target);
         return hr;
     }
-    target->IWineDXGICompositionTarget2_iface.lpVtbl = &target_vtbl;
+    target->IWineDXGICompositionTarget3_iface.lpVtbl = &target_vtbl;
     target->refcount = 1;
     IWineDXGIDevice_AddRef(target->device = &device->IWineDXGIDevice_iface);
-    *out = (IWineDXGICompositionTarget *)&target->IWineDXGICompositionTarget2_iface;
+    *out = (IWineDXGICompositionTarget *)&target->IWineDXGICompositionTarget3_iface;
     return S_OK;
 }
 

@@ -2374,6 +2374,21 @@ HANDLE get_composition_update_event( HWND hwnd, HDC hdc )
     return event;
 }
 
+BOOL clear_composition_dc( HWND hwnd, HDC hdc )
+{
+    struct opengl_drawable *drawable = get_dc_opengl_drawable( hdc );
+    BOOL ret = FALSE;
+
+    if (!drawable) RtlSetLastWin32Error( ERROR_INVALID_HANDLE );
+    else
+    {
+        if (drawable->client) ret = clear_composition_client_surface( drawable->client, hwnd );
+        else RtlSetLastWin32Error( ERROR_INVALID_PARAMETER );
+        opengl_drawable_release( drawable );
+    }
+    return ret;
+}
+
 static void pbuffer_destroy( struct pbuffer *pbuffer )
 {
     opengl_drawable_release( pbuffer->drawable );

@@ -619,6 +619,26 @@ HANDLE get_client_surface_update_event( struct client_surface *surface, HWND hwn
     return event;
 }
 
+BOOL clear_composition_client_surface( struct client_surface *surface, HWND hwnd )
+{
+    BOOL ret = FALSE;
+
+    pthread_mutex_lock( &surfaces_lock );
+    if (!hwnd || surface->hwnd != hwnd)
+        RtlSetLastWin32Error( ERROR_INVALID_WINDOW_HANDLE );
+    else if (!surface->update_event)
+        RtlSetLastWin32Error( ERROR_INVALID_PARAMETER );
+    else
+    {
+        /* Remove native presentation, but keep the DC and its layer reservation.
+         * Clearing must also work for hidden or zero-sized windows. */
+        surface->funcs->detach( surface );
+        ret = set_ntstatus( NtResetEvent( surface->update_event, NULL ));
+    }
+    pthread_mutex_unlock( &surfaces_lock );
+    return ret;
+}
+
 HRGN get_client_surface_region( struct client_surface *surface, HWND hwnd )
 {
     NTSTATUS status = STATUS_SUCCESS;
@@ -6656,6 +6676,8 @@ ULONG_PTR WINAPI NtUserCallHwndParam( HWND hwnd, DWORD_PTR param, DWORD code )
 
     case NtUserCallHwndParam_GetCompositionUpdateEvent:
         return HandleToUlong( get_composition_update_event( hwnd, (HDC)param ));
+    case NtUserCallHwndParam_ClearCompositionDC:
+        return clear_composition_dc( hwnd, (HDC)param );
 
     default:
         FIXME( "invalid code %u\n", code );
