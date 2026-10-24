@@ -266,10 +266,10 @@ static ULONG STDMETHODCALLTYPE d3d11_swapchain_Release(IDXGISwapChain4 *iface)
     if (!refcount)
     {
         IWineDXGIDevice *device = swapchain->device;
-        if (swapchain->presented_texture)
+        if (swapchain->presented_image)
         {
-            ID3D11Texture2D_Release(swapchain->presented_texture);
-            swapchain->presented_texture = NULL;
+            IWineDXGICompositionImage_Release(swapchain->presented_image);
+            swapchain->presented_image = NULL;
         }
         if (swapchain->target)
         {

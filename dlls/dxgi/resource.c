@@ -515,6 +515,12 @@ static const struct IUnknownVtbl dxgi_resource_inner_unknown_vtbl =
     dxgi_resource_inner_Release,
 };
 
+struct dxgi_resource *unsafe_impl_from_IDXGIResource1(IDXGIResource1 *iface)
+{
+    if (!iface || iface->lpVtbl != &dxgi_resource_vtbl) return NULL;
+    return impl_from_IDXGIResource1(iface);
+}
+
 HRESULT dxgi_resource_init(struct dxgi_resource *resource, IDXGIDevice *device,
         IUnknown *outer, BOOL needs_surface, struct wined3d_resource *wined3d_resource,
         IDXGIResource1 *parent_resource, unsigned int subresource_index)

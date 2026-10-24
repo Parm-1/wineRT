@@ -46,7 +46,9 @@ interface IWineDXGICompositionSwapChain : IUnknown
 {
     /* Returns an owned immutable frame, or S_FALSE before the first present.
      * Copies are ordered on the producing device's immediate command stream.
-     * Consumers on another GPU context must establish their own synchronization. */
+     * Request IWineDXGICompositionImage for the synchronized presentation path.
+     * Resource interfaces retain their own COM identity; this factory method
+     * does not aggregate them with the image. Do not modify returned resources. */
     HRESULT get_frame([in] REFIID iid, [out, iid_is(iid)] void **frame);
 }
 
@@ -74,6 +76,40 @@ interface IWineDXGICompositionSwapChain2 : IWineDXGICompositionSwapChain
 {
     /* A subscription retains the chain and starts signaled if a frame exists. */
     HRESULT subscribe([out] IWineDXGICompositionSubscription **subscription);
+}
+
+[
+    object,
+    local,
+    uuid(797d059c-8e87-4c71-bb46-06953f04f065)
+]
+interface IWineDXGICompositionImage : IUnknown
+{
+    /* The resource has a separate COM identity and must not be modified. */
+    HRESULT get_resource([in] REFIID iid, [out, iid_is(iid)] void **resource);
+}
+
+[
+    object,
+    local,
+    uuid(e94ce0bf-7dc3-4e13-973f-318c35de40e3)
+]
+interface IWineDXGICompositionTarget : IUnknown
+{
+    /* Presents the entire immutable image, stretched to the target client area.
+     * Currently requires the creating device and premultiplied or ignored alpha.
+     * Success means submission to the window system, not display completion. */
+    HRESULT present([in] IWineDXGICompositionImage *image, [in] DXGI_ALPHA_MODE alpha_mode);
+}
+
+[
+    object,
+    local,
+    uuid(2c28dd2e-7cb2-449b-a685-136729c68f1f)
+]
+interface IWineDXGICompositionDevice : IUnknown
+{
+    HRESULT create_target([in] HWND window, [in] BOOL topmost, [out] IWineDXGICompositionTarget **target);
 }
 
 [

@@ -129,6 +129,7 @@ struct dxgi_factory *unsafe_impl_from_IDXGIFactory(IDXGIFactory *iface);
 struct dxgi_device
 {
     IWineDXGIDevice IWineDXGIDevice_iface;
+    IWineDXGICompositionDevice IWineDXGICompositionDevice_iface;
     IWineDXGISwapChainFactory IWineDXGISwapChainFactory_iface;
     IUnknown *child_layer;
     LONG refcount;
@@ -189,7 +190,7 @@ struct d3d11_swapchain
     LONG in_set_fullscreen_state;
     BOOL composition;
     DXGI_SWAP_CHAIN_DESC1 composition_desc;
-    ID3D11Texture2D *presented_texture;
+    IWineDXGICompositionImage *presented_image;
     UINT64 frame_sequence;
     struct list frame_subscriptions;
 };
@@ -198,6 +199,7 @@ HRESULT d3d11_swapchain_create(struct dxgi_device *device, struct wined3d_swapch
         const DXGI_SWAP_CHAIN_DESC1 *swapchain_desc, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *fullscreen_desc,
         IDXGISwapChain1 **out);
 void d3d11_composition_swapchain_init(struct d3d11_swapchain *swapchain);
+void dxgi_composition_device_init(struct dxgi_device *device);
 HRESULT d3d11_composition_swapchain_present(struct d3d11_swapchain *swapchain,
         unsigned int sync_interval, unsigned int flags, const DXGI_PRESENT_PARAMETERS *parameters);
 
@@ -223,6 +225,8 @@ struct dxgi_resource
     unsigned int subresource_idx;
     HDC dc;
 };
+
+struct dxgi_resource *unsafe_impl_from_IDXGIResource1(IDXGIResource1 *iface);
 
 HRESULT dxgi_resource_init(struct dxgi_resource *resource, IDXGIDevice *device,
         IUnknown *outer, BOOL needs_surface, struct wined3d_resource *wined3d_resource,

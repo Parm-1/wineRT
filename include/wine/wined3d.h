@@ -2277,6 +2277,19 @@ struct wined3d_stateblock;
 struct wined3d_swapchain;
 struct wined3d_swapchain_state;
 struct wined3d_texture;
+struct wined3d_composition_image;
+struct wined3d_composition_target;
+
+/* Call under the wined3d mutex. Images retain an immutable texture and its
+ * producer fence; targets retain a private drawable and their device. */
+HRESULT __cdecl wined3d_composition_image_create(struct wined3d_texture *texture,
+        struct wined3d_composition_image **image);
+void __cdecl wined3d_composition_image_destroy(struct wined3d_composition_image *image);
+HRESULT __cdecl wined3d_composition_target_create(struct wined3d_device *device, HWND window,
+        BOOL topmost, struct wined3d_composition_target **target);
+void __cdecl wined3d_composition_target_destroy(struct wined3d_composition_target *target);
+HRESULT __cdecl wined3d_composition_target_present(struct wined3d_composition_target *target,
+        struct wined3d_composition_image *image, BOOL ignore_alpha);
 struct wined3d_unordered_access_view;
 struct wined3d_vertex_declaration;
 

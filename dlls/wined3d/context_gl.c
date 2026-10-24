@@ -3340,6 +3340,59 @@ static uint32_t find_draw_buffers_mask(const struct wined3d_context_gl *context_
     return rt_mask;
 }
 
+/* The caller has acquired this device context and waited on the image's GPU
+ * fence. Reuse its FBO cache and GL context; never create a per-frame context. */
+HRESULT wined3d_context_gl_present_composition(struct wined3d_context_gl *context_gl,
+        HDC dc, struct wined3d_texture *texture, const SIZE *size, BOOL ignore_alpha)
+{
+    const struct wined3d_gl_info *gl_info = context_gl->gl_info;
+    struct wined3d_context *context = &context_gl->c;
+    HRESULT hr = E_FAIL;
+
+    if (!wglMakeCurrent(dc, context_gl->gl_ctx)) goto restore;
+    context->last_was_blit = FALSE;
+    wined3d_context_gl_apply_blit_state(context_gl, context->device);
+    wined3d_context_gl_apply_fbo_state_explicit(context_gl, GL_READ_FRAMEBUFFER,
+            &texture->resource, 0, NULL, 0, WINED3D_LOCATION_TEXTURE_RGB);
+    gl_info->gl_ops.gl.p_glReadBuffer(GL_COLOR_ATTACHMENT0);
+    if (gl_info->fbo_ops.glCheckFramebufferStatus(GL_READ_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+        goto restore;
+
+    wined3d_context_gl_apply_fbo_state_explicit(context_gl, GL_DRAW_FRAMEBUFFER,
+            NULL, 0, NULL, 0, WINED3D_LOCATION_DRAWABLE);
+    wined3d_context_gl_apply_draw_buffers(context_gl, context_generate_rt_mask(GL_BACK));
+    context_gl->draw_buffers_mask = context_generate_rt_mask(GL_BACK);
+    gl_info->gl_ops.gl.p_glViewport(0, 0, size->cx, size->cy);
+    if (gl_info->fbo_ops.glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+        goto restore;
+
+    gl_info->fbo_ops.glBlitFramebuffer(0, texture->resource.height, texture->resource.width, 0,
+            0, 0, size->cx, size->cy, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+    if (ignore_alpha)
+    {
+        gl_info->gl_ops.gl.p_glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_TRUE);
+        gl_info->gl_ops.gl.p_glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+        gl_info->gl_ops.gl.p_glClear(GL_COLOR_BUFFER_BIT);
+    }
+    if (gl_info->gl_ops.gl.p_glGetError() == GL_NO_ERROR && SwapBuffers(dc)) hr = S_OK;
+
+restore:
+    /* Invalidate also on partial failure. The default drawable changed without
+     * changing Wine's current render target; its next operation must reapply it. */
+    context_invalidate_state(context, STATE_FRAMEBUFFER);
+    context_invalidate_state(context, STATE_VIEWPORT);
+    context_invalidate_state(context, STATE_BLEND);
+    context->last_was_blit = FALSE;
+    context->last_was_ffp_blit = FALSE;
+    if (!wglMakeCurrent(context_gl->dc, context_gl->gl_ctx))
+    {
+        context_gl->needs_set = 1;
+        wined3d_context_gl_set_current(NULL);
+        hr = E_FAIL;
+    }
+    return hr;
+}
+
 void context_gl_apply_texture_draw_state(struct wined3d_context_gl *context_gl,
         struct wined3d_texture *texture, unsigned int sub_resource_idx, unsigned int location)
 {
