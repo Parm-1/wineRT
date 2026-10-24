@@ -3343,10 +3343,12 @@ static uint32_t find_draw_buffers_mask(const struct wined3d_context_gl *context_
 /* The caller has acquired this device context and waited on the image's GPU
  * fence. Reuse its FBO cache and GL context; never create a per-frame context. */
 HRESULT wined3d_context_gl_present_composition(struct wined3d_context_gl *context_gl,
-        HDC dc, struct wined3d_texture *texture, const SIZE *size, BOOL ignore_alpha)
+        HDC dc, struct wined3d_texture *texture, const SIZE *size, const RECT *rects, unsigned int count, BOOL ignore_alpha)
 {
     const struct wined3d_gl_info *gl_info = context_gl->gl_info;
     struct wined3d_context *context = &context_gl->c;
+    RECT bounds = {0, 0, size->cx, size->cy}, rect;
+    unsigned int i;
     HRESULT hr = E_FAIL;
 
     if (!wglMakeCurrent(dc, context_gl->gl_ctx)) goto restore;
@@ -3375,14 +3377,26 @@ HRESULT wined3d_context_gl_present_composition(struct wined3d_context_gl *contex
     if (gl_info->fbo_ops.glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
         goto restore;
 
-    gl_info->fbo_ops.glBlitFramebuffer(0, texture->resource.height, texture->resource.width, 0,
-            0, 0, size->cx, size->cy, GL_COLOR_BUFFER_BIT, GL_LINEAR);
-    if (ignore_alpha)
+    /* Clear clipped-out pixels even when the previous visible region was
+     * larger. Scissoring keeps the source-to-target mapping unchanged. */
+    gl_info->gl_ops.gl.p_glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+    gl_info->gl_ops.gl.p_glClear(GL_COLOR_BUFFER_BIT);
+    gl_info->gl_ops.gl.p_glEnable(GL_SCISSOR_TEST);
+    for (i = 0; i < count; ++i)
     {
-        gl_info->gl_ops.gl.p_glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_TRUE);
-        gl_info->gl_ops.gl.p_glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
-        gl_info->gl_ops.gl.p_glClear(GL_COLOR_BUFFER_BIT);
+        if (!IntersectRect(&rect, &bounds, &rects[i])) continue;
+        gl_info->gl_ops.gl.p_glScissor(rect.left, size->cy - rect.bottom,
+                rect.right - rect.left, rect.bottom - rect.top);
+        gl_info->fbo_ops.glBlitFramebuffer(0, texture->resource.height, texture->resource.width, 0,
+                0, 0, size->cx, size->cy, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+        if (ignore_alpha)
+        {
+            gl_info->gl_ops.gl.p_glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_TRUE);
+            gl_info->gl_ops.gl.p_glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+            gl_info->gl_ops.gl.p_glClear(GL_COLOR_BUFFER_BIT);
+        }
     }
+    gl_info->gl_ops.gl.p_glDisable(GL_SCISSOR_TEST);
     if (gl_info->gl_ops.gl.p_glGetError() == GL_NO_ERROR && SwapBuffers(dc)) hr = S_OK;
 
 restore:

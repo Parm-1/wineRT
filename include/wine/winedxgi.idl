@@ -105,6 +105,19 @@ interface IWineDXGICompositionTarget : IUnknown
 [
     object,
     local,
+    uuid(4e56a315-65fb-4305-a186-90bdd45f57e6)
+]
+interface IWineDXGICompositionTarget2 : IWineDXGICompositionTarget
+{
+    /* Returns a caller-owned wait-only handle. Keep the target alive while
+     * waiting. A successful presentation snapshot acknowledges window changes;
+     * notifications coalesce, and window destruction also signals the event. */
+    HRESULT get_update_event([out] HANDLE *event);
+}
+
+[
+    object,
+    local,
     uuid(2c28dd2e-7cb2-449b-a685-136729c68f1f)
 ]
 interface IWineDXGICompositionDevice : IUnknown
