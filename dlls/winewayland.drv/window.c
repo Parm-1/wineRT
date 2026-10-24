@@ -457,6 +457,12 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
     data->resizeable = swp_flags & WINE_SWP_RESIZABLE;
     data->managed = managed;
 
+    if (!(swp_flags & SWP_NOZORDER))
+    {
+        if (owner_surface) owner_surface->client_order_dirty = TRUE;
+        else if (data->wayland_surface) data->wayland_surface->client_order_dirty = TRUE;
+    }
+
     if (!surface)
     {
         if (data->wayland_surface)
@@ -827,9 +833,16 @@ void set_client_surface(HWND hwnd, struct wayland_client_surface *new_client)
     if (new_client == *slot && new_client->client.layer == CLIENT_SURFACE_DIRECT) goto done;
     if (new_client != *slot)
     {
+        struct wayland_win_data *toplevel_data;
+
         if ((old_client = *slot))
             wayland_client_surface_attach(old_client, NULL, NULL);
         *slot = new_client;
+        if ((toplevel_data = wayland_win_data_get(toplevel)))
+        {
+            if (toplevel_data->wayland_surface) toplevel_data->wayland_surface->client_order_dirty = TRUE;
+            wayland_win_data_release(toplevel_data);
+        }
     }
 
     if (toplevel && visible)

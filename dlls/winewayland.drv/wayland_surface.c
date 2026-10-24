@@ -30,11 +30,14 @@
 #include <stdlib.h>
 #include <unistd.h>
 
+#include "ntstatus.h"
 #include "waylanddrv.h"
 #include "wine/debug.h"
 #include "wine/server.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(waylanddrv);
+
+static BOOL restack_client_surfaces(struct wayland_surface *parent);
 
 static struct wp_image_description_v1 *scrgb_desc;
 static struct wp_image_description_v1 *bt2100_desc;
@@ -797,7 +800,6 @@ static void wayland_surface_reconfigure_client(struct wayland_surface *surface,
     if (client->wl_subsurface)
     {
         wl_subsurface_set_position(client->wl_subsurface, rect.left, rect.top);
-        wl_subsurface_place_above(client->wl_subsurface, surface->wl_surface);
     }
 
     if (rect.left != rect.right && rect.top != rect.bottom)
@@ -878,6 +880,8 @@ static void wayland_surface_reconfigure_subsurface(struct wayland_surface *surfa
             wl_subsurface_place_above(surface->wl_subsurface, owner_data->client_surface->wl_surface);
         else
             wl_subsurface_place_above(surface->wl_subsurface, owner_surface->wl_surface);
+        owner_surface->client_order_dirty = TRUE;
+        restack_client_surfaces(owner_surface);
         wl_surface_commit(owner_surface->wl_surface);
 
         memset(&surface->processing, 0, sizeof(surface->processing));
@@ -1456,24 +1460,125 @@ struct client_surface *WAYLAND_CreateCompositionSurface(HWND hwnd, int pixel_for
     return surface;
 }
 
-/* These planes order content belonging to the same HWND. Windows visible-region
- * and child-window clipping remain the composition renderer's responsibility. */
-static void restack_client_surfaces(struct wayland_surface *parent, HWND hwnd)
+/* Order native client surfaces using the HWND hierarchy. Pixel clipping remains
+ * the responsibility of the renderer, including composition's region snapshot. */
+struct client_order_entry
+{
+    HWND hwnd;
+    BOOL top;
+};
+
+static void place_client_layer(struct wayland_surface *parent, HWND hwnd, enum client_surface_layer layer)
 {
     struct wayland_win_data *data = wayland_win_data_get(hwnd);
-    struct wl_surface *above = parent->wl_surface;
     struct wayland_client_surface *client;
-    enum client_surface_layer layer;
 
     if (!data) return;
-    for (layer = CLIENT_SURFACE_DIRECT; layer <= CLIENT_SURFACE_COMPOSITION_TOP; layer++)
+    client = *wayland_client_surface_slot(data, layer);
+    if (client && client->wl_subsurface && client->toplevel == parent->hwnd)
+        wl_subsurface_place_above(client->wl_subsurface, parent->wl_surface);
+    wayland_win_data_release(data);
+}
+
+static BOOL restack_client_surfaces(struct wayland_surface *parent)
+{
+    struct client_order_entry *order = NULL;
+    HWND *windows = NULL, *stack = NULL, ancestor;
+    ULONG count = 64, size, i, depth, used;
+    NTSTATUS status;
+    BOOL ret = FALSE;
+
+    if (!parent->client_order_dirty) return TRUE;
+    /* The server enumerates a preorder tree, with higher siblings first. Build
+     * the complete ordering before issuing requests. If reparenting invalidates
+     * the snapshot, retain the old ordering and retry on the next update. */
+    do
     {
-        client = *wayland_client_surface_slot(data, layer);
-        if (!client || !client->wl_subsurface || client->toplevel != parent->hwnd) continue;
-        wl_subsurface_place_above(client->wl_subsurface, above);
-        above = client->wl_surface;
+        free(windows);
+        if (!(windows = calloc(count, sizeof(*windows)))) goto memory_error;
+        status = NtUserBuildHwndList(0, parent->hwnd, TRUE, TRUE, 0, count, windows, &size);
+        if (status && status != STATUS_BUFFER_TOO_SMALL)
+        {
+            RtlSetLastWin32Error(RtlNtStatusToDosError(status));
+            goto done;
+        }
+        count = size;
+    } while (status == STATUS_BUFFER_TOO_SMALL);
+    if (!count) goto changed;
+    if (!(order = calloc(count, 2 * sizeof(*order)))
+            || !(stack = calloc(count, sizeof(*stack)))) goto memory_error;
+    order[0] = (struct client_order_entry){parent->hwnd, TRUE};
+    stack[0] = parent->hwnd;
+    used = depth = 1;
+    for (i = 0; i + 1 < count; ++i)
+    {
+        /* Query the server directly, without taking the user-object lock while
+         * holding win_data_mutex. The whole plan is bounded by the initial list. */
+        ancestor = NULL;
+        SERVER_START_REQ(get_window_tree)
+        {
+            req->handle = wine_server_user_handle(windows[i]);
+            if (!wine_server_call(req)) ancestor = wine_server_ptr_handle(reply->parent);
+        }
+        SERVER_END_REQ;
+        while (depth && stack[depth - 1] != ancestor)
+            order[used++] = (struct client_order_entry){stack[--depth], FALSE};
+        if (!depth) goto changed;
+        order[used++] = (struct client_order_entry){windows[i], TRUE};
+        stack[depth++] = windows[i];
+    }
+    while (depth) order[used++] = (struct client_order_entry){stack[--depth], FALSE};
+
+    /* Prepending top-to-bottom visits produces, for each HWND: direct content,
+     * lower composition, child subtrees, then upper composition. Unrelated
+     * native surfaces (such as owned popups) remain above this client group. */
+    for (i = 0; i < used; ++i)
+    {
+        if (order[i].top) place_client_layer(parent, order[i].hwnd, CLIENT_SURFACE_COMPOSITION_TOP);
+        else
+        {
+            place_client_layer(parent, order[i].hwnd, CLIENT_SURFACE_COMPOSITION_BOTTOM);
+            place_client_layer(parent, order[i].hwnd, CLIENT_SURFACE_DIRECT);
+        }
+    }
+    parent->client_order_dirty = FALSE;
+    ret = TRUE;
+    goto done;
+memory_error:
+    RtlSetLastWin32Error(ERROR_NOT_ENOUGH_MEMORY);
+    goto done;
+changed:
+    RtlSetLastWin32Error(ERROR_RETRY);
+done:
+    free(stack);
+    free(order);
+    free(windows);
+    return ret;
+}
+
+BOOL wayland_client_surface_prepare_present(struct wayland_client_surface *client)
+{
+    struct wayland_win_data *data;
+    BOOL ret = TRUE;
+
+    if (!client->toplevel) return TRUE;  /* Hidden clients have no native stacking. */
+    if (!(data = wayland_win_data_get(client->toplevel)))
+    {
+        RtlSetLastWin32Error(ERROR_INVALID_WINDOW_HANDLE);
+        return FALSE;
+    }
+    if (!data->wayland_surface)
+    {
+        RtlSetLastWin32Error(ERROR_RETRY);
+        ret = FALSE;
+    }
+    else if (data->wayland_surface->client_order_dirty)
+    {
+        if ((ret = restack_client_surfaces(data->wayland_surface)))
+            wl_surface_commit(data->wayland_surface->wl_surface);
     }
     wayland_win_data_release(data);
+    return ret;
 }
 
 void wayland_client_surface_attach(struct wayland_client_surface *client, HWND toplevel, const RECT *rect)
@@ -1513,10 +1618,11 @@ void wayland_client_surface_attach(struct wayland_client_surface *client, HWND t
         wl_subsurface_set_desync(client->wl_subsurface);
 
         client->toplevel = toplevel;
+        surface->client_order_dirty = TRUE;
     }
 
     wayland_surface_reconfigure_client(surface, client, rect);
-    restack_client_surfaces(surface, client->client.hwnd);
+    restack_client_surfaces(surface);
     /* Commit to apply subsurface positioning. */
     wl_surface_commit(surface->wl_surface);
 
