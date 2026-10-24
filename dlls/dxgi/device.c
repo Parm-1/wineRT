@@ -61,10 +61,11 @@ static HRESULT STDMETHODCALLTYPE dxgi_device_QueryInterface(IWineDXGIDevice *ifa
         return S_OK;
     }
 
-    if (IsEqualGUID(riid, &IID_IWineDXGICompositionDevice))
+    if (IsEqualGUID(riid, &IID_IWineDXGICompositionDevice)
+            || IsEqualGUID(riid, &IID_IWineDXGICompositionDevice2))
     {
         IUnknown_AddRef(iface);
-        *object = &device->IWineDXGICompositionDevice_iface;
+        *object = &device->IWineDXGICompositionDevice2_iface;
         return S_OK;
     }
 

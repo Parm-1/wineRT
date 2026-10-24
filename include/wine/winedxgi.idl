@@ -179,6 +179,19 @@ interface IWineDXGICompositionDevice : IUnknown
 [
     object,
     local,
+    uuid(fa1580e3-e676-4096-bd1b-ab51b594ec42)
+]
+interface IWineDXGICompositionDevice2 : IWineDXGICompositionDevice
+{
+    /* Wrap a device-local, single-subresource texture after its producer has
+     * finished writing it. The caller must not modify the texture afterward.
+     * The image retains its storage and fences preceding GPU commands. */
+    HRESULT create_image([in] IUnknown *texture, [out] IWineDXGICompositionImage **image);
+}
+
+[
+    object,
+    local,
     uuid(3e1ff30b-c951-48c3-b010-0fb49f3dca71)
 ]
 interface IWineDXGIDevice : IDXGIDevice3
