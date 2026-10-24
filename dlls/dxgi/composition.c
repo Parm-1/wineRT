@@ -82,7 +82,8 @@ static const struct IWineDXGICompositionImageVtbl image_vtbl =
     image_get_resource,
 };
 
-static HRESULT composition_image_create(ID3D11Texture2D *texture, IWineDXGICompositionImage **out)
+static HRESULT composition_image_create(ID3D11Texture2D *texture, IDXGIDevice *device,
+        IWineDXGICompositionImage **out)
 {
     struct composition_image *image;
     struct dxgi_resource *resource;
@@ -97,6 +98,8 @@ static HRESULT composition_image_create(ID3D11Texture2D *texture, IWineDXGICompo
     }
     if (!(resource = unsafe_impl_from_IDXGIResource1(dxgi_resource)))
         hr = E_NOINTERFACE;
+    else if (device && resource->device != device)
+        hr = E_INVALIDARG;
     else
         hr = wined3d_composition_image_create(wined3d_texture_from_resource(resource->wined3d_resource),
                 &image->wined3d_image);
@@ -263,29 +266,29 @@ static const struct IWineDXGICompositionTarget5Vtbl target_vtbl =
     target_retire,
 };
 
-static struct dxgi_device *device_from_iface(IWineDXGICompositionDevice *iface)
+static struct dxgi_device *device_from_iface(IWineDXGICompositionDevice2 *iface)
 {
-    return CONTAINING_RECORD(iface, struct dxgi_device, IWineDXGICompositionDevice_iface);
+    return CONTAINING_RECORD(iface, struct dxgi_device, IWineDXGICompositionDevice2_iface);
 }
 
-static HRESULT STDMETHODCALLTYPE composition_device_QueryInterface(IWineDXGICompositionDevice *iface,
+static HRESULT STDMETHODCALLTYPE composition_device_QueryInterface(IWineDXGICompositionDevice2 *iface,
         REFIID iid, void **object)
 {
     if (!object) return E_POINTER;
     return IWineDXGIDevice_QueryInterface(&device_from_iface(iface)->IWineDXGIDevice_iface, iid, object);
 }
 
-static ULONG STDMETHODCALLTYPE composition_device_AddRef(IWineDXGICompositionDevice *iface)
+static ULONG STDMETHODCALLTYPE composition_device_AddRef(IWineDXGICompositionDevice2 *iface)
 {
     return IWineDXGIDevice_AddRef(&device_from_iface(iface)->IWineDXGIDevice_iface);
 }
 
-static ULONG STDMETHODCALLTYPE composition_device_Release(IWineDXGICompositionDevice *iface)
+static ULONG STDMETHODCALLTYPE composition_device_Release(IWineDXGICompositionDevice2 *iface)
 {
     return IWineDXGIDevice_Release(&device_from_iface(iface)->IWineDXGIDevice_iface);
 }
 
-static HRESULT STDMETHODCALLTYPE composition_device_create_target(IWineDXGICompositionDevice *iface,
+static HRESULT STDMETHODCALLTYPE composition_device_create_target(IWineDXGICompositionDevice2 *iface,
         HWND window, BOOL topmost, IWineDXGICompositionTarget **out)
 {
     struct dxgi_device *device = device_from_iface(iface);
@@ -310,17 +313,36 @@ static HRESULT STDMETHODCALLTYPE composition_device_create_target(IWineDXGICompo
     return S_OK;
 }
 
-static const struct IWineDXGICompositionDeviceVtbl composition_device_vtbl =
+static HRESULT STDMETHODCALLTYPE composition_device_create_image(IWineDXGICompositionDevice2 *iface,
+        IUnknown *resource, IWineDXGICompositionImage **out)
+{
+    struct dxgi_device *device = device_from_iface(iface);
+    ID3D11Texture2D *texture;
+    HRESULT hr;
+
+    if (!out) return E_POINTER;
+    *out = NULL;
+    if (!resource) return E_INVALIDARG;
+    if (FAILED(hr = IUnknown_QueryInterface(resource, &IID_ID3D11Texture2D, (void **)&texture))) return hr;
+    wined3d_mutex_lock();
+    hr = composition_image_create(texture, (IDXGIDevice *)&device->IWineDXGIDevice_iface, out);
+    wined3d_mutex_unlock();
+    ID3D11Texture2D_Release(texture);
+    return hr;
+}
+
+static const struct IWineDXGICompositionDevice2Vtbl composition_device_vtbl =
 {
     composition_device_QueryInterface,
     composition_device_AddRef,
     composition_device_Release,
     composition_device_create_target,
+    composition_device_create_image,
 };
 
 void dxgi_composition_device_init(struct dxgi_device *device)
 {
-    device->IWineDXGICompositionDevice_iface.lpVtbl = &composition_device_vtbl;
+    device->IWineDXGICompositionDevice2_iface.lpVtbl = &composition_device_vtbl;
 }
 
 struct frame_subscription
@@ -573,7 +595,7 @@ HRESULT d3d11_composition_swapchain_present(struct d3d11_swapchain *swapchain,
     /* Retain independent storage before rotating the application buffers. The
      * copy and rotation are submitted to the same device command stream. */
     ID3D11DeviceContext_CopyResource(context, (ID3D11Resource *)frame, (ID3D11Resource *)back);
-    if (FAILED(hr = composition_image_create(frame, &image))) goto done;
+    if (FAILED(hr = composition_image_create(frame, NULL, &image))) goto done;
     if (FAILED(hr = wined3d_swapchain_present(swapchain->wined3d_swapchain, NULL, NULL, NULL, 0, 0))) goto done;
     unbind_back_buffer(context, back);
     previous = swapchain->presented_image;

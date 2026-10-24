@@ -129,7 +129,7 @@ struct dxgi_factory *unsafe_impl_from_IDXGIFactory(IDXGIFactory *iface);
 struct dxgi_device
 {
     IWineDXGIDevice IWineDXGIDevice_iface;
-    IWineDXGICompositionDevice IWineDXGICompositionDevice_iface;
+    IWineDXGICompositionDevice2 IWineDXGICompositionDevice2_iface;
     IWineDXGISwapChainFactory IWineDXGISwapChainFactory_iface;
     IUnknown *child_layer;
     LONG refcount;
