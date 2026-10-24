@@ -118,6 +118,18 @@ interface IWineDXGICompositionTarget2 : IWineDXGICompositionTarget
 [
     object,
     local,
+    uuid(8bd9287c-aa21-48ec-ba08-197f9267db5c)
+]
+interface IWineDXGICompositionTarget3 : IWineDXGICompositionTarget2
+{
+    /* Removes presented pixels while retaining the target's layer reservation.
+     * Like present(), success describes submission, not display completion. */
+    HRESULT clear();
+}
+
+[
+    object,
+    local,
     uuid(2c28dd2e-7cb2-449b-a685-136729c68f1f)
 ]
 interface IWineDXGICompositionDevice : IUnknown

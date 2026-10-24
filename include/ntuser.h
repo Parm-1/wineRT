@@ -1428,6 +1428,7 @@ enum
     NtUserCallHwndParam_CreateCompositionDC,
     NtUserCallHwndParam_GetCompositionRegion,
     NtUserCallHwndParam_GetCompositionUpdateEvent,
+    NtUserCallHwndParam_ClearCompositionDC,
 };
 
 struct create_composition_dc_params
@@ -1456,6 +1457,11 @@ static inline HRGN NtUserGetCompositionRegion( HWND hwnd, HDC hdc )
 static inline HANDLE NtUserGetCompositionUpdateEvent( HWND hwnd, HDC hdc )
 {
     return UlongToHandle( NtUserCallHwndParam( hwnd, (UINT_PTR)hdc, NtUserCallHwndParam_GetCompositionUpdateEvent ));
+}
+
+static inline BOOL NtUserClearCompositionDC( HWND hwnd, HDC hdc )
+{
+    return NtUserCallHwndParam( hwnd, (UINT_PTR)hdc, NtUserCallHwndParam_ClearCompositionDC );
 }
 
 struct get_window_rects_params
