@@ -1,0 +1,5 @@
+TESTDLL = dcomp.dll
+IMPORTS = d3d11 ole32
+
+SOURCES = \
+	dcomp.c
