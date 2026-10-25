@@ -6679,6 +6679,17 @@ ULONG_PTR WINAPI NtUserCallHwndParam( HWND hwnd, DWORD_PTR param, DWORD code )
     case NtUserCallHwndParam_ClearCompositionDC:
         return clear_composition_dc( hwnd, (HDC)param );
 
+    case NtUserCallHwndParam_SetCompositionPixelFormat:
+    {
+        const struct set_composition_pixel_format_params *params = (void *)param;
+        if (!params)
+        {
+            RtlSetLastWin32Error( ERROR_INVALID_PARAMETER );
+            return FALSE;
+        }
+        return set_composition_pixel_format( hwnd, params->dc, params->format );
+    }
+
     default:
         FIXME( "invalid code %u\n", code );
         return 0;

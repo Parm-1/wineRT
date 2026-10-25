@@ -2284,14 +2284,54 @@ void release_dc_opengl_drawable( struct opengl_drawable *drawable )
     opengl_drawable_release( drawable );
 }
 
+BOOL set_composition_pixel_format( HWND hwnd, HDC hdc, int format )
+{
+    struct opengl_drawable *drawable;
+    const PIXELFORMATDESCRIPTOR *pfd;
+    BOOL ret = FALSE;
+    DC *dc;
+
+    __wine_get_opengl_driver( WINE_OPENGL_DRIVER_VERSION );
+    if (!pixel_formats || format <= 0 || format > onscreen_count) goto invalid_format;
+    pfd = &pixel_formats[format - 1].pfd;
+    if (pfd->iPixelType != PFD_TYPE_RGBA || !pfd->cAlphaBits ||
+        (pfd->dwFlags & (PFD_SUPPORT_OPENGL | PFD_DRAW_TO_WINDOW | PFD_DOUBLEBUFFER)) !=
+                       (PFD_SUPPORT_OPENGL | PFD_DRAW_TO_WINDOW | PFD_DOUBLEBUFFER)) goto invalid_format;
+
+    if (!(dc = get_dc_ptr( hdc ))) return FALSE;
+    if (!dc->composition_surface || get_client_surface_window( dc->composition_surface ) != hwnd)
+        RtlSetLastWin32Error( ERROR_INVALID_WINDOW_HANDLE );
+    else if (dc->pixel_format)
+    {
+        ret = dc->pixel_format == format;
+        if (!ret) RtlSetLastWin32Error( ERROR_INVALID_PIXEL_FORMAT );
+    }
+    else if (!driver_funcs->p_surface_create( dc->composition_surface, format, &drawable ))
+        RtlSetLastWin32Error( ERROR_NO_SYSTEM_RESOURCES );
+    else
+    {
+        /* Publish the format and drawable together. A failed allocation leaves
+         * the original plane available for another renderer initialization. */
+        dc->pixel_format = format;
+        dc->opengl_drawable = drawable;
+        drawable->owner_hdc = hdc;
+        ret = TRUE;
+    }
+    release_dc_ptr( dc );
+    return ret;
+
+invalid_format:
+    RtlSetLastWin32Error( ERROR_INVALID_PIXEL_FORMAT );
+    return FALSE;
+}
+
 HDC create_composition_dc( HWND hwnd, int format, BOOL topmost )
 {
     enum client_surface_layer layer = topmost ? CLIENT_SURFACE_COMPOSITION_TOP : CLIENT_SURFACE_COMPOSITION_BOTTOM;
-    struct opengl_drawable *drawable = NULL;
     struct client_surface *client;
-    const PIXELFORMATDESCRIPTOR *pfd;
     DWORD process, error;
     HDC hdc = NULL;
+    DC *dc;
 
     if (!get_window_thread( hwnd, &process )) return NULL;
     if (process != GetCurrentProcessId())
@@ -2305,86 +2345,77 @@ HDC create_composition_dc( HWND hwnd, int format, BOOL topmost )
         RtlSetLastWin32Error( ERROR_INVALID_WINDOW_HANDLE );
         return NULL;
     }
-    __wine_get_opengl_driver( WINE_OPENGL_DRIVER_VERSION );
-    if (!pixel_formats || format <= 0 || format > onscreen_count) goto invalid_format;
-    pfd = &pixel_formats[format - 1].pfd;
-    if (pfd->iPixelType != PFD_TYPE_RGBA || !pfd->cAlphaBits ||
-        (pfd->dwFlags & (PFD_SUPPORT_OPENGL | PFD_DRAW_TO_WINDOW | PFD_DOUBLEBUFFER)) !=
-                       (PFD_SUPPORT_OPENGL | PFD_DRAW_TO_WINDOW | PFD_DOUBLEBUFFER)) goto invalid_format;
-
     if (!(client = user_driver->pCreateCompositionSurface( hwnd, format, layer ))) return NULL;
-    if (!driver_funcs->p_surface_create( client, format, &drawable ))
-    {
-        RtlSetLastWin32Error( ERROR_NO_SYSTEM_RESOURCES );
-        goto failed;
-    }
-    if (!(hdc = NtGdiOpenDCW( NULL, NULL, NULL, 0, TRUE, NULL, NULL, NULL )) ||
-        !NtGdiSetPixelFormat( hdc, format ))
+    if (!(hdc = NtGdiOpenDCW( NULL, NULL, NULL, 0, TRUE, NULL, NULL, NULL )))
     {
         RtlSetLastWin32Error( ERROR_NO_SYSTEM_RESOURCES );
         goto failed;
     }
     if (!add_composition_client_surface( hwnd, client )) goto failed;
-
-    set_dc_opengl_drawable( hdc, drawable );
-    opengl_drawable_release( drawable );
+    if (!(dc = get_dc_ptr( hdc ))) goto failed;
+    client_surface_add_ref( dc->composition_surface = client );
+    release_dc_ptr( dc );
+    if (format && !set_composition_pixel_format( hwnd, hdc, format )) goto failed;
     client_surface_release( client );
     return hdc;
 
 failed:
     error = RtlGetLastWin32Error();
     if (hdc) NtGdiDeleteObjectApp( hdc );
-    if (drawable) opengl_drawable_release( drawable );
     client_surface_release( client );
     RtlSetLastWin32Error( error );
     return NULL;
+}
 
-invalid_format:
-    RtlSetLastWin32Error( ERROR_INVALID_PIXEL_FORMAT );
-    return NULL;
+static struct client_surface *get_dc_composition_surface( HDC hdc )
+{
+    struct client_surface *surface = NULL;
+    DC *dc;
+
+    if ((dc = get_dc_ptr( hdc )))
+    {
+        if ((surface = dc->composition_surface)) client_surface_add_ref( surface );
+        release_dc_ptr( dc );
+    }
+    if (!surface) RtlSetLastWin32Error( ERROR_INVALID_HANDLE );
+    return surface;
 }
 
 HRGN get_composition_region( HWND hwnd, HDC hdc )
 {
-    struct opengl_drawable *drawable = get_dc_opengl_drawable( hdc );
+    struct client_surface *surface = get_dc_composition_surface( hdc );
     HRGN region = NULL;
 
-    if (!drawable) RtlSetLastWin32Error( ERROR_INVALID_HANDLE );
-    else
+    if (surface)
     {
-        if (drawable->client) region = get_client_surface_region( drawable->client, hwnd );
-        else RtlSetLastWin32Error( ERROR_INVALID_PARAMETER );
-        opengl_drawable_release( drawable );
+        region = get_client_surface_region( surface, hwnd );
+        client_surface_release( surface );
     }
     return region;
 }
 
 HANDLE get_composition_update_event( HWND hwnd, HDC hdc )
 {
-    struct opengl_drawable *drawable = get_dc_opengl_drawable( hdc );
+    struct client_surface *surface = get_dc_composition_surface( hdc );
     HANDLE event = NULL;
 
-    if (!drawable) RtlSetLastWin32Error( ERROR_INVALID_HANDLE );
-    else
+    if (surface)
     {
-        if (drawable->client) event = get_client_surface_update_event( drawable->client, hwnd );
-        else RtlSetLastWin32Error( ERROR_INVALID_PARAMETER );
-        opengl_drawable_release( drawable );
+        event = get_client_surface_update_event( surface, hwnd );
+        client_surface_release( surface );
     }
     return event;
 }
 
 BOOL clear_composition_dc( HWND hwnd, HDC hdc )
 {
-    struct opengl_drawable *drawable = get_dc_opengl_drawable( hdc );
+    struct client_surface *surface = get_dc_composition_surface( hdc );
     BOOL ret = FALSE;
 
-    if (!drawable) RtlSetLastWin32Error( ERROR_INVALID_HANDLE );
-    else
+    if (surface)
     {
-        if (drawable->client) ret = clear_composition_client_surface( drawable->client, hwnd );
-        else RtlSetLastWin32Error( ERROR_INVALID_PARAMETER );
-        opengl_drawable_release( drawable );
+        ret = clear_composition_client_surface( surface, hwnd );
+        client_surface_release( surface );
     }
     return ret;
 }
