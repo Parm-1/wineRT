@@ -2287,6 +2287,8 @@ HRESULT __cdecl wined3d_composition_image_create(struct wined3d_texture *texture
 void __cdecl wined3d_composition_image_destroy(struct wined3d_composition_image *image);
 HRESULT __cdecl wined3d_composition_target_create(struct wined3d_device *device, HWND window,
         BOOL topmost, struct wined3d_composition_target **target);
+HRESULT __cdecl wined3d_composition_target_bind_device(struct wined3d_composition_target *target,
+        struct wined3d_device *device);
 HRESULT __cdecl wined3d_composition_target_retire(struct wined3d_composition_target *target);
 void __cdecl wined3d_composition_target_destroy(struct wined3d_composition_target *target);
 HRESULT __cdecl wined3d_composition_target_get_update_event(struct wined3d_composition_target *target, HANDLE *event);
@@ -2299,6 +2301,8 @@ struct wined3d_composition_primitive
     BOOL ignore_alpha, linear_filter;
     unsigned int start_vertex, vertex_count;
 };
+HRESULT __cdecl wined3d_composition_validate_primitives(unsigned int primitive_count,
+        const struct wined3d_composition_primitive *primitives, unsigned int vertex_count, const float *vertices);
 HRESULT __cdecl wined3d_composition_target_present_primitives(struct wined3d_composition_target *target,
         unsigned int primitive_count, const struct wined3d_composition_primitive *primitives,
         unsigned int vertex_count, const float *vertices);
