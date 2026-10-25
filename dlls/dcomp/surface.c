@@ -81,11 +81,6 @@ BOOL dcomp_surface_has_device(struct dcomp_surface *surface, IDCompositionDevice
     return surface->owner == device;
 }
 
-IUnknown *dcomp_surface_device_identity(struct dcomp_surface *surface)
-{
-    return surface->rendering->identity;
-}
-
 DXGI_ALPHA_MODE dcomp_surface_alpha(struct dcomp_surface *surface)
 {
     return surface->alpha;

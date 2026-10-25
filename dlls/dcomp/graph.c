@@ -42,7 +42,6 @@ struct content
     LONG refs;
     IWineDXGICompositionSwapChain2 *source;
     struct dcomp_surface *surface;
-    IUnknown *device_identity;
     DXGI_ALPHA_MODE alpha;
 };
 
@@ -161,7 +160,6 @@ static void content_release(struct content *content)
     if (!content || InterlockedDecrement(&content->refs)) return;
     if (content->source) IWineDXGICompositionSwapChain2_Release(content->source);
     if (content->surface) dcomp_surface_release(content->surface);
-    IUnknown_Release(content->device_identity);
     free(content);
 }
 
@@ -612,7 +610,6 @@ static HRESULT create_content(struct dcomp_device *owner, IUnknown *object, stru
     IDCompositionSurface *surface;
     struct dcomp_surface *impl;
     IDXGISwapChain1 *swapchain;
-    IDXGIDevice *device;
     DXGI_SWAP_CHAIN_DESC1 desc;
     HRESULT hr;
 
@@ -628,8 +625,6 @@ static HRESULT create_content(struct dcomp_device *owner, IUnknown *object, stru
         content->refs = 1;
         content->surface = impl;
         content->alpha = dcomp_surface_alpha(impl);
-        content->device_identity = dcomp_surface_device_identity(impl);
-        IUnknown_AddRef(content->device_identity);
         *out = content;
         return S_OK;
     }
@@ -644,11 +639,6 @@ static HRESULT create_content(struct dcomp_device *owner, IUnknown *object, stru
     }
     if (SUCCEEDED(hr)) hr = IDXGISwapChain1_QueryInterface(swapchain,
             &IID_IWineDXGICompositionSwapChain2, (void **)&content->source);
-    if (SUCCEEDED(hr) && SUCCEEDED(hr = IDXGISwapChain1_GetDevice(swapchain, &IID_IDXGIDevice, (void **)&device)))
-    {
-        hr = IDXGIDevice_QueryInterface(device, &IID_IUnknown, (void **)&content->device_identity);
-        IDXGIDevice_Release(device);
-    }
     IDXGISwapChain1_Release(swapchain);
     if (FAILED(hr))
     {
@@ -1032,14 +1022,21 @@ static HRESULT WINAPI device_CreateTargetForHwnd(IDCompositionDevice *iface, HWN
     struct dcomp_target *target;
     struct target_backend *backend;
     IWineDXGICompositionTarget *base;
+    IWineDXGICompositionFactory *factory;
     HRESULT hr;
 
     if (!out) return E_POINTER;
     *out = NULL;
-    if (!device->backend) return E_NOTIMPL;
     if (!(target = calloc(1, sizeof(*target)))) return E_OUTOFMEMORY;
     if (!(backend = calloc(1, sizeof(*backend)))) { free(target); return E_OUTOFMEMORY; }
-    if (SUCCEEDED(hr = IWineDXGICompositionDevice_create_target(device->backend, hwnd, topmost, &base)))
+    if (device->backend)
+        hr = IWineDXGICompositionDevice_create_target(device->backend, hwnd, topmost, &base);
+    else if (SUCCEEDED(hr = CreateDXGIFactory1(&IID_IWineDXGICompositionFactory, (void **)&factory)))
+    {
+        hr = IWineDXGICompositionFactory_create_target(factory, hwnd, topmost, &base);
+        IWineDXGICompositionFactory_Release(factory);
+    }
+    if (SUCCEEDED(hr))
     {
         hr = IWineDXGICompositionTarget_QueryInterface(base, &IID_IWineDXGICompositionTarget5, (void **)&backend->target);
         IWineDXGICompositionTarget_Release(base);
@@ -1214,10 +1211,6 @@ static HRESULT capture_transaction(struct dcomp_device *device, struct transacti
             scene->nodes[i].parent = order[i].parent;
             scene->nodes[i].source = DCOMP_SCENE_NONE;
             if (!state->content) continue;
-            /* The existing image transport is device-local. Cross-creator
-             * visuals are supported; cross-DXGI-device images are not yet. */
-            hr = E_NOTIMPL;
-            if (state->content->device_identity != target->device->rendering->identity) goto done;
             j = binding->source_count++;
             scene->nodes[i].source = j;
             if (state->content->surface)
