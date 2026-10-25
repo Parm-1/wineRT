@@ -81,7 +81,6 @@ void dcomp_rendering_device_addref(struct dcomp_rendering_device *device)
 void dcomp_rendering_device_release(struct dcomp_rendering_device *device)
 {
     if (!device || InterlockedDecrement(&device->refs)) return;
-    if (device->identity) IUnknown_Release(device->identity);
     if (device->d2d) ID2D1Device_Release(device->d2d);
     if (device->dxgi) IDXGIDevice_Release(device->dxgi);
     free(device);
@@ -102,7 +101,6 @@ HRESULT dcomp_rendering_device_create(IUnknown *object, BOOL allow_d2d, struct d
         if (SUCCEEDED(hr = IUnknown_QueryInterface(object, &IID_ID2D1Device, (void **)&device->d2d)))
             hr = d2d_get_dxgi_device(device->d2d, &device->dxgi);
     }
-    if (SUCCEEDED(hr)) hr = IDXGIDevice_QueryInterface(device->dxgi, &IID_IUnknown, (void **)&device->identity);
     if (FAILED(hr))
     {
         dcomp_rendering_device_release(device);
