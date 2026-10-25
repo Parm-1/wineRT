@@ -3,6 +3,8 @@
  * Copyright 2010-2011 Maarten Lankhorst for CodeWeavers
  * Copyright 2011 Andrew Eikum for CodeWeavers
  * Copyright 2022 Huw Davies
+ * Modified for W4AM, 2026-10-25: honor rate-adjustment flags and reset
+ * backend render data.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1793,17 +1795,19 @@ static NTSTATUS pulse_reset(void *args)
 
     if (stream->dataflow == eRender)
     {
-        /* If there is still data in the render buffer it needs to be removed from the server */
         int success = 0;
-        if (stream->held_bytes)
-            wait_pa_operation_complete(pa_stream_flush(stream->stream, pulse_op_cb, &success));
 
-        if (success || !stream->held_bytes)
+        /* The server may still have data even when the reported padding is zero. */
+        if (!wait_pa_operation_complete(pa_stream_flush(stream->stream, pulse_op_cb, &success)) || !success)
         {
-            stream->clock_lastpos = stream->clock_written = 0;
-            stream->pa_offs_bytes = stream->lcl_offs_bytes = 0;
-            stream->held_bytes = stream->pa_held_bytes = 0;
+            pulse_unlock();
+            params->result = E_FAIL;
+            return STATUS_SUCCESS;
         }
+
+        stream->clock_lastpos = stream->clock_written = 0;
+        stream->pa_offs_bytes = stream->lcl_offs_bytes = 0;
+        stream->held_bytes = stream->pa_held_bytes = 0;
     }
     else
     {
