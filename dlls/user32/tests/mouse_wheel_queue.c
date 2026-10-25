@@ -1,5 +1,5 @@
 /*
- * Mouse wheel input during a mouse hook callback
+ * Mouse input during a mouse hook callback
  *
  * Copyright 2026 Parminder Sandhal
  *
@@ -25,7 +25,7 @@
 #include "winuser.h"
 #include "wine/test.h"
 
-static UINT wheel_message, callback_count, callback_sent;
+static UINT hook_message, callback_count, callback_sent;
 static INPUT callback_input;
 static ULONG_PTR first_marker;
 
@@ -33,7 +33,7 @@ static LRESULT CALLBACK mouse_hook( int code, WPARAM message, LPARAM lparam )
 {
     const MOUSEHOOKSTRUCTEX *info = (const MOUSEHOOKSTRUCTEX *)lparam;
 
-    if (code == HC_ACTION && message == wheel_message && info->dwExtraInfo == first_marker)
+    if (code == HC_ACTION && message == hook_message && info->dwExtraInfo == first_marker)
     {
         if (++callback_count == 1)
             callback_sent = SendInput( 1, &callback_input, sizeof(callback_input) );
@@ -78,7 +78,7 @@ static void test_wheel_queue( HWND hwnd )
         SetCapture( hwnd );
         ok( GetCapture() == hwnd, "Capture was not acquired.\n" );
 
-        wheel_message = cases[i].message;
+        hook_message = cases[i].message;
         first_marker = 0x56780000 + 2 * i;
         input[0].type = input[1].type = INPUT_MOUSE;
         input[0].mi.dwFlags = input[1].mi.dwFlags = cases[i].flags;
@@ -108,7 +108,7 @@ static void test_wheel_queue( HWND hwnd )
             {
                 ULONG_PTR extra = GetMessageExtraInfo();
 
-                if (msg.hwnd == hwnd && msg.message == wheel_message &&
+                if (msg.hwnd == hwnd && msg.message == hook_message &&
                     (extra == first_marker || extra == first_marker + 1))
                 {
                     total += (short)HIWORD(msg.wParam);
@@ -127,6 +127,87 @@ static void test_wheel_queue( HWND hwnd )
         trace( "%u messages, delta %d, expected %d, callbacks %u, callback SendInput %u.\n",
                count, total, expected, callback_count, callback_sent );
         ok( total == expected, "Got total delta %d, expected %d.\n", total, expected );
+
+done:
+        if (hook) UnhookWindowsHookEx( hook );
+        ReleaseCapture();
+        winetest_pop_context();
+    }
+}
+
+static void test_mousemove_queue( HWND hwnd )
+{
+    INPUT input[2] = {{0}};
+    unsigned int i, j, count, sent;
+    DWORD start, elapsed;
+    POINT last, cursor;
+    BOOL seen_latest;
+    HHOOK hook;
+    MSG msg;
+
+    for (i = 0; i < 2; ++i)
+    {
+        winetest_push_context( "mouse move, callback %u", i );
+        ok( SetCursorPos( 180, 180 ), "SetCursorPos failed, error %lu.\n", GetLastError() );
+        while (PeekMessageW( &msg, NULL, 0, 0, PM_REMOVE )) DispatchMessageW( &msg );
+        SetCapture( hwnd );
+        ok( GetCapture() == hwnd, "Capture was not acquired.\n" );
+
+        first_marker = 0x56781000 + 2 * i;
+        hook_message = WM_MOUSEMOVE;
+        for (j = 0; j < 2; ++j)
+        {
+            int coordinate = j ? 220 : 200;
+
+            input[j].type = INPUT_MOUSE;
+            input[j].mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE;
+            input[j].mi.dx = (coordinate * 65536 + 32768) / GetSystemMetrics( SM_CXSCREEN );
+            input[j].mi.dy = (coordinate * 65536 + 32768) / GetSystemMetrics( SM_CYSCREEN );
+            input[j].mi.dwExtraInfo = first_marker + j;
+        }
+        callback_input = input[1];
+        callback_count = callback_sent = 0;
+        hook = i ? SetWindowsHookExW( WH_MOUSE, mouse_hook, NULL, GetCurrentThreadId() ) : NULL;
+        if (i)
+        {
+            ok( !!hook, "SetWindowsHookEx failed, error %lu.\n", GetLastError() );
+            if (!hook) goto done;
+        }
+        sent = SendInput( i ? 1 : 2, input, sizeof(*input) );
+        ok( sent == (i ? 1 : 2), "SendInput returned %u, error %lu.\n", sent, GetLastError() );
+        last.x = last.y = -1;
+        count = 0;
+        seen_latest = FALSE;
+        start = GetTickCount();
+        for (;;)
+        {
+            while (PeekMessageW( &msg, NULL, 0, 0, PM_REMOVE ))
+            {
+                ULONG_PTR extra = GetMessageExtraInfo();
+
+                if (msg.hwnd == hwnd && msg.message == WM_MOUSEMOVE &&
+                    (extra == first_marker || extra == first_marker + 1))
+                {
+                    last = msg.pt;
+                    count++;
+                    if (extra == first_marker + 1) seen_latest = TRUE;
+                }
+                DispatchMessageW( &msg );
+            }
+            if (seen_latest || (elapsed = GetTickCount() - start) >= 2000) break;
+            MsgWaitForMultipleObjects( 0, NULL, FALSE, 2000 - elapsed, QS_ALLINPUT );
+        }
+        if (i)
+        {
+            ok( callback_count == 1, "Got %u callbacks for the first event.\n", callback_count );
+            ok( callback_sent == 1, "Callback SendInput returned %u.\n", callback_sent );
+        }
+        cursor.x = cursor.y = -1;
+        ok( GetCursorPos( &cursor ), "GetCursorPos failed, error %lu.\n", GetLastError() );
+        ok( cursor.x == 220 && cursor.y == 220, "Cursor at %ld,%ld.\n", cursor.x, cursor.y );
+        trace( "%u messages, last %ld,%ld, latest seen %d.\n", count, last.x, last.y, seen_latest );
+        ok( seen_latest && last.x == 220 && last.y == 220,
+            "Latest motion lost: last %ld,%ld, latest seen %d.\n", last.x, last.y, seen_latest );
 
 done:
         if (hook) UnhookWindowsHookEx( hook );
@@ -165,7 +246,11 @@ START_TEST(mouse_wheel_queue)
         SetForegroundWindow( hwnd );
         SetFocus( hwnd );
         if (GetForegroundWindow() != hwnd) win_skip( "Cannot make the test window foreground.\n" );
-        else test_wheel_queue( hwnd );
+        else
+        {
+            test_wheel_queue( hwnd );
+            test_mousemove_queue( hwnd );
+        }
         DestroyWindow( hwnd );
     }
     UnregisterClassW( class_name, cls.hInstance );
