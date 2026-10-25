@@ -1602,6 +1602,27 @@ void process_exit_wrapper( int status )
 }
 
 
+static void register_process_pidfd(void)
+{
+#if defined(__linux__) && defined(__NR_pidfd_open)
+    int fd, saved_errno = errno;
+
+    if ((fd = syscall( __NR_pidfd_open, getpid(), 0 )) != -1)
+    {
+        wine_server_send_fd( fd );
+        SERVER_START_REQ( register_process_pidfd )
+        {
+            req->fd = fd;
+            wine_server_call( req );
+        }
+        SERVER_END_REQ;
+        close( fd );
+    }
+    errno = saved_errno;
+#endif
+}
+
+
 /***********************************************************************
  *           server_init_process
  *
@@ -1728,7 +1749,11 @@ void server_init_process( struct thread_data *data )
     }
 
     for (i = 0; i < supported_machines_count; i++)
-        if (supported_machines[i] == current_machine) return;
+        if (supported_machines[i] == current_machine)
+        {
+            register_process_pidfd();
+            return;
+        }
 
     fatal_error( "wineserver doesn't support the %04x architecture\n", current_machine );
 }

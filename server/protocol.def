@@ -4355,3 +4355,9 @@ enum inproc_sync_type
 @REPLY
     obj_handle_t        handle;         /* handle to the ALPC port */
 @END
+
+
+/* Register a descriptor for the current Unix process lifetime. */
+@REQ(register_process_pidfd)
+    int                 fd;             /* client-created whole-process pidfd */
+@END

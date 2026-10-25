@@ -1584,6 +1584,8 @@ int thread_get_inflight_fd( struct thread *thread, int client )
 void kill_thread( struct thread *thread, int violent_death )
 {
     if (thread->state == TERMINATED) return;  /* already killed */
+    if (violent_death && thread->process->running_threads == 1)
+        terminate_unix_process( thread->process );
     thread->state = TERMINATED;
     thread->exit_time = current_time;
     if (current == thread) current = NULL;
@@ -1600,7 +1602,7 @@ void kill_thread( struct thread *thread, int violent_death )
     kill_console_processes( thread, 0 );
     abandon_mutexes( thread );
     signal_sync( thread->sync );
-    if (violent_death) send_thread_signal( thread, SIGQUIT );
+    if (violent_death && !thread->process->unix_dead) send_thread_signal( thread, SIGQUIT );
     cleanup_thread( thread );
     remove_process_thread( thread->process, thread );
     release_object( thread );
@@ -1799,7 +1801,13 @@ DECL_HANDLER(terminate_thread)
     {
         thread->exit_code = req->exit_code;
         if (thread != current) kill_thread( thread, 1 );
-        else reply->self = 1;
+        else
+        {
+            reply->self = 1;
+            /* The last self-terminating thread will close the process socket. */
+            if (thread->process->running_threads == 1)
+                thread->process->is_terminating = 1;
+        }
         cancel_terminating_thread_asyncs( thread );
         release_object( thread );
     }
