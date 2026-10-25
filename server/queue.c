@@ -866,6 +866,7 @@ static int merge_mousemove( struct thread_input *input, const struct message *ms
 
     if (!(prev = find_mouse_message( input, msg ))) return 0;
     if (!prev->mergeable) return 0;
+    if (prev->unique_id) return 0; /* The client already holds the previous position. */
 
     prev->wparam  = msg->wparam;
     prev->lparam  = msg->lparam;
