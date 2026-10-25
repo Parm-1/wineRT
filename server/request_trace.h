@@ -3545,6 +3545,11 @@ static void dump_alpc_create_port_reply( const struct alpc_create_port_reply *re
     fprintf( stderr, " handle=%04x", req->handle );
 }
 
+static void dump_register_process_pidfd_request( const struct register_process_pidfd_request *req )
+{
+    fprintf( stderr, " fd=%d", req->fd );
+}
+
 typedef void (*dump_func)( const void *req );
 
 static const dump_func req_dumpers[REQ_NB_REQUESTS] =
@@ -3857,6 +3862,7 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_d3dkmt_sync_wait_request,
     (dump_func)dump_d3dkmt_sync_signal_request,
     (dump_func)dump_alpc_create_port_request,
+    (dump_func)dump_register_process_pidfd_request,
 };
 
 static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
@@ -4169,6 +4175,7 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_d3dkmt_sync_wait_reply,
     NULL,
     (dump_func)dump_alpc_create_port_reply,
+    NULL,
 };
 
 static const char * const req_names[REQ_NB_REQUESTS] =
@@ -4481,6 +4488,7 @@ static const char * const req_names[REQ_NB_REQUESTS] =
     "d3dkmt_sync_wait",
     "d3dkmt_sync_signal",
     "alpc_create_port",
+    "register_process_pidfd",
 };
 
 static const struct

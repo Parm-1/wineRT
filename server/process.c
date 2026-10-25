@@ -34,6 +34,9 @@
 #include <sys/socket.h>
 #include <unistd.h>
 #include <poll.h>
+#ifdef HAVE_SYS_SYSCALL_H
+# include <sys/syscall.h>
+#endif
 #ifdef HAVE_SYS_PARAM_H
 # include <sys/param.h>
 #endif
@@ -67,6 +70,7 @@
 /* process object */
 
 static struct list process_list = LIST_INIT(process_list);
+static struct list retiring_processes = LIST_INIT(retiring_processes);
 static int running_processes, user_processes;
 static struct event *shutdown_event;           /* signaled when shutdown starts */
 static struct timeout_user *shutdown_timeout;  /* timeout for server shutdown */
@@ -93,6 +97,9 @@ static struct object *process_get_sync( struct object *obj );
 static unsigned int process_map_access( struct object *obj, unsigned int access );
 static struct security_descriptor *process_get_sd( struct object *obj );
 static void process_poll_event( struct fd *fd, int event );
+#if defined(__linux__) && defined(__NR_pidfd_send_signal)
+static void unix_process_poll_event( struct fd *fd, int event );
+#endif
 static struct list *process_get_kernel_obj_list( struct object *obj );
 static void process_destroy( struct object *obj );
 static void terminate_process( struct process *process, struct thread *skip, int exit_code );
@@ -113,6 +120,13 @@ static const struct fd_ops process_fd_ops =
 {
     .poll_event = process_poll_event,
 };
+
+#if defined(__linux__) && defined(__NR_pidfd_send_signal)
+static const struct fd_ops unix_process_fd_ops =
+{
+    .poll_event = unix_process_poll_event,
+};
+#endif
 
 /* process startup info */
 
@@ -558,35 +572,109 @@ static void process_died( struct process *process )
     if (!--running_processes && shutdown_stage) close_master_socket( 0 );
 }
 
+static void schedule_process_sigkill( struct process *process )
+{
+    assert( !process->sigkill_timeout );
+    set_timeout_user( process->sigkill_user, -process->sigkill_delay );
+    process->sigkill_timeout = process->sigkill_user;
+}
+
 /* callback for process sigkill timeout */
 static void process_sigkill( void *private )
 {
     struct process *process = private;
     int signal = 0;
 
+    process->sigkill_timeout = NULL;
+#if defined(__linux__) && defined(__NR_pidfd_send_signal)
+    if (process->unix_pidfd)
+    {
+        int ret;
+
+        assert( process->unix_retiring );
+        process->sigkill_delay = min( process->sigkill_delay * 2, TICKS_PER_SEC / 2 );
+        if (process->sigkill_delay >= TICKS_PER_SEC / 2) signal = SIGKILL;
+        ret = syscall( __NR_pidfd_send_signal, get_unix_fd( process->unix_pidfd ), signal, NULL, 0 );
+        if ((!ret && !signal) || (ret && errno != ESRCH))
+            schedule_process_sigkill( process );
+        return;  /* kernel readiness releases the Unix exit reference */
+    }
+#endif
     process->sigkill_delay *= 2;
     if (process->sigkill_delay >= TICKS_PER_SEC / 2)
         signal = SIGKILL;
 
     if (!kill( process->unix_pid, signal ) && !signal)
-        process->sigkill_timeout = add_timeout_user( -process->sigkill_delay, process_sigkill, process );
+        schedule_process_sigkill( process );
     else
     {
         process->sigkill_delay = TICKS_PER_SEC / 64;
-        process->sigkill_timeout = NULL;
         process_died( process );
     }
 }
 
-/* start the sigkill timer for a process upon exit */
-static void start_sigkill_timer( struct process *process )
+/* retain a process until its Unix lifetime ends */
+static void wait_for_process_exit( struct process *process )
 {
     grab_object( process );
-    if (process->unix_pid != -1)
-        process->sigkill_timeout = add_timeout_user( -process->sigkill_delay, process_sigkill, process );
+    if (process->unix_pidfd)
+    {
+        assert( !process->unix_retiring );
+        process->unix_retiring = 1;
+        list_add_tail( &retiring_processes, &process->unix_entry );
+        if (process->unix_terminate)
+            schedule_process_sigkill( process );
+    }
+    else if (process->unix_pid != -1 && !process->unix_dead)
+        schedule_process_sigkill( process );
     else
         process_died( process );
 }
+
+/* force requests must survive any change to the thread's signal delivery mode */
+void terminate_unix_process( struct process *process )
+{
+    if (!process->unix_pidfd) return;
+    process->unix_terminate = 1;
+    if (process->unix_retiring && !process->sigkill_timeout)
+        schedule_process_sigkill( process );
+}
+
+#if defined(__linux__) && defined(__NR_pidfd_send_signal)
+static void unix_process_poll_event( struct fd *fd, int event )
+{
+    struct process *process = get_fd_user( fd );
+    int dead = event & (POLLIN | POLLHUP);
+
+    if (!(event & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) return;
+    grab_object( process );  /* the fd user is borrowed, including during nested thread teardown */
+    assert( fd == process->unix_pidfd );
+    set_fd_events( fd, -1 );
+    process->unix_pidfd = NULL;
+    process->unix_dead = !!dead;
+    release_object( fd );
+
+    if (process->unix_retiring)
+    {
+        list_remove( &process->unix_entry );
+        list_init( &process->unix_entry );
+        process->unix_retiring = 0;
+        if (process->sigkill_timeout)
+        {
+            set_timeout_user( process->sigkill_timeout, TIMEOUT_INFINITE );
+            process->sigkill_timeout = NULL;
+        }
+        if (dead) process_died( process );
+        else
+        {
+            wait_for_process_exit( process );
+            release_object( process );  /* transfer retirement ownership to the fallback timer */
+        }
+    }
+    else if (dead) kill_process( process, !process->is_terminating );
+    release_object( process );
+}
+#endif
 
 /* create a new process */
 /* if the function fails the fd is closed */
@@ -603,12 +691,15 @@ struct process *create_process( int fd, struct process *parent, unsigned int fla
         goto error;
     }
     process->sync            = NULL;
+    process->id              = 0;
     process->parent_id       = 0;
     process->debug_obj       = NULL;
     process->debug_event     = NULL;
     process->handles         = NULL;
     process->msg_fd          = NULL;
+    process->unix_pidfd      = NULL;
     process->sigkill_timeout = NULL;
+    process->sigkill_user    = NULL;
     process->sigkill_delay   = TICKS_PER_SEC / 64;
     process->machine         = native_machine;
     process->page_size       = get_page_size();
@@ -623,6 +714,9 @@ struct process *create_process( int fd, struct process *parent, unsigned int fla
     process->is_system       = 0;
     process->debug_children  = 1;
     process->is_terminating  = 0;
+    process->unix_retiring   = 0;
+    process->unix_dead       = 0;
+    process->unix_terminate  = 0;
     process->imagelen        = 0;
     process->image           = NULL;
     process->job             = NULL;
@@ -642,6 +736,7 @@ struct process *create_process( int fd, struct process *parent, unsigned int fla
     process->rawinput_kbd    = NULL;
     memset( &process->image_info, 0, sizeof(process->image_info) );
     list_init( &process->rawinput_entry );
+    list_init( &process->unix_entry );
     list_init( &process->kernel_object );
     list_init( &process->thread_list );
     list_init( &process->locks );
@@ -650,6 +745,12 @@ struct process *create_process( int fd, struct process *parent, unsigned int fla
     list_init( &process->views );
 
     process->end_time = 0;
+
+    if (!(process->sigkill_user = alloc_timeout_user( process_sigkill, process )))
+    {
+        close( fd );
+        goto error;
+    }
 
     if (sd && !default_set_sd( &process->obj, sd, OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION |
                                DACL_SECURITY_INFORMATION | SACL_SECURITY_INFORMATION ))
@@ -723,6 +824,9 @@ static void process_destroy( struct object *obj )
     assert( list_empty( &process->asyncs ));
 
     assert( !process->sigkill_timeout );  /* timeout should hold a reference to the process */
+    assert( !process->unix_retiring );
+    assert( !process->unix_pidfd );
+    assert( list_empty( &process->unix_entry ));
 
     close_process_handles( process );
     set_process_startup_state( process, STARTUP_ABORTED );
@@ -738,6 +842,7 @@ static void process_destroy( struct object *obj )
     if (process->id) free_ptid( process->id );
     if (process->token) release_object( process->token );
     if (process->sync) release_object( process->sync );
+    if (process->sigkill_user) remove_timeout_user( process->sigkill_user );
     list_remove( &process->rawinput_entry );
     free( process->rawinput_devices );
     free( process->dir_cache );
@@ -875,6 +980,7 @@ static void terminate_process( struct process *process, struct thread *skip, int
     struct thread *thread;
 
     grab_object( process );  /* make sure it doesn't get freed when threads die */
+    if (!skip || skip->process != process) terminate_unix_process( process );
     process->is_terminating = 1;
 
 restart:
@@ -893,12 +999,15 @@ restart:
 static void kill_all_processes(void)
 {
     struct list *ptr;
+    struct process *process;
 
     while ((ptr = list_head( &process_list )))
     {
-        struct process *process = LIST_ENTRY( ptr, struct process, entry );
+        process = LIST_ENTRY( ptr, struct process, entry );
         terminate_process( process, NULL, 1 );
     }
+    LIST_FOR_EACH_ENTRY( process, &retiring_processes, struct process, unix_entry )
+        terminate_unix_process( process );
 }
 
 /* kill all processes being attached to a console renderer */
@@ -940,7 +1049,7 @@ static void process_killed( struct process *process )
     set_process_startup_state( process, STARTUP_ABORTED );
     finish_process_tracing( process );
     release_job_process( process );
-    start_sigkill_timer( process );
+    wait_for_process_exit( process );
     signal_sync( process->sync );
 }
 
@@ -1021,13 +1130,14 @@ void resume_process( struct process *process )
 /* kill a process on the spot */
 void kill_process( struct process *process, int violent_death )
 {
+    if (violent_death) terminate_unix_process( process );
     if (!violent_death && process->msg_fd)  /* normal termination on pipe close */
     {
         release_object( process->msg_fd );
         process->msg_fd = NULL;
     }
 
-    if (process->sigkill_timeout) return;  /* already waiting for it to die */
+    if (process->sigkill_timeout || process->unix_retiring) return;  /* already waiting for Unix exit */
 
     if (violent_death) terminate_process( process, NULL, 1 );
     else
@@ -1415,6 +1525,64 @@ DECL_HANDLER(get_startup_info)
     set_reply_data_ptr( info->data, size );
     info->data = NULL;
     info->data_size = 0;
+}
+
+/* register a client-created descriptor for the whole Unix process */
+DECL_HANDLER(register_process_pidfd)
+{
+    unsigned int status = STATUS_NOT_SUPPORTED;
+    int fd;
+
+    if ((fd = thread_get_inflight_fd( current, req->fd )) == -1)
+    {
+        set_error( STATUS_INVALID_HANDLE );
+        return;
+    }
+#if defined(__linux__) && defined(__NR_pidfd_send_signal)
+    {
+        struct process *process = current->process;
+        char path[64], line[256];
+        int pid = -1, flags;
+        FILE *file;
+
+        status = STATUS_INVALID_PARAMETER;
+        if (process->unix_pidfd || process->unix_retiring || process->unix_dead) goto reject;
+        flags = fcntl( fd, F_GETFL );
+        if (flags == -1) goto unix_error;
+        /* PIDFD_THREAD uses O_EXCL and does not track whole-process exit. */
+        if (flags & O_EXCL) goto reject;
+        if (syscall( __NR_pidfd_send_signal, fd, 0, NULL, 0 ))
+        {
+            if (errno == ENOSYS) status = STATUS_NOT_SUPPORTED;
+            goto reject;
+        }
+        snprintf( path, sizeof(path), "/proc/self/fdinfo/%d", fd );
+        if (!(file = fopen( path, "r" ))) goto unix_error;
+        while (fgets( line, sizeof(line), file ))
+            if (sscanf( line, "Pid:\t%d", &pid ) == 1) break;
+        if (ferror( file ))
+        {
+            int err = errno;
+            fclose( file );
+            errno = err;
+            goto unix_error;
+        }
+        if (fclose( file )) goto unix_error;
+        if (pid <= 0 || pid != process->unix_pid) goto reject;
+        if (fcntl( fd, F_SETFD, FD_CLOEXEC ) == -1) goto unix_error;
+        if (!(process->unix_pidfd = create_anonymous_fd( &unix_process_fd_ops, fd, &process->obj, 0 )))
+            return;  /* create_anonymous_fd owns fd even on allocation failure */
+        set_fd_events( process->unix_pidfd, POLLIN );
+        return;
+    }
+unix_error:
+    file_set_error();
+    close( fd );
+    return;
+reject:
+#endif
+    close( fd );
+    set_error( status );
 }
 
 /* signal the end of the process initialization */

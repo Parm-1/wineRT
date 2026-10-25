@@ -44,10 +44,13 @@ struct process
     struct debug_event  *debug_event;     /* debug event being sent to debugger */
     struct handle_table *handles;         /* handle entries */
     struct fd           *msg_fd;          /* fd for sendmsg/recvmsg */
+    struct fd           *unix_pidfd;      /* whole Unix process lifetime */
+    struct list          unix_entry;      /* processes awaiting Unix exit */
     process_id_t         id;              /* id of the process */
     process_id_t         group_id;        /* group id of the process */
     unsigned int         session_id;      /* session id */
     struct timeout_user *sigkill_timeout; /* timeout for final SIGKILL */
+    struct timeout_user *sigkill_user;    /* reserved timeout storage */
     timeout_t            sigkill_delay;   /* delay before final SIGKILL */
     unsigned short       machine;         /* client machine type */
     unsigned int         page_size;       /* client page size */
@@ -65,6 +68,9 @@ struct process
     unsigned int         is_system:1;     /* is it a system process? */
     unsigned int         debug_children:1;/* also debug all child processes */
     unsigned int         is_terminating:1;/* is process terminating? */
+    unsigned int         unix_retiring:1; /* holds the Unix exit reference */
+    unsigned int         unix_dead:1;     /* kernel reported Unix exit */
+    unsigned int         unix_terminate:1;/* explicit Unix termination requested */
     data_size_t          imagelen;        /* length of image path in bytes */
     WCHAR               *image;           /* main exe image full path */
     struct job          *job;             /* job object associated with this process */
@@ -117,6 +123,7 @@ extern void remove_process_thread( struct process *process,
 extern void suspend_process( struct process *process );
 extern void resume_process( struct process *process );
 extern void kill_process( struct process *process, int violent_death );
+extern void terminate_unix_process( struct process *process );
 extern void kill_console_processes( struct thread *renderer, int exit_code );
 extern void detach_debugged_processes( struct debug_obj *debug_obj, int exit_code );
 extern void enum_processes( int (*cb)(struct process*, void*), void *user);
