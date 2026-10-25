@@ -357,6 +357,7 @@ extern SIZE get_client_swapchain_size( HWND toplevel, HWND hwnd );
 extern BOOL add_composition_client_surface( HWND hwnd, struct client_surface *surface );
 extern void detach_client_surface( struct client_surface *surface );
 extern HDC create_composition_dc( HWND hwnd, int format, BOOL topmost );
+extern BOOL set_composition_pixel_format( HWND hwnd, HDC hdc, int format );
 extern HRGN get_composition_region( HWND hwnd, HDC hdc );
 extern HANDLE get_composition_update_event( HWND hwnd, HDC hdc );
 extern BOOL clear_composition_dc( HWND hwnd, HDC hdc );

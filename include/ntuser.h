@@ -1429,6 +1429,7 @@ enum
     NtUserCallHwndParam_GetCompositionRegion,
     NtUserCallHwndParam_GetCompositionUpdateEvent,
     NtUserCallHwndParam_ClearCompositionDC,
+    NtUserCallHwndParam_SetCompositionPixelFormat,
 };
 
 struct create_composition_dc_params
@@ -1443,6 +1444,20 @@ static inline HDC NtUserCreateCompositionDC( HWND hwnd, INT format, BOOL topmost
 {
     struct create_composition_dc_params params = {format, topmost};
     return UlongToHandle( NtUserCallHwndParam( hwnd, (UINT_PTR)&params, NtUserCallHwndParam_CreateCompositionDC ));
+}
+
+struct set_composition_pixel_format_params
+{
+    HDC dc;
+    INT format;
+};
+
+/* A zero-format DC reserves the plane without a graphics device. Bind its
+ * drawable once the renderer is ready; this does not replace the reservation. */
+static inline BOOL NtUserSetCompositionPixelFormat( HWND hwnd, HDC hdc, INT format )
+{
+    struct set_composition_pixel_format_params params = {hdc, format};
+    return NtUserCallHwndParam( hwnd, (UINT_PTR)&params, NtUserCallHwndParam_SetCompositionPixelFormat );
 }
 
 /* Returns an owned region in client pixel coordinates, acknowledging window

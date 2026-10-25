@@ -251,6 +251,11 @@ DC *alloc_dc_ptr( DWORD magic )
 static void free_dc_state( DC *dc )
 {
     if (dc->opengl_drawable) release_dc_opengl_drawable( dc->opengl_drawable );
+    if (dc->composition_surface)
+    {
+        if (!dc->opengl_drawable) detach_client_surface( dc->composition_surface );
+        client_surface_release( dc->composition_surface );
+    }
     if (dc->hClipRgn) NtGdiDeleteObjectApp( dc->hClipRgn );
     if (dc->hMetaRgn) NtGdiDeleteObjectApp( dc->hMetaRgn );
     if (dc->hVisRgn) NtGdiDeleteObjectApp( dc->hVisRgn );
