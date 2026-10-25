@@ -97,7 +97,7 @@ interface IWineDXGICompositionImage : IUnknown
 interface IWineDXGICompositionTarget : IUnknown
 {
     /* Presents the entire immutable image, stretched to the target client area.
-     * Currently requires the creating device and premultiplied or ignored alpha.
+     * Requires premultiplied or ignored alpha. Foreign devices use a staged copy.
      * Success means submission to the window system, not display completion. */
     HRESULT present([in] IWineDXGICompositionImage *image, [in] DXGI_ALPHA_MODE alpha_mode);
 }
@@ -187,6 +187,18 @@ interface IWineDXGICompositionDevice2 : IWineDXGICompositionDevice
      * finished writing it. The caller must not modify the texture afterward.
      * The image retains its storage and fences preceding GPU commands. */
     HRESULT create_image([in] IUnknown *texture, [out] IWineDXGICompositionImage **image);
+}
+
+[
+    object,
+    local,
+    uuid(e9412e24-a22a-4ed7-a6b9-b4ca65f8ae54)
+]
+interface IWineDXGICompositionFactory : IUnknown
+{
+    /* Reserve a window layer without a rendering device. The first image
+     * selects the target renderer, independently of any surface factory. */
+    HRESULT create_target([in] HWND window, [in] BOOL topmost, [out] IWineDXGICompositionTarget **target);
 }
 
 [

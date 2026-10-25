@@ -49,6 +49,13 @@ static HRESULT STDMETHODCALLTYPE dxgi_factory_QueryInterface(IWineDXGIFactory *i
         return S_OK;
     }
 
+    if (IsEqualGUID(iid, &IID_IWineDXGICompositionFactory))
+    {
+        IWineDXGIFactory_AddRef(iface);
+        *out = &factory->IWineDXGICompositionFactory_iface;
+        return S_OK;
+    }
+
     WARN("%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid));
 
     *out = NULL;
@@ -609,6 +616,7 @@ struct dxgi_factory *unsafe_impl_from_IDXGIFactory(IDXGIFactory *iface)
 static HRESULT dxgi_factory_init(struct dxgi_factory *factory, BOOL extended)
 {
     factory->IWineDXGIFactory_iface.lpVtbl = &dxgi_factory_vtbl;
+    dxgi_composition_factory_init(factory);
     factory->refcount = 1;
     wined3d_private_store_init(&factory->private_store);
 

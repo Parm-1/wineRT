@@ -114,6 +114,7 @@ HRESULT dxgi_set_private_data_interface(struct wined3d_private_store *store,
 struct dxgi_factory
 {
     IWineDXGIFactory IWineDXGIFactory_iface;
+    IWineDXGICompositionFactory IWineDXGICompositionFactory_iface;
     LONG refcount;
     struct wined3d_private_store private_store;
     struct wined3d *wined3d;
@@ -122,6 +123,7 @@ struct dxgi_factory
 };
 
 HRESULT dxgi_factory_create(REFIID riid, void **factory, BOOL extended);
+void dxgi_composition_factory_init(struct dxgi_factory *factory);
 HWND dxgi_factory_get_device_window(struct dxgi_factory *factory);
 struct dxgi_factory *unsafe_impl_from_IDXGIFactory(IDXGIFactory *iface);
 

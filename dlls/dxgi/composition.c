@@ -27,7 +27,16 @@ struct composition_image
     IWineDXGICompositionImage IWineDXGICompositionImage_iface;
     LONG refcount;
     ID3D11Texture2D *texture;
+    struct dxgi_device *device;
     struct wined3d_composition_image *wined3d_image;
+    struct list copies;
+};
+
+struct composition_image_copy
+{
+    struct list entry;
+    struct dxgi_device *device;
+    IWineDXGICompositionImage *image;
 };
 
 static struct composition_image *image_from_iface(IWineDXGICompositionImage *iface)
@@ -54,6 +63,7 @@ static ULONG STDMETHODCALLTYPE image_AddRef(IWineDXGICompositionImage *iface)
 static ULONG STDMETHODCALLTYPE image_Release(IWineDXGICompositionImage *iface)
 {
     struct composition_image *image = image_from_iface(iface);
+    struct composition_image_copy *copy, *next;
     ULONG refcount = InterlockedDecrement(&image->refcount);
 
     if (!refcount)
@@ -61,7 +71,13 @@ static ULONG STDMETHODCALLTYPE image_Release(IWineDXGICompositionImage *iface)
         wined3d_mutex_lock();
         wined3d_composition_image_destroy(image->wined3d_image);
         wined3d_mutex_unlock();
+        LIST_FOR_EACH_ENTRY_SAFE(copy, next, &image->copies, struct composition_image_copy, entry)
+        {
+            IWineDXGICompositionImage_Release(copy->image);
+            free(copy);
+        }
         ID3D11Texture2D_Release(image->texture);
+        IWineDXGIDevice_Release(&image->device->IWineDXGIDevice_iface);
         free(image);
     }
     return refcount;
@@ -101,8 +117,15 @@ static HRESULT composition_image_create(ID3D11Texture2D *texture, IDXGIDevice *d
     else if (device && resource->device != device)
         hr = E_INVALIDARG;
     else
+    {
         hr = wined3d_composition_image_create(wined3d_texture_from_resource(resource->wined3d_resource),
                 &image->wined3d_image);
+        if (SUCCEEDED(hr))
+        {
+            image->device = CONTAINING_RECORD(resource->device, struct dxgi_device, IWineDXGIDevice_iface);
+            IWineDXGIDevice_AddRef(&image->device->IWineDXGIDevice_iface);
+        }
+    }
     IDXGIResource1_Release(dxgi_resource);
     if (FAILED(hr))
     {
@@ -111,9 +134,80 @@ static HRESULT composition_image_create(ID3D11Texture2D *texture, IDXGIDevice *d
     }
     image->IWineDXGICompositionImage_iface.lpVtbl = &image_vtbl;
     image->refcount = 1;
+    list_init(&image->copies);
     ID3D11Texture2D_AddRef(image->texture = texture);
     *out = &image->IWineDXGICompositionImage_iface;
     return S_OK;
+}
+
+/* Called under the wined3d mutex, before entering the destination command
+ * stream. GL texture names and fences cannot cross unrelated share groups.
+ * Stage once per immutable image and destination device; ordinary same-device
+ * presentation keeps its original GPU-only path. */
+static HRESULT image_get_on_device(struct composition_image *image, struct dxgi_device *device,
+        struct wined3d_composition_image **out)
+{
+    struct composition_image_copy *copy;
+    ID3D11Device *src_device, *dst_device;
+    ID3D11DeviceContext *context;
+    ID3D11Texture2D *staging = NULL, *texture = NULL;
+    D3D11_MAPPED_SUBRESOURCE mapped;
+    D3D11_SUBRESOURCE_DATA data;
+    D3D11_TEXTURE2D_DESC desc;
+    HRESULT hr;
+
+    if (image->device == device)
+    {
+        *out = image->wined3d_image;
+        return S_OK;
+    }
+    LIST_FOR_EACH_ENTRY(copy, &image->copies, struct composition_image_copy, entry)
+    {
+        if (copy->device != device) continue;
+        *out = image_from_iface(copy->image)->wined3d_image;
+        return S_OK;
+    }
+    if (!(copy = calloc(1, sizeof(*copy)))) return E_OUTOFMEMORY;
+    if (FAILED(hr = IWineDXGIDevice_QueryInterface(&device->IWineDXGIDevice_iface,
+            &IID_ID3D11Device, (void **)&dst_device)))
+    {
+        free(copy);
+        return hr;
+    }
+    ID3D11Texture2D_GetDevice(image->texture, &src_device);
+    ID3D11Device_GetImmediateContext(src_device, &context);
+    ID3D11Texture2D_GetDesc(image->texture, &desc);
+    desc.Usage = D3D11_USAGE_STAGING;
+    desc.BindFlags = desc.MiscFlags = 0;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    if (FAILED(hr = ID3D11Device_CreateTexture2D(src_device, &desc, NULL, &staging))) goto done;
+    ID3D11DeviceContext_CopyResource(context, (ID3D11Resource *)staging, (ID3D11Resource *)image->texture);
+    if (FAILED(hr = ID3D11DeviceContext_Map(context, (ID3D11Resource *)staging, 0, D3D11_MAP_READ, 0, &mapped)))
+        goto done;
+    /* Map waits for the producing GPU copy. CreateTexture2D consumes the CPU
+     * data before Unmap; preserve row pitch and format without color conversion. */
+    data.pSysMem = mapped.pData;
+    data.SysMemPitch = mapped.RowPitch;
+    data.SysMemSlicePitch = 0;
+    desc.Usage = D3D11_USAGE_IMMUTABLE;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    desc.CPUAccessFlags = 0;
+    hr = ID3D11Device_CreateTexture2D(dst_device, &desc, &data, &texture);
+    ID3D11DeviceContext_Unmap(context, (ID3D11Resource *)staging, 0);
+    if (FAILED(hr)) goto done;
+    if (FAILED(hr = composition_image_create(texture, (IDXGIDevice *)&device->IWineDXGIDevice_iface, &copy->image)))
+        goto done;
+    copy->device = device;
+    list_add_tail(&image->copies, &copy->entry);
+    *out = image_from_iface(copy->image)->wined3d_image;
+done:
+    if (texture) ID3D11Texture2D_Release(texture);
+    if (staging) ID3D11Texture2D_Release(staging);
+    ID3D11DeviceContext_Release(context);
+    ID3D11Device_Release(src_device);
+    ID3D11Device_Release(dst_device);
+    if (FAILED(hr)) free(copy);
+    return hr;
 }
 
 /* This is a factory operation, not QI across the image and resource identities. */
@@ -128,7 +222,7 @@ struct composition_target
 {
     IWineDXGICompositionTarget5 IWineDXGICompositionTarget5_iface;
     LONG refcount;
-    IWineDXGIDevice *device;
+    struct dxgi_device *device;
     struct wined3d_composition_target *wined3d_target;
 };
 
@@ -167,24 +261,44 @@ static ULONG STDMETHODCALLTYPE target_Release(IWineDXGICompositionTarget5 *iface
         wined3d_mutex_lock();
         wined3d_composition_target_destroy(target->wined3d_target);
         wined3d_mutex_unlock();
-        IWineDXGIDevice_Release(target->device);
+        if (target->device) IWineDXGIDevice_Release(&target->device->IWineDXGIDevice_iface);
         free(target);
     }
     return refcount;
 }
 
+static HRESULT target_bind_device(struct composition_target *target, struct dxgi_device *device)
+{
+    HRESULT hr;
+
+    if (target->device)
+        return wined3d_composition_target_bind_device(target->wined3d_target, target->device->wined3d_device);
+    if (FAILED(hr = wined3d_composition_target_bind_device(target->wined3d_target, device->wined3d_device)))
+        return hr;
+    target->device = device;
+    IWineDXGIDevice_AddRef(&device->IWineDXGIDevice_iface);
+    return S_OK;
+}
+
 static HRESULT STDMETHODCALLTYPE target_present(IWineDXGICompositionTarget5 *iface,
         IWineDXGICompositionImage *image, DXGI_ALPHA_MODE alpha_mode)
 {
+    struct composition_target *target = target_from_iface(iface);
+    struct wined3d_composition_image *local;
+    D3D11_TEXTURE2D_DESC desc;
     HRESULT hr;
 
     if (!image) return E_POINTER;
     if (image->lpVtbl != &image_vtbl) return E_NOINTERFACE;
     if (alpha_mode != DXGI_ALPHA_MODE_PREMULTIPLIED && alpha_mode != DXGI_ALPHA_MODE_IGNORE)
         return E_NOTIMPL;
+    ID3D11Texture2D_GetDesc(image_from_iface(image)->texture, &desc);
+    if (desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM && desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM)
+        return DXGI_ERROR_UNSUPPORTED;
     wined3d_mutex_lock();
-    hr = wined3d_composition_target_present(target_from_iface(iface)->wined3d_target,
-            image_from_iface(image)->wined3d_image, alpha_mode == DXGI_ALPHA_MODE_IGNORE);
+    if (SUCCEEDED(hr = target_bind_device(target, image_from_iface(image)->device))
+            && SUCCEEDED(hr = image_get_on_device(image_from_iface(image), target->device, &local)))
+        hr = wined3d_composition_target_present(target->wined3d_target, local, alpha_mode == DXGI_ALPHA_MODE_IGNORE);
     wined3d_mutex_unlock();
     return hr;
 }
@@ -215,6 +329,7 @@ static HRESULT STDMETHODCALLTYPE target_present_primitives(IWineDXGICompositionT
         UINT primitive_count, const wine_dxgi_composition_primitive *primitives,
         UINT vertex_count, const float *vertices)
 {
+    struct composition_target *target = target_from_iface(iface);
     struct wined3d_composition_primitive *draws = NULL;
     HRESULT hr = S_OK;
     unsigned int i;
@@ -236,8 +351,14 @@ static HRESULT STDMETHODCALLTYPE target_present_primitives(IWineDXGICompositionT
     if (SUCCEEDED(hr))
     {
         wined3d_mutex_lock();
-        hr = wined3d_composition_target_present_primitives(target_from_iface(iface)->wined3d_target,
-                primitive_count, draws, vertex_count, vertices);
+        hr = wined3d_composition_validate_primitives(primitive_count, draws, vertex_count, vertices);
+        if (SUCCEEDED(hr) && primitive_count)
+            hr = target_bind_device(target, image_from_iface(primitives[0].image)->device);
+        for (i = 0; SUCCEEDED(hr) && i < primitive_count; ++i)
+            hr = image_get_on_device(image_from_iface(primitives[i].image), target->device, &draws[i].image);
+        if (SUCCEEDED(hr))
+            hr = wined3d_composition_target_present_primitives(target->wined3d_target,
+                    primitive_count, draws, vertex_count, vertices);
         wined3d_mutex_unlock();
     }
     free(draws);
@@ -288,10 +409,9 @@ static ULONG STDMETHODCALLTYPE composition_device_Release(IWineDXGICompositionDe
     return IWineDXGIDevice_Release(&device_from_iface(iface)->IWineDXGIDevice_iface);
 }
 
-static HRESULT STDMETHODCALLTYPE composition_device_create_target(IWineDXGICompositionDevice2 *iface,
+static HRESULT composition_target_create(struct dxgi_device *device,
         HWND window, BOOL topmost, IWineDXGICompositionTarget **out)
 {
-    struct dxgi_device *device = device_from_iface(iface);
     struct composition_target *target;
     HRESULT hr;
 
@@ -299,7 +419,8 @@ static HRESULT STDMETHODCALLTYPE composition_device_create_target(IWineDXGICompo
     *out = NULL;
     if (!(target = calloc(1, sizeof(*target)))) return E_OUTOFMEMORY;
     wined3d_mutex_lock();
-    hr = wined3d_composition_target_create(device->wined3d_device, window, topmost, &target->wined3d_target);
+    hr = wined3d_composition_target_create(device ? device->wined3d_device : NULL,
+            window, topmost, &target->wined3d_target);
     wined3d_mutex_unlock();
     if (FAILED(hr))
     {
@@ -308,9 +429,16 @@ static HRESULT STDMETHODCALLTYPE composition_device_create_target(IWineDXGICompo
     }
     target->IWineDXGICompositionTarget5_iface.lpVtbl = &target_vtbl;
     target->refcount = 1;
-    IWineDXGIDevice_AddRef(target->device = &device->IWineDXGIDevice_iface);
+    target->device = device;
+    if (device) IWineDXGIDevice_AddRef(&device->IWineDXGIDevice_iface);
     *out = (IWineDXGICompositionTarget *)&target->IWineDXGICompositionTarget5_iface;
     return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE composition_device_create_target(IWineDXGICompositionDevice2 *iface,
+        HWND window, BOOL topmost, IWineDXGICompositionTarget **out)
+{
+    return composition_target_create(device_from_iface(iface), window, topmost, out);
 }
 
 static HRESULT STDMETHODCALLTYPE composition_device_create_image(IWineDXGICompositionDevice2 *iface,
@@ -343,6 +471,47 @@ static const struct IWineDXGICompositionDevice2Vtbl composition_device_vtbl =
 void dxgi_composition_device_init(struct dxgi_device *device)
 {
     device->IWineDXGICompositionDevice2_iface.lpVtbl = &composition_device_vtbl;
+}
+
+static struct dxgi_factory *factory_from_iface(IWineDXGICompositionFactory *iface)
+{
+    return CONTAINING_RECORD(iface, struct dxgi_factory, IWineDXGICompositionFactory_iface);
+}
+
+static HRESULT STDMETHODCALLTYPE composition_factory_QueryInterface(IWineDXGICompositionFactory *iface,
+        REFIID iid, void **object)
+{
+    if (!object) return E_POINTER;
+    return IWineDXGIFactory_QueryInterface(&factory_from_iface(iface)->IWineDXGIFactory_iface, iid, object);
+}
+
+static ULONG STDMETHODCALLTYPE composition_factory_AddRef(IWineDXGICompositionFactory *iface)
+{
+    return IWineDXGIFactory_AddRef(&factory_from_iface(iface)->IWineDXGIFactory_iface);
+}
+
+static ULONG STDMETHODCALLTYPE composition_factory_Release(IWineDXGICompositionFactory *iface)
+{
+    return IWineDXGIFactory_Release(&factory_from_iface(iface)->IWineDXGIFactory_iface);
+}
+
+static HRESULT STDMETHODCALLTYPE composition_factory_create_target(IWineDXGICompositionFactory *iface,
+        HWND window, BOOL topmost, IWineDXGICompositionTarget **out)
+{
+    return composition_target_create(NULL, window, topmost, out);
+}
+
+static const struct IWineDXGICompositionFactoryVtbl composition_factory_vtbl =
+{
+    composition_factory_QueryInterface,
+    composition_factory_AddRef,
+    composition_factory_Release,
+    composition_factory_create_target,
+};
+
+void dxgi_composition_factory_init(struct dxgi_factory *factory)
+{
+    factory->IWineDXGICompositionFactory_iface.lpVtbl = &composition_factory_vtbl;
 }
 
 struct frame_subscription
