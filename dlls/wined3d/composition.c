@@ -245,7 +245,6 @@ static void composition_target_cleanup(void *object)
 struct composition_target_init
 {
     struct wined3d_composition_target *target;
-    BOOL topmost;
     HRESULT hr;
 };
 
@@ -270,46 +269,77 @@ static void composition_target_init(void *object)
         args->hr = WINED3DERR_NOTAVAILABLE;
         goto done;
     }
-    SetLastError(0);
-    target->dc = NtUserCreateCompositionDC(target->window, context_gl->pixel_format, args->topmost);
-    error = GetLastError();
-    args->hr = error ? HRESULT_FROM_WIN32(error) : E_FAIL;
-    if (!target->dc) goto done;
-    if (!(target->gl_ctx = context_create_wgl_attribs(gl_info, target->dc, context_gl->gl_ctx))) goto done;
-    if (wglMakeCurrent(target->dc, target->gl_ctx))
+    /* Prepare the renderer on the producer's drawable before committing the
+     * reserved plane to its pixel format. Failed initialization is retryable. */
+    if (!(target->gl_ctx = context_create_wgl_attribs(gl_info, context_gl->dc, context_gl->gl_ctx))) goto done;
+    if (wglMakeCurrent(context_gl->dc, target->gl_ctx))
         args->hr = composition_renderer_init(target, gl_info);
     /* Raw GL operations on the private context must not use Wine's application
      * state cache. Restore its actual context before releasing the acquisition. */
     if (!wined3d_context_gl_set_gl_context(context_gl)) args->hr = E_FAIL;
+    if (SUCCEEDED(args->hr))
+    {
+        SetLastError(0);
+        if (!NtUserSetCompositionPixelFormat(target->window, target->dc, context_gl->pixel_format))
+        {
+            error = GetLastError();
+            args->hr = error ? HRESULT_FROM_WIN32(error) : E_FAIL;
+        }
+    }
 done:
     context_release(&context_gl->c);
+}
+
+HRESULT CDECL wined3d_composition_target_bind_device(struct wined3d_composition_target *target,
+        struct wined3d_device *device)
+{
+    struct wined3d_composition_target candidate = {0};
+    struct composition_target_init args;
+
+    if (target->retired) return HRESULT_FROM_WIN32(ERROR_INVALID_WINDOW_HANDLE);
+    if (target->device) return target->device == device ? S_OK : WINED3DERR_INVALIDCALL;
+    if (!composition_supported(device)) return WINED3DERR_NOTAVAILABLE;
+    candidate.device = device;
+    candidate.window = target->window;
+    candidate.dc = target->dc;
+    args.target = &candidate;
+    args.hr = E_FAIL;
+    wined3d_cs_execute(device->cs, composition_target_init, &args);
+    if (FAILED(args.hr))
+    {
+        wined3d_cs_execute(device->cs, composition_target_cleanup, &candidate);
+        return args.hr;
+    }
+    wined3d_device_incref(device);
+    *target = candidate;
+    return S_OK;
 }
 
 HRESULT CDECL wined3d_composition_target_create(struct wined3d_device *device, HWND window,
         BOOL topmost, struct wined3d_composition_target **out)
 {
     struct wined3d_composition_target *target;
-    struct composition_target_init args;
+    DWORD error;
+    HRESULT hr;
 
     TRACE("device %p, window %p, topmost %#x, out %p.\n", device, window, topmost, out);
 
     *out = NULL;
-    if (!composition_supported(device)) return WINED3DERR_NOTAVAILABLE;
     if (!(target = calloc(1, sizeof(*target)))) return E_OUTOFMEMORY;
-    target->device = device;
     target->window = window;
-    args.target = target;
-    args.topmost = topmost;
-    args.hr = E_FAIL;
-    wined3d_cs_execute(device->cs, composition_target_init, &args);
-    if (FAILED(args.hr))
+    SetLastError(0);
+    if (!(target->dc = NtUserCreateCompositionDC(window, 0, topmost)))
     {
-        wined3d_cs_execute(device->cs, composition_target_cleanup, target);
-        if (target->dc) DeleteDC(target->dc);
+        error = GetLastError();
         free(target);
-        return args.hr;
+        return error ? HRESULT_FROM_WIN32(error) : E_FAIL;
     }
-    wined3d_device_incref(device);
+    if (device && FAILED(hr = wined3d_composition_target_bind_device(target, device)))
+    {
+        DeleteDC(target->dc);
+        free(target);
+        return hr;
+    }
     *out = target;
     return S_OK;
 }
@@ -323,7 +353,7 @@ HRESULT CDECL wined3d_composition_target_retire(struct wined3d_composition_targe
     /* Presentation and cleanup are synchronous command-stream operations.
      * Deleting the DC detaches the native plane and signals its update event,
      * even while an old scene still holds this backend object. */
-    wined3d_cs_execute(target->device->cs, composition_target_cleanup, target);
+    if (target->device) wined3d_cs_execute(target->device->cs, composition_target_cleanup, target);
     SetLastError(0);
     if (!DeleteDC(target->dc))
     {
@@ -337,7 +367,7 @@ HRESULT CDECL wined3d_composition_target_retire(struct wined3d_composition_targe
 void CDECL wined3d_composition_target_destroy(struct wined3d_composition_target *target)
 {
     if (FAILED(wined3d_composition_target_retire(target))) WARN("Failed to retire target %p.\n", target);
-    wined3d_device_decref(target->device);
+    if (target->device) wined3d_device_decref(target->device);
     free(target);
 }
 
@@ -499,11 +529,10 @@ HRESULT CDECL wined3d_composition_target_present(struct wined3d_composition_targ
     return args.hr;
 }
 
-HRESULT CDECL wined3d_composition_target_present_primitives(struct wined3d_composition_target *target,
+HRESULT CDECL wined3d_composition_validate_primitives(
         unsigned int primitive_count, const struct wined3d_composition_primitive *primitives,
         unsigned int vertex_count, const float *vertices)
 {
-    struct composition_present args = {target, primitives, vertices, primitive_count, vertex_count, FALSE, E_FAIL};
     const struct wined3d_composition_primitive *primitive;
     struct wined3d_resource *resource;
     unsigned int i;
@@ -521,13 +550,27 @@ HRESULT CDECL wined3d_composition_target_present_primitives(struct wined3d_compo
                 || primitive->vertex_count > vertex_count - primitive->start_vertex)
             return E_INVALIDARG;
         resource = &primitive->image->texture->resource;
-        if (resource->device != target->device) return WINED3DERR_INVALIDCALL;
         if ((resource->format->id != WINED3DFMT_B8G8R8A8_UNORM && resource->format->id != WINED3DFMT_R8G8B8A8_UNORM)
                 || wined3d_texture_gl(primitive->image->texture)->target != GL_TEXTURE_2D)
             return WINED3DERR_NOTAVAILABLE;
     }
     for (j = 0; j < (size_t)vertex_count * 4; ++j)
         if (!isfinite(vertices[j])) return E_INVALIDARG;
+    return S_OK;
+}
+
+HRESULT CDECL wined3d_composition_target_present_primitives(struct wined3d_composition_target *target,
+        unsigned int primitive_count, const struct wined3d_composition_primitive *primitives,
+        unsigned int vertex_count, const float *vertices)
+{
+    struct composition_present args = {target, primitives, vertices, primitive_count, vertex_count, FALSE, E_FAIL};
+    unsigned int i;
+    HRESULT hr;
+
+    if (FAILED(hr = wined3d_composition_validate_primitives(primitive_count, primitives, vertex_count, vertices)))
+        return hr;
+    for (i = 0; i < primitive_count; ++i)
+        if (primitives[i].image->texture->resource.device != target->device) return WINED3DERR_INVALIDCALL;
     if (!primitive_count) return wined3d_composition_target_clear(target);
     wined3d_cs_execute(target->device->cs, composition_present, &args);
     return args.hr;
