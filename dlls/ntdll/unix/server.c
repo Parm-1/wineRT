@@ -682,10 +682,13 @@ static void invoke_system_apc( const union apc_call *call, union apc_result *res
                                                              NtCurrentProcess(), func, arg,
                                                              call->create_thread.flags, zero_bits,
                                                              commit, reserve, attr );
-            result->create_thread.handle = wine_server_obj_handle( handle );
-            result->create_thread.pid = HandleToULong(id.UniqueProcess);
-            result->create_thread.tid = HandleToULong(id.UniqueThread);
-            result->create_thread.teb = wine_server_client_ptr( teb );
+            if (!result->create_thread.status)
+            {
+                result->create_thread.handle = wine_server_obj_handle( handle );
+                result->create_thread.pid = HandleToULong(id.UniqueProcess);
+                result->create_thread.tid = HandleToULong(id.UniqueThread);
+                result->create_thread.teb = wine_server_client_ptr( teb );
+            }
         }
         else result->create_thread.status = STATUS_INVALID_PARAMETER;
         break;
