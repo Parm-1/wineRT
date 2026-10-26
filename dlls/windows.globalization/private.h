@@ -19,6 +19,7 @@
 
 #include <stdarg.h>
 #include <stddef.h>
+#include <limits.h>
 
 #include "windef.h"
 #include "winbase.h"
@@ -26,6 +27,7 @@
 #define COBJMACROS
 #include "winstring.h"
 #include "activation.h"
+#include "weakreference.h"
 
 #define WIDL_using_Windows_Foundation
 #define WIDL_using_Windows_Foundation_Collections
@@ -33,11 +35,16 @@
 #include "windows.foundation.h"
 
 #define WIDL_using_Windows_Globalization
+#define WIDL_using_Windows_Globalization_NumberFormatting
 #define WIDL_using_Windows_System_UserProfile
 #include "windows.globalization.h"
 #include "windows.system.userprofile.h"
 
 extern IActivationFactory *geographic_region_factory;
+extern IActivationFactory *numeral_system_translator_factory;
+
+/* Takes ownership of the strings only on success. */
+HRESULT hstring_vector_create(HSTRING *values, SIZE_T count, IVectorView_HSTRING **out);
 
 #include "wine/debug.h"
 #include "wine/list.h"

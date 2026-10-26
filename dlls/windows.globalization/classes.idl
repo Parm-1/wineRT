@@ -38,3 +38,7 @@ namespace Windows.Globalization {
     runtimeclass GeographicRegion;
     runtimeclass ApplicationLanguages;
 }
+
+namespace Windows.Globalization.NumberFormatting {
+    runtimeclass NumeralSystemTranslator;
+}

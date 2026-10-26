@@ -339,11 +339,13 @@ static const struct IVectorView_HSTRINGVtbl hstring_vector_vtbl =
 
 static const struct IIterable_HSTRINGVtbl iterable_view_hstring_vtbl;
 
-static HRESULT hstring_vector_create(HSTRING *values, SIZE_T count, IVectorView_HSTRING **out)
+HRESULT hstring_vector_create(HSTRING *values, SIZE_T count, IVectorView_HSTRING **out)
 {
     struct hstring_vector *impl;
 
-    if (!(impl = malloc(offsetof(struct hstring_vector, values[count])))) return E_OUTOFMEMORY;
+    if (count > UINT_MAX || count > ((SIZE_T)-1 - offsetof(struct hstring_vector, values)) / sizeof(*values))
+        return E_OUTOFMEMORY;
+    if (!(impl = malloc(offsetof(struct hstring_vector, values) + count * sizeof(*values)))) return E_OUTOFMEMORY;
     impl->ref = 1;
 
     impl->IVectorView_HSTRING_iface.lpVtbl = &hstring_vector_vtbl;
@@ -1145,6 +1147,11 @@ HRESULT WINAPI DllGetActivationFactory(HSTRING classid, IActivationFactory **fac
     else if (!wcscmp(name, RuntimeClass_Windows_Globalization_ApplicationLanguages))
     {
         *factory = &application_languages.IActivationFactory_iface;
+        IUnknown_AddRef(*factory);
+    }
+    else if (!wcscmp(name, RuntimeClass_Windows_Globalization_NumberFormatting_NumeralSystemTranslator))
+    {
+        *factory = numeral_system_translator_factory;
         IUnknown_AddRef(*factory);
     }
 

@@ -56,6 +56,52 @@ namespace Windows {
     }
 }
 
+namespace Windows.Globalization.NumberFormatting {
+    interface INumeralSystemTranslator;
+    interface INumeralSystemTranslatorFactory;
+    runtimeclass NumeralSystemTranslator;
+}
+
+namespace Windows.Globalization.NumberFormatting {
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        exclusiveto(Windows.Globalization.NumberFormatting.NumeralSystemTranslator),
+        uuid(28f5bc2c-8c23-4234-ad2e-fa5a3a426e9b)
+    ]
+    interface INumeralSystemTranslator : IInspectable
+    {
+        [propget] HRESULT Languages([out, retval] Windows.Foundation.Collections.IVectorView<HSTRING> **value);
+        [propget] HRESULT ResolvedLanguage([out, retval] HSTRING *value);
+        [propget] HRESULT NumeralSystem([out, retval] HSTRING *value);
+        [propput] HRESULT NumeralSystem([in] HSTRING value);
+        HRESULT TranslateNumerals([in] HSTRING value, [out, retval] HSTRING *result);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        exclusiveto(Windows.Globalization.NumberFormatting.NumeralSystemTranslator),
+        uuid(9630c8da-36ef-4d88-a85c-6f0d98d620a6)
+    ]
+    interface INumeralSystemTranslatorFactory : IInspectable
+    {
+        HRESULT Create([in] Windows.Foundation.Collections.IIterable<HSTRING> *languages,
+                [out, retval] Windows.Globalization.NumberFormatting.NumeralSystemTranslator **result);
+    }
+
+    [
+        activatable(Windows.Foundation.UniversalApiContract, 1.0),
+        activatable(Windows.Globalization.NumberFormatting.INumeralSystemTranslatorFactory,
+                Windows.Foundation.UniversalApiContract, 1.0),
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        marshaling_behavior(agile),
+        threading(both)
+    ]
+    runtimeclass NumeralSystemTranslator
+    {
+        [default] interface Windows.Globalization.NumberFormatting.INumeralSystemTranslator;
+    }
+}
+
 namespace Windows {
     namespace Globalization {
         declare{
