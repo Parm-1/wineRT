@@ -278,6 +278,7 @@ struct timeout_user
     abstime_t             when;       /* timeout expiry */
     timeout_callback      callback;   /* callback function */
     void                 *private;    /* callback private data */
+    int                   reusable;   /* owned by the caller, including after expiry */
 };
 
 static struct list abs_timeout_list = LIST_INIT(abs_timeout_list); /* sorted absolute timeouts list */
@@ -371,18 +372,11 @@ void set_current_time(void)
     if (user_shared_data) set_user_shared_data_time();
 }
 
-/* add a timeout user */
-struct timeout_user *add_timeout_user( timeout_t when, timeout_callback func, void *private )
+static void queue_timeout_user( struct timeout_user *user, timeout_t when )
 {
-    struct timeout_user *user;
     struct list *ptr;
 
-    if (!(user = mem_alloc( sizeof(*user) ))) return NULL;
-    user->when     = timeout_to_abstime( when );
-    user->callback = func;
-    user->private  = private;
-
-    /* Now insert it in the linked list */
+    user->when = timeout_to_abstime( when );
 
     if (user->when > 0)
     {
@@ -401,7 +395,43 @@ struct timeout_user *add_timeout_user( timeout_t when, timeout_callback func, vo
         }
     }
     list_add_before( ptr, &user->entry );
+}
+
+/* add a timeout user that is freed after its callback */
+struct timeout_user *add_timeout_user( timeout_t when, timeout_callback func, void *private )
+{
+    struct timeout_user *user;
+
+    if (!(user = mem_alloc( sizeof(*user) ))) return NULL;
+    user->callback = func;
+    user->private  = private;
+    user->reusable = 0;
+    queue_timeout_user( user, when );
     return user;
+}
+
+/* reserve a timeout that remains owned by its caller until remove_timeout_user */
+struct timeout_user *alloc_timeout_user( timeout_callback func, void *private )
+{
+    struct timeout_user *user;
+
+    if (!(user = mem_alloc( sizeof(*user) ))) return NULL;
+    list_init( &user->entry );
+    user->when     = TIMEOUT_INFINITE;
+    user->callback = func;
+    user->private  = private;
+    user->reusable = 1;
+    return user;
+}
+
+/* schedule a reserved timeout, or cancel it without releasing its storage */
+void set_timeout_user( struct timeout_user *user, timeout_t when )
+{
+    assert( user->reusable );
+    list_remove( &user->entry );
+    list_init( &user->entry );
+    user->when = TIMEOUT_INFINITE;
+    if (when != TIMEOUT_INFINITE) queue_timeout_user( user, when );
 }
 
 /* remove a timeout user */
@@ -883,9 +913,17 @@ static int get_next_timeout( struct timespec *ts )
         while ((ptr = list_head( &expired_list )) != NULL)
         {
             struct timeout_user *timeout = LIST_ENTRY( ptr, struct timeout_user, entry );
+            int reusable = timeout->reusable;
+
             list_remove( &timeout->entry );
+            if (reusable)
+            {
+                list_init( &timeout->entry );
+                timeout->when = TIMEOUT_INFINITE;
+            }
             timeout->callback( timeout->private );
-            free( timeout );
+            /* A reusable timeout may have been freed along with its owner. */
+            if (!reusable) free( timeout );
         }
 
         if ((ptr = list_head( &abs_timeout_list )) != NULL)
