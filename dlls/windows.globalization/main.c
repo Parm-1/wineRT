@@ -308,7 +308,15 @@ static HRESULT STDMETHODCALLTYPE hstring_vector_GetMany(IVectorView_HSTRING *ifa
         if (FAILED(hr = WindowsDuplicateString(impl->values[i], items + i - start_index)))
             break;
 
-    if (FAILED(hr)) while (i-- > start_index) WindowsDeleteString(items[i - start_index]);
+    if (FAILED(hr))
+    {
+        while (i > start_index)
+        {
+            --i;
+            WindowsDeleteString(items[i - start_index]);
+            items[i - start_index] = NULL;
+        }
+    }
     *count = i - start_index;
     return hr;
 }
