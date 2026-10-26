@@ -799,14 +799,14 @@ static int add_poll_user( struct fd *fd )
             struct fd **newusers;
             struct pollfd *newpoll;
             int new_count = allocated_users ? (allocated_users + allocated_users / 2) : 16;
-            if (!(newusers = realloc( poll_users, new_count * sizeof(*poll_users) ))) return -1;
+            if (!(newusers = realloc( poll_users, new_count * sizeof(*poll_users) ))) goto no_memory;
             if (!(newpoll = realloc( pollfd, new_count * sizeof(*pollfd) )))
             {
                 if (allocated_users)
                     poll_users = newusers;
                 else
                     free( newusers );
-                return -1;
+                goto no_memory;
             }
             poll_users = newusers;
             pollfd = newpoll;
@@ -821,6 +821,10 @@ static int add_poll_user( struct fd *fd )
     poll_users[ret] = fd;
     active_users++;
     return ret;
+
+no_memory:
+    set_error( STATUS_NO_MEMORY );
+    return -1;
 }
 
 /* remove a user from the poll list */
