@@ -1989,8 +1989,9 @@ DECL_HANDLER(select)
                                                          0, &thread_apc_ops ))) return;
         apc->result = *result;
         apc->executed = 1;
-        if (apc->result.type == APC_CREATE_THREAD)  /* transfer the handle to the caller process */
+        if (apc->result.type == APC_CREATE_THREAD && !apc->result.create_thread.status)
         {
+            /* transfer the handle to the caller process */
             obj_handle_t handle = duplicate_handle( current->process, apc->result.create_thread.handle,
                                                     apc->caller->process, 0, 0, DUPLICATE_SAME_ACCESS );
             close_handle( current->process, apc->result.create_thread.handle );
