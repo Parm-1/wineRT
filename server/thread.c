@@ -92,6 +92,8 @@ struct thread_apc
     int                 executed; /* has it been executed by the client? */
     union apc_call      call;     /* call arguments */
     union apc_result    result;   /* call results once executed */
+    struct object      *result_object; /* object retained until the result is consumed */
+    unsigned int        result_access; /* access granted by the result's source handle */
 };
 
 static void thread_apc_dump( struct object *obj, int verbose );
@@ -667,6 +669,7 @@ static void thread_apc_destroy( struct object *obj )
         release_object( apc->owner );
     }
     if (apc->sync) release_object( apc->sync );
+    if (apc->result_object) release_object( apc->result_object );
     reserve_obj_unbind( apc->reserve );
 }
 
@@ -685,6 +688,8 @@ static struct thread_apc *create_apc( struct object *owner, const union apc_call
         apc->reserve     = NULL;
         apc->executed    = 0;
         apc->result.type = APC_NONE;
+        apc->result_object = NULL;
+        apc->result_access = 0;
         if (owner) grab_object( owner );
 
         if (!(apc->sync = create_internal_sync( 1, 0 )))
@@ -1995,16 +2000,22 @@ DECL_HANDLER(select)
     {
         if (!(apc = (struct thread_apc *)get_handle_obj( current->process, req->prev_apc,
                                                          0, &thread_apc_ops ))) return;
+        if (apc->result_object) release_object( apc->result_object );
+        apc->result_object = NULL;
         apc->result = *result;
         apc->executed = 1;
         if (apc->result.type == APC_CREATE_THREAD && !apc->result.create_thread.status)
         {
-            /* transfer the handle to the caller process */
-            obj_handle_t handle = duplicate_handle( current->process, apc->result.create_thread.handle,
-                                                    apc->caller->process, 0, 0, DUPLICATE_SAME_ACCESS );
+            /* Retain the thread until the caller consumes its APC handle. */
+            apc->result_object = get_handle_obj( current->process, apc->result.create_thread.handle,
+                                                0, &thread_ops );
+            if (apc->result_object)
+                apc->result_access = get_handle_access( current->process, apc->result.create_thread.handle );
+            else
+                apc->result.create_thread.status = get_error();
             close_handle( current->process, apc->result.create_thread.handle );
-            apc->result.create_thread.handle = handle;
-            clear_error();  /* ignore errors from the above calls */
+            apc->result.create_thread.handle = 0;
+            clear_error();  /* the APC result carries the creation status */
         }
         signal_sync( apc->sync );
         close_handle( current->process, req->prev_apc );
@@ -2185,15 +2196,33 @@ DECL_HANDLER(queue_apc)
 DECL_HANDLER(get_apc_result)
 {
     struct thread_apc *apc;
+    unsigned int status;
 
     if (!(apc = (struct thread_apc *)get_handle_obj( current->process, req->handle,
                                                      0, &thread_apc_ops ))) return;
 
+    if (apc->result_object && (!apc->caller || apc->caller->process != current->process))
+    {
+        release_object( apc );
+        set_error( STATUS_ACCESS_DENIED );
+        return;
+    }
+
     if (apc->executed) reply->result = apc->result;
     else set_error( STATUS_PENDING );
 
-    /* close the handle directly to avoid an extra round-trip */
-    close_handle( current->process, req->handle );
+    if (apc->result_object)
+    {
+        /* Free the APC's handle slot before allocating a handle for its result. */
+        status = close_handle( current->process, req->handle );
+        reply->result.create_thread.status = status;
+        if (!status && !(reply->result.create_thread.handle =
+                         alloc_handle_no_access_check( current->process, apc->result_object,
+                                                       apc->result_access, 0 )))
+            reply->result.create_thread.status = get_error();
+        clear_error();
+    }
+    else close_handle( current->process, req->handle );
     release_object( apc );
 }
 
