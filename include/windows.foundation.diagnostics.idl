@@ -26,6 +26,7 @@ import "asyncinfo.idl";
 import "eventtoken.idl";
 import "windowscontracts.idl";
 import "windows.foundation.idl";
+import "windows.storage.idl";
 
 namespace Windows.Foundation.Diagnostics
 {
@@ -37,6 +38,8 @@ namespace Windows.Foundation.Diagnostics
     interface ILoggingChannelFactory2;
     interface ILoggingChannelOptions;
     interface ILoggingChannelOptionsFactory;
+    interface ILoggingSession;
+    interface ILoggingSessionFactory;
     interface ILoggingActivity;
     interface ILoggingFields;
     interface ILoggingOptions;
@@ -44,6 +47,7 @@ namespace Windows.Foundation.Diagnostics
 
     runtimeclass LoggingChannel;
     runtimeclass LoggingChannelOptions;
+    runtimeclass LoggingSession;
 
     declare
     {
@@ -220,5 +224,49 @@ namespace Windows.Foundation.Diagnostics
         interface Windows.Foundation.IClosable;
         interface Windows.Foundation.Diagnostics.ILoggingChannel2;
         interface Windows.Foundation.Diagnostics.ILoggingTarget;
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        uuid(6221f306-9380-4ad7-baf5-41ea9310d768)
+    ]
+    interface ILoggingSession : IInspectable
+        requires Windows.Foundation.IClosable
+    {
+        [propget] HRESULT Name([out, retval] HSTRING *value);
+        HRESULT SaveToFileAsync([in] Windows.Storage.IStorageFolder *folder,
+                [in] HSTRING file_name,
+                [out, retval] Windows.Foundation.IAsyncOperation<Windows.Storage.StorageFile *> **operation);
+        [overload("AddLoggingChannel")] HRESULT AddLoggingChannel(
+                [in] Windows.Foundation.Diagnostics.ILoggingChannel *logging_channel);
+        [overload("AddLoggingChannel")] HRESULT AddLoggingChannelWithLevel(
+                [in] Windows.Foundation.Diagnostics.ILoggingChannel *logging_channel,
+                [in] Windows.Foundation.Diagnostics.LoggingLevel max_level);
+        HRESULT RemoveLoggingChannel(
+                [in] Windows.Foundation.Diagnostics.ILoggingChannel *logging_channel);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        exclusiveto(Windows.Foundation.Diagnostics.LoggingSession),
+        uuid(4e937ee5-58fd-45e0-8c2f-a132eff95c1e)
+    ]
+    interface ILoggingSessionFactory : IInspectable
+    {
+        HRESULT Create([in] HSTRING name,
+                [out, retval] Windows.Foundation.Diagnostics.LoggingSession **result);
+    }
+
+    [
+        activatable(Windows.Foundation.Diagnostics.ILoggingSessionFactory,
+                Windows.Foundation.UniversalApiContract, 1.0),
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        marshaling_behavior(agile),
+        threading(both)
+    ]
+    runtimeclass LoggingSession
+    {
+        [default] interface Windows.Foundation.Diagnostics.ILoggingSession;
+        interface Windows.Foundation.IClosable;
     }
 }
