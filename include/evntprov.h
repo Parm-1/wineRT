@@ -30,6 +30,8 @@ extern "C" {
 #define EVENT_LEVEL_MIN 0x00
 #define EVENT_LEVEL_MAX 0xff
 
+#define EVENT_FILTER_TYPE_SCHEMATIZED 0x80000000
+
 typedef ULONGLONG REGHANDLE, *PREGHANDLE;
 
 typedef struct _EVENT_DATA_DESCRIPTOR
@@ -52,6 +54,16 @@ typedef struct _EVENT_DESCRIPTOR
 
 typedef       EVENT_DESCRIPTOR *PEVENT_DESCRIPTOR;
 typedef const EVENT_DESCRIPTOR *PCEVENT_DESCRIPTOR;
+
+typedef struct _EVENT_FILTER_HEADER
+{
+    USHORT    Id;
+    UCHAR     Version;
+    UCHAR     Reserved[5];
+    ULONGLONG InstanceId;
+    ULONG     Size;
+    ULONG     NextOffset;
+} EVENT_FILTER_HEADER, *PEVENT_FILTER_HEADER;
 
 typedef struct _EVENT_FILTER_DESCRIPTOR
 {
