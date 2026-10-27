@@ -2722,6 +2722,32 @@ static void test_lcmapstring_unicode(lcmapstring_wrapper func_ptr, const char *f
        ret, GetLastError(), lstrlenW(lower_case) + 1);
     ok(!lstrcmpW(buf, lower_case), "%s string compare mismatch\n", func_name);
 
+    /* Case conversion with byte reversal also accepts src == dst. */
+    lstrcpyW(buf, lower_case);
+    ret2 = ARRAY_SIZE(upper_case);
+    buf[ret2] = 0xcccc;
+    for (i = 0; i < ret2; ++i) buf2[i] = (upper_case[i] << 8) | (upper_case[i] >> 8);
+    ret = func_ptr(LCMAP_UPPERCASE | LCMAP_BYTEREV, buf, -1, buf, ret2);
+    ok(ret == ret2, "%s ret %d, error %ld, expected %d\n", func_name, ret, GetLastError(), ret2);
+    ok(!memcmp(buf, buf2, ret2 * sizeof(*buf)), "%s uppercase byte reversal mismatch\n", func_name);
+    ok(buf[ret2] == 0xcccc, "%s wrote past the destination\n", func_name);
+
+    lstrcpyW(buf, upper_case);
+    ret2 = ARRAY_SIZE(lower_case) - 1;
+    buf[ret2] = 0xcccc;
+    for (i = 0; i < ret2; ++i) buf2[i] = (lower_case[i] << 8) | (lower_case[i] >> 8);
+    ret = func_ptr(LCMAP_LOWERCASE | LCMAP_BYTEREV, buf, ret2, buf, ret2);
+    ok(ret == ret2, "%s ret %d, error %ld, expected %d\n", func_name, ret, GetLastError(), ret2);
+    ok(!memcmp(buf, buf2, ret2 * sizeof(*buf)), "%s lowercase byte reversal mismatch\n", func_name);
+    ok(buf[ret2] == 0xcccc, "%s appended a terminator to counted output\n", func_name);
+
+    lstrcpyW(buf, lower_case);
+    SetLastError(0xdeadbeef);
+    ret = func_ptr(LCMAP_UPPERCASE | LCMAP_BYTEREV, buf, -1, buf, ARRAY_SIZE(lower_case) - 1);
+    ok(!ret, "%s succeeded with a short buffer\n", func_name);
+    ok(GetLastError() == ERROR_INSUFFICIENT_BUFFER, "%s unexpected error %ld\n", func_name, GetLastError());
+    ok(!buf[ARRAY_SIZE(lower_case) - 1], "%s wrote past the destination\n", func_name);
+
     /* otherwise src == dst should fail */
     SetLastError(0xdeadbeef);
     ret = func_ptr(LCMAP_SORTKEY | LCMAP_UPPERCASE,
