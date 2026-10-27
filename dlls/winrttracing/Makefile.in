@@ -1,6 +1,7 @@
 MODULE = winrttracing.dll
-IMPORTS = combase uuid
+IMPORTS = advapi32 bcrypt combase uuid
 
 SOURCES = \
 	classes.idl \
+	logging_channel.c \
 	main.c
