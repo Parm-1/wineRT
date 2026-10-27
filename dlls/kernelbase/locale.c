@@ -6932,6 +6932,7 @@ INT WINAPI DECLSPEC_HOTPATCH LCMapStringEx( const WCHAR *locale, DWORD flags, co
                                             void *reserved, LPARAM handle )
 {
     const struct sortguid *sortid = NULL;
+    DWORD inplace_flags = LCMAP_LOWERCASE | LCMAP_UPPERCASE;
 
     if (version) FIXME( "unsupported version structure %p\n", version );
     if (reserved) FIXME( "unsupported reserved pointer %p\n", reserved );
@@ -6954,7 +6955,8 @@ INT WINAPI DECLSPEC_HOTPATCH LCMapStringEx( const WCHAR *locale, DWORD flags, co
 
     flags &= ~LOCALE_USE_CP_ACP;
 
-    if (src == dst && (flags & ~(LCMAP_LOWERCASE | LCMAP_UPPERCASE)))
+    if (flags & inplace_flags) inplace_flags |= LCMAP_BYTEREV;
+    if (src == dst && (flags & ~inplace_flags))
     {
         SetLastError( ERROR_INVALID_FLAGS );
         return 0;
