@@ -96,6 +96,7 @@ struct logging_channel
     BOOL enabled;
     LoggingLevel level;
     ULONGLONG any_keyword, all_keyword;
+    ULONGLONG excluded_sessions[5];
     SRWLOCK lock;
     struct list handlers;
     unsigned int handler_count;
@@ -375,11 +376,62 @@ static void logging_channel_notify(struct logging_channel *impl)
     if (snapshot != local) free(snapshot);
 }
 
+static void logging_channel_filter_sessions(struct logging_channel *impl,
+        const EVENT_FILTER_DESCRIPTOR *filter, ULONGLONG *excluded)
+{
+    const BYTE *data, *entry;
+    EVENT_FILTER_HEADER header;
+    ULONG remaining, size, i;
+    ULONGLONG identity;
+    USHORT count;
+    UCHAR level;
+
+    if (!filter || filter->Type != EVENT_FILTER_TYPE_SCHEMATIZED || !filter->Ptr) return;
+    data = (const BYTE *)(ULONG_PTR)filter->Ptr;
+    remaining = filter->Size;
+    while (remaining >= sizeof(header))
+    {
+        memcpy(&header, data, sizeof(header));
+        if (header.Size < sizeof(header) || header.Size > remaining) break;
+        if (header.Id == 2 && !header.Version)
+        {
+            /* WinRT session filters contain a count followed by packed pairs of
+             * ETW severity and canonical channel identity. Never dereference the
+             * identity; an attached channel need not remain alive. */
+            size = header.Size - sizeof(header);
+            entry = data + sizeof(header);
+            level = 0;
+            if (size >= sizeof(count))
+            {
+                memcpy(&count, entry, sizeof(count));
+                entry += sizeof(count);
+                size -= sizeof(count);
+                if (count <= size / (sizeof(*entry) + sizeof(identity)))
+                {
+                    while (count--)
+                    {
+                        memcpy(&identity, entry + 1, sizeof(identity));
+                        if (identity == (ULONG_PTR)&impl->ILoggingChannel_iface && *entry > level)
+                            level = *entry;
+                        entry += 1 + sizeof(identity);
+                    }
+                }
+            }
+            for (i = 0; i < 5; ++i)
+                if (5 - i > level) excluded[i] |= header.InstanceId;
+        }
+        if (!header.NextOffset || header.NextOffset < header.Size || header.NextOffset > remaining) break;
+        data += header.NextOffset;
+        remaining -= header.NextOffset;
+    }
+}
+
 static void WINAPI logging_channel_enable(const GUID *source, ULONG control, UCHAR level,
         ULONGLONG any_keyword, ULONGLONG all_keyword, EVENT_FILTER_DESCRIPTOR *filter, void *context)
 {
     struct weak_reference *weak = context;
     struct logging_channel *impl;
+    ULONGLONG excluded[5] = {0};
     LONG ref;
 
     if (control != 0 && control != 1) return;
@@ -389,14 +441,23 @@ static void WINAPI logging_channel_enable(const GUID *source, ULONG control, UCH
     } while (ref != InterlockedCompareExchange(&weak->strong_ref, ref + 1, ref));
     impl = CONTAINING_RECORD(weak->object, struct logging_channel, ILoggingChannel_iface);
 
+    if (control) logging_channel_filter_sessions(impl, filter, excluded);
     AcquireSRWLockExclusive(&impl->lock);
     impl->enabled = control != 0;
     impl->level = !control ? LoggingLevel_Critical : level && level < 5 ? 5 - level : LoggingLevel_Verbose;
     impl->any_keyword = any_keyword;
     impl->all_keyword = all_keyword;
+    memcpy(impl->excluded_sessions, excluded, sizeof(excluded));
     ReleaseSRWLockExclusive(&impl->lock);
     logging_channel_notify(impl);
     ILoggingChannel_Release(&impl->ILoggingChannel_iface);
+}
+
+static BOOL logging_channel_is_enabled_locked(struct logging_channel *impl, LoggingLevel level,
+        ULONGLONG keyword)
+{
+    return impl->enabled && (INT32)level >= (INT32)impl->level && (!keyword ||
+            ((keyword & impl->any_keyword) && (keyword & impl->all_keyword) == impl->all_keyword));
 }
 
 static BOOL logging_channel_is_enabled(struct logging_channel *impl, LoggingLevel level,
@@ -405,8 +466,7 @@ static BOOL logging_channel_is_enabled(struct logging_channel *impl, LoggingLeve
     BOOL enabled;
 
     AcquireSRWLockShared(&impl->lock);
-    enabled = impl->enabled && (INT32)level >= (INT32)impl->level && (!keyword ||
-            ((keyword & impl->any_keyword) && (keyword & impl->all_keyword) == impl->all_keyword));
+    enabled = logging_channel_is_enabled_locked(impl, level, keyword);
     ReleaseSRWLockShared(&impl->lock);
     return enabled;
 }
@@ -451,20 +511,26 @@ static HRESULT logging_channel_write(struct logging_channel *impl, HSTRING text,
 {
     EVENT_DESCRIPTOR descriptor = {0};
     EVENT_DATA_DESCRIPTOR data[5] = {{0}};
-    REGHANDLE registration;
+    REGHANDLE registration = 0;
+    ULONGLONG excluded = 0;
     const WCHAR *string, *name;
     UINT32 length;
     USHORT bytes;
     ULONG count, status;
     HRESULT hr;
-    BOOL pair = value != NULL;
+    BOOL pair = value != NULL, enabled;
 
-    if (!logging_channel_is_enabled(impl, level, pair ? 2 : 1)) return S_OK;
+    AcquireSRWLockShared(&impl->lock);
+    enabled = logging_channel_is_enabled_locked(impl, level, pair ? 2 : 1);
+    if (enabled && (unsigned int)level <= LoggingLevel_Critical)
+    {
+        registration = impl->registration;
+        excluded = impl->excluded_sessions[level];
+    }
+    ReleaseSRWLockShared(&impl->lock);
+    if (!enabled) return S_OK;
     if ((unsigned int)level > LoggingLevel_Critical) return E_INVALIDARG;
     ILoggingChannel_AddRef(&impl->ILoggingChannel_iface);
-    AcquireSRWLockShared(&impl->lock);
-    registration = impl->registration;
-    ReleaseSRWLockShared(&impl->lock);
 
     descriptor.Level = 5 - level;
     descriptor.Keyword = pair ? 2 : 1;
@@ -501,7 +567,7 @@ static HRESULT logging_channel_write(struct logging_channel *impl, HSTRING text,
         data[count].Ptr = (ULONG_PTR)value;
         data[count++].Size = sizeof(*value);
     }
-    status = EventWriteEx(registration, &descriptor, 0, 0, NULL, NULL, count, data);
+    status = EventWriteEx(registration, &descriptor, excluded, 0, NULL, NULL, count, data);
     hr = HRESULT_FROM_WIN32(status);
     ILoggingChannel_Release(&impl->ILoggingChannel_iface);
     return hr;
