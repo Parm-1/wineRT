@@ -1642,6 +1642,7 @@ enable_winmm
 enable_winnls
 enable_winnls32
 enable_winprint
+enable_winrttracing
 enable_winscard
 enable_winsock
 enable_winspool_drv
@@ -22918,6 +22919,8 @@ wine_fn_config_makefile dlls/winmm/tests enable_tests
 wine_fn_config_makefile dlls/winnls.dll16 enable_winnls
 wine_fn_config_makefile dlls/winnls32 enable_winnls32
 wine_fn_config_makefile dlls/winprint enable_winprint
+wine_fn_config_makefile dlls/winrttracing enable_winrttracing
+wine_fn_config_makefile dlls/winrttracing/tests enable_tests
 wine_fn_config_makefile dlls/winscard enable_winscard
 wine_fn_config_makefile dlls/winscard/tests enable_tests
 wine_fn_config_makefile dlls/winsock.dll16 enable_winsock
