@@ -340,7 +340,7 @@ HRESULT WINAPI DllCanUnloadNow(void)
 {
     return !InterlockedCompareExchange(&winrttracing_object_count, 0, 0) &&
             InterlockedCompareExchange(&options_factory.ref, 0, 0) == 1 &&
-            logging_channel_factory_can_unload() ? S_OK : S_FALSE;
+            logging_channel_factory_can_unload() && logging_session_factory_can_unload() ? S_OK : S_FALSE;
 }
 
 HRESULT WINAPI DllGetClassObject(REFCLSID clsid, REFIID iid, void **out)
@@ -356,6 +356,9 @@ HRESULT WINAPI DllGetActivationFactory(HSTRING classid, IActivationFactory **out
     TRACE("class %s, out %p.\n", debugstr_hstring(classid), out);
 
     *out = NULL;
+    if (!wcscmp(name, RuntimeClass_Windows_Foundation_Diagnostics_LoggingSession))
+        return IActivationFactory_QueryInterface(logging_session_factory,
+                &IID_IActivationFactory, (void **)out);
     if (!wcscmp(name, RuntimeClass_Windows_Foundation_Diagnostics_LoggingChannel))
         return IActivationFactory_QueryInterface(logging_channel_factory,
                 &IID_IActivationFactory, (void **)out);

@@ -24,5 +24,10 @@
 extern LONG winrttracing_object_count;
 extern IActivationFactory *logging_channel_factory;
 BOOL logging_channel_factory_can_unload(void);
+HRESULT logging_channel_get_session_reference(ILoggingChannel *channel, GUID *id,
+        IWeakReference **reference);
+BOOL logging_channel_reference_is_alive(IWeakReference *reference);
+extern IActivationFactory *logging_session_factory;
+BOOL logging_session_factory_can_unload(void);
 
 #endif

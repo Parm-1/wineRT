@@ -1068,6 +1068,28 @@ static HRESULT logging_channel_id_from_name(HSTRING name, GUID *id)
     return hr;
 }
 
+/* Sessions accept this runtime class, not arbitrary implementations of its interface.
+ * Keep only a weak reference: attachment must not keep the channel registered. */
+HRESULT logging_channel_get_session_reference(ILoggingChannel *channel, GUID *id,
+        IWeakReference **reference)
+{
+    struct logging_channel *impl;
+
+    if (!channel || channel->lpVtbl != &channel_vtbl) return E_INVALIDARG;
+    impl = impl_from_ILoggingChannel(channel);
+    *id = impl->id;
+    *reference = impl->weak_reference_source.weak_reference;
+    IWeakReference_AddRef(*reference);
+    return S_OK;
+}
+
+BOOL logging_channel_reference_is_alive(IWeakReference *reference)
+{
+    /* Only references returned by logging_channel_get_session_reference reach here.
+     * The retained control block survives the object, so no object is dereferenced. */
+    return !!ReadNoFence(&impl_from_IWeakReference(reference)->strong_ref);
+}
+
 static HRESULT logging_channel_create(HSTRING name, BOOL legacy, ILoggingChannelOptions *options,
         const GUID *id, ILoggingChannel **out)
 {

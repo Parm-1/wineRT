@@ -4,4 +4,5 @@ IMPORTS = advapi32 bcrypt combase uuid
 SOURCES = \
 	classes.idl \
 	logging_channel.c \
+	logging_session.c \
 	main.c
