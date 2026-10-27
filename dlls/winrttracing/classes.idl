@@ -25,5 +25,6 @@ import "windows.foundation.diagnostics.idl";
 
 namespace Windows.Foundation.Diagnostics
 {
+    runtimeclass LoggingChannel;
     runtimeclass LoggingChannelOptions;
 }

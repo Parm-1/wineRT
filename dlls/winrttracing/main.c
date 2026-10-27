@@ -31,13 +31,17 @@
 #include "objbase.h"
 #include "winstring.h"
 #include "activation.h"
+#include "weakreference.h"
 
 #define WIDL_using_Windows_Foundation_Diagnostics
 #include "windows.foundation.diagnostics.h"
 
 #include "wine/debug.h"
+#include "private.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(winrttracing);
+
+LONG winrttracing_object_count;
 
 struct logging_channel_options
 {
@@ -106,7 +110,11 @@ static ULONG WINAPI options_Release(ILoggingChannelOptions *iface)
     struct logging_channel_options *impl = impl_from_ILoggingChannelOptions(iface);
     ULONG ref = InterlockedDecrement(&impl->ref);
 
-    if (!ref) free(impl);
+    if (!ref)
+    {
+        free(impl);
+        InterlockedDecrement(&winrttracing_object_count);
+    }
     return ref;
 }
 
@@ -179,6 +187,7 @@ static HRESULT options_create(GUID group, ILoggingChannelOptions **out)
     impl->ref = 1;
     impl->group = group;
     InitializeSRWLock(&impl->lock);
+    InterlockedIncrement(&winrttracing_object_count);
     *out = &impl->ILoggingChannelOptions_iface;
     return S_OK;
 }
@@ -327,6 +336,13 @@ static struct logging_channel_options_factory options_factory =
     1,
 };
 
+HRESULT WINAPI DllCanUnloadNow(void)
+{
+    return !InterlockedCompareExchange(&winrttracing_object_count, 0, 0) &&
+            InterlockedCompareExchange(&options_factory.ref, 0, 0) == 1 &&
+            logging_channel_factory_can_unload() ? S_OK : S_FALSE;
+}
+
 HRESULT WINAPI DllGetClassObject(REFCLSID clsid, REFIID iid, void **out)
 {
     TRACE("clsid %s, iid %s, out %p.\n", debugstr_guid(clsid), debugstr_guid(iid), out);
@@ -340,6 +356,9 @@ HRESULT WINAPI DllGetActivationFactory(HSTRING classid, IActivationFactory **out
     TRACE("class %s, out %p.\n", debugstr_hstring(classid), out);
 
     *out = NULL;
+    if (!wcscmp(name, RuntimeClass_Windows_Foundation_Diagnostics_LoggingChannel))
+        return IActivationFactory_QueryInterface(logging_channel_factory,
+                &IID_IActivationFactory, (void **)out);
     if (!wcscmp(name, RuntimeClass_Windows_Foundation_Diagnostics_LoggingChannelOptions))
         return IActivationFactory_QueryInterface(&options_factory.IActivationFactory_iface,
                 &IID_IActivationFactory, (void **)out);
