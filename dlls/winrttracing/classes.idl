@@ -27,4 +27,5 @@ namespace Windows.Foundation.Diagnostics
 {
     runtimeclass LoggingChannel;
     runtimeclass LoggingChannelOptions;
+    runtimeclass LoggingSession;
 }

@@ -3,4 +3,5 @@ IMPORTS = combase uuid
 
 SOURCES = \
 	logging_channel.c \
-	logging_channel_options.c
+	logging_channel_options.c \
+	logging_session.c
