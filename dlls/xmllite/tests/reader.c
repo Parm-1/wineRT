@@ -1559,6 +1559,44 @@ static void test_read_element(void)
 
 static ISequentialStream teststream = { &teststreamvtbl };
 
+static void test_read_incomplete_tag(void)
+{
+    static const struct
+    {
+        const char *xml;
+        HRESULT result;
+    } tests[] =
+    {
+        { "\xef\xbb\xbf<Package><Identity\r\n", MX_E_INPUTEND },
+        { "<Package><@/></Package>", NC_E_QNAMECHARACTER },
+    };
+    IXmlReader *reader;
+    XmlNodeType type;
+    IStream *stream;
+    ULARGE_INTEGER size;
+    unsigned int i;
+    HRESULT hr;
+
+    hr = CreateXmlReader(&IID_IXmlReader, (void **)&reader, NULL);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    for (i = 0; i < ARRAY_SIZE(tests); ++i)
+    {
+        stream = create_stream_on_data(tests[i].xml, strlen(tests[i].xml));
+        size.QuadPart = strlen(tests[i].xml);
+        hr = IStream_SetSize(stream, size);
+        ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+        hr = IXmlReader_SetInput(reader, (IUnknown *)stream);
+        ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+        IStream_Release(stream);
+        hr = IXmlReader_Read(reader, &type);
+        ok(hr == S_OK && type == XmlNodeType_Element, "Unexpected hr %#lx, type %u.\n", hr, type);
+        hr = IXmlReader_Read(reader, &type);
+        ok(hr == tests[i].result, "Test %u returned %#lx, expected %#lx.\n", i, hr, tests[i].result);
+        ok(type == XmlNodeType_None, "Unexpected type %u.\n", type);
+    }
+    IXmlReader_Release(reader);
+}
+
 static void test_read_pending(void)
 {
     IXmlReader *reader;
@@ -2686,6 +2724,7 @@ START_TEST(reader)
     test_isemptyelement();
     test_read_text();
     test_read_full();
+    test_read_incomplete_tag();
     test_read_pending();
     test_readvaluechunk();
     test_read_xmldeclaration();
