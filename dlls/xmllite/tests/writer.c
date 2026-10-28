@@ -2884,7 +2884,6 @@ static void test_WriteNode(void)
     ok(hr == S_FALSE, "Failed to write a node, hr %#lx.\n", hr);
     node_type = XmlNodeType_Element;
     hr = IXmlReader_GetNodeType(reader, &node_type);
-    todo_wine
     ok(hr == S_FALSE, "Unexpected hr %#lx.\n", hr);
     ok(node_type == XmlNodeType_None, "Unexpected node type on return %d.\n", node_type);
     hr = IXmlWriter_Flush(writer);

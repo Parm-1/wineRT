@@ -1011,11 +1011,9 @@ todo_wine {
 
     type = -1;
     hr = IXmlReader_Read(reader, &type);
-    todo_wine
     ok(hr == WC_E_SYNTAX || hr == WC_E_XMLCHARACTER /* XP */, "Unexpected hr %#lx.\n", hr);
     ok(type == XmlNodeType_None, "expected XmlNodeType_None, got %s\n", type_to_str(type));
     TEST_READER_POSITION(reader, 1, 41);
-    todo_wine
     TEST_READER_STATE(reader, XmlReadState_Error);
 
     IStream_Release(stream);
@@ -1618,7 +1616,6 @@ static void test_read_pending(void)
     ok(hr == S_OK || broken(hr == E_PENDING), "Unexpected hr %#lx.\n", hr);
     /* newer versions are happy when it's enough data to detect node type,
        older versions keep reading until it fails to read more */
-    todo_wine
     ok(stream_readcall == 1 || broken(stream_readcall > 1), "got %d\n", stream_readcall);
     ok(type == XmlNodeType_Comment || broken(type == XmlNodeType_None), "got %d\n", type);
 
@@ -1631,6 +1628,245 @@ static void test_read_pending(void)
     ok(c < stream_readcall || broken(c == stream_readcall), "got %d, expected %d\n", stream_readcall, c+1);
 
     IXmlReader_Release(reader);
+}
+
+struct chunked_stream
+{
+    ISequentialStream ISequentialStream_iface;
+    LONG ref;
+    const char *data;
+    ULONG size, available, position, reads;
+};
+
+static HRESULT WINAPI chunked_stream_QueryInterface(ISequentialStream *iface, REFIID iid, void **out)
+{
+    *out = NULL;
+    if (!IsEqualGUID(iid, &IID_IUnknown) && !IsEqualGUID(iid, &IID_ISequentialStream)) return E_NOINTERFACE;
+    *out = iface;
+    ISequentialStream_AddRef(iface);
+    return S_OK;
+}
+
+static ULONG WINAPI chunked_stream_AddRef(ISequentialStream *iface)
+{
+    struct chunked_stream *stream = CONTAINING_RECORD(iface, struct chunked_stream, ISequentialStream_iface);
+    return InterlockedIncrement(&stream->ref);
+}
+
+static ULONG WINAPI chunked_stream_Release(ISequentialStream *iface)
+{
+    struct chunked_stream *stream = CONTAINING_RECORD(iface, struct chunked_stream, ISequentialStream_iface);
+    ULONG ref = InterlockedDecrement(&stream->ref);
+    if (!ref) free(stream);
+    return ref;
+}
+
+static HRESULT WINAPI chunked_stream_Read(ISequentialStream *iface, void *buffer, ULONG size, ULONG *read)
+{
+    struct chunked_stream *stream = CONTAINING_RECORD(iface, struct chunked_stream, ISequentialStream_iface);
+    ULONG count = min(size, stream->available - stream->position);
+    if (read) *read = count;
+    ++stream->reads;
+    if (!size) return S_OK;
+    if (!count) return stream->available < stream->size ? E_PENDING : S_FALSE;
+    memcpy(buffer, stream->data + stream->position, count);
+    stream->position += count;
+    return stream->available == stream->size && count < size ? S_FALSE : S_OK;
+}
+
+static HRESULT WINAPI chunked_stream_Write(ISequentialStream *iface, const void *data, ULONG size, ULONG *written)
+{
+    return E_NOTIMPL;
+}
+
+static const ISequentialStreamVtbl chunked_stream_vtbl =
+{
+    chunked_stream_QueryInterface,
+    chunked_stream_AddRef,
+    chunked_stream_Release,
+    chunked_stream_Read,
+    chunked_stream_Write
+};
+
+static BOOL resume_stream(IXmlReader *reader, struct chunked_stream *stream, UINT *pending,
+        UINT *saved_depth, ULONG *saved_reads)
+{
+    UINT depth;
+    HRESULT hr;
+
+    TEST_READER_STATE(reader, XmlReadState_Interactive);
+    hr = IXmlReader_GetDepth(reader, &depth);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    if (++*pending == 1)
+    {
+        *saved_depth = depth;
+        *saved_reads = stream->reads;
+    }
+    else
+    {
+        ok(depth == *saved_depth, "Depth changed from %u to %u while pending.\n", *saved_depth, depth);
+        ok(stream->reads > *saved_reads, "The pending read was not retried.\n");
+        stream->available = stream->size;
+    }
+    ok(*pending <= 2, "Reader did not resume after supplying the remaining bytes.\n");
+    return *pending <= 2;
+}
+
+static void test_read_resume(void)
+{
+    static const char xml[] = "<r xmlns:p='urn:t'><p:c p:a='one&amp;&#x32;&#51;'>\xe2\x82\xac</p:c></r>";
+    static const char *prefixes[] =
+    {
+        "<r xmlns:p='urn:t'><p",
+        "<r xmlns:p='urn:t'><p:c p",
+        "<r xmlns:p='urn:t'><p:c p:a",
+        "<r xmlns:p='urn:t'><p:c p:a=",
+        "<r xmlns:p='urn:t'><p:c p:a='one&am",
+        "<r xmlns:p='urn:t'><p:c p:a='one&amp;&#x3",
+        "<r xmlns:p='urn:t'><p:c p:a='one&amp;&#x32;&#5",
+        "<r xmlns:p='urn:t'><p:c p:a='one&amp;&#x32;&#51;'",
+        "<r xmlns:p='urn:t'><p:c p:a='one&amp;&#x32;&#51;'>\xe2\x82",
+        "<r xmlns:p='urn:t'><p:c p:a='one&amp;&#x32;&#51;'>\xe2\x82\xac</p:",
+    };
+    static const struct
+    {
+        XmlNodeType type;
+        const WCHAR *name;
+        UINT depth;
+    } nodes[] =
+    {
+        { XmlNodeType_Element, L"r", 0 },
+        { XmlNodeType_Element, L"c", 1 },
+        { XmlNodeType_Text, L"", 2 },
+        { XmlNodeType_EndElement, L"c", 2 },
+        { XmlNodeType_EndElement, L"r", 1 },
+    };
+    IXmlReader *reader;
+    struct chunked_stream *stream;
+    const WCHAR *value, *expected;
+    XmlNodeType type;
+    unsigned int i, node, pending, depth, saved_depth, length;
+    ULONG saved_reads;
+    HRESULT hr;
+    BOOL cancel;
+
+    hr = CreateXmlReader(&IID_IXmlReader, (void **)&reader, NULL);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    for (i = 0; i <= ARRAY_SIZE(prefixes); ++i)
+    {
+        winetest_push_context("split %u", i);
+        cancel = !i;
+        stream = calloc(1, sizeof(*stream));
+        stream->ISequentialStream_iface.lpVtbl = &chunked_stream_vtbl;
+        stream->ref = 1;
+        stream->data = xml;
+        stream->size = strlen(xml);
+        stream->available = strlen(prefixes[i ? i - 1 : 0]);
+        hr = IXmlReader_SetInput(reader, (IUnknown *)&stream->ISequentialStream_iface);
+        ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+        pending = node = 0;
+        saved_depth = saved_reads = 0;
+        for (;;)
+        {
+            type = 0x55;
+            hr = IXmlReader_Read(reader, &type);
+            if (hr == E_PENDING)
+            {
+                ok(type == 0x55, "Output changed on E_PENDING: %u.\n", type);
+                if (cancel || !resume_stream(reader, stream, &pending, &saved_depth, &saved_reads)) break;
+                continue;
+            }
+            if (hr != S_OK) break;
+            ok(node < ARRAY_SIZE(nodes), "Unexpected additional node %u.\n", type);
+            if (node >= ARRAY_SIZE(nodes)) break;
+            ok(type == nodes[node].type, "Node %u has type %u.\n", node, type);
+            reader_name(reader, nodes[node].name);
+            hr = IXmlReader_GetDepth(reader, &depth);
+            ok(hr == S_OK && depth == nodes[node].depth, "Node %u depth %u, hr %#lx.\n", node, depth, hr);
+            if (type == XmlNodeType_Element)
+            {
+                hr = IXmlReader_MoveToFirstAttribute(reader);
+                ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+            }
+            if (type == XmlNodeType_Element || type == XmlNodeType_Text)
+            {
+                do
+                {
+                    length = ~0u;
+                    value = (void *)0xdeadbeef;
+                    hr = IXmlReader_GetValue(reader, &value, &length);
+                    if (hr != E_PENDING) break;
+                    ok(!value && !length, "Pending value %p, length %u.\n", value, length);
+                } while (resume_stream(reader, stream, &pending, &saved_depth, &saved_reads));
+                ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+                if (hr != S_OK) break;
+                expected = node == 0 ? L"urn:t" : node == 1 ? L"one&23" : L"\x20ac";
+                ok(length == lstrlenW(expected) && !lstrcmpW(value, expected),
+                        "Unexpected value %s, length %u.\n", wine_dbgstr_w(value), length);
+            }
+            if (type == XmlNodeType_Element)
+            {
+                hr = IXmlReader_MoveToNextAttribute(reader);
+                ok(hr == S_FALSE, "Unexpected hr %#lx.\n", hr);
+                hr = IXmlReader_MoveToElement(reader);
+                ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+            }
+            ++node;
+        }
+        if (!cancel)
+        {
+            ok(hr == S_FALSE, "Unexpected final hr %#lx.\n", hr);
+            ok(node == ARRAY_SIZE(nodes), "Read %u nodes.\n", node);
+            ok(pending == 2, "Expected two pending calls, got %u.\n", pending);
+        }
+        hr = IXmlReader_SetInput(reader, NULL);
+        ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+        TEST_READER_STATE(reader, XmlReadState_Initial);
+        ok(stream->ref == 1, "Input still has %ld references.\n", stream->ref);
+        ISequentialStream_Release(&stream->ISequentialStream_iface);
+        winetest_pop_context();
+    }
+    IXmlReader_Release(reader);
+}
+
+static void test_read_pending_after_element(void)
+{
+    static const char xml[] = "<root></root> ";
+    struct chunked_stream *stream;
+    IXmlReader *reader;
+    XmlNodeType type;
+    HRESULT hr;
+    unsigned int i;
+
+    hr = CreateXmlReader(&IID_IXmlReader, (void **)&reader, NULL);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    stream = calloc(1, sizeof(*stream));
+    stream->ISequentialStream_iface.lpVtbl = &chunked_stream_vtbl;
+    stream->ref = 1;
+    stream->data = xml;
+    stream->size = strlen(xml);
+    stream->available = stream->size - 1;
+    hr = IXmlReader_SetInput(reader, (IUnknown *)&stream->ISequentialStream_iface);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    read_node(reader, XmlNodeType_Element);
+    read_node(reader, XmlNodeType_EndElement);
+    for (i = 0; i < 2; ++i)
+    {
+        type = 0x55;
+        hr = IXmlReader_Read(reader, &type);
+        ok(hr == E_PENDING && type == 0x55, "Unexpected hr %#lx, type %u.\n", hr, type);
+        hr = IXmlReader_GetNodeType(reader, &type);
+        ok(hr == S_OK && type == XmlNodeType_EndElement, "Unexpected hr %#lx, type %u.\n", hr, type);
+        TEST_READER_POSITION(reader, 1, 9);
+        reader_name(reader, L"root");
+    }
+    stream->available = stream->size;
+    read_node(reader, XmlNodeType_Whitespace);
+    hr = IXmlReader_Read(reader, &type);
+    ok(hr == S_FALSE, "Unexpected hr %#lx.\n", hr);
+    IXmlReader_Release(reader);
+    ok(stream->ref == 1, "Input still has %ld references.\n", stream->ref);
+    ISequentialStream_Release(&stream->ISequentialStream_iface);
 }
 
 static void test_readvaluechunk(void)
@@ -2726,6 +2962,8 @@ START_TEST(reader)
     test_read_full();
     test_read_incomplete_tag();
     test_read_pending();
+    test_read_resume();
+    test_read_pending_after_element();
     test_readvaluechunk();
     test_read_xmldeclaration();
     test_reader_properties();
