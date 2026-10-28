@@ -263,6 +263,7 @@ typedef struct
     IMalloc *imalloc;
     XmlReadState state;
     HRESULT error; /* error set on XmlReadState_Error */
+    HRESULT read_result; /* most recent attempt to refill the decoded buffer */
     XmlReaderInternalState instate;
     XmlReaderResumeState resumestate;
     XmlNodeType nodetype;
@@ -1072,7 +1073,7 @@ static HRESULT reader_more(xmlreader *reader)
 
     /* get some raw data from stream first */
     if (FAILED(hr = readerinput_growraw(readerinput)))
-        return hr;
+        return reader->read_result = hr;
 
     len = readerinput_get_convlen(readerinput);
     prev_len = dest->written / sizeof(WCHAR);
@@ -1097,7 +1098,7 @@ static HRESULT reader_more(xmlreader *reader)
     }
 
     fixup_buffer_cr(dest, prev_len);
-    return hr;
+    return reader->read_result = hr;
 }
 
 static inline UINT reader_get_cur(xmlreader *reader)
@@ -2246,6 +2247,9 @@ static HRESULT reader_parse_stag(xmlreader *reader, strval *prefix, strval *loca
     {
         reader_skipspaces(reader);
 
+        if (reader_get_cur(reader) >= reader->input->buffer->utf16.written / sizeof(WCHAR) &&
+                FAILED(reader->read_result)) return reader->read_result;
+
         /* empty element */
         if ((reader->is_empty_element = !reader_cmp(reader, L"/>")))
         {
@@ -2693,6 +2697,7 @@ static void reader_reset_parser(xmlreader *reader)
 {
     reader->position.line_number = 0;
     reader->position.line_position = 0;
+    reader->read_result = S_OK;
 
     reader_clear_elements(reader);
     reader_clear_attrs(reader);
