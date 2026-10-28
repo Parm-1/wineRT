@@ -824,6 +824,43 @@ static void packagefullname_from_packageid(WCHAR *buffer, size_t count, const PA
             id->publisherId);
 }
 
+static void test_current_package(void)
+{
+    static const char *const names[] =
+    {
+        "GetCurrentApplicationUserModelId",
+        "GetCurrentPackageFamilyName",
+        "GetCurrentPackageFullName",
+        "GetCurrentPackagePath"
+    };
+    LONG (WINAPI *get_string)(UINT32 *, WCHAR *);
+    LONG (WINAPI *get_id)(UINT32 *, BYTE *);
+    HMODULE module = GetModuleHandleA("kernel32.dll");
+    unsigned int i;
+    LONG ret;
+
+    for (i = 0; i < ARRAY_SIZE(names); ++i)
+    {
+        get_string = (void *)GetProcAddress(module, names[i]);
+        if (!get_string)
+        {
+            win_skip("%s not available.\n", names[i]);
+            continue;
+        }
+        ret = get_string(NULL, NULL);
+        ok(ret == ERROR_INVALID_PARAMETER, "%s returned %ld.\n", names[i], ret);
+    }
+
+    get_id = (void *)GetProcAddress(module, "GetCurrentPackageId");
+    if (!get_id)
+    {
+        win_skip("GetCurrentPackageId not available.\n");
+        return;
+    }
+    ret = get_id(NULL, NULL);
+    ok(ret == ERROR_INVALID_PARAMETER, "GetCurrentPackageId returned %ld.\n", ret);
+}
+
 static void test_PackageIdFromFullName(void)
 {
     static const PACKAGE_ID test_package_id =
@@ -1196,6 +1233,7 @@ START_TEST(version)
     test_VerifyVersionInfo();
     test_pe_os_version();
     test_SystemFirmwareTable();
+    test_current_package();
     test_PackageIdFromFullName();
     test_PackageFullNameFromId();
 }

@@ -1551,6 +1551,7 @@ BOOL WINAPI GetVersionExW( OSVERSIONINFOW *info )
  */
 LONG WINAPI /* DECLSPEC_HOTPATCH */ GetCurrentApplicationUserModelId( UINT32 *length, WCHAR *id )
 {
+    if (!length) return ERROR_INVALID_PARAMETER;
     FIXME( "(%p %p): stub\n", length, id );
     return APPMODEL_ERROR_NO_APPLICATION;
 }
@@ -1560,6 +1561,7 @@ LONG WINAPI /* DECLSPEC_HOTPATCH */ GetCurrentApplicationUserModelId( UINT32 *le
  */
 LONG WINAPI /* DECLSPEC_HOTPATCH */ GetCurrentPackageFamilyName( UINT32 *length, WCHAR *name )
 {
+    if (!length) return ERROR_INVALID_PARAMETER;
     FIXME( "(%p %p): stub\n", length, name );
     return APPMODEL_ERROR_NO_PACKAGE;
 }
@@ -1570,6 +1572,7 @@ LONG WINAPI /* DECLSPEC_HOTPATCH */ GetCurrentPackageFamilyName( UINT32 *length,
  */
 LONG WINAPI /* DECLSPEC_HOTPATCH */ GetCurrentPackageFullName( UINT32 *length, WCHAR *name )
 {
+    if (!length) return ERROR_INVALID_PARAMETER;
     FIXME( "(%p %p): stub\n", length, name );
     return APPMODEL_ERROR_NO_PACKAGE;
 }
@@ -1580,6 +1583,7 @@ LONG WINAPI /* DECLSPEC_HOTPATCH */ GetCurrentPackageFullName( UINT32 *length, W
  */
 LONG WINAPI /* DECLSPEC_HOTPATCH */ GetCurrentPackageId( UINT32 *len, BYTE *buffer )
 {
+    if (!len) return ERROR_INVALID_PARAMETER;
     FIXME( "(%p %p): stub\n", len, buffer );
     return APPMODEL_ERROR_NO_PACKAGE;
 }
@@ -1598,6 +1602,7 @@ LONG WINAPI GetCurrentPackageInfo( const UINT32 flags, UINT32 *buffer_size, BYTE
  */
 LONG WINAPI /* DECLSPEC_HOTPATCH */ GetCurrentPackagePath( UINT32 *length, WCHAR *path )
 {
+    if (!length) return ERROR_INVALID_PARAMETER;
     FIXME( "(%p %p): stub\n", length, path );
     return APPMODEL_ERROR_NO_PACKAGE;
 }
