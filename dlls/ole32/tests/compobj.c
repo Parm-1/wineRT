@@ -37,6 +37,7 @@
 #include "ctxtcall.h"
 
 #include "wine/test.h"
+#include "wine/orpc.h"
 #include "winternl.h"
 #include "initguid.h"
 
@@ -1635,6 +1636,143 @@ static void test_CoMarshalInterface(void)
     IStream_Release(pStream);
 
     CoUninitialize();
+}
+
+static void test_CoReleaseMarshalData(void)
+{
+    static const LARGE_INTEGER zero;
+    IStream *stream = NULL, *weak = NULL;
+    IUnknown *object = NULL;
+    LARGE_INTEGER position;
+    OID oid, changed_oid;
+    OBJREF header = {0};
+    ULONG count;
+    LONG locks = cLocks;
+    HRESULT hr;
+
+    hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    if (FAILED(hr)) return;
+    IClassFactory_AddRef(&Test_ClassFactory);
+
+    hr = CreateStreamOnHGlobal(NULL, TRUE, &stream);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    if (FAILED(hr)) goto done;
+    hr = CreateStreamOnHGlobal(NULL, TRUE, &weak);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    if (FAILED(hr)) goto done;
+    hr = CoMarshalInterface(stream, &IID_IUnknown, (IUnknown *)&Test_ClassFactory,
+            MSHCTX_INPROC, NULL, MSHLFLAGS_TABLESTRONG);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    if (FAILED(hr)) goto done;
+    hr = CoMarshalInterface(weak, &IID_IUnknown, (IUnknown *)&Test_ClassFactory,
+            MSHCTX_INPROC, NULL, MSHLFLAGS_TABLEWEAK);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    if (FAILED(hr)) goto done;
+    IStream_Seek(stream, zero, STREAM_SEEK_SET, NULL);
+    hr = CoReleaseMarshalData(stream);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    IStream_Seek(weak, zero, STREAM_SEEK_SET, NULL);
+    hr = CoReleaseMarshalData(weak);
+    ok(hr == S_OK, "Releasing the disconnected weak packet returned %#lx.\n", hr);
+    ok(cLocks == locks + 1, "Got %ld references, expected %ld.\n", cLocks, locks + 1);
+    IStream_Release(weak);
+    weak = NULL;
+    IStream_Release(stream);
+    stream = NULL;
+
+    /* The IPID selects the export even when the packet's OID differs. */
+    hr = CreateStreamOnHGlobal(NULL, TRUE, &stream);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    if (FAILED(hr)) goto done;
+    hr = CoMarshalInterface(stream, &IID_IUnknown, (IUnknown *)&Test_ClassFactory,
+            MSHCTX_INPROC, NULL, MSHLFLAGS_TABLESTRONG);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    if (FAILED(hr)) goto done;
+    position.QuadPart = FIELD_OFFSET(OBJREF, u_objref.u_standard.std.oid);
+    IStream_Seek(stream, position, STREAM_SEEK_SET, NULL);
+    hr = IStream_Read(stream, &oid, sizeof(oid), &count);
+    ok(hr == S_OK && count == sizeof(oid), "Got hr %#lx, size %lu.\n", hr, count);
+    if (hr != S_OK || count != sizeof(oid)) goto done;
+    changed_oid = ~oid;
+    IStream_Seek(stream, position, STREAM_SEEK_SET, NULL);
+    hr = IStream_Write(stream, &changed_oid, sizeof(changed_oid), NULL);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    IStream_Seek(stream, zero, STREAM_SEEK_SET, NULL);
+    hr = CoUnmarshalInterface(stream, &IID_IUnknown, (void **)&object);
+    ok(hr == S_OK, "Unmarshaling the altered OID returned %#lx.\n", hr);
+    ok(object == (IUnknown *)&Test_ClassFactory, "Got object %p.\n", object);
+    if (object) IUnknown_Release(object);
+    object = NULL;
+    IStream_Seek(stream, zero, STREAM_SEEK_SET, NULL);
+    hr = CoReleaseMarshalData(stream);
+    ok(hr == S_OK, "Releasing the altered OID returned %#lx.\n", hr);
+    ok(cLocks == locks + 1, "Export was not released, got %ld references.\n", cLocks);
+    IStream_Seek(stream, position, STREAM_SEEK_SET, NULL);
+    hr = IStream_Write(stream, &oid, sizeof(oid), NULL);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    IStream_Seek(stream, zero, STREAM_SEEK_SET, NULL);
+    hr = CoReleaseMarshalData(stream);
+    ok(hr == S_OK, "Releasing the packet again returned %#lx.\n", hr);
+    IStream_Release(stream);
+    stream = NULL;
+
+    /* A complete OBJREF header does not make a truncated standard body valid. */
+    hr = CreateStreamOnHGlobal(NULL, TRUE, &stream);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    if (FAILED(hr)) goto done;
+    header.signature = OBJREF_SIGNATURE;
+    header.flags = OBJREF_STANDARD;
+    header.iid = IID_IUnknown;
+    hr = IStream_Write(stream, &header, FIELD_OFFSET(OBJREF, u_objref), &count);
+    ok(hr == S_OK && count == FIELD_OFFSET(OBJREF, u_objref), "Got hr %#lx, size %lu.\n", hr, count);
+    IStream_Seek(stream, zero, STREAM_SEEK_SET, NULL);
+    hr = CoReleaseMarshalData(stream);
+    ok(hr == STG_E_READFAULT, "Truncated standard body returned %#lx.\n", hr);
+    IStream_Seek(stream, zero, STREAM_SEEK_SET, NULL);
+    hr = CoUnmarshalInterface(stream, &IID_IUnknown, (void **)&object);
+    ok(hr == STG_E_READFAULT, "Unmarshaling the truncated body returned %#lx.\n", hr);
+    ok(!object, "Got object %p.\n", object);
+    if (object) IUnknown_Release(object);
+    object = NULL;
+    header.signature ^= 1;
+    IStream_Seek(stream, zero, STREAM_SEEK_SET, NULL);
+    IStream_Write(stream, &header, FIELD_OFFSET(OBJREF, u_objref), NULL);
+    IStream_Seek(stream, zero, STREAM_SEEK_SET, NULL);
+    hr = CoReleaseMarshalData(stream);
+    ok(hr == RPC_E_INVALID_OBJREF, "Invalid signature returned %#lx.\n", hr);
+    IStream_Seek(stream, zero, STREAM_SEEK_SET, NULL);
+    hr = CoUnmarshalInterface(stream, &IID_IUnknown, (void **)&object);
+    ok(hr == RPC_E_INVALID_OBJREF, "Unmarshaling the invalid signature returned %#lx.\n", hr);
+    ok(!object, "Got object %p.\n", object);
+    if (object) IUnknown_Release(object);
+done:
+    if (weak) IStream_Release(weak);
+    if (stream) IStream_Release(stream);
+    CoUninitialize();
+    IClassFactory_Release(&Test_ClassFactory);
+    ok(cLocks == locks, "Leaked references, got %ld, expected %ld.\n", cLocks, locks);
+}
+
+static void test_marshal_data_process(void)
+{
+    PROCESS_INFORMATION info = {0};
+    STARTUPINFOA startup = {0};
+    char **argv, *command;
+    SIZE_T size;
+    BOOL ret;
+
+    winetest_get_mainargs(&argv);
+    size = strlen(argv[0]) + strlen(argv[1]) + sizeof("\"\"  -marshal-cleanup-test");
+    command = malloc(size);
+    ok(!!command, "Failed to allocate command line.\n");
+    if (!command) return;
+    sprintf(command, "\"%s\" %s -marshal-cleanup-test", argv[0], argv[1]);
+    startup.cb = sizeof(startup);
+    ret = CreateProcessA(argv[0], command, NULL, NULL, FALSE, 0, NULL, NULL, &startup, &info);
+    ok(ret, "CreateProcess failed, error %lu.\n", GetLastError());
+    free(command);
+    if (ret) wait_child_process(&info);
 }
 
 static void test_CoMarshalInterThreadInterfaceInStream(void)
@@ -4923,6 +5061,12 @@ START_TEST(compobj)
 
     init_funcs();
 
+    if (argc > 2 && !strcmp(argv[2], "-marshal-cleanup-test"))
+    {
+        test_CoReleaseMarshalData();
+        return;
+    }
+
     if (argc > 2 && !strcmp(argv[2], "-surrogate-test"))
     {
         test_CoRegisterSurrogate();
@@ -4958,6 +5102,7 @@ START_TEST(compobj)
     test_CoUnmarshalInterface();
     test_CoGetInterfaceAndReleaseStream();
     test_CoMarshalInterface();
+    test_marshal_data_process();
     test_CoMarshalInterThreadInterfaceInStream();
     test_CoRegisterClassObject();
     test_registered_object_thread_affinity();

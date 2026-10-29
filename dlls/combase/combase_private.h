@@ -255,6 +255,7 @@ void stub_manager_disconnect(struct stub_manager *m);
 ULONG stub_manager_ext_addref(struct stub_manager *m, ULONG refs, BOOL tableweak);
 ULONG stub_manager_ext_release(struct stub_manager *m, ULONG refs, BOOL tableweak, BOOL last_unlock_releases);
 struct stub_manager * get_stub_manager(struct apartment *apt, OID oid);
+struct stub_manager *get_stub_manager_from_stdobjref(struct apartment *apt, const STDOBJREF *stdobjref);
 void stub_manager_release_marshal_data(struct stub_manager *m, ULONG refs, const IPID *ipid, BOOL tableweak);
 BOOL stub_manager_is_table_marshaled(struct stub_manager *m, const IPID *ipid);
 BOOL stub_manager_notify_unmarshal(struct stub_manager *m, const IPID *ipid);
