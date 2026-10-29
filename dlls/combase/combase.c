@@ -3533,9 +3533,9 @@ HRESULT WINAPI CoResumeClassObjects(void)
  */
 HRESULT WINAPI CoRegisterSurrogate(ISurrogate *surrogate)
 {
-    FIXME("%p stub\n", surrogate);
+    TRACE("%p\n", surrogate);
 
-    return E_NOTIMPL;
+    return apartment_register_surrogate(surrogate);
 }
 
 /***********************************************************************

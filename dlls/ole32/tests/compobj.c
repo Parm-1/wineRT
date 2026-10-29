@@ -4432,6 +4432,204 @@ static void test_mta_usage(void)
     test_apt_type(APTTYPE_CURRENT, APTTYPEQUALIFIER_NONE);
 }
 
+struct test_surrogate
+{
+    ISurrogate ISurrogate_iface;
+    LONG refs, frees;
+    DWORD free_thread;
+    HRESULT context_hr, register_hr;
+    APTTYPE type;
+    APTTYPEQUALIFIER qualifier;
+    ISurrogate *next;
+};
+
+static struct test_surrogate *impl_from_ISurrogate(ISurrogate *iface)
+{
+    return CONTAINING_RECORD(iface, struct test_surrogate, ISurrogate_iface);
+}
+
+static HRESULT WINAPI surrogate_QueryInterface(ISurrogate *iface, REFIID iid, void **out)
+{
+    *out = NULL;
+    if (!IsEqualIID(iid, &IID_IUnknown) && !IsEqualIID(iid, &IID_ISurrogate)) return E_NOINTERFACE;
+    *out = iface;
+    ISurrogate_AddRef(iface);
+    return S_OK;
+}
+
+static ULONG WINAPI surrogate_AddRef(ISurrogate *iface)
+{
+    return InterlockedIncrement(&impl_from_ISurrogate(iface)->refs);
+}
+
+static ULONG WINAPI surrogate_Release(ISurrogate *iface)
+{
+    return InterlockedDecrement(&impl_from_ISurrogate(iface)->refs);
+}
+
+static HRESULT WINAPI surrogate_LoadDllServer(ISurrogate *iface, REFCLSID clsid)
+{
+    ok(0, "Unexpected LoadDllServer call.\n");
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI surrogate_FreeSurrogate(ISurrogate *iface)
+{
+    struct test_surrogate *surrogate = impl_from_ISurrogate(iface);
+
+    ++surrogate->frees;
+    surrogate->free_thread = GetCurrentThreadId();
+    if (pCoGetApartmentType)
+        surrogate->context_hr = pCoGetApartmentType(&surrogate->type, &surrogate->qualifier);
+    if (surrogate->next) surrogate->register_hr = CoRegisterSurrogate(surrogate->next);
+    return E_FAIL; /* A callback failure must not prevent the reference release. */
+}
+
+static const ISurrogateVtbl surrogate_vtbl =
+{
+    surrogate_QueryInterface,
+    surrogate_AddRef,
+    surrogate_Release,
+    surrogate_LoadDllServer,
+    surrogate_FreeSurrogate,
+};
+
+static void init_surrogate(struct test_surrogate *surrogate)
+{
+    memset(surrogate, 0, sizeof(*surrogate));
+    surrogate->ISurrogate_iface.lpVtbl = &surrogate_vtbl;
+    surrogate->refs = 1;
+    surrogate->context_hr = surrogate->register_hr = E_UNEXPECTED;
+}
+
+static DWORD WINAPI surrogate_apartment_thread(void *arg)
+{
+    HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    if (SUCCEEDED(hr)) CoUninitialize();
+    return 0;
+}
+
+static void test_CoRegisterSurrogate(void)
+{
+    static const DWORD models[] = {COINIT_MULTITHREADED, COINIT_APARTMENTTHREADED};
+    struct test_surrogate first, second;
+    CO_MTA_USAGE_COOKIE cookie, cookie2;
+    DWORD thread_id, index;
+    HANDLE thread;
+    unsigned int i;
+    HRESULT hr;
+
+    init_surrogate(&first);
+    hr = CoRegisterSurrogate(&first.ISurrogate_iface);
+    ok(hr == CO_E_NOTINITIALIZED, "Unexpected hr %#lx.\n", hr);
+    ok(first.refs == 1, "Unexpected references %ld.\n", first.refs);
+
+    for (i = 0; i < ARRAY_SIZE(models); ++i)
+    {
+        winetest_push_context("model %lu", models[i]);
+        init_surrogate(&first);
+        init_surrogate(&second);
+        hr = CoInitializeEx(NULL, models[i]);
+        ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+        hr = CoRegisterSurrogate(NULL);
+        ok(hr == E_INVALIDARG, "Unexpected hr %#lx.\n", hr);
+        hr = CoRegisterSurrogate(&first.ISurrogate_iface);
+        ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+        ok(first.refs == 2, "Unexpected references %ld.\n", first.refs);
+        hr = CoRegisterSurrogate(&first.ISurrogate_iface);
+        ok(hr == HRESULT_FROM_WIN32(ERROR_ALREADY_INITIALIZED), "Unexpected hr %#lx.\n", hr);
+        hr = CoRegisterSurrogate(&second.ISurrogate_iface);
+        ok(hr == HRESULT_FROM_WIN32(ERROR_ALREADY_INITIALIZED), "Unexpected hr %#lx.\n", hr);
+        ok(first.refs == 2 && second.refs == 1, "Unexpected references %ld, %ld.\n", first.refs, second.refs);
+        hr = CoInitializeEx(NULL, models[i]);
+        ok(hr == S_FALSE, "Unexpected hr %#lx.\n", hr);
+        CoFreeUnusedLibrariesEx(0, 0);
+        CoUninitialize();
+        ok(!first.frees && first.refs == 2, "Unexpected early release %ld, %ld.\n", first.frees, first.refs);
+        CoUninitialize();
+        ok(first.frees == 1 && first.refs == 1, "Unexpected final release %ld, %ld.\n", first.frees, first.refs);
+        ok(first.free_thread == GetCurrentThreadId(), "Unexpected callback thread %lu.\n", first.free_thread);
+        if (pCoGetApartmentType)
+        {
+            ok(first.context_hr == S_OK, "Unexpected context hr %#lx.\n", first.context_hr);
+            ok(first.type == (i ? APTTYPE_MAINSTA : APTTYPE_MTA), "Unexpected apartment %d.\n", first.type);
+            ok(first.qualifier == APTTYPEQUALIFIER_NONE, "Unexpected qualifier %d.\n", first.qualifier);
+        }
+        winetest_pop_context();
+    }
+
+    /* The registration is cleared before calling FreeSurrogate. */
+    init_surrogate(&first);
+    init_surrogate(&second);
+    first.next = &second.ISurrogate_iface;
+    hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = CoRegisterSurrogate(&first.ISurrogate_iface);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ISurrogate_Release(&first.ISurrogate_iface);
+    CoUninitialize();
+    ok(first.frees == 1 && !first.refs, "Unexpected final release %ld, %ld.\n", first.frees, first.refs);
+    ok(first.register_hr == S_OK, "Reentrant registration returned %#lx.\n", first.register_hr);
+    ok(second.refs == 2 && !second.frees, "Unexpected successor state %ld, %ld.\n", second.refs, second.frees);
+    hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    CoUninitialize();
+    ok(second.frees == 1 && second.refs == 1, "Unexpected successor release %ld, %ld.\n", second.frees, second.refs);
+
+    /* A different apartment can release the process registration. */
+    init_surrogate(&first);
+    hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = CoRegisterSurrogate(&first.ISurrogate_iface);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    thread = CreateThread(NULL, 0, surrogate_apartment_thread, NULL, 0, &thread_id);
+    ok(!!thread, "Failed to create thread, error %lu.\n", GetLastError());
+    if (thread)
+    {
+        hr = CoWaitForMultipleHandles(0, 10000, 1, &thread, &index);
+        ok(hr == S_OK, "Wait returned %#lx.\n", hr);
+        if (FAILED(hr)) WaitForSingleObject(thread, INFINITE);
+        CloseHandle(thread);
+        ok(first.frees == 1 && first.refs == 1, "Unexpected release %ld, %ld.\n", first.frees, first.refs);
+        ok(first.free_thread == thread_id, "Unexpected callback thread %lu, expected %lu.\n", first.free_thread, thread_id);
+    }
+    CoUninitialize();
+
+    if (!pCoIncrementMTAUsage || !pCoDecrementMTAUsage)
+    {
+        win_skip("MTA usage functions are not available.\n");
+        return;
+    }
+    init_surrogate(&first);
+    hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = pCoIncrementMTAUsage(&cookie);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    if (FAILED(hr)) { CoUninitialize(); return; }
+    hr = pCoIncrementMTAUsage(&cookie2);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    if (FAILED(hr)) { pCoDecrementMTAUsage(cookie); CoUninitialize(); return; }
+    hr = CoRegisterSurrogate(&first.ISurrogate_iface);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    CoUninitialize();
+    ok(first.refs == 2 && !first.frees, "Unexpected early release %ld, %ld.\n", first.refs, first.frees);
+    hr = pCoDecrementMTAUsage(cookie);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(first.refs == 2 && !first.frees, "Unexpected early release %ld, %ld.\n", first.refs, first.frees);
+    hr = pCoDecrementMTAUsage(cookie2);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(first.frees == 1 && first.refs == 1, "Unexpected final release %ld, %ld.\n", first.frees, first.refs);
+    ok(first.free_thread && first.free_thread != GetCurrentThreadId(), "Unexpected callback thread %lu.\n", first.free_thread);
+    if (pCoGetApartmentType)
+    {
+        ok(first.context_hr == S_OK, "Unexpected context hr %#lx.\n", first.context_hr);
+        ok(first.type == APTTYPE_MTA && first.qualifier == APTTYPEQUALIFIER_NONE,
+                "Unexpected apartment %d, qualifier %d.\n", first.type, first.qualifier);
+    }
+}
+
 static void test_CoCreateInstanceFromApp(void)
 {
     static const CLSID *supported_classes[] =
@@ -4684,7 +4882,17 @@ static void test_oletlsdata(void)
 
 START_TEST(compobj)
 {
+    char **argv;
+    int argc = winetest_get_mainargs(&argv);
+
     init_funcs();
+
+    if (argc > 2 && !strcmp(argv[2], "-surrogate-test"))
+    {
+        test_CoRegisterSurrogate();
+        test_mta_usage();
+        return;
+    }
 
     GetTempPathA(ARRAY_SIZE(testlib), testlib);
     SetCurrentDirectoryA(testlib);
@@ -4732,6 +4940,7 @@ START_TEST(compobj)
     test_implicit_mta();
     test_CoGetCurrentProcess();
     test_mta_usage();
+    test_CoRegisterSurrogate();
     test_CoCreateInstanceFromApp();
     test_call_cancellation();
 
