@@ -490,9 +490,23 @@ static struct stub_manager *get_stub_manager_from_ipid(struct apartment *apt, co
     if (result)
         TRACE("found %p for ipid %s\n", result, debugstr_guid(ipid));
     else
-        ERR("not found for ipid %s\n", debugstr_guid(ipid));
+        TRACE("not found for ipid %s\n", debugstr_guid(ipid));
 
     return result;
+}
+
+struct stub_manager *get_stub_manager_from_stdobjref(struct apartment *apt, const STDOBJREF *stdobjref)
+{
+    struct stub_manager *m;
+    struct ifstub *ifstub;
+
+    /* Use the OID as a lookup hint, but identify the export by its IPID. */
+    if ((m = get_stub_manager(apt, stdobjref->oid)))
+    {
+        if (stub_manager_ipid_to_ifstub(m, &stdobjref->ipid)) return m;
+        stub_manager_int_release(m);
+    }
+    return get_stub_manager_from_ipid(apt, &stdobjref->ipid, &ifstub);
 }
 
 static HRESULT ipid_to_ifstub(const IPID *ipid, struct apartment **stub_apt,

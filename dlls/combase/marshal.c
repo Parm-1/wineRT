@@ -625,7 +625,7 @@ static HRESULT std_release_marshal_data(IStream *stream)
     HRESULT hr;
 
     hr = IStream_Read(stream, &obj, FIELD_OFFSET(struct OR_STANDARD, saResAddr.aStringArray), &res);
-    if (hr != S_OK) return STG_E_READFAULT;
+    if (hr != S_OK || res != FIELD_OFFSET(struct OR_STANDARD, saResAddr.aStringArray)) return STG_E_READFAULT;
 
     if (obj.saResAddr.wNumEntries)
     {
@@ -643,17 +643,12 @@ static HRESULT std_release_marshal_data(IStream *stream)
         return RPC_E_INVALID_OBJREF;
     }
 
-    if (!(stubmgr = get_stub_manager(apt, obj.std.oid)))
+    /* The export may already have been disconnected while a weak packet remained. */
+    if ((stubmgr = get_stub_manager_from_stdobjref(apt, &obj.std)))
     {
-        apartment_release(apt);
-        ERR("could not map object ID to stub manager, oxid=%s, oid=%s\n",
-            wine_dbgstr_longlong(obj.std.oxid), wine_dbgstr_longlong(obj.std.oid));
-        return RPC_E_INVALID_OBJREF;
+        stub_manager_release_marshal_data(stubmgr, obj.std.cPublicRefs, &obj.std.ipid, obj.std.flags & SORFP_TABLEWEAK);
+        stub_manager_int_release(stubmgr);
     }
-
-    stub_manager_release_marshal_data(stubmgr, obj.std.cPublicRefs, &obj.std.ipid, obj.std.flags & SORFP_TABLEWEAK);
-
-    stub_manager_int_release(stubmgr);
     apartment_release(apt);
 
     return S_OK;
@@ -709,7 +704,7 @@ static HRESULT std_unmarshal_interface(MSHCTX dest_context, void *dest_context_d
 
     /* read STDOBJREF from wire */
     hres = IStream_Read(stream, &obj, FIELD_OFFSET(struct OR_STANDARD, saResAddr.aStringArray), &res);
-    if (hres != S_OK)
+    if (hres != S_OK || res != FIELD_OFFSET(struct OR_STANDARD, saResAddr.aStringArray))
     {
         apartment_release(apt);
         return STG_E_READFAULT;
@@ -722,7 +717,7 @@ static HRESULT std_unmarshal_interface(MSHCTX dest_context, void *dest_context_d
     }
 
     /* check if we're marshalling back to ourselves */
-    if ((apartment_getoxid(apt) == obj.std.oxid) && (stubmgr = get_stub_manager(apt, obj.std.oid)))
+    if ((apartment_getoxid(apt) == obj.std.oxid) && (stubmgr = get_stub_manager_from_stdobjref(apt, &obj.std)))
     {
         TRACE("Unmarshalling object marshalled in same apartment for iid %s, "
               "returning original object %p\n", debugstr_guid(riid), stubmgr->object);
@@ -745,7 +740,7 @@ static HRESULT std_unmarshal_interface(MSHCTX dest_context, void *dest_context_d
      * up returning RPC_E_DISCONNECTED. */
     if ((stub_apt = apartment_findfromoxid(obj.std.oxid)))
     {
-        if ((stubmgr = get_stub_manager(stub_apt, obj.std.oid)))
+        if ((stubmgr = get_stub_manager_from_stdobjref(stub_apt, &obj.std)))
         {
             if (!stub_manager_notify_unmarshal(stubmgr, &obj.std.ipid))
                 hres = CO_E_OBJNOTCONNECTED;
