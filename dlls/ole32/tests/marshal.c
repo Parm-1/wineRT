@@ -4013,12 +4013,22 @@ struct local_server local_server_class =
     {&local_server_persist_vtbl}
 };
 
+static IMarshal surrogate_marshal;
+static IClassFactory surrogate_factory;
+
 static HRESULT WINAPI TestOOP_IClassFactory_QueryInterface(
     LPCLASSFACTORY iface,
     REFIID riid,
     LPVOID *ppvObj)
 {
     if (ppvObj == NULL) return E_POINTER;
+
+    if (iface == &surrogate_factory && IsEqualGUID(riid, &IID_IMarshal))
+    {
+        *ppvObj = &surrogate_marshal;
+        IClassFactory_AddRef(iface);
+        return S_OK;
+    }
 
     if (IsEqualGUID(riid, &IID_IUnknown) ||
         IsEqualGUID(riid, &IID_IClassFactory))
@@ -4077,7 +4087,73 @@ static const IClassFactoryVtbl TestClassFactoryOOP_Vtbl =
 
 static IClassFactory TestOOP_ClassFactory = { &TestClassFactoryOOP_Vtbl };
 
-static void test_register_local_server(void)
+static IClassFactory surrogate_factory = { &TestClassFactoryOOP_Vtbl };
+
+static HRESULT WINAPI surrogate_QueryInterface(IMarshal *iface, REFIID iid, void **out)
+{
+    return IClassFactory_QueryInterface(&surrogate_factory, iid, out);
+}
+
+static ULONG WINAPI surrogate_AddRef(IMarshal *iface)
+{
+    return IClassFactory_AddRef(&surrogate_factory);
+}
+
+static ULONG WINAPI surrogate_Release(IMarshal *iface)
+{
+    return IClassFactory_Release(&surrogate_factory);
+}
+
+static HRESULT WINAPI surrogate_GetUnmarshalClass(IMarshal *iface, REFIID iid, void *object,
+        DWORD context, void *context_data, DWORD flags, CLSID *clsid)
+{
+    *clsid = CLSID_StdMarshal;
+    return S_OK;
+}
+
+static HRESULT WINAPI surrogate_GetMarshalSizeMax(IMarshal *iface, REFIID iid, void *object,
+        DWORD context, void *context_data, DWORD flags, DWORD *size)
+{
+    return CoGetMarshalSizeMax(size, iid, (IUnknown *)&TestOOP_ClassFactory, context, context_data, flags);
+}
+
+static HRESULT WINAPI surrogate_MarshalInterface(IMarshal *iface, IStream *stream, REFIID iid, void *object,
+        DWORD context, void *context_data, DWORD flags)
+{
+    return CoMarshalInterface(stream, iid, (IUnknown *)&TestOOP_ClassFactory, context, context_data, flags);
+}
+
+static HRESULT WINAPI surrogate_UnmarshalInterface(IMarshal *iface, IStream *stream, REFIID iid, void **out)
+{
+    return CoUnmarshalInterface(stream, iid, out);
+}
+
+static HRESULT WINAPI surrogate_ReleaseMarshalData(IMarshal *iface, IStream *stream)
+{
+    return CoReleaseMarshalData(stream);
+}
+
+static HRESULT WINAPI surrogate_DisconnectObject(IMarshal *iface, DWORD reserved)
+{
+    return S_OK;
+}
+
+static const IMarshalVtbl surrogate_marshal_vtbl =
+{
+    surrogate_QueryInterface,
+    surrogate_AddRef,
+    surrogate_Release,
+    surrogate_GetUnmarshalClass,
+    surrogate_GetMarshalSizeMax,
+    surrogate_MarshalInterface,
+    surrogate_UnmarshalInterface,
+    surrogate_ReleaseMarshalData,
+    surrogate_DisconnectObject
+};
+
+static IMarshal surrogate_marshal = { &surrogate_marshal_vtbl };
+
+static void test_register_local_server(DWORD flags)
 {
     DWORD cookie;
     HRESULT hr;
@@ -4091,8 +4167,9 @@ static void test_register_local_server(void)
     handles[1] = CreateEventA(NULL, FALSE, FALSE, "Wine COM Test Repeat Event");
 
 again:
-    hr = CoRegisterClassObject(&CLSID_WineOOPTest, (IUnknown *)&TestOOP_ClassFactory,
-                               CLSCTX_LOCAL_SERVER, REGCLS_SINGLEUSE, &cookie);
+    hr = CoRegisterClassObject(&CLSID_WineOOPTest,
+            (IUnknown *)(flags == REGCLS_SURROGATE ? &surrogate_factory : &TestOOP_ClassFactory),
+            CLSCTX_LOCAL_SERVER, flags, &cookie);
     ok_ole_success(hr, CoRegisterClassObject);
 
     SetEvent(ready_event);
@@ -4138,6 +4215,42 @@ static void create_target_process(const char *arg, PROCESS_INFORMATION *pi)
     sprintf(cmdline, "\"%s\" %s %s", argv[0], argv[1], arg);
     ret = CreateProcessA(argv[0], cmdline, NULL, NULL, FALSE, 0, NULL, NULL, &si, pi);
     ok(ret, "CreateProcess failed with error: %lu\n", GetLastError());
+}
+
+static void test_surrogate_server(void)
+{
+    PROCESS_INFORMATION pi = {0};
+    HANDLE ready, quit;
+    IPersist *persist;
+    HRESULT hr;
+    DWORD wait;
+    unsigned int i;
+
+    ready = CreateEventA(NULL, FALSE, FALSE, "Wine COM Test Ready Event");
+    quit = CreateEventA(NULL, FALSE, FALSE, "Wine COM Test Quit Event");
+    ok(ready != NULL && quit != NULL, "Failed to create server events, error %lu.\n", GetLastError());
+    if (!ready || !quit) goto done;
+    create_target_process("-surrogate", &pi);
+    if (pi.hProcess)
+    {
+        wait = WaitForSingleObject(ready, 10000);
+        ok(wait == WAIT_OBJECT_0, "Server readiness wait returned %#lx.\n", wait);
+        if (wait == WAIT_OBJECT_0)
+        {
+            /* Unlike SINGLEUSE, the surrogate registration must survive a client connection. */
+            for (i = 0; i < 2; ++i)
+            {
+                hr = CoCreateInstance(&CLSID_WineOOPTest, NULL, CLSCTX_LOCAL_SERVER, &IID_IPersist, (void **)&persist);
+                ok(hr == S_OK, "Activation %u returned %#lx.\n", i, hr);
+                if (SUCCEEDED(hr)) IPersist_Release(persist);
+            }
+        }
+        SetEvent(quit);
+        wait_child_process(&pi);
+    }
+done:
+    if (quit) CloseHandle(quit);
+    if (ready) CloseHandle(ready);
 }
 
 /* tests functions commonly used by out of process COM servers */
@@ -4893,12 +5006,21 @@ START_TEST(marshal)
     pCoGetApartmentType = (void*)GetProcAddress(hOle32, "CoGetApartmentType");
 
     argc = winetest_get_mainargs( &argv );
-    if (argc > 2 && (!strcmp(argv[2], "-Embedding")))
+    if (argc > 2 && (!strcmp(argv[2], "-Embedding") || !strcmp(argv[2], "-surrogate")))
     {
         CoInitializeEx(NULL, COINIT_MULTITHREADED);
-        test_register_local_server();
+        test_register_local_server(!strcmp(argv[2], "-surrogate") ? REGCLS_SURROGATE : REGCLS_SINGLEUSE);
         CoUninitialize();
 
+        return;
+    }
+
+    if (argc > 2 && !strcmp(argv[2], "-surrogate-test"))
+    {
+        CoInitializeEx(NULL, COINIT_MULTITHREADED);
+        test_local_server();
+        test_surrogate_server();
+        CoUninitialize();
         return;
     }
 
@@ -4965,6 +5087,7 @@ START_TEST(marshal)
     test_client_security();
 
     test_local_server();
+    test_surrogate_server();
 
     test_globalinterfacetable();
     test_manualresetevent();
