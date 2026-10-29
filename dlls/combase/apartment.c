@@ -49,6 +49,7 @@ enum comclass_threadingmodel
 
 static struct apartment *mta;
 static struct apartment *main_sta; /* the first STA */
+static ISurrogate *registered_surrogate; /* protected by apt_cs */
 static struct list apts = LIST_INIT(apts);
 
 static CRITICAL_SECTION apt_cs;
@@ -371,7 +372,6 @@ static struct apartment *apartment_construct(DWORD model)
     list_init(&apt->proxies);
     list_init(&apt->stubmgrs);
     list_init(&apt->loaded_dlls);
-    list_init(&apt->usage_cookies);
     apt->ipidc = 0;
     apt->refs = 1;
     apt->remunk_exported = FALSE;
@@ -444,6 +444,7 @@ void apartment_freeunusedlibraries(struct apartment *apt, DWORD delay)
 void apartment_release(struct apartment *apt)
 {
     DWORD refcount;
+    ISurrogate *surrogate = NULL;
 
     EnterCriticalSection(&apt_cs);
 
@@ -460,6 +461,8 @@ void apartment_release(struct apartment *apt)
     if (!refcount)
     {
         apt->being_destroyed = TRUE;
+        surrogate = registered_surrogate;
+        registered_surrogate = NULL;
         if (apt == mta) mta = NULL;
         else if (apt == main_sta) main_sta = NULL;
         list_remove(&apt->entry);
@@ -472,6 +475,14 @@ void apartment_release(struct apartment *apt)
         struct list *cursor, *cursor2;
 
         TRACE("destroying apartment %p, oxid %s\n", apt, wine_dbgstr_longlong(apt->oxid));
+
+        /* Detach before calling out. A callback may register the next
+         * surrogate, which belongs to a subsequent teardown. */
+        if (surrogate)
+        {
+            ISurrogate_FreeSurrogate(surrogate);
+            ISurrogate_Release(surrogate);
+        }
 
         if (apt->local_server)
         {
@@ -544,6 +555,32 @@ static DWORD apartment_addref(struct apartment *apt)
     DWORD refs = InterlockedIncrement(&apt->refs);
     TRACE("%s: before = %ld\n", wine_dbgstr_longlong(apt->oxid), refs - 1);
     return refs;
+}
+
+HRESULT apartment_register_surrogate(ISurrogate *surrogate)
+{
+    struct apartment *apt;
+    HRESULT hr = S_OK;
+
+    if (!surrogate) return E_INVALIDARG;
+    if (!(apt = apartment_get_current_or_mta())) return CO_E_NOTINITIALIZED;
+
+    EnterCriticalSection(&apt_cs);
+    if (registered_surrogate) hr = HRESULT_FROM_WIN32(ERROR_ALREADY_INITIALIZED);
+    LeaveCriticalSection(&apt_cs);
+    if (SUCCEEDED(hr))
+    {
+        /* Acquire the reference before publication, without calling foreign
+         * code under apt_cs. A concurrent registrant can still win the slot. */
+        ISurrogate_AddRef(surrogate);
+        EnterCriticalSection(&apt_cs);
+        if (registered_surrogate) hr = HRESULT_FROM_WIN32(ERROR_ALREADY_INITIALIZED);
+        else registered_surrogate = surrogate;
+        LeaveCriticalSection(&apt_cs);
+        if (FAILED(hr)) ISurrogate_Release(surrogate);
+    }
+    apartment_release(apt);
+    return hr;
 }
 
 /* Gets existing apartment or creates a new one and enters it */
@@ -1157,24 +1194,62 @@ void leave_apartment(struct tlsdata *data)
         if (data->ole_inits)
             WARN( "Uninitializing apartment while Ole is still initialized\n" );
         apartment_release(data->apt);
+        data->apt = NULL;
         if (data->implicit_mta_cookie)
         {
             apartment_decrement_mta_usage(data->implicit_mta_cookie);
             data->implicit_mta_cookie = NULL;
         }
-        data->apt = NULL;
         data->flags &= ~(OLETLS_DISABLE_OLE1DDE | OLETLS_APARTMENTTHREADED | OLETLS_MULTITHREADED);
     }
 }
 
+struct mta_usage
+{
+    LONG refs;
+    unsigned int cookies;  /* protected by apt_cs */
+    HANDLE ready, stop, thread;
+    HRESULT result;
+};
+
 struct mta_cookie
 {
     struct list entry;
+    struct mta_usage *usage;
 };
+
+static struct mta_usage *mta_usage; /* protected by apt_cs */
+static struct list mta_cookies = LIST_INIT(mta_cookies);
+
+static void release_mta_usage(struct mta_usage *usage)
+{
+    if (InterlockedDecrement(&usage->refs)) return;
+    CloseHandle(usage->ready);
+    CloseHandle(usage->stop);
+    CloseHandle(usage->thread);
+    free(usage);
+}
+
+static DWORD WINAPI mta_usage_thread(void *arg)
+{
+    struct mta_usage *usage = arg;
+
+    usage->result = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    SetEvent(usage->ready);
+    if (SUCCEEDED(usage->result))
+    {
+        WaitForSingleObject(usage->stop, INFINITE);
+        CoUninitialize();
+    }
+    release_mta_usage(usage);
+    return 0;
+}
 
 HRESULT apartment_increment_mta_usage(CO_MTA_USAGE_COOKIE *cookie)
 {
     struct mta_cookie *mta_cookie;
+    struct mta_usage *usage;
+    HRESULT hr;
 
     *cookie = NULL;
 
@@ -1183,42 +1258,87 @@ HRESULT apartment_increment_mta_usage(CO_MTA_USAGE_COOKIE *cookie)
 
     EnterCriticalSection(&apt_cs);
 
-    if (mta)
-        apartment_addref(mta);
+    if ((usage = mta_usage))
+        InterlockedIncrement(&usage->refs);
     else
-        mta = apartment_construct(COINIT_MULTITHREADED);
-    list_add_head(&mta->usage_cookies, &mta_cookie->entry);
+    {
+        if (!(usage = calloc(1, sizeof(*usage))))
+        {
+            hr = E_OUTOFMEMORY;
+            goto failed;
+        }
+        usage->refs = 2; /* the first cookie and the worker */
+        if (!(usage->ready = CreateEventW(NULL, TRUE, FALSE, NULL)) ||
+            !(usage->stop = CreateEventW(NULL, TRUE, FALSE, NULL)) ||
+            !(usage->thread = CreateThread(NULL, 0, mta_usage_thread, usage, 0, NULL)))
+        {
+            hr = HRESULT_FROM_WIN32(GetLastError());
+            if (usage->ready) CloseHandle(usage->ready);
+            if (usage->stop) CloseHandle(usage->stop);
+            free(usage);
+            goto failed;
+        }
+        mta_usage = usage;
+    }
+    ++usage->cookies;
+    mta_cookie->usage = usage;
+    list_add_head(&mta_cookies, &mta_cookie->entry);
 
     LeaveCriticalSection(&apt_cs);
 
+    /* Do not wait while holding apt_cs: the worker must enter the MTA. */
+    WaitForSingleObject(usage->ready, INFINITE);
+    if (FAILED(hr = usage->result))
+    {
+        apartment_decrement_mta_usage((CO_MTA_USAGE_COOKIE)mta_cookie);
+        return hr;
+    }
     *cookie = (CO_MTA_USAGE_COOKIE)mta_cookie;
-
     return S_OK;
+
+failed:
+    LeaveCriticalSection(&apt_cs);
+    free(mta_cookie);
+    return hr;
 }
 
 void apartment_decrement_mta_usage(CO_MTA_USAGE_COOKIE cookie)
 {
     struct mta_cookie *mta_cookie = (struct mta_cookie *)cookie;
+    struct mta_usage *usage = NULL;
+    struct mta_cookie *cur;
+    BOOL last = FALSE;
+    DWORD index;
 
     EnterCriticalSection(&apt_cs);
 
-    if (mta)
+    LIST_FOR_EACH_ENTRY(cur, &mta_cookies, struct mta_cookie, entry)
     {
-        struct mta_cookie *cur;
-
-        LIST_FOR_EACH_ENTRY(cur, &mta->usage_cookies, struct mta_cookie, entry)
+        if (mta_cookie == cur)
         {
-            if (mta_cookie == cur)
+            usage = cur->usage;
+            list_remove(&cur->entry);
+            free(cur);
+            if ((last = !--usage->cookies))
             {
-                list_remove(&cur->entry);
-                free(cur);
-                apartment_release(mta);
-                break;
+                mta_usage = NULL;
+                SetEvent(usage->stop);
             }
+            break;
         }
     }
 
     LeaveCriticalSection(&apt_cs);
+
+    if (!usage) return;
+    if (last)
+    {
+        /* Final callbacks run in the worker's initialized apartment. STA
+         * callers must remain able to dispatch calls while it shuts down. */
+        if (FAILED(CoWaitForMultipleHandles(0, INFINITE, 1, &usage->thread, &index)))
+            WaitForSingleObject(usage->thread, INFINITE);
+    }
+    release_mta_usage(usage);
 }
 
 static const WCHAR aptwinclassW[] = L"OleMainThreadWndClass";
@@ -1305,12 +1425,9 @@ HRESULT ensure_mta(void)
     if ((apt = data->apt) && (data->implicit_mta_cookie || apt->multi_threaded))
         return S_OK;
 
-    EnterCriticalSection(&apt_cs);
-    if (apt || mta)
-        hr = apartment_increment_mta_usage(&data->implicit_mta_cookie);
-    else
-        hr = CO_E_NOTINITIALIZED;
-    LeaveCriticalSection(&apt_cs);
+    if (!(apt = apartment_get_current_or_mta())) return CO_E_NOTINITIALIZED;
+    hr = apartment_increment_mta_usage(&data->implicit_mta_cookie);
+    apartment_release(apt);
 
     if (FAILED(hr))
     {

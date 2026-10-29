@@ -49,9 +49,6 @@ struct apartment
     HWND win;                /* message window (LOCK) */
     IMessageFilter *filter;  /* message filter (CS cs) */
     BOOL main;               /* is this a main-threaded-apartment? (RO) */
-
-    /* MTA-only */
-    struct list usage_cookies; /* Used for refcount control with CoIncrementMTAUsage()/CoDecrementMTAUsage(). */
 };
 
 HRESULT open_key_for_clsid(REFCLSID clsid, const WCHAR *keyname, REGSAM access, HKEY *subkey);
@@ -114,6 +111,7 @@ static inline struct apartment* com_get_current_apt(void)
 
 HWND apartment_getwindow(const struct apartment *apt);
 HRESULT apartment_createwindowifneeded(struct apartment *apt);
+HRESULT apartment_register_surrogate(ISurrogate *surrogate);
 void apartment_freeunusedlibraries(struct apartment *apt, DWORD unload_delay);
 void apartment_global_cleanup(void);
 OXID apartment_getoxid(const struct apartment *apt);
