@@ -2002,6 +2002,42 @@ static void test_CoFreeUnusedLibraries(void)
     CoUninitialize();
 }
 
+static void test_dll_without_unload(void)
+{
+    static const CLSID clsid = {0x75bf33e3,0x492c,0x4d10,{0x8d,0xc2,0x31,0x72,0x97,0x45,0xb0,0x81}};
+    static const char manifest[] =
+        "<assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\">"
+        "<assemblyIdentity version=\"1.0.0.0\" name=\"Wine.NoUnloadTest\" type=\"win32\"/>"
+        "<file name=\"nounload.dll\"><comClass clsid=\"{75bf33e3-492c-4d10-8dc2-31729745b081}\""
+        " threadingModel=\"Both\"/></file></assembly>";
+    IClassFactory *factory = NULL;
+    ULONG_PTR cookie;
+    HMODULE module;
+    HANDLE context;
+    HRESULT hr;
+
+    extract_resource("testlib.dll", "TESTDLL", "nounload.dll");
+    context = activate_context(manifest, &cookie);
+    if (!context) goto done;
+    hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    if (FAILED(hr)) goto deactivate;
+    hr = CoGetClassObject(&clsid, CLSCTX_INPROC_SERVER, NULL, &IID_IClassFactory, (void **)&factory);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    module = GetModuleHandleA("nounload.dll");
+    ok(!!module, "Test DLL is not loaded.\n");
+    if (module) ok(!GetProcAddress(module, "DllCanUnloadNow"), "Unexpected unload export.\n");
+    if (factory) IClassFactory_Release(factory);
+    CoFreeUnusedLibrariesEx(0, 0);
+    ok(!!GetModuleHandleA("nounload.dll"), "DLL without unload export was freed early.\n");
+    CoUninitialize();
+    ok(!GetModuleHandleA("nounload.dll"), "DLL without unload export remains loaded after teardown.\n");
+deactivate:
+    deactivate_context(context, cookie);
+done:
+    DeleteFileA("nounload.dll");
+}
+
 struct context_callback_arg
 {
     IContextCallback *context_callback;
@@ -4899,6 +4935,13 @@ START_TEST(compobj)
     lstrcatA(testlib, "\\testlib.dll");
     extract_resource("testlib.dll", "TESTDLL", testlib);
 
+    if (argc > 2 && !strcmp(argv[2], "-dll-unload-test"))
+    {
+        test_dll_without_unload();
+        DeleteFileA(testlib);
+        return;
+    }
+
     test_oletlsdata();
     test_ProgIDFromCLSID();
     test_CLSIDFromProgID();
@@ -4919,6 +4962,7 @@ START_TEST(compobj)
     test_CoRegisterClassObject();
     test_registered_object_thread_affinity();
     test_CoFreeUnusedLibraries();
+    test_dll_without_unload();
     test_CoGetObjectContext();
     test_CoGetCallContext();
     test_CoGetContextToken();

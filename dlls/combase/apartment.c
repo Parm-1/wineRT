@@ -532,13 +532,12 @@ void apartment_release(struct apartment *apt)
         /* free as many unused libraries as possible... */
         apartment_freeunusedlibraries(apt, 0);
 
-        /* ... and free the memory for the apartment loaded dll entry and
-         * release the dll list reference without freeing the library for the
-         * rest */
+        /* Keep DLLs which still report that they are in use. DLLs without
+         * DllCanUnloadNow are released with their last apartment. */
         while ((cursor = list_head(&apt->loaded_dlls)))
         {
             struct apartment_loaded_dll *apartment_loaded_dll = LIST_ENTRY(cursor, struct apartment_loaded_dll, entry);
-            apartment_release_dll(apartment_loaded_dll->dll, FALSE);
+            apartment_release_dll(apartment_loaded_dll->dll, !apartment_loaded_dll->dll->DllCanUnloadNow);
             list_remove(cursor);
             free(apartment_loaded_dll);
         }
