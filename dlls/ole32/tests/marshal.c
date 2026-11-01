@@ -4458,6 +4458,210 @@ static void test_globalinterfacetable(void)
     IClassFactory_Release(cf);
 }
 
+static void test_globalinterfacetable_lifetime(void)
+{
+    static const DWORD models[] = { COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED };
+    IGlobalInterfaceTable *git;
+    IClassFactory *object;
+    DWORD cookie;
+    HRESULT hr;
+    unsigned int i;
+
+    with_external_conn = TRUE;
+    for (i = 0; i < ARRAY_SIZE(models); ++i)
+    {
+        winetest_push_context("model %lu", models[i]);
+        hr = CoInitializeEx(NULL, models[i]);
+        ok(hr == S_OK, "Got hr %#lx.\n", hr);
+        hr = CoCreateInstance(&CLSID_StdGlobalInterfaceTable, NULL, CLSCTX_INPROC_SERVER,
+                &IID_IGlobalInterfaceTable, (void **)&git);
+        ok(hr == S_OK, "Got hr %#lx.\n", hr);
+        if (FAILED(hr))
+        {
+            CoUninitialize();
+            winetest_pop_context();
+            continue;
+        }
+
+        cLocks = external_connections = 0;
+        cookie = 0;
+        hr = IGlobalInterfaceTable_RegisterInterfaceInGlobal(git, (IUnknown *)&Test_ClassFactory,
+                &IID_IClassFactory, &cookie);
+        ok(hr == S_OK, "Got hr %#lx.\n", hr);
+        ok_more_than_one_lock();
+        /* Ordinary registration and same-context retrieval do not export the object. */
+        ok_zero_external_conn();
+        object = NULL;
+        hr = IGlobalInterfaceTable_GetInterfaceFromGlobal(git, cookie, &IID_IClassFactory, (void **)&object);
+        ok(hr == S_OK, "Got hr %#lx.\n", hr);
+        ok(object == &Test_ClassFactory, "Got object %p.\n", object);
+        if (object) IClassFactory_Release(object);
+        ok_zero_external_conn();
+
+        CoUninitialize();
+        ok_no_locks();
+        ok_zero_external_conn();
+
+        hr = CoInitializeEx(NULL, models[i]);
+        ok(hr == S_OK, "Got hr %#lx.\n", hr);
+        object = NULL;
+        hr = IGlobalInterfaceTable_GetInterfaceFromGlobal(git, cookie, &IID_IClassFactory, (void **)&object);
+        ok(hr == E_INVALIDARG, "Got hr %#lx.\n", hr);
+        if (SUCCEEDED(hr) && object) IClassFactory_Release(object);
+        hr = IGlobalInterfaceTable_RevokeInterfaceFromGlobal(git, cookie);
+        ok(hr == E_INVALIDARG, "Got hr %#lx.\n", hr);
+        IGlobalInterfaceTable_Release(git);
+        CoUninitialize();
+        winetest_pop_context();
+    }
+    with_external_conn = FALSE;
+}
+
+static HRESULT git_marshal_result = E_NOINTERFACE;
+static BOOL git_no_marshal;
+static HANDLE git_query_entered, git_query_continue;
+
+static HRESULT WINAPI git_factory_QueryInterface(IClassFactory *iface, REFIID iid, void **obj)
+{
+    if (IsEqualIID(iid, &IID_IMarshal))
+    {
+        *obj = NULL;
+        return git_marshal_result;
+    }
+    if (git_no_marshal && IsEqualIID(iid, &IID_INoMarshal))
+    {
+        *obj = iface;
+        IClassFactory_AddRef(iface);
+        return S_OK;
+    }
+    if (git_query_entered && IsEqualIID(iid, &IID_IClassFactory))
+    {
+        DWORD ret;
+        SetEvent(git_query_entered);
+        ret = WaitForSingleObject(git_query_continue, 10000);
+        ok(ret == WAIT_OBJECT_0, "Wait failed, ret %#lx.\n", ret);
+        if (ret != WAIT_OBJECT_0) return E_ABORT;
+    }
+    return Test_IClassFactory_QueryInterface(iface, iid, obj);
+}
+
+static const IClassFactoryVtbl git_factory_vtbl =
+{
+    git_factory_QueryInterface,
+    Test_IClassFactory_AddRef,
+    Test_IClassFactory_Release,
+    Test_IClassFactory_CreateInstance,
+    Test_IClassFactory_LockServer
+};
+
+struct git_call
+{
+    IGlobalInterfaceTable *git;
+    DWORD cookie;
+    BOOL revoke;
+    HRESULT hr;
+    IClassFactory *object;
+};
+
+static DWORD WINAPI git_call_thread(void *arg)
+{
+    struct git_call *call = arg;
+    HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    if (FAILED(hr)) return 1;
+    if (call->revoke)
+        call->hr = IGlobalInterfaceTable_RevokeInterfaceFromGlobal(call->git, call->cookie);
+    else
+        call->hr = IGlobalInterfaceTable_GetInterfaceFromGlobal(call->git, call->cookie,
+                &IID_IClassFactory, (void **)&call->object);
+    CoUninitialize();
+    return 0;
+}
+
+static void test_globalinterfacetable_errors(void)
+{
+    static IClassFactory factory = { &git_factory_vtbl };
+    static const HRESULT errors[] = { E_FAIL, E_OUTOFMEMORY };
+    struct git_call calls[2] = {{0}};
+    IGlobalInterfaceTable *git;
+    IClassFactory *object;
+    HANDLE threads[2];
+    DWORD cookie, ret;
+    HRESULT hr;
+    unsigned int i;
+
+    hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    hr = CoCreateInstance(&CLSID_StdGlobalInterfaceTable, NULL, CLSCTX_INPROC_SERVER,
+            &IID_IGlobalInterfaceTable, (void **)&git);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    if (FAILED(hr)) { CoUninitialize(); return; }
+
+    cLocks = 0;
+    for (i = 0; i < ARRAY_SIZE(errors); ++i)
+    {
+        git_marshal_result = errors[i];
+        cookie = 0;
+        hr = IGlobalInterfaceTable_RegisterInterfaceInGlobal(git, (IUnknown *)&factory,
+                &IID_IClassFactory, &cookie);
+        ok(hr == S_OK, "Error %#lx: got hr %#lx.\n", errors[i], hr);
+        if (SUCCEEDED(hr))
+        {
+            hr = IGlobalInterfaceTable_RevokeInterfaceFromGlobal(git, cookie);
+            ok(hr == S_OK, "Got hr %#lx.\n", hr);
+        }
+        ok_no_locks();
+    }
+    git_marshal_result = E_NOINTERFACE;
+    git_no_marshal = TRUE;
+    hr = IGlobalInterfaceTable_RegisterInterfaceInGlobal(git, (IUnknown *)&factory,
+            &IID_IClassFactory, &cookie);
+    ok(hr == CO_E_NOT_SUPPORTED, "Got hr %#lx.\n", hr);
+    if (SUCCEEDED(hr)) IGlobalInterfaceTable_RevokeInterfaceFromGlobal(git, cookie);
+    git_no_marshal = FALSE;
+    ok_no_locks();
+
+    hr = IGlobalInterfaceTable_RegisterInterfaceInGlobal(git, (IUnknown *)&factory,
+            &IID_IClassFactory, &cookie);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    if (FAILED(hr)) goto done;
+    git_query_entered = CreateEventW(NULL, TRUE, FALSE, NULL);
+    git_query_continue = CreateEventW(NULL, TRUE, FALSE, NULL);
+    calls[0].git = calls[1].git = git;
+    calls[0].cookie = calls[1].cookie = cookie;
+    calls[0].hr = calls[1].hr = E_UNEXPECTED;
+    calls[1].revoke = TRUE;
+    threads[0] = CreateThread(NULL, 0, git_call_thread, &calls[0], 0, NULL);
+    ret = WaitForSingleObject(git_query_entered, 10000);
+    ok(ret == WAIT_OBJECT_0, "Wait failed, ret %#lx.\n", ret);
+    threads[1] = CreateThread(NULL, 0, git_call_thread, &calls[1], 0, NULL);
+    /* Older implementations can block the revoker. Always release the getter. */
+    WaitForSingleObject(threads[1], 200);
+    SetEvent(git_query_continue);
+    ret = WaitForMultipleObjects(2, threads, TRUE, 10000);
+    ok(ret == WAIT_OBJECT_0, "Wait failed, ret %#lx.\n", ret);
+    if (ret != WAIT_OBJECT_0) ExitProcess(1);
+    CloseHandle(threads[0]);
+    CloseHandle(threads[1]);
+    CloseHandle(git_query_entered);
+    CloseHandle(git_query_continue);
+    git_query_entered = git_query_continue = NULL;
+    ok(calls[0].hr == S_OK, "Get returned %#lx.\n", calls[0].hr);
+    ok(calls[1].hr == HRESULT_FROM_WIN32(ERROR_BUSY), "Revoke returned %#lx.\n", calls[1].hr);
+    if (calls[0].object) IClassFactory_Release(calls[0].object);
+    object = NULL;
+    hr = IGlobalInterfaceTable_GetInterfaceFromGlobal(git, cookie, &IID_IClassFactory, (void **)&object);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    if (object) IClassFactory_Release(object);
+    hr = IGlobalInterfaceTable_RevokeInterfaceFromGlobal(git, cookie);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    ok_no_locks();
+done:
+    IGlobalInterfaceTable_Release(git);
+    CoUninitialize();
+}
+
 static void test_manualresetevent(void)
 {
     ISynchronizeHandle *sync_handle;
@@ -5023,6 +5227,8 @@ START_TEST(marshal)
     test_cocreateinstance_proxy();
     test_implicit_mta();
     test_mta_creation_thread_change_apartment();
+    test_globalinterfacetable_lifetime();
+    test_globalinterfacetable_errors();
 
     CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
 

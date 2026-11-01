@@ -476,6 +476,8 @@ void apartment_release(struct apartment *apt)
 
         TRACE("destroying apartment %p, oxid %s\n", apt, wine_dbgstr_longlong(apt->oxid));
 
+        apartment_revoke_global_interfaces(apt);
+
         /* Detach before calling out. A callback may register the next
          * surrogate, which belongs to a subsequent teardown. */
         if (surrogate)

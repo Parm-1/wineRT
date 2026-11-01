@@ -159,16 +159,14 @@ static const IClassFactoryVtbl ComCatCFVtbl =
 
 static IClassFactory ComCatCF = { &ComCatCFVtbl };
 
-static const IClassFactoryVtbl GlobalInterfaceTableCFVtbl =
+static HRESULT get_combase_class_object(REFCLSID clsid, REFIID iid, void **obj)
 {
-    ClassFactory_QueryInterface,
-    ClassFactory_AddRef,
-    ClassFactory_Release,
-    GlobalInterfaceTable_CreateInstance,
-    ClassFactory_LockServer
-};
+    HRESULT (WINAPI *get_class_object)(REFCLSID, REFIID, void **);
 
-IClassFactory GlobalInterfaceTableCF = { &GlobalInterfaceTableCFVtbl };
+    get_class_object = (void *)GetProcAddress(GetModuleHandleW(L"combase.dll"), "DllGetClassObject");
+    if (!get_class_object) return CLASS_E_CLASSNOTAVAILABLE;
+    return get_class_object(clsid, iid, obj);
+}
 
 static const IClassFactoryVtbl ManualResetEventCFVtbl =
 {
@@ -196,7 +194,7 @@ HRESULT WINAPI DllGetClassObject(REFCLSID rclsid, REFIID iid,LPVOID *ppv)
     )
 	return MARSHAL_GetStandardMarshalCF(ppv);
     if (IsEqualCLSID(rclsid, &CLSID_StdGlobalInterfaceTable))
-        return IClassFactory_QueryInterface(&GlobalInterfaceTableCF, iid, ppv);
+        return get_combase_class_object(rclsid, iid, ppv);
     if (IsEqualCLSID(rclsid, &CLSID_ManualResetEvent))
         return IClassFactory_QueryInterface(&ManualResetEventCF, iid, ppv);
     if (IsEqualCLSID(rclsid, &CLSID_FileMoniker))
@@ -229,7 +227,7 @@ HRESULT WINAPI DllGetClassObject(REFCLSID rclsid, REFIID iid,LPVOID *ppv)
 HRESULT WINAPI Ole32DllGetClassObject(REFCLSID rclsid, REFIID riid, void **obj)
 {
     if (IsEqualCLSID(rclsid, &CLSID_StdGlobalInterfaceTable))
-        return IClassFactory_QueryInterface(&GlobalInterfaceTableCF, riid, obj);
+        return get_combase_class_object(rclsid, riid, obj);
     else if (IsEqualCLSID(rclsid, &CLSID_ManualResetEvent))
         return IClassFactory_QueryInterface(&ManualResetEventCF, riid, obj);
     else if (IsEqualCLSID(rclsid, &CLSID_InProcFreeMarshaler))
