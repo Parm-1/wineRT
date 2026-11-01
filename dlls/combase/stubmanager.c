@@ -270,8 +270,15 @@ static void stub_manager_delete(struct stub_manager *m)
         stub_manager_delete_ifstub(m, ifstub);
     }
 
-    if(m->extern_conn)
+    if (m->extern_conn)
+    {
+        if (m->extrefs && m->apt->being_destroyed)
+        {
+            m->extrefs = 0;
+            IExternalConnection_ReleaseConnection(m->extern_conn, EXTCONN_STRONG, 0, FALSE);
+        }
         IExternalConnection_Release(m->extern_conn);
+    }
 
     CoTaskMemFree(m->oxid_info.psa);
 

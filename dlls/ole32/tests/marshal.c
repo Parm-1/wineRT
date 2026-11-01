@@ -1234,10 +1234,8 @@ static void test_proxy_marshal_and_unmarshal_strong(void)
     end_host_object(tid, thread);
 
     ok_no_locks();
-todo_wine {
     ok_zero_external_conn();
     ok_last_release_closes(FALSE);
-}
 }
 
 /* tests that stubs are released when the containing apartment is destroyed */
@@ -1270,10 +1268,8 @@ static void test_marshal_stub_apartment_shutdown(void)
     end_host_object(tid, thread);
 
     ok_no_locks();
-todo_wine {
     ok_zero_external_conn();
     ok_last_release_closes(FALSE);
-}
 
     IUnknown_Release(pProxy);
 
@@ -1918,10 +1914,8 @@ static void test_no_couninitialize_server(void)
     ok( !WaitForSingleObject(thread, 10000), "wait timed out\n" );
 
     ok_no_locks();
-todo_wine {
     ok_zero_external_conn();
     ok_last_release_closes(FALSE);
-}
 
     CloseHandle(thread);
     CloseHandle(ncu_params.marshal_event);
