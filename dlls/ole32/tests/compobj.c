@@ -1784,6 +1784,113 @@ done:
     }
 }
 
+static void test_marshal_resolver_data(void)
+{
+    static const struct
+    {
+        USHORT entries, security, payload;
+        USHORT words[8];
+        HRESULT result;
+    } tests[] =
+    {
+        {1, 0, 0, {0}, STG_E_READFAULT},
+        {2, 1, 1, {0}, STG_E_READFAULT},
+        {2, 1, 2, {0}, RPC_E_INVALID_OBJREF},
+        {4, 1, 4, {0}, RPC_E_INVALID_OBJREF},
+        {4, 3, 4, {0}, RPC_E_INVALID_OBJREF},
+        {8, 4, 8, {7, 'x', 1, 0, 10, 0xffff, 0, 0}, RPC_E_INVALID_OBJREF},
+        {8, 4, 8, {7, 'x', 0, 1, 10, 0xffff, 0, 0}, RPC_E_INVALID_OBJREF},
+        {8, 4, 8, {7, 'x', 0, 0, 10, 0xffff, 1, 0}, RPC_E_INVALID_OBJREF},
+        {8, 4, 8, {7, 'x', 0, 0, 10, 0xffff, 0, 1}, RPC_E_INVALID_OBJREF},
+        {4, 2, 4, {0}, MAKE_HRESULT(SEVERITY_ERROR, FACILITY_WIN32, RPC_S_SERVER_UNAVAILABLE)},
+        /* An empty resolver array does not use the security offset. */
+        {0, 7, 0, {0}, S_OK},
+    };
+    static const LARGE_INTEGER zero;
+    static const DWORD marker = 0x12345678;
+    const ULONG size = FIELD_OFFSET(OBJREF, u_objref.u_standard.saResAddr.aStringArray);
+    IStream *original = NULL, *stream = NULL;
+    IUnknown *object;
+    ULARGE_INTEGER position;
+    OBJREF header;
+    ULONG count, next;
+    unsigned int i, release;
+    LONG locks = cLocks;
+    HRESULT hr;
+
+    hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    if (FAILED(hr)) return;
+    IClassFactory_AddRef(&Test_ClassFactory);
+    hr = CreateStreamOnHGlobal(NULL, TRUE, &original);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    if (FAILED(hr)) goto done;
+    hr = CoMarshalInterface(original, &IID_IUnknown, (IUnknown *)&Test_ClassFactory,
+            MSHCTX_INPROC, NULL, MSHLFLAGS_TABLESTRONG);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    if (FAILED(hr)) goto done;
+    IStream_Seek(original, zero, STREAM_SEEK_SET, NULL);
+    hr = IStream_Read(original, &header, size, &count);
+    ok(hr == S_OK && count == size, "Got hr %#lx, size %lu.\n", hr, count);
+    if (hr != S_OK || count != size) goto done;
+
+    for (i = 0; i < ARRAY_SIZE(tests); ++i)
+    {
+        winetest_push_context("test %u", i);
+        header.u_objref.u_standard.saResAddr.wNumEntries = tests[i].entries;
+        header.u_objref.u_standard.saResAddr.wSecurityOffset = tests[i].security;
+        hr = CreateStreamOnHGlobal(NULL, TRUE, &stream);
+        ok(hr == S_OK, "Got hr %#lx.\n", hr);
+        if (FAILED(hr))
+        {
+            winetest_pop_context();
+            break;
+        }
+        IStream_Write(stream, &header, size, NULL);
+        IStream_Write(stream, tests[i].words, tests[i].payload * sizeof(USHORT), NULL);
+        if (tests[i].payload == tests[i].entries)
+            IStream_Write(stream, &marker, sizeof(marker), NULL);
+
+        for (release = 0; release < 2; ++release)
+        {
+            winetest_push_context("release %u", release);
+            IStream_Seek(stream, zero, STREAM_SEEK_SET, NULL);
+            object = NULL;
+            if (release) hr = CoReleaseMarshalData(stream);
+            else hr = CoUnmarshalInterface(stream, &IID_IUnknown, (void **)&object);
+            todo_wine_if(tests[i].result == HRESULT_FROM_WIN32(RPC_S_SERVER_UNAVAILABLE))
+            ok(hr == tests[i].result, "Got hr %#lx, expected %#lx.\n", hr, tests[i].result);
+            if (!release)
+                ok(object == (tests[i].result == S_OK ? (IUnknown *)&Test_ClassFactory : NULL),
+                        "Got object %p.\n", object);
+            if (object) IUnknown_Release(object);
+            hr = IStream_Seek(stream, zero, STREAM_SEEK_CUR, &position);
+            ok(hr == S_OK && position.QuadPart == size + tests[i].payload * sizeof(USHORT),
+                    "Got hr %#lx, position %s.\n", hr, wine_dbgstr_longlong(position.QuadPart));
+            if (tests[i].payload == tests[i].entries)
+            {
+                next = 0;
+                hr = IStream_Read(stream, &next, sizeof(next), &count);
+                ok(hr == S_OK && count == sizeof(next) && next == marker,
+                        "Got hr %#lx, count %lu, marker %#lx.\n", hr, count, next);
+            }
+            winetest_pop_context();
+        }
+        IStream_Release(stream);
+        stream = NULL;
+        winetest_pop_context();
+    }
+    IStream_Seek(original, zero, STREAM_SEEK_SET, NULL);
+    hr = CoReleaseMarshalData(original);
+    ok(hr == S_OK, "Got cleanup hr %#lx.\n", hr);
+done:
+    if (stream) IStream_Release(stream);
+    if (original) IStream_Release(original);
+    CoUninitialize();
+    IClassFactory_Release(&Test_ClassFactory);
+    ok(cLocks == locks, "Leaked references, got %ld, expected %ld.\n", cLocks, locks);
+}
+
 static void test_marshal_data_process(void)
 {
     PROCESS_INFORMATION info = {0};
@@ -5094,6 +5201,7 @@ START_TEST(compobj)
     if (argc > 2 && !strcmp(argv[2], "-marshal-cleanup-test"))
     {
         test_CoReleaseMarshalData();
+        test_marshal_resolver_data();
         return;
     }
 
