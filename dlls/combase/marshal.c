@@ -713,6 +713,7 @@ static HRESULT std_unmarshal_interface(MSHCTX dest_context, void *dest_context_d
     if (obj.saResAddr.wNumEntries)
     {
         ERR("unsupported size of DUALSTRINGARRAY\n");
+        apartment_release(apt);
         return E_NOTIMPL;
     }
 
