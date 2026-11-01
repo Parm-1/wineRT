@@ -2664,8 +2664,8 @@ static HRESULT WINAPI thread_context_callback_ContextCallback(IContextCallback *
         stdobjref.oid = -1;
         stdobjref.ipid = oxid_info.ipidRemUnknown;
         hr = unmarshal_object(&stdobjref, apt, MSHCTX_INPROC, NULL, &IID_IRundown, &oxid_info, (void**)&rundown);
-        apartment_release(apt);
     }
+    apartment_release(apt);
     if (FAILED(hr))
         return hr;
 
