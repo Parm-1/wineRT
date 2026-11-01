@@ -616,20 +616,51 @@ static HRESULT get_unmarshaler_from_stream(IStream *stream, IMarshal **marshal, 
     return hr;
 }
 
+static HRESULT read_std_objref(IStream *stream, struct OR_STANDARD *obj)
+{
+    ULONG size, count;
+    USHORT *bindings;
+    unsigned int entries, security;
+    HRESULT hr;
+
+    size = FIELD_OFFSET(struct OR_STANDARD, saResAddr.aStringArray);
+    hr = IStream_Read(stream, obj, size, &count);
+    if (hr != S_OK || count != size) return STG_E_READFAULT;
+
+    if (!(entries = obj->saResAddr.wNumEntries)) return S_OK;
+    security = obj->saResAddr.wSecurityOffset;
+    size = entries * sizeof(*bindings);
+    if (!(bindings = malloc(size))) return E_OUTOFMEMORY;
+
+    hr = IStream_Read(stream, bindings, size, &count);
+    if (SUCCEEDED(hr))
+    {
+        if (count != size)
+            hr = STG_E_READFAULT;
+        /* Both binding lists end with a terminated string and a zero entry. */
+        else if (entries < 4 || security < 2 || security > entries - 2 ||
+                bindings[security - 2] || bindings[security - 1] ||
+                bindings[entries - 2] || bindings[entries - 1])
+            hr = RPC_E_INVALID_OBJREF;
+        else
+            hr = S_OK;
+    }
+    free(bindings);
+    return hr;
+}
+
 static HRESULT std_release_marshal_data(IStream *stream)
 {
     struct stub_manager *stubmgr;
     struct OR_STANDARD  obj;
     struct apartment *apt;
-    ULONG res;
     HRESULT hr;
 
-    hr = IStream_Read(stream, &obj, FIELD_OFFSET(struct OR_STANDARD, saResAddr.aStringArray), &res);
-    if (hr != S_OK || res != FIELD_OFFSET(struct OR_STANDARD, saResAddr.aStringArray)) return STG_E_READFAULT;
+    if ((hr = read_std_objref(stream, &obj)) != S_OK) return hr;
 
     if (obj.saResAddr.wNumEntries)
     {
-        ERR("unsupported size of DUALSTRINGARRAY\n");
+        FIXME("Resolver bindings are not supported.\n");
         return E_NOTIMPL;
     }
 
@@ -689,7 +720,6 @@ static HRESULT std_unmarshal_interface(MSHCTX dest_context, void *dest_context_d
 {
     struct stub_manager *stubmgr = NULL;
     struct OR_STANDARD obj;
-    ULONG res;
     HRESULT hres;
     struct apartment *apt, *stub_apt;
 
@@ -703,16 +733,16 @@ static HRESULT std_unmarshal_interface(MSHCTX dest_context, void *dest_context_d
     }
 
     /* read STDOBJREF from wire */
-    hres = IStream_Read(stream, &obj, FIELD_OFFSET(struct OR_STANDARD, saResAddr.aStringArray), &res);
-    if (hres != S_OK || res != FIELD_OFFSET(struct OR_STANDARD, saResAddr.aStringArray))
+    hres = read_std_objref(stream, &obj);
+    if (hres != S_OK)
     {
         apartment_release(apt);
-        return STG_E_READFAULT;
+        return hres;
     }
 
     if (obj.saResAddr.wNumEntries)
     {
-        ERR("unsupported size of DUALSTRINGARRAY\n");
+        FIXME("Resolver bindings are not supported.\n");
         apartment_release(apt);
         return E_NOTIMPL;
     }
