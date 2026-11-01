@@ -1646,9 +1646,17 @@ static void test_CoReleaseMarshalData(void)
     LARGE_INTEGER position;
     OID oid, changed_oid;
     OBJREF header = {0};
+    APTTYPEQUALIFIER qualifier;
+    APTTYPE type;
     ULONG count;
     LONG locks = cLocks;
     HRESULT hr;
+
+    if (pCoGetApartmentType)
+    {
+        hr = pCoGetApartmentType(&type, &qualifier);
+        ok(hr == CO_E_NOTINITIALIZED, "Got initial apartment hr %#lx.\n", hr);
+    }
 
     hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
     ok(hr == S_OK, "Got hr %#lx.\n", hr);
@@ -1746,12 +1754,34 @@ static void test_CoReleaseMarshalData(void)
     ok(hr == RPC_E_INVALID_OBJREF, "Unmarshaling the invalid signature returned %#lx.\n", hr);
     ok(!object, "Got object %p.\n", object);
     if (object) IUnknown_Release(object);
+    object = NULL;
+
+    /* Rejected resolver data must not retain the calling apartment. */
+    header.signature = OBJREF_SIGNATURE;
+    header.u_objref.u_standard.saResAddr.wNumEntries = 1;
+    IStream_Seek(stream, zero, STREAM_SEEK_SET, NULL);
+    hr = IStream_Write(stream, &header, FIELD_OFFSET(OBJREF, u_objref.u_standard.saResAddr.aStringArray), &count);
+    ok(hr == S_OK && count == FIELD_OFFSET(OBJREF, u_objref.u_standard.saResAddr.aStringArray),
+            "Got hr %#lx, size %lu.\n", hr, count);
+    IStream_Seek(stream, zero, STREAM_SEEK_SET, NULL);
+    hr = CoUnmarshalInterface(stream, &IID_IUnknown, (void **)&object);
+    trace("Truncated resolver data returned %#lx.\n", hr);
+    ok(FAILED(hr), "Truncated resolver data returned %#lx.\n", hr);
+    ok(!object, "Got object %p.\n", object);
+    if (object) IUnknown_Release(object);
 done:
     if (weak) IStream_Release(weak);
     if (stream) IStream_Release(stream);
     CoUninitialize();
     IClassFactory_Release(&Test_ClassFactory);
     ok(cLocks == locks, "Leaked references, got %ld, expected %ld.\n", cLocks, locks);
+
+    if (pCoGetApartmentType)
+    {
+        hr = pCoGetApartmentType(&type, &qualifier);
+        ok(hr == CO_E_NOTINITIALIZED, "Apartment survived uninitialization, hr %#lx, type %u, qualifier %u.\n",
+                hr, type, qualifier);
+    }
 }
 
 static void test_marshal_data_process(void)
