@@ -3278,7 +3278,6 @@ void apartment_revoke_all_classes(const struct apartment *apt)
  */
 HRESULT WINAPI DECLSPEC_HOTPATCH CoRevokeClassObject(DWORD cookie)
 {
-    HRESULT hr = E_INVALIDARG;
     struct registered_class *cur;
     struct apartment *apt;
 
@@ -3298,15 +3297,7 @@ HRESULT WINAPI DECLSPEC_HOTPATCH CoRevokeClassObject(DWORD cookie)
             continue;
 
         if (cur->apartment_id == apt->oxid)
-        {
             com_revoke_class_object(cur);
-            hr = S_OK;
-        }
-        else
-        {
-            ERR("called from wrong apartment, should be called from %s\n", wine_dbgstr_longlong(cur->apartment_id));
-            hr = RPC_E_WRONG_THREAD;
-        }
 
         break;
     }
@@ -3314,7 +3305,7 @@ HRESULT WINAPI DECLSPEC_HOTPATCH CoRevokeClassObject(DWORD cookie)
     LeaveCriticalSection(&registered_classes_cs);
     apartment_release(apt);
 
-    return hr;
+    return S_OK;
 }
 
 /***********************************************************************

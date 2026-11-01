@@ -2121,22 +2121,111 @@ static DWORD CALLBACK register_class_object_thread(LPVOID pv)
     return hr;
 }
 
+struct revoke_class_object_data
+{
+    DWORD cookie, coinit;
+    HANDLE done, finish;
+    HRESULT hr;
+};
+
 static DWORD CALLBACK revoke_class_object_thread(LPVOID pv)
 {
-    DWORD cookie = (DWORD_PTR)pv;
+    struct revoke_class_object_data *data = pv;
     HRESULT hr;
 
-    CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    hr = CoInitializeEx(NULL, data->coinit);
+    ok(hr == S_OK, "Unexpected initialization result %#lx.\n", hr);
+    data->hr = SUCCEEDED(hr) ? CoRevokeClassObject(data->cookie) : hr;
 
-    hr = CoRevokeClassObject(cookie);
+    if (data->done)
+    {
+        SetEvent(data->done);
+        WaitForSingleObject(data->finish, INFINITE);
+    }
 
+    if (SUCCEEDED(hr)) CoUninitialize();
+
+    return data->hr;
+}
+
+static void test_CoRevokeClassObject(void)
+{
+    struct revoke_class_object_data data = {0};
+    IClassFactory *factory;
+    HANDLE thread;
+    DWORD wait;
+    HRESULT hr;
+    unsigned int i;
+
+    hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    ok(hr == S_OK, "Unexpected initialization result %#lx.\n", hr);
+    if (FAILED(hr)) return;
+
+    data.done = CreateEventW(NULL, FALSE, FALSE, NULL);
+    data.finish = CreateEventW(NULL, FALSE, FALSE, NULL);
+    ok(data.done && data.finish, "Failed to create events, error %lu.\n", GetLastError());
+    if (!data.done || !data.finish) goto done;
+
+    for (i = 0; i < 2; ++i)
+    {
+        winetest_push_context("%s worker", i ? "STA" : "MTA");
+        hr = CoRegisterClassObject(&CLSID_WineOOPTest, (IUnknown *)&Test_ClassFactory,
+                CLSCTX_INPROC_SERVER, REGCLS_MULTIPLEUSE, &data.cookie);
+        ok(hr == S_OK, "Unexpected registration result %#lx.\n", hr);
+        if (FAILED(hr))
+        {
+            winetest_pop_context();
+            continue;
+        }
+
+        data.coinit = i ? COINIT_APARTMENTTHREADED : COINIT_MULTITHREADED;
+        ResetEvent(data.done);
+        ResetEvent(data.finish);
+        thread = CreateThread(NULL, 0, revoke_class_object_thread, &data, 0, NULL);
+        ok(!!thread, "Failed to create thread, error %lu.\n", GetLastError());
+        if (thread)
+        {
+            wait = WaitForSingleObject(data.done, 10000);
+            ok(wait == WAIT_OBJECT_0, "Unexpected wait result %#lx.\n", wait);
+            if (wait == WAIT_OBJECT_0)
+            {
+                ok(data.hr == S_OK || broken(i && data.hr == RPC_E_WRONG_THREAD),
+                        "Unexpected revocation result %#lx.\n", data.hr);
+
+                /* Observe revocation before the helper's apartment is torn down. */
+                factory = NULL;
+                hr = CoGetClassObject(&CLSID_WineOOPTest, CLSCTX_INPROC_SERVER, NULL,
+                        &IID_IClassFactory, (void **)&factory);
+                ok(hr == (i ? S_OK : REGDB_E_CLASSNOTREG), "Unexpected lookup result %#lx.\n", hr);
+                ok(factory == (i ? &Test_ClassFactory : NULL), "Unexpected factory %p.\n", factory);
+                if (factory) IClassFactory_Release(factory);
+            }
+            SetEvent(data.finish);
+            WaitForSingleObject(thread, INFINITE);
+            CloseHandle(thread);
+        }
+
+        hr = CoRevokeClassObject(data.cookie);
+        ok(hr == S_OK, "Unexpected owner revocation result %#lx.\n", hr);
+        hr = get_class_object(CLSCTX_INPROC_SERVER);
+        ok(hr == REGDB_E_CLASSNOTREG, "Unexpected lookup after revocation %#lx.\n", hr);
+        hr = CoRevokeClassObject(data.cookie);
+        ok(hr == S_OK, "Unexpected repeated revocation result %#lx.\n", hr);
+        winetest_pop_context();
+    }
+
+    hr = CoRevokeClassObject(0xfedc1234);
+    ok(hr == S_OK, "Unexpected unknown cookie result %#lx.\n", hr);
+
+done:
+    if (data.done) CloseHandle(data.done);
+    if (data.finish) CloseHandle(data.finish);
     CoUninitialize();
-
-    return hr;
 }
 
 static void test_registered_object_thread_affinity(void)
 {
+    struct revoke_class_object_data data = {0};
     HRESULT hr;
     DWORD cookie;
     HANDLE thread;
@@ -2201,13 +2290,19 @@ static void test_registered_object_thread_affinity(void)
     ok(hr == S_OK, "CoGetClassObject on local server object registered in same "
        "thread should return S_OK instead of 0x%08lx\n", hr);
 
-    thread = CreateThread(NULL, 0, revoke_class_object_thread, (LPVOID)(DWORD_PTR)cookie, 0, &tid);
+    data.cookie = cookie;
+    data.coinit = COINIT_APARTMENTTHREADED;
+    thread = CreateThread(NULL, 0, revoke_class_object_thread, &data, 0, &tid);
     ok(thread != NULL, "CreateThread failed with error %ld\n", GetLastError());
-    ok( !WaitForSingleObject(thread, 10000), "wait timed out\n" );
-    GetExitCodeThread(thread, &exitcode);
-    hr = exitcode;
-    ok(hr == RPC_E_WRONG_THREAD || broken(hr == S_OK) /* win8 */, "CoRevokeClassObject called from different "
-       "thread to where registered should return RPC_E_WRONG_THREAD instead of 0x%08lx\n", hr);
+    if (thread)
+    {
+        WaitForSingleObject(thread, INFINITE);
+        GetExitCodeThread(thread, &exitcode);
+        CloseHandle(thread);
+        hr = exitcode;
+        ok(hr == S_OK || broken(hr == RPC_E_WRONG_THREAD) /* older Windows */,
+           "Unexpected cross-apartment revocation result %#lx.\n", hr);
+    }
 
     thread = CreateThread(NULL, 0, register_class_object_thread, NULL, 0, &tid);
     ok(thread != NULL, "CreateThread failed with error %ld\n", GetLastError());
@@ -5198,6 +5293,12 @@ START_TEST(compobj)
 
     init_funcs();
 
+    if (argc > 2 && !strcmp(argv[2], "-revoke-class-test"))
+    {
+        test_CoRevokeClassObject();
+        return;
+    }
+
     if (argc > 2 && !strcmp(argv[2], "-marshal-cleanup-test"))
     {
         test_CoReleaseMarshalData();
@@ -5243,6 +5344,7 @@ START_TEST(compobj)
     test_marshal_data_process();
     test_CoMarshalInterThreadInterfaceInStream();
     test_CoRegisterClassObject();
+    test_CoRevokeClassObject();
     test_registered_object_thread_affinity();
     test_CoFreeUnusedLibraries();
     test_dll_without_unload();
