@@ -31,6 +31,8 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(ole);
 
+static HRESULT StdMarshalImpl_Construct(REFIID riid, DWORD dest_context, void *dest_context_data, void **object);
+
 HRESULT WINAPI RPC_CreateClientChannel(const OXID *oxid, const IPID *ipid,
                                 const OXID_INFO *oxid_info, const IID *iid,
                                 DWORD dest_context, void *dest_context_data,
@@ -285,7 +287,8 @@ static HRESULT WINAPI ftmarshaler_GetMarshalSizeMax(IMarshal *iface, REFIID riid
     }
 
     /* Use the standard marshaller to handle all other cases */
-    CoGetStandardMarshal(riid, pv, dest_context, pvDestContext, mshlflags, &marshal);
+    hr = StdMarshalImpl_Construct(&IID_IMarshal, dest_context, pvDestContext, (void **)&marshal);
+    if (FAILED(hr)) return hr;
     hr = IMarshal_GetMarshalSizeMax(marshal, riid, pv, dest_context, pvDestContext, mshlflags, size);
     IMarshal_Release(marshal);
     return hr;
@@ -329,7 +332,8 @@ static HRESULT WINAPI ftmarshaler_MarshalInterface(IMarshal *iface, IStream *str
     }
 
     /* Use the standard marshaler to handle all other cases */
-    CoGetStandardMarshal(riid, pv, dest_context, pvDestContext, mshlflags, &marshal);
+    hr = CoGetStandardMarshal(riid, pv, dest_context, pvDestContext, mshlflags, &marshal);
+    if (FAILED(hr)) return hr;
     hr = IMarshal_MarshalInterface(marshal, stream, riid, pv, dest_context, pvDestContext, mshlflags);
     IMarshal_Release(marshal);
     return hr;
@@ -443,7 +447,7 @@ HRESULT WINAPI CoGetMarshalSizeMax(ULONG *size, REFIID riid, IUnknown *unk,
     if (hr != S_OK)
     {
         std_marshal = TRUE;
-        hr = CoGetStandardMarshal(riid, unk, dest_context, pvDestContext, mshlFlags, &marshal);
+        hr = StdMarshalImpl_Construct(&IID_IMarshal, dest_context, pvDestContext, (void **)&marshal);
     }
     if (hr != S_OK)
         return hr;
@@ -2307,6 +2311,9 @@ HRESULT WINAPI InternalCoStdMarshalObject(REFIID riid, DWORD dest_context, void 
 HRESULT WINAPI CoGetStandardMarshal(REFIID riid, IUnknown *pUnk, DWORD dwDestContext,
         void *dest_context, DWORD flags, IMarshal **marshal)
 {
+    struct apartment *apt;
+    HRESULT hr;
+
     if (pUnk == NULL)
     {
         FIXME("%s, NULL, %lx, %p, %lx, %p, unimplemented yet.\n", debugstr_guid(riid), dwDestContext,
@@ -2315,5 +2322,8 @@ HRESULT WINAPI CoGetStandardMarshal(REFIID riid, IUnknown *pUnk, DWORD dwDestCon
     }
     TRACE("%s, %p, %lx, %p, %lx, %p\n", debugstr_guid(riid), pUnk, dwDestContext, dest_context, flags, marshal);
 
-    return StdMarshalImpl_Construct(&IID_IMarshal, dwDestContext, dest_context, (void **)marshal);
+    if (!(apt = apartment_get_current_or_mta())) return CO_E_NOTINITIALIZED;
+    hr = StdMarshalImpl_Construct(&IID_IMarshal, dwDestContext, dest_context, (void **)marshal);
+    apartment_release(apt);
+    return hr;
 }
