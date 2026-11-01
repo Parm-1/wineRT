@@ -1771,6 +1771,43 @@ static void test_DfMarshal_custom_marshaling(void)
     ok(size == sizeof(OBJREF), "size = %ld, expected %d\n", size, (int)sizeof(OBJREF));
 }
 
+static void test_CoGetStandardMarshal_initialization(void)
+{
+    static const DWORD models[] = { COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED };
+    APTTYPEQUALIFIER qualifier;
+    APTTYPE type;
+    IMarshal *marshal;
+    HRESULT hr;
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE(models); ++i)
+    {
+        winetest_push_context("model %lu", models[i]);
+        hr = CoInitializeEx(NULL, models[i]);
+        ok(hr == S_OK, "Got hr %#lx.\n", hr);
+        marshal = NULL;
+        hr = CoGetStandardMarshal(&IID_IUnknown, &Test_Unknown, MSHCTX_INPROC, NULL,
+                MSHLFLAGS_TABLESTRONG, &marshal);
+        ok(hr == S_OK, "Got hr %#lx.\n", hr);
+        ok(!!marshal, "No marshaler returned.\n");
+        if (marshal) IMarshal_Release(marshal);
+        CoUninitialize();
+
+        if (pCoGetApartmentType)
+        {
+            hr = pCoGetApartmentType(&type, &qualifier);
+            ok(hr == CO_E_NOTINITIALIZED, "Got apartment hr %#lx.\n", hr);
+        }
+        marshal = NULL;
+        hr = CoGetStandardMarshal(&IID_IUnknown, &Test_Unknown, MSHCTX_INPROC, NULL,
+                MSHLFLAGS_TABLESTRONG, &marshal);
+        ok(hr == CO_E_NOTINITIALIZED, "Got hr %#lx.\n", hr);
+        ok(!marshal, "Got marshaler %p.\n", marshal);
+        if (marshal) IMarshal_Release(marshal);
+        winetest_pop_context();
+    }
+}
+
 static void test_CoGetStandardMarshal(void)
 {
     DUALSTRINGARRAY *dualstringarr;
@@ -5224,6 +5261,7 @@ START_TEST(marshal)
 
     register_test_window();
 
+    test_CoGetStandardMarshal_initialization();
     test_cocreateinstance_proxy();
     test_implicit_mta();
     test_mta_creation_thread_change_apartment();
