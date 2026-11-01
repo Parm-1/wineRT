@@ -469,38 +469,19 @@ static void dump_mshflags(MSHLFLAGS flags)
         TRACE(" MSHLFLAGS_NOPING");
 }
 
-/***********************************************************************
- *        CoMarshalInterface    (combase.@)
- */
-HRESULT WINAPI CoMarshalInterface(IStream *stream, REFIID riid, IUnknown *unk,
+/* Marshal using an already selected implementation. */
+HRESULT marshal_interface(IMarshal *marshal, IStream *stream, REFIID riid, IUnknown *unk,
         DWORD dest_context, void *pvDestContext, DWORD mshlFlags)
 {
     CLSID marshaler_clsid;
-    IMarshal *marshal;
     HRESULT hr;
-
-    TRACE("%p, %s, %p, %lx, %p, ", stream, debugstr_guid(riid), unk, dest_context, pvDestContext);
-    dump_mshflags(mshlFlags);
-    TRACE("\n");
-
-    if (!unk || !stream)
-        return E_INVALIDARG;
-
-    hr = IUnknown_QueryInterface(unk, &IID_IMarshal, (void **)&marshal);
-    if (hr != S_OK)
-        hr = CoGetStandardMarshal(riid, unk, dest_context, pvDestContext, mshlFlags, &marshal);
-    if (hr != S_OK)
-    {
-        ERR("Failed to get marshaller, %#lx\n", hr);
-        return hr;
-    }
 
     hr = IMarshal_GetUnmarshalClass(marshal, riid, unk, dest_context, pvDestContext, mshlFlags,
             &marshaler_clsid);
     if (hr != S_OK)
     {
         ERR("IMarshal::GetUnmarshalClass failed, %#lx\n", hr);
-        goto cleanup;
+        goto done;
     }
 
     /* FIXME: implement handler marshaling too */
@@ -524,14 +505,14 @@ HRESULT WINAPI CoMarshalInterface(IStream *stream, REFIID riid, IUnknown *unk,
         if (hr != S_OK)
         {
             ERR("Failed to get max size of marshal data, error %#lx\n", hr);
-            goto cleanup;
+            goto done;
         }
         /* write constant sized common header and OR_CUSTOM data into stream */
         hr = IStream_Write(stream, &objref, FIELD_OFFSET(OBJREF, u_objref.u_custom.pData), NULL);
         if (hr != S_OK)
         {
             ERR("Failed to write OR_CUSTOM header to stream with %#lx\n", hr);
-            goto cleanup;
+            goto done;
         }
     }
 
@@ -541,14 +522,42 @@ HRESULT WINAPI CoMarshalInterface(IStream *stream, REFIID riid, IUnknown *unk,
     if (hr != S_OK)
     {
         ERR("Failed to marshal the interface %s, hr %#lx\n", debugstr_guid(riid), hr);
-        goto cleanup;
+        goto done;
     }
 
-cleanup:
-    IMarshal_Release(marshal);
-
+done:
     TRACE("completed with hr %#lx\n", hr);
 
+    return hr;
+}
+
+/***********************************************************************
+ *        CoMarshalInterface    (combase.@)
+ */
+HRESULT WINAPI CoMarshalInterface(IStream *stream, REFIID riid, IUnknown *unk,
+        DWORD dest_context, void *pvDestContext, DWORD mshlFlags)
+{
+    IMarshal *marshal;
+    HRESULT hr;
+
+    TRACE("%p, %s, %p, %lx, %p, ", stream, debugstr_guid(riid), unk, dest_context, pvDestContext);
+    dump_mshflags(mshlFlags);
+    TRACE("\n");
+
+    if (!unk || !stream)
+        return E_INVALIDARG;
+
+    hr = IUnknown_QueryInterface(unk, &IID_IMarshal, (void **)&marshal);
+    if (hr != S_OK)
+        hr = CoGetStandardMarshal(riid, unk, dest_context, pvDestContext, mshlFlags, &marshal);
+    if (hr != S_OK)
+    {
+        ERR("Failed to get marshaller, %#lx\n", hr);
+        return hr;
+    }
+
+    hr = marshal_interface(marshal, stream, riid, unk, dest_context, pvDestContext, mshlFlags);
+    IMarshal_Release(marshal);
     return hr;
 }
 
@@ -649,11 +658,12 @@ static HRESULT read_std_objref(IStream *stream, struct OR_STANDARD *obj)
     return hr;
 }
 
-static HRESULT std_release_marshal_data(IStream *stream)
+static HRESULT std_release_marshal_data(IStream *stream, struct apartment *owner)
 {
     struct stub_manager *stubmgr;
     struct OR_STANDARD  obj;
-    struct apartment *apt;
+    struct apartment *apt = owner;
+    BOOL release_apartment = FALSE;
     HRESULT hr;
 
     if ((hr = read_std_objref(stream, &obj)) != S_OK) return hr;
@@ -667,11 +677,16 @@ static HRESULT std_release_marshal_data(IStream *stream)
     TRACE("oxid = %s, oid = %s, ipid = %s\n", wine_dbgstr_longlong(obj.std.oxid),
             wine_dbgstr_longlong(obj.std.oid), wine_dbgstr_guid(&obj.std.ipid));
 
-    if (!(apt = apartment_findfromoxid(obj.std.oxid)))
+    /* Apartment teardown has already removed its OXID from the global list. */
+    if (!apt || apt->oxid != obj.std.oxid)
     {
-        WARN("Could not map OXID %s to apartment object\n",
-            wine_dbgstr_longlong(obj.std.oxid));
-        return RPC_E_INVALID_OBJREF;
+        if (!(apt = apartment_findfromoxid(obj.std.oxid)))
+        {
+            WARN("Could not map OXID %s to apartment object\n",
+                    wine_dbgstr_longlong(obj.std.oxid));
+            return RPC_E_INVALID_OBJREF;
+        }
+        release_apartment = TRUE;
     }
 
     /* The export may already have been disconnected while a weak packet remained. */
@@ -680,15 +695,13 @@ static HRESULT std_release_marshal_data(IStream *stream)
         stub_manager_release_marshal_data(stubmgr, obj.std.cPublicRefs, &obj.std.ipid, obj.std.flags & SORFP_TABLEWEAK);
         stub_manager_int_release(stubmgr);
     }
-    apartment_release(apt);
+    if (release_apartment) apartment_release(apt);
 
     return S_OK;
 }
 
-/***********************************************************************
- *            CoReleaseMarshalData        (combase.@)
- */
-HRESULT WINAPI CoReleaseMarshalData(IStream *stream)
+/* The optional owner remains valid throughout its apartment teardown. */
+HRESULT release_marshal_data(IStream *stream, struct apartment *owner)
 {
     IMarshal *marshal;
     HRESULT hr;
@@ -698,7 +711,7 @@ HRESULT WINAPI CoReleaseMarshalData(IStream *stream)
     hr = get_unmarshaler_from_stream(stream, &marshal, NULL);
     if (hr == S_FALSE)
     {
-        hr = std_release_marshal_data(stream);
+        hr = std_release_marshal_data(stream, owner);
         if (hr != S_OK)
             ERR("StdMarshal ReleaseMarshalData failed with error %#lx\n", hr);
         return hr;
@@ -713,6 +726,14 @@ HRESULT WINAPI CoReleaseMarshalData(IStream *stream)
 
     IMarshal_Release(marshal);
     return hr;
+}
+
+/***********************************************************************
+ *            CoReleaseMarshalData        (combase.@)
+ */
+HRESULT WINAPI CoReleaseMarshalData(IStream *stream)
+{
+    return release_marshal_data(stream, NULL);
 }
 
 static HRESULT std_unmarshal_interface(MSHCTX dest_context, void *dest_context_data,
@@ -2233,7 +2254,7 @@ static HRESULT WINAPI StdMarshalImpl_ReleaseMarshalData(IMarshal *iface, IStream
         return E_NOTIMPL;
     }
 
-    return std_release_marshal_data(stream);
+    return std_release_marshal_data(stream, NULL);
 }
 
 static HRESULT WINAPI StdMarshalImpl_DisconnectObject(IMarshal *iface, DWORD reserved)

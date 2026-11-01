@@ -117,6 +117,12 @@ void apartment_global_cleanup(void);
 OXID apartment_getoxid(const struct apartment *apt);
 HRESULT apartment_disconnectproxies(struct apartment *apt);
 
+HRESULT WINAPI global_interface_table_create(IClassFactory *iface, IUnknown *outer, REFIID iid, void **obj);
+void apartment_revoke_global_interfaces(struct apartment *apt);
+HRESULT marshal_interface(IMarshal *marshal, IStream *stream, REFIID iid, IUnknown *object,
+        DWORD context, void *context_data, DWORD flags);
+HRESULT release_marshal_data(IStream *stream, struct apartment *owner);
+
 /* RpcSs interface */
 HRESULT rpcss_get_next_seqid(DWORD *id);
 HRESULT rpc_get_local_class_object(REFCLSID rclsid, REFIID riid, void **obj);
