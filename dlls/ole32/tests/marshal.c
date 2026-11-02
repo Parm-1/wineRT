@@ -1771,6 +1771,375 @@ static void test_DfMarshal_custom_marshaling(void)
     ok(size == sizeof(OBJREF), "size = %ld, expected %d\n", size, (int)sizeof(OBJREF));
 }
 
+struct marshal_lifetime_object
+{
+    IUnknown IUnknown_iface;
+    IExternalConnection IExternalConnection_iface;
+    LONG refs, connections;
+    BOOL external, disconnect_on_release;
+    BOOL *destroyed;
+};
+
+static struct marshal_lifetime_object *marshal_object_from_unknown(IUnknown *iface)
+{
+    return CONTAINING_RECORD(iface, struct marshal_lifetime_object, IUnknown_iface);
+}
+
+static HRESULT WINAPI marshal_lifetime_query(IUnknown *iface, REFIID iid, void **out)
+{
+    struct marshal_lifetime_object *object = marshal_object_from_unknown(iface);
+
+    *out = NULL;
+    if (IsEqualIID(iid, &IID_IUnknown)) *out = iface;
+    else if (object->external && IsEqualIID(iid, &IID_IExternalConnection))
+        *out = &object->IExternalConnection_iface;
+    else return E_NOINTERFACE;
+    IUnknown_AddRef(iface);
+    return S_OK;
+}
+
+static ULONG WINAPI marshal_lifetime_addref(IUnknown *iface)
+{
+    return InterlockedIncrement(&marshal_object_from_unknown(iface)->refs);
+}
+
+static ULONG WINAPI marshal_lifetime_release(IUnknown *iface)
+{
+    struct marshal_lifetime_object *object = marshal_object_from_unknown(iface);
+    ULONG refs = InterlockedDecrement(&object->refs);
+
+    if (!refs)
+    {
+        *object->destroyed = TRUE;
+        HeapFree(GetProcessHeap(), 0, object);
+    }
+    return refs;
+}
+
+static const IUnknownVtbl marshal_lifetime_vtbl =
+{
+    marshal_lifetime_query, marshal_lifetime_addref, marshal_lifetime_release
+};
+
+static struct marshal_lifetime_object *marshal_object_from_external(IExternalConnection *iface)
+{
+    return CONTAINING_RECORD(iface, struct marshal_lifetime_object, IExternalConnection_iface);
+}
+
+static HRESULT WINAPI marshal_external_query(IExternalConnection *iface, REFIID iid, void **out)
+{
+    return IUnknown_QueryInterface(&marshal_object_from_external(iface)->IUnknown_iface, iid, out);
+}
+
+static ULONG WINAPI marshal_external_addref(IExternalConnection *iface)
+{
+    return IUnknown_AddRef(&marshal_object_from_external(iface)->IUnknown_iface);
+}
+
+static ULONG WINAPI marshal_external_release(IExternalConnection *iface)
+{
+    return IUnknown_Release(&marshal_object_from_external(iface)->IUnknown_iface);
+}
+
+static DWORD WINAPI marshal_external_add_connection(IExternalConnection *iface, DWORD flags, DWORD reserved)
+{
+    struct marshal_lifetime_object *object = marshal_object_from_external(iface);
+
+    ok(flags == EXTCONN_STRONG, "Got flags %#lx.\n", flags);
+    ok(!reserved, "Got reserved %lu.\n", reserved);
+    return InterlockedIncrement(&object->connections);
+}
+
+static DWORD WINAPI marshal_external_release_connection(IExternalConnection *iface, DWORD flags,
+        DWORD reserved, BOOL last_release)
+{
+    struct marshal_lifetime_object *object = marshal_object_from_external(iface);
+    DWORD connections = InterlockedDecrement(&object->connections);
+    HRESULT hr;
+
+    ok(flags == EXTCONN_STRONG, "Got flags %#lx.\n", flags);
+    ok(!reserved, "Got reserved %lu.\n", reserved);
+    if (!connections && last_release && object->disconnect_on_release)
+    {
+        hr = CoDisconnectObject(&object->IUnknown_iface, 0);
+        ok(hr == S_OK, "Got disconnect hr %#lx.\n", hr);
+    }
+    return connections;
+}
+
+static const IExternalConnectionVtbl marshal_external_vtbl =
+{
+    marshal_external_query, marshal_external_addref, marshal_external_release,
+    marshal_external_add_connection, marshal_external_release_connection
+};
+
+static struct marshal_lifetime_object *create_marshal_lifetime_object(BOOL external, BOOL *destroyed)
+{
+    struct marshal_lifetime_object *object = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*object));
+
+    *destroyed = FALSE;
+    if (!object) return NULL;
+    object->IUnknown_iface.lpVtbl = &marshal_lifetime_vtbl;
+    object->IExternalConnection_iface.lpVtbl = &marshal_external_vtbl;
+    object->refs = 1;
+    object->external = external;
+    object->destroyed = destroyed;
+    return object;
+}
+
+struct marshal_lifetime_surrogate
+{
+    ISurrogate ISurrogate_iface;
+    LONG refs;
+    BOOL external, destroyed;
+    struct marshal_lifetime_object *object;
+    IMarshal *marshal;
+    HRESULT marshal_hr, size_hr;
+    DWORD size;
+};
+
+static struct marshal_lifetime_surrogate *marshal_surrogate_from_iface(ISurrogate *iface)
+{
+    return CONTAINING_RECORD(iface, struct marshal_lifetime_surrogate, ISurrogate_iface);
+}
+
+static HRESULT WINAPI marshal_surrogate_query(ISurrogate *iface, REFIID iid, void **out)
+{
+    *out = NULL;
+    if (!IsEqualIID(iid, &IID_IUnknown) && !IsEqualIID(iid, &IID_ISurrogate)) return E_NOINTERFACE;
+    *out = iface;
+    ISurrogate_AddRef(iface);
+    return S_OK;
+}
+
+static ULONG WINAPI marshal_surrogate_addref(ISurrogate *iface)
+{
+    return InterlockedIncrement(&marshal_surrogate_from_iface(iface)->refs);
+}
+
+static ULONG WINAPI marshal_surrogate_release(ISurrogate *iface)
+{
+    return InterlockedDecrement(&marshal_surrogate_from_iface(iface)->refs);
+}
+
+static HRESULT WINAPI marshal_surrogate_load(ISurrogate *iface, REFCLSID clsid)
+{
+    ok(0, "Unexpected LoadDllServer call.\n");
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI marshal_surrogate_free(ISurrogate *iface)
+{
+    struct marshal_lifetime_surrogate *surrogate = marshal_surrogate_from_iface(iface);
+
+    surrogate->object = create_marshal_lifetime_object(surrogate->external, &surrogate->destroyed);
+    if (!surrogate->object) return E_OUTOFMEMORY;
+    surrogate->marshal_hr = CoGetStandardMarshal(&IID_IUnknown, &surrogate->object->IUnknown_iface,
+            MSHCTX_INPROC, NULL, MSHLFLAGS_TABLESTRONG, &surrogate->marshal);
+    if (surrogate->marshal)
+        surrogate->size_hr = IMarshal_GetMarshalSizeMax(surrogate->marshal, &IID_IUnknown,
+                &surrogate->object->IUnknown_iface, MSHCTX_INPROC, NULL, MSHLFLAGS_TABLESTRONG,
+                &surrogate->size);
+    return S_OK;
+}
+
+static const ISurrogateVtbl marshal_surrogate_vtbl =
+{
+    marshal_surrogate_query, marshal_surrogate_addref, marshal_surrogate_release,
+    marshal_surrogate_load, marshal_surrogate_free
+};
+
+static void test_standard_marshal_reentry(void)
+{
+    static struct marshal_lifetime_surrogate surrogates[4];
+    struct marshal_lifetime_surrogate *surrogate;
+    unsigned int i;
+    DWORD size;
+    HRESULT hr;
+
+    for (i = 0; i < ARRAY_SIZE(surrogates); ++i)
+    {
+        winetest_push_context("shutdown reentry, external %u, disconnect %u", i & 1, i >= 2);
+        /* Keep failed-run callback state valid if an implementation retains
+         * a registration or object past CoUninitialize. */
+        surrogate = &surrogates[i];
+        memset(surrogate, 0, sizeof(*surrogate));
+        surrogate->ISurrogate_iface.lpVtbl = &marshal_surrogate_vtbl;
+        surrogate->refs = 1;
+        surrogate->external = i & 1;
+        surrogate->marshal_hr = surrogate->size_hr = E_UNEXPECTED;
+        hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+        ok(hr == S_OK, "Got initialize hr %#lx.\n", hr);
+        if (FAILED(hr)) { winetest_pop_context(); continue; }
+        hr = CoRegisterSurrogate(&surrogate->ISurrogate_iface);
+        ok(hr == S_OK, "Got register hr %#lx.\n", hr);
+        CoUninitialize();
+        ok(surrogate->refs == 1, "Surrogate still has %ld references.\n", surrogate->refs);
+        ok(surrogate->marshal_hr == S_OK && surrogate->marshal, "Got marshaler %p, hr %#lx.\n",
+                surrogate->marshal, surrogate->marshal_hr);
+        ok(surrogate->size_hr == S_OK && surrogate->size, "Got callback size hr %#lx, size %lu.\n",
+                surrogate->size_hr, surrogate->size);
+        if (surrogate->marshal)
+        {
+            size = 0;
+            hr = IMarshal_GetMarshalSizeMax(surrogate->marshal, &IID_IUnknown,
+                    &surrogate->object->IUnknown_iface, MSHCTX_INPROC, NULL, MSHLFLAGS_TABLESTRONG, &size);
+            ok(hr == E_UNEXPECTED, "Got size hr %#lx after shutdown.\n", hr);
+        }
+        if (surrogate->object) IUnknown_Release(&surrogate->object->IUnknown_iface);
+        if (surrogate->marshal)
+        {
+            ok(!surrogate->destroyed, "Late object destroyed while its marshaler is held.\n");
+            if (i >= 2)
+            {
+                hr = IMarshal_DisconnectObject(surrogate->marshal, 0);
+                ok(hr == S_OK, "Got disconnect hr %#lx.\n", hr);
+                ok(surrogate->destroyed, "Disconnected late object is still held.\n");
+            }
+            IMarshal_Release(surrogate->marshal);
+        }
+        if (surrogate->object) ok(surrogate->destroyed, "Late object still held after final release.\n");
+        ISurrogate_Release(&surrogate->ISurrogate_iface);
+        winetest_pop_context();
+    }
+}
+
+static void test_CoGetStandardMarshal_lifetime(void)
+{
+    struct marshal_lifetime_object *object, *context_object;
+    IMarshal *marshal, *other;
+    BOOL destroyed, context_destroyed;
+    IStream *stream;
+    unsigned int i;
+    DWORD size;
+    HRESULT hr;
+
+    hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    if (FAILED(hr)) return;
+
+    for (i = 0; i < 2; ++i)
+    {
+        winetest_push_context("constructor, external %u", i);
+        object = create_marshal_lifetime_object(i, &destroyed);
+        ok(!!object, "Allocation failed.\n");
+        if (!object) { winetest_pop_context(); continue; }
+        marshal = other = NULL;
+        hr = CoGetStandardMarshal(&IID_IUnknown, &object->IUnknown_iface, MSHCTX_INPROC,
+                NULL, MSHLFLAGS_TABLESTRONG, &marshal);
+        ok(hr == S_OK, "Got hr %#lx.\n", hr);
+        hr = CoGetStandardMarshal(&IID_IUnknown, &object->IUnknown_iface, MSHCTX_INPROC,
+                NULL, MSHLFLAGS_TABLESTRONG, &other);
+        ok(hr == S_OK, "Got hr %#lx.\n", hr);
+        ok(marshal && marshal == other, "Got marshalers %p, %p.\n", marshal, other);
+        if (other) IMarshal_Release(other);
+        ok(!object->connections, "Constructor made %ld connections.\n", object->connections);
+        IUnknown_Release(&object->IUnknown_iface);
+        ok(!destroyed, "Object destroyed while marshaler held.\n");
+        if (marshal) IMarshal_Release(marshal);
+        ok(destroyed, "Object still held after marshaler release.\n");
+        winetest_pop_context();
+    }
+
+    for (i = 0; i < 3; ++i)
+    {
+        winetest_push_context("packet release, policy %u", i);
+        object = create_marshal_lifetime_object(i != 0, &destroyed);
+        ok(!!object, "Allocation failed.\n");
+        if (!object) { winetest_pop_context(); continue; }
+        object->disconnect_on_release = i == 2;
+        marshal = NULL;
+        stream = NULL;
+        hr = CoGetStandardMarshal(&IID_IUnknown, &object->IUnknown_iface, MSHCTX_INPROC,
+                NULL, MSHLFLAGS_TABLESTRONG, &marshal);
+        ok(hr == S_OK, "Got hr %#lx.\n", hr);
+        hr = CreateStreamOnHGlobal(NULL, TRUE, &stream);
+        ok(hr == S_OK, "Got hr %#lx.\n", hr);
+        if (marshal && stream)
+        {
+            hr = IMarshal_MarshalInterface(marshal, stream, &IID_IUnknown, &object->IUnknown_iface,
+                    MSHCTX_INPROC, NULL, MSHLFLAGS_TABLESTRONG);
+            ok(hr == S_OK, "Got marshal hr %#lx.\n", hr);
+            if (SUCCEEDED(hr))
+            {
+                IStream_Seek(stream, ullZero, STREAM_SEEK_SET, NULL);
+                hr = CoReleaseMarshalData(stream);
+                ok(hr == S_OK, "Got release hr %#lx.\n", hr);
+            }
+        }
+        ok(!object->connections, "Remaining connections %ld.\n", object->connections);
+        if (marshal)
+        {
+            size = 0;
+            hr = IMarshal_GetMarshalSizeMax(marshal, &IID_IUnknown, &object->IUnknown_iface,
+                    MSHCTX_INPROC, NULL, MSHLFLAGS_TABLESTRONG, &size);
+            ok(hr == S_OK && size, "Got size hr %#lx, size %lu after packet release.\n", hr, size);
+        }
+        IUnknown_Release(&object->IUnknown_iface);
+        ok(destroyed == (i != 1), "Unexpected object lifetime, destroyed %d.\n", destroyed);
+        if (marshal) IMarshal_Release(marshal);
+        if (stream) IStream_Release(stream);
+        ok(destroyed, "Object still held after final release.\n");
+        winetest_pop_context();
+    }
+
+    object = create_marshal_lifetime_object(TRUE, &destroyed);
+    ok(!!object, "Allocation failed.\n");
+    if (!object) { CoUninitialize(); return; }
+    marshal = NULL;
+    hr = CoGetStandardMarshal(&IID_IUnknown, &object->IUnknown_iface, MSHCTX_INPROC,
+            NULL, MSHLFLAGS_TABLESTRONG, &marshal);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    CoUninitialize();
+    ok(object->refs == 1, "Object still has %ld references.\n", object->refs);
+    stream = NULL;
+    hr = CreateStreamOnHGlobal(NULL, TRUE, &stream);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    if (marshal)
+    {
+        size = 0;
+        hr = IMarshal_GetMarshalSizeMax(marshal, &IID_IUnknown, &object->IUnknown_iface,
+                MSHCTX_INPROC, NULL, MSHLFLAGS_TABLESTRONG, &size);
+        ok(hr == E_UNEXPECTED, "Got size hr %#lx.\n", hr);
+        hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+        ok(hr == S_OK, "Got initialize hr %#lx.\n", hr);
+        if (SUCCEEDED(hr))
+        {
+            hr = IMarshal_GetMarshalSizeMax(marshal, &IID_IUnknown, &object->IUnknown_iface,
+                    MSHCTX_INPROC, NULL, MSHLFLAGS_TABLESTRONG, &size);
+            ok(hr == E_UNEXPECTED, "Got size hr %#lx before initializing the object table.\n", hr);
+            context_object = create_marshal_lifetime_object(FALSE, &context_destroyed);
+            ok(!!context_object, "Allocation failed.\n");
+            if (context_object)
+            {
+                other = NULL;
+                hr = CoGetStandardMarshal(&IID_IUnknown, &context_object->IUnknown_iface, MSHCTX_INPROC,
+                        NULL, MSHLFLAGS_TABLESTRONG, &other);
+                ok(hr == S_OK, "Got context constructor hr %#lx.\n", hr);
+                if (other) IMarshal_Release(other);
+                IUnknown_Release(&context_object->IUnknown_iface);
+                ok(context_destroyed, "Context object is still held.\n");
+                size = 0;
+                hr = IMarshal_GetMarshalSizeMax(marshal, &IID_IUnknown, &object->IUnknown_iface,
+                        MSHCTX_INPROC, NULL, MSHLFLAGS_TABLESTRONG, &size);
+                ok(hr == S_OK && size, "Got size hr %#lx, size %lu after creating another identity.\n", hr, size);
+            }
+            CoUninitialize();
+        }
+        if (stream)
+        {
+            hr = IMarshal_MarshalInterface(marshal, stream, &IID_IUnknown, &object->IUnknown_iface,
+                    MSHCTX_INPROC, NULL, MSHLFLAGS_TABLESTRONG);
+            ok(hr == CO_E_OBJNOTCONNECTED, "Got marshal hr %#lx.\n", hr);
+        }
+        IMarshal_Release(marshal);
+    }
+    if (stream) IStream_Release(stream);
+    IUnknown_Release(&object->IUnknown_iface);
+    ok(destroyed, "Object still held after apartment shutdown.\n");
+    test_standard_marshal_reentry();
+}
+
 static void test_CoGetStandardMarshal_initialization(void)
 {
     static const DWORD models[] = { COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED };
@@ -5262,6 +5631,7 @@ START_TEST(marshal)
     register_test_window();
 
     test_CoGetStandardMarshal_initialization();
+    test_CoGetStandardMarshal_lifetime();
     test_cocreateinstance_proxy();
     test_implicit_mta();
     test_mta_creation_thread_change_apartment();

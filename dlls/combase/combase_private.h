@@ -27,6 +27,7 @@ struct apartment
     struct list entry;
 
     LONG  refs;              /* refcount of the apartment (LOCK) */
+    LONG storage_refs;       /* metadata lifetime, independent of apartment membership (LOCK) */
     BOOL multi_threaded;     /* multi-threaded or single-threaded apartment? (RO) */
     DWORD tid;               /* thread id (RO) */
     OXID oxid;               /* object exporter ID (RO) */
@@ -34,6 +35,7 @@ struct apartment
     CRITICAL_SECTION cs;     /* thread safety */
     struct list proxies;     /* imported objects (CS cs) */
     struct list stubmgrs;    /* stub managers for exported objects (CS cs) */
+    BOOL object_table_initialized; /* standard marshaling context has been initialized (CS cs) */
     BOOL remunk_exported;    /* has the IRemUnknown interface for this apartment been created yet? (CS cs) */
     LONG remoting_started;   /* has the RPC system been started for this apartment? (LOCK) */
     struct list loaded_dlls; /* list of dlls loaded by this apartment (CS cs) */
@@ -112,6 +114,10 @@ static inline struct apartment* com_get_current_apt(void)
 HWND apartment_getwindow(const struct apartment *apt);
 HRESULT apartment_createwindowifneeded(struct apartment *apt);
 HRESULT apartment_register_surrogate(ISurrogate *surrogate);
+void apartment_addref_server_object(void);
+void apartment_release_server_object(void);
+void apartment_addref_storage(struct apartment *apt);
+void apartment_release_storage(struct apartment *apt);
 void apartment_freeunusedlibraries(struct apartment *apt, DWORD unload_delay);
 void apartment_global_cleanup(void);
 OXID apartment_getoxid(const struct apartment *apt);
@@ -185,6 +191,10 @@ struct apartment * apartment_findfromtid(DWORD tid);
 
 HRESULT marshal_object(struct apartment *apt, STDOBJREF *stdobjref, REFIID riid, IUnknown *object,
         DWORD dest_context, void *dest_context_data, MSHLFLAGS mshlflags);
+HRESULT marshal_internal_object(struct apartment *apt, STDOBJREF *stdobjref, REFIID iid, IUnknown *object,
+        DWORD context, void *context_data, MSHLFLAGS flags);
+HRESULT marshal_internal_interface(struct apartment *apt, IStream *stream, REFIID iid, IUnknown *object,
+        DWORD context, MSHLFLAGS flags);
 HRESULT unmarshal_object(const STDOBJREF *stdobjref, struct apartment *apt, MSHCTX dest_context,
         void *dest_context_data, REFIID riid, const OXID_INFO *oxid_info, void **object);
 
@@ -224,6 +234,7 @@ struct ifstub
     IPID              ipid;       /* RO */
     IUnknown         *iface;      /* RO */
     MSHLFLAGS         flags;      /* so we can enforce process-local marshalling rules (RO) */
+    BOOL              registered; /* owns an RPC interface registration */
     IRpcChannelBuffer*chan;       /* channel passed to IRpcStubBuffer::Invoke (RO) */
 };
 
@@ -231,13 +242,21 @@ struct ifstub
 struct stub_manager
 {
     struct list       entry;      /* entry in apartment stubmgr list (CS apt->cs) */
+    struct list       retired_entry; /* release-only lookup after owner retirement (CS retired_cs) */
     struct list       ifstubs;    /* list of active ifstubs for the object (CS lock) */
     CRITICAL_SECTION  lock;
     struct apartment *apt;        /* owning apt (RO) */
 
-    ULONG             extrefs;    /* number of 'external' references (CS lock) */
+    ULONG             extrefs;    /* counted RPC references sharing one connection (CS lock) */
+    ULONG             strongrefs; /* strong table entries and explicit locks (CS lock) */
     ULONG             refs;       /* internal reference count (CS apt->cs) */
     ULONG             weakrefs;   /* number of weak references (CS lock) */
+    BOOL              apartment_ref; /* implicit apartment/export reference (CS apt->cs) */
+    BOOL              retired;    /* created while its original apartment was retiring (RO) */
+    BOOL              release_connections; /* private disconnect closes connection notices (CS lock) */
+    struct stdmarshal *marshal;   /* cached public marshaler (writers: marshal_cs and lock) */
+    BOOL              internal;  /* apartment-owned RPC transport, not an application object (RO) */
+    BOOL              server_ref; /* strong application identity/export lifetime (CS lock) */
     OID               oid;        /* apartment-scoped unique identifier (RO) */
     IUnknown         *object;     /* the object we are managing the stub for (RO) */
     ULONG             next_ipid;  /* currently unused (LOCK) */
@@ -256,18 +275,27 @@ struct stub_manager
 };
 
 ULONG stub_manager_int_release(struct stub_manager *stub_manager);
+BOOL stub_manager_try_addref(struct stub_manager *manager);
+void stub_manager_release_apartment_ref(struct stub_manager *manager);
+void apartment_disconnect_stub_managers(struct apartment *apt);
+void apartment_register_retired_stub_managers(struct apartment *apt);
+void disconnect_standard_marshal(struct stub_manager *manager);
 struct stub_manager * get_stub_manager_from_object(struct apartment *apt, IUnknown *object, BOOL alloc);
-void stub_manager_disconnect(struct stub_manager *m);
-ULONG stub_manager_ext_addref(struct stub_manager *m, ULONG refs, BOOL tableweak);
-ULONG stub_manager_ext_release(struct stub_manager *m, ULONG refs, BOOL tableweak, BOOL last_unlock_releases);
+struct stub_manager *get_internal_stub_manager(struct apartment *apt, IUnknown *object);
+void stub_manager_addref_server_object(struct stub_manager *manager);
+void stub_manager_disconnect(struct stub_manager *m, BOOL release_connections);
+void stub_manager_disconnect_object(struct apartment *apt, IUnknown *object);
+ULONG stub_manager_ext_addref(struct stub_manager *m, ULONG refs, MSHLFLAGS flags);
+ULONG stub_manager_ext_release(struct stub_manager *m, ULONG refs, MSHLFLAGS flags, BOOL last_unlock_releases);
 struct stub_manager * get_stub_manager(struct apartment *apt, OID oid);
 struct stub_manager *get_stub_manager_from_stdobjref(struct apartment *apt, const STDOBJREF *stdobjref);
+struct stub_manager *get_retired_stub_manager(const STDOBJREF *stdobjref);
 void stub_manager_release_marshal_data(struct stub_manager *m, ULONG refs, const IPID *ipid, BOOL tableweak);
 BOOL stub_manager_is_table_marshaled(struct stub_manager *m, const IPID *ipid);
 BOOL stub_manager_notify_unmarshal(struct stub_manager *m, const IPID *ipid);
 struct ifstub * stub_manager_find_ifstub(struct stub_manager *m, REFIID iid, MSHLFLAGS flags);
-struct ifstub * stub_manager_new_ifstub(struct stub_manager *m, IRpcStubBuffer *sb, REFIID iid, DWORD dest_context,
-    void *dest_context_data, MSHLFLAGS flags);
+HRESULT stub_manager_new_ifstub(struct stub_manager *m, IRpcStubBuffer *sb, REFIID iid, DWORD dest_context,
+        void *dest_context_data, MSHLFLAGS flags, struct ifstub **stub);
 HRESULT ipid_get_dispatch_params(const IPID *ipid, struct apartment **stub_apt,
         struct stub_manager **manager, IRpcStubBuffer **stub, IRpcChannelBuffer **chan,
         IID *iid, IUnknown **iface);

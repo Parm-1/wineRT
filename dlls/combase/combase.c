@@ -3365,7 +3365,6 @@ ULONG WINAPI CoReleaseServerProcess(void)
  */
 HRESULT WINAPI CoDisconnectObject(IUnknown *object, DWORD reserved)
 {
-    struct stub_manager *manager;
     struct apartment *apt;
     IMarshal *marshal;
     HRESULT hr;
@@ -3389,14 +3388,7 @@ HRESULT WINAPI CoDisconnectObject(IUnknown *object, DWORD reserved)
         return CO_E_NOTINITIALIZED;
     }
 
-    manager = get_stub_manager_from_object(apt, object, FALSE);
-    if (manager)
-    {
-        stub_manager_disconnect(manager);
-        /* Release stub manager twice, to remove the apartment reference. */
-        stub_manager_int_release(manager);
-        stub_manager_int_release(manager);
-    }
+    stub_manager_disconnect_object(apt, object);
 
     /* Note: native is pretty broken here because it just silently
      * fails, without returning an appropriate error code if the object was
@@ -3435,9 +3427,9 @@ HRESULT WINAPI CoLockObjectExternal(IUnknown *object, BOOL lock, BOOL last_unloc
     }
 
     if (lock)
-        stub_manager_ext_addref(stubmgr, 1, FALSE);
+        stub_manager_ext_addref(stubmgr, 1, MSHLFLAGS_TABLESTRONG);
     else
-        stub_manager_ext_release(stubmgr, 1, FALSE, last_unlock_releases);
+        stub_manager_ext_release(stubmgr, 1, MSHLFLAGS_TABLESTRONG, last_unlock_releases);
 
     stub_manager_int_release(stubmgr);
     apartment_release(apt);

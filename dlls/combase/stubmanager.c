@@ -46,6 +46,16 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(ole);
 
+static struct list retired_managers = LIST_INIT(retired_managers);
+static CRITICAL_SECTION retired_cs;
+static CRITICAL_SECTION_DEBUG retired_cs_debug =
+{
+    0, 0, &retired_cs,
+    { &retired_cs_debug.ProcessLocksList, &retired_cs_debug.ProcessLocksList },
+    0, 0, { (DWORD_PTR)(__FILE__ ": retired identities") }
+};
+static CRITICAL_SECTION retired_cs = { &retired_cs_debug, -1, 0, 0, 0, 0 };
+
 /* generates an ipid in the following format (similar to native version):
  * Data1 = apartment-local ipid counter
  * Data2 = apartment creator thread ID, or 0 for an MTA.
@@ -69,56 +79,59 @@ static inline HRESULT generate_ipid(struct stub_manager *m, IPID *ipid)
     return S_OK;
 }
 
-/* registers a new interface stub COM object with the stub manager and returns registration record */
-struct ifstub * stub_manager_new_ifstub(struct stub_manager *m, IRpcStubBuffer *sb, REFIID iid, DWORD dest_context,
-    void *dest_context_data, MSHLFLAGS flags)
+/* Create outside the manager lock, then publish one stub per interface and flags. */
+HRESULT stub_manager_new_ifstub(struct stub_manager *m, IRpcStubBuffer *sb, REFIID iid, DWORD dest_context,
+        void *dest_context_data, MSHLFLAGS flags, struct ifstub **result)
 {
-    struct ifstub *stub;
+    struct ifstub *stub, *existing;
     HRESULT hr;
 
-    TRACE("oid=%s, stubbuffer=%p, iid=%s, dest_context=%lx\n", wine_dbgstr_longlong(m->oid), sb,
-          debugstr_guid(iid), dest_context);
-
-    stub = calloc(1, sizeof(struct ifstub));
-    if (!stub) return NULL;
-
-    hr = IUnknown_QueryInterface(m->object, iid, (void **)&stub->iface);
-    if (hr != S_OK)
-    {
-        free(stub);
-        return NULL;
-    }
-
-    hr = rpc_create_serverchannel(dest_context, dest_context_data, &stub->chan);
-    if (hr != S_OK)
-    {
-        IUnknown_Release(stub->iface);
-        free(stub);
-        return NULL;
-    }
+    *result = NULL;
+    if (!(stub = calloc(1, sizeof(*stub)))) return E_OUTOFMEMORY;
+    if (FAILED(hr = IUnknown_QueryInterface(m->object, iid, (void **)&stub->iface))) goto done;
+    if (FAILED(hr = rpc_create_serverchannel(dest_context, dest_context_data, &stub->chan))) goto done;
 
     stub->stubbuffer = sb;
     if (sb) IRpcStubBuffer_AddRef(sb);
-
     stub->flags = flags;
     stub->iid = *iid;
-
-    /* FIXME: find a cleaner way of identifying that we are creating an ifstub
-     * for the remunknown interface */
     if (flags & MSHLFLAGSP_REMUNKNOWN)
         stub->ipid = m->oxid_info.ipidRemUnknown;
-    else
-        generate_ipid(m, &stub->ipid);
+    else if (FAILED(hr = generate_ipid(m, &stub->ipid))) goto done;
 
     EnterCriticalSection(&m->lock);
-    list_add_head(&m->ifstubs, &stub->entry);
-    /* every normal marshal is counted so we don't allow more than we should */
-    if (flags & MSHLFLAGS_NORMAL) m->norm_refs++;
+    if (m->disconnected)
+        hr = CO_E_OBJNOTCONNECTED;
+    else
+    {
+        LIST_FOR_EACH_ENTRY(existing, &m->ifstubs, struct ifstub, entry)
+        {
+            if (IsEqualIID(iid, &existing->iid) && flags == existing->flags)
+            {
+                *result = existing;
+                break;
+            }
+        }
+        if (!*result && SUCCEEDED(hr = m->retired ? S_OK : rpc_register_interface(iid)))
+        {
+            stub->registered = !m->retired;
+            list_add_head(&m->ifstubs, &stub->entry);
+            if (flags & MSHLFLAGS_NORMAL) m->norm_refs++;
+            *result = stub;
+            stub = NULL;
+        }
+    }
     LeaveCriticalSection(&m->lock);
 
-    TRACE("ifstub %p created with ipid %s\n", stub, debugstr_guid(&stub->ipid));
-
-    return stub;
+done:
+    if (stub)
+    {
+        if (stub->stubbuffer) IRpcStubBuffer_Release(stub->stubbuffer);
+        if (stub->chan) IRpcChannelBuffer_Release(stub->chan);
+        if (stub->iface) IUnknown_Release(stub->iface);
+        free(stub);
+    }
+    return hr;
 }
 
 static void stub_manager_delete_ifstub(struct stub_manager *m, struct ifstub *ifstub)
@@ -127,7 +140,7 @@ static void stub_manager_delete_ifstub(struct stub_manager *m, struct ifstub *if
 
     list_remove(&ifstub->entry);
 
-    if (!m->disconnected)
+    if (ifstub->registered)
         rpc_unregister_interface(&ifstub->iid, TRUE);
 
     if (ifstub->stubbuffer) IRpcStubBuffer_Release(ifstub->stubbuffer);
@@ -174,12 +187,14 @@ struct ifstub * stub_manager_find_ifstub(struct stub_manager *m, REFIID iid, MSH
     return result;
 }
 
+static void stub_manager_delete(struct stub_manager *manager);
+
 /* creates a new stub manager and adds it into the apartment. caller must
  * release stub manager when it is no longer required. the apartment and
  * external refs together take one implicit ref */
-static struct stub_manager *new_stub_manager(struct apartment *apt, IUnknown *object)
+static struct stub_manager *new_stub_manager(struct apartment *apt, IUnknown *object, BOOL internal)
 {
-    struct stub_manager *sm;
+    struct stub_manager *sm, *existing;
     HRESULT hres;
 
     assert(apt);
@@ -188,6 +203,7 @@ static struct stub_manager *new_stub_manager(struct apartment *apt, IUnknown *ob
     if (!sm) return NULL;
 
     list_init(&sm->ifstubs);
+    list_init(&sm->retired_entry);
 
     InitializeCriticalSectionEx(&sm->lock, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO);
     sm->lock.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": stub_manager");
@@ -195,10 +211,14 @@ static struct stub_manager *new_stub_manager(struct apartment *apt, IUnknown *ob
     IUnknown_AddRef(object);
     sm->object = object;
     sm->apt    = apt;
+    apartment_addref_storage(apt);
+    sm->retired = apt->being_destroyed;
+    sm->internal = internal;
 
     /* start off with 2 references because the stub is in the apartment
      * and the caller will also hold a reference */
     sm->refs   = 2;
+    sm->apartment_ref = TRUE;
     sm->weakrefs = 0;
 
     sm->oxid_info.dwPid = GetCurrentProcessId();
@@ -232,7 +252,21 @@ static struct stub_manager *new_stub_manager(struct apartment *apt, IUnknown *ob
         sm->extern_conn = NULL;
 
     EnterCriticalSection(&apt->cs);
+    LIST_FOR_EACH_ENTRY(existing, &apt->stubmgrs, struct stub_manager, entry)
+    {
+        BOOL found;
+
+        EnterCriticalSection(&existing->lock);
+        found = existing->object == object && !existing->disconnected;
+        LeaveCriticalSection(&existing->lock);
+        if (!found) continue;
+        ++existing->refs;
+        LeaveCriticalSection(&apt->cs);
+        stub_manager_delete(sm);
+        return existing;
+    }
     sm->oid = apt->oidc++;
+    apt->object_table_initialized = TRUE;
     list_add_head(&apt->stubmgrs, &sm->entry);
     LeaveCriticalSection(&apt->cs);
 
@@ -241,27 +275,56 @@ static struct stub_manager *new_stub_manager(struct apartment *apt, IUnknown *ob
     return sm;
 }
 
-void stub_manager_disconnect(struct stub_manager *m)
+/* Mark before dropping the lock. No new interface can be published afterward. */
+static BOOL stub_manager_disconnect_locked(struct stub_manager *m)
+{
+    if (m->disconnected) return FALSE;
+    m->disconnected = TRUE;
+    return TRUE;
+}
+
+static void stub_manager_finish_disconnect(struct stub_manager *m)
 {
     struct ifstub *ifstub;
 
-    EnterCriticalSection(&m->lock);
-    if (!m->disconnected)
+    LIST_FOR_EACH_ENTRY(ifstub, &m->ifstubs, struct ifstub, entry)
     {
-        LIST_FOR_EACH_ENTRY(ifstub, &m->ifstubs, struct ifstub, entry)
-            rpc_unregister_interface(&ifstub->iid, FALSE);
-
-        m->disconnected = TRUE;
+        if (!ifstub->registered) continue;
+        rpc_unregister_interface(&ifstub->iid, FALSE);
+        ifstub->registered = FALSE;
     }
+    disconnect_standard_marshal(m);
+}
+
+void stub_manager_disconnect(struct stub_manager *m, BOOL release_connections)
+{
+    BOOL disconnect;
+
+    EnterCriticalSection(&m->lock);
+    m->release_connections |= release_connections;
+    disconnect = stub_manager_disconnect_locked(m);
     LeaveCriticalSection(&m->lock);
+    if (disconnect) stub_manager_finish_disconnect(m);
 }
 
 /* caller must remove stub manager from apartment prior to calling this function */
 static void stub_manager_delete(struct stub_manager *m)
 {
     struct list *cursor;
+    struct apartment *apt = m->apt;
+    BOOL server_ref = m->server_ref;
 
     TRACE("destroying %p (oid=%s)\n", m, wine_dbgstr_longlong(m->oid));
+
+    /* Publication happens at the end of apartment teardown. An unpublished
+     * construction failure needs no registry lock under its caller's locks. */
+    if (!list_empty(&m->retired_entry))
+    {
+        EnterCriticalSection(&retired_cs);
+        list_remove(&m->retired_entry);
+        LeaveCriticalSection(&retired_cs);
+    }
+    disconnect_standard_marshal(m);
 
     /* release every ifstub */
     while ((cursor = list_head(&m->ifstubs)))
@@ -272,13 +335,18 @@ static void stub_manager_delete(struct stub_manager *m)
 
     if (m->extern_conn)
     {
-        if (m->extrefs && m->apt->being_destroyed)
+        if (m->release_connections || apt->being_destroyed)
         {
+            ULONG connections = !!m->extrefs + m->strongrefs;
+
             m->extrefs = 0;
-            IExternalConnection_ReleaseConnection(m->extern_conn, EXTCONN_STRONG, 0, FALSE);
+            m->strongrefs = 0;
+            while (connections--)
+                IExternalConnection_ReleaseConnection(m->extern_conn, EXTCONN_STRONG, 0, FALSE);
         }
-        IExternalConnection_Release(m->extern_conn);
     }
+
+    if (m->extern_conn) IExternalConnection_Release(m->extern_conn);
 
     CoTaskMemFree(m->oxid_info.psa);
 
@@ -286,7 +354,7 @@ static void stub_manager_delete(struct stub_manager *m)
      * that on winxp+ those crashes are caught and ignored. */
     __TRY
     {
-        IUnknown_Release(m->object);
+        if (m->object) IUnknown_Release(m->object);
     }
     __EXCEPT_PAGE_FAULT
     {
@@ -298,6 +366,8 @@ static void stub_manager_delete(struct stub_manager *m)
     DeleteCriticalSection(&m->lock);
 
     free(m);
+    if (server_ref) apartment_release_server_object();
+    apartment_release_storage(apt);
 }
 
 /* increments the internal refcount */
@@ -314,11 +384,84 @@ static ULONG stub_manager_int_addref(struct stub_manager *m)
     return refs;
 }
 
+/* The caller keeps the apartment alive and protects a weak manager pointer
+ * against deletion. Do not resurrect a manager already removed from the list. */
+BOOL stub_manager_try_addref(struct stub_manager *m)
+{
+    BOOL alive;
+
+    EnterCriticalSection(&m->apt->cs);
+    EnterCriticalSection(&m->lock);
+    if ((alive = m->refs && !m->disconnected)) ++m->refs;
+    LeaveCriticalSection(&m->lock);
+    LeaveCriticalSection(&m->apt->cs);
+    return alive;
+}
+
+void stub_manager_release_apartment_ref(struct stub_manager *m)
+{
+    BOOL release;
+
+    EnterCriticalSection(&m->apt->cs);
+    release = m->apartment_ref;
+    m->apartment_ref = FALSE;
+    LeaveCriticalSection(&m->apt->cs);
+    if (release) stub_manager_int_release(m);
+}
+
+/* Unlink before calling out. A manager used by an in-flight operation can
+ * finish later; its metadata reference keeps the retired apartment valid. */
+void apartment_disconnect_stub_managers(struct apartment *apt)
+{
+    struct stub_manager *manager;
+    struct list *entry;
+    BOOL release;
+
+    for (;;)
+    {
+        EnterCriticalSection(&apt->cs);
+        if (!(entry = list_head(&apt->stubmgrs)))
+        {
+            LeaveCriticalSection(&apt->cs);
+            break;
+        }
+        manager = LIST_ENTRY(entry, struct stub_manager, entry);
+        ++manager->refs;
+        list_remove(entry);
+        list_init(entry);
+        release = manager->apartment_ref;
+        manager->apartment_ref = FALSE;
+        LeaveCriticalSection(&apt->cs);
+
+        stub_manager_disconnect(manager, TRUE);
+        if (release) stub_manager_int_release(manager);
+        stub_manager_int_release(manager);
+    }
+}
+
+void apartment_register_retired_stub_managers(struct apartment *apt)
+{
+    struct stub_manager *manager;
+
+    /* Match the lookup lock order. No application code runs in this section. */
+    EnterCriticalSection(&retired_cs);
+    EnterCriticalSection(&apt->cs);
+    LIST_FOR_EACH_ENTRY(manager, &apt->stubmgrs, struct stub_manager, entry)
+    {
+        assert(manager->retired);
+        assert(list_empty(&manager->retired_entry));
+        list_add_head(&retired_managers, &manager->retired_entry);
+    }
+    LeaveCriticalSection(&apt->cs);
+    LeaveCriticalSection(&retired_cs);
+}
+
 /* decrements the internal refcount */
 ULONG stub_manager_int_release(struct stub_manager *m)
 {
     ULONG refs;
     struct apartment *apt = m->apt;
+    BOOL release_server = FALSE;
 
     EnterCriticalSection(&apt->cs);
     refs = --m->refs;
@@ -328,12 +471,24 @@ ULONG stub_manager_int_release(struct stub_manager *m)
     /* remove from apartment so no other thread can access it... */
     if (!refs)
         list_remove(&m->entry);
+    else if (refs == 1 && m->apartment_ref)
+    {
+        EnterCriticalSection(&m->lock);
+        if (m->server_ref && !m->marshal && !m->extrefs && !m->strongrefs)
+        {
+            m->server_ref = FALSE;
+            release_server = TRUE;
+        }
+        LeaveCriticalSection(&m->lock);
+    }
 
     LeaveCriticalSection(&apt->cs);
 
     /* ... so now we can delete it without being inside the apartment critsec */
     if (!refs)
         stub_manager_delete(m);
+    else if (release_server)
+        apartment_release_server_object();
 
     return refs;
 }
@@ -341,23 +496,20 @@ ULONG stub_manager_int_release(struct stub_manager *m)
 /* gets the stub manager associated with an object - caller must have
  * a reference to the apartment while a reference to the stub manager is held.
  * it must also call release on the stub manager when it is no longer needed */
-struct stub_manager * get_stub_manager_from_object(struct apartment *apt, IUnknown *obj, BOOL alloc)
+static struct stub_manager *get_stub_manager_for_identity(struct apartment *apt, IUnknown *object,
+        BOOL alloc, BOOL internal)
 {
     struct stub_manager *result = NULL, *m;
-    IUnknown *object;
-    HRESULT hres;
-
-    hres = IUnknown_QueryInterface(obj, &IID_IUnknown, (void**)&object);
-    if (FAILED(hres))
-    {
-        ERR("QueryInterface(IID_IUnknown failed): %#lx\n", hres);
-        return NULL;
-    }
 
     EnterCriticalSection(&apt->cs);
     LIST_FOR_EACH_ENTRY(m, &apt->stubmgrs, struct stub_manager, entry)
     {
-        if (m->object == object)
+        BOOL found;
+
+        EnterCriticalSection(&m->lock);
+        found = m->object == object && !m->disconnected;
+        LeaveCriticalSection(&m->lock);
+        if (found)
         {
             result = m;
             stub_manager_int_addref(result);
@@ -373,15 +525,68 @@ struct stub_manager * get_stub_manager_from_object(struct apartment *apt, IUnkno
     else if (alloc)
     {
         TRACE("not found, creating new stub manager...\n");
-        result = new_stub_manager(apt, object);
+        result = new_stub_manager(apt, object, internal);
     }
     else
     {
         TRACE("not found for object %p\n", object);
     }
 
-    IUnknown_Release(object);
-    return result;    
+    return result;
+}
+
+static struct stub_manager *get_stub_manager_for_object(struct apartment *apt, IUnknown *obj,
+        BOOL alloc, BOOL internal)
+{
+    struct stub_manager *manager;
+    IUnknown *identity;
+    HRESULT hr;
+
+    if (FAILED(hr = IUnknown_QueryInterface(obj, &IID_IUnknown, (void **)&identity)))
+    {
+        ERR("QueryInterface(IID_IUnknown) failed: %#lx\n", hr);
+        return NULL;
+    }
+    manager = get_stub_manager_for_identity(apt, identity, alloc, internal);
+    IUnknown_Release(identity);
+    return manager;
+}
+
+void stub_manager_disconnect_object(struct apartment *apt, IUnknown *object)
+{
+    struct stub_manager *manager;
+    IUnknown *identity;
+
+    if (FAILED(IUnknown_QueryInterface(object, &IID_IUnknown, (void **)&identity))) return;
+    if ((manager = get_stub_manager_for_identity(apt, identity, FALSE, FALSE)))
+    {
+        stub_manager_disconnect(manager, FALSE);
+        stub_manager_release_apartment_ref(manager);
+        stub_manager_int_release(manager);
+    }
+    /* Destruction can call the surrogate. Keep the argument's canonical
+     * reference alive until that call has returned. */
+    IUnknown_Release(identity);
+}
+
+struct stub_manager *get_stub_manager_from_object(struct apartment *apt, IUnknown *object, BOOL alloc)
+{
+    return get_stub_manager_for_object(apt, object, alloc, FALSE);
+}
+
+struct stub_manager *get_internal_stub_manager(struct apartment *apt, IUnknown *object)
+{
+    return get_stub_manager_for_object(apt, object, TRUE, TRUE);
+}
+
+/* Called with the manager lock held. Counter updates cannot call user code. */
+void stub_manager_addref_server_object(struct stub_manager *manager)
+{
+    if (!manager->internal && !manager->server_ref)
+    {
+        manager->server_ref = TRUE;
+        apartment_addref_server_object();
+    }
 }
 
 /* gets the stub manager associated with an object id - caller must have
@@ -411,66 +616,109 @@ struct stub_manager * get_stub_manager(struct apartment *apt, OID oid)
     return result;
 }
 
-/* add some external references (ie from a client that unmarshaled an ifptr) */
-ULONG stub_manager_ext_addref(struct stub_manager *m, ULONG refs, BOOL tableweak)
+/* RPC references share one connection. Each table-strong entry or explicit
+ * lock has its own connection; weak entries have none. */
+ULONG stub_manager_ext_addref(struct stub_manager *m, ULONG refs, MSHLFLAGS flags)
 {
-    BOOL first_extern_ref;
-    ULONG rc;
+    ULONG rc, connections = 0;
 
+    EnterCriticalSection(&m->apt->cs);
     EnterCriticalSection(&m->lock);
 
-    first_extern_ref = refs && !m->extrefs;
+    if (m->disconnected)
+    {
+        LeaveCriticalSection(&m->lock);
+        LeaveCriticalSection(&m->apt->cs);
+        return 0;
+    }
 
-    /* make sure we don't overflow extrefs */
-    refs = min(refs, (ULONG_MAX-1 - m->extrefs));
-    rc = (m->extrefs += refs);
+    refs = min(refs, ULONG_MAX - 1 - m->extrefs - m->strongrefs - m->weakrefs);
+    if (!m->apartment_ref && refs)
+    {
+        m->apartment_ref = TRUE;
+        ++m->refs;
+    }
 
-    if (tableweak)
-        rc += ++m->weakrefs;
+    if (flags == MSHLFLAGS_TABLEWEAK)
+        m->weakrefs += refs;
+    else
+    {
+        if (flags == MSHLFLAGS_TABLESTRONG)
+        {
+            m->strongrefs += refs;
+            connections = refs;
+        }
+        else
+        {
+            connections = refs && !m->extrefs;
+            m->extrefs += refs;
+        }
+        if (refs) stub_manager_addref_server_object(m);
+    }
+    rc = m->extrefs + m->strongrefs + m->weakrefs;
 
     LeaveCriticalSection(&m->lock);
+    LeaveCriticalSection(&m->apt->cs);
 
     TRACE("added %lu refs to %p (oid %s), rc is now %lu\n", refs, m, wine_dbgstr_longlong(m->oid), rc);
 
-    /*
-     * NOTE: According to tests, creating a stub causes two AddConnection calls followed by
-     * one ReleaseConnection call (with fLastReleaseCloses=FALSE).
-     */
-    if(first_extern_ref && m->extern_conn)
-        IExternalConnection_AddConnection(m->extern_conn, EXTCONN_STRONG, 0);
+    if (m->extern_conn)
+        while (connections--)
+            IExternalConnection_AddConnection(m->extern_conn, EXTCONN_STRONG, 0);
 
     return rc;
 }
 
 /* remove some external references */
-ULONG stub_manager_ext_release(struct stub_manager *m, ULONG refs, BOOL tableweak, BOOL last_unlock_releases)
+ULONG stub_manager_ext_release(struct stub_manager *m, ULONG refs, MSHLFLAGS flags, BOOL last_unlock_releases)
 {
-    BOOL last_extern_ref;
-    ULONG rc;
+    BOOL disconnect, release = FALSE;
+    ULONG rc, connections = 0;
 
+    EnterCriticalSection(&m->apt->cs);
     EnterCriticalSection(&m->lock);
 
-    /* make sure we don't underflow extrefs */
-    refs = min(refs, m->extrefs);
-    rc = (m->extrefs -= refs);
-
-    if (tableweak)
-        --m->weakrefs;
+    if (flags == MSHLFLAGS_TABLEWEAK)
+    {
+        refs = min(refs, m->weakrefs);
+        m->weakrefs -= refs;
+    }
+    else if (flags == MSHLFLAGS_TABLESTRONG)
+    {
+        refs = min(refs, m->strongrefs);
+        m->strongrefs -= refs;
+        connections = refs;
+    }
+    else
+    {
+        refs = min(refs, m->extrefs);
+        m->extrefs -= refs;
+        connections = refs && !m->extrefs;
+    }
+    rc = m->extrefs + m->strongrefs;
     if (!last_unlock_releases)
         rc += m->weakrefs;
 
-    last_extern_ref = refs && !m->extrefs;
+    disconnect = connections && !m->extrefs && !m->strongrefs && last_unlock_releases && !m->extern_conn;
+    if (disconnect) disconnect = stub_manager_disconnect_locked(m);
+
+    if (!rc && (!m->marshal || disconnect) && !(m->extern_conn && last_unlock_releases && m->weakrefs))
+    {
+        release = m->apartment_ref;
+        m->apartment_ref = FALSE;
+    }
 
     LeaveCriticalSection(&m->lock);
+    LeaveCriticalSection(&m->apt->cs);
 
     TRACE("removed %lu refs from %p (oid %s), rc is now %lu\n", refs, m, wine_dbgstr_longlong(m->oid), rc);
 
-    if (last_extern_ref && m->extern_conn)
-        IExternalConnection_ReleaseConnection(m->extern_conn, EXTCONN_STRONG, 0, last_unlock_releases);
+    if (disconnect) stub_manager_finish_disconnect(m);
+    if (m->extern_conn)
+        while (connections--)
+            IExternalConnection_ReleaseConnection(m->extern_conn, EXTCONN_STRONG, 0, last_unlock_releases);
 
-    if (rc == 0)
-        if (!(m->extern_conn && last_unlock_releases && m->weakrefs))
-            stub_manager_int_release(m);
+    if (release) stub_manager_int_release(m);
 
     return rc;
 }
@@ -516,9 +764,42 @@ struct stub_manager *get_stub_manager_from_stdobjref(struct apartment *apt, cons
     return get_stub_manager_from_ipid(apt, &stdobjref->ipid, &ifstub);
 }
 
+/* These identities can release their old packets, but cannot dispatch calls
+ * in a later apartment which happens to reuse the original OXID. */
+static struct stub_manager *find_retired_stub_manager(const IPID *ipid, const OXID *oxid)
+{
+    struct stub_manager *manager, *result = NULL;
+
+    EnterCriticalSection(&retired_cs);
+    LIST_FOR_EACH_ENTRY(manager, &retired_managers, struct stub_manager, retired_entry)
+    {
+        if (oxid && manager->apt->oxid != *oxid) continue;
+        if (stub_manager_ipid_to_ifstub(manager, ipid) && stub_manager_try_addref(manager))
+        {
+            result = manager;
+            break;
+        }
+    }
+    LeaveCriticalSection(&retired_cs);
+    return result;
+}
+
+struct stub_manager *get_retired_stub_manager(const STDOBJREF *stdobjref)
+{
+    return find_retired_stub_manager(&stdobjref->ipid, &stdobjref->oxid);
+}
+
 static HRESULT ipid_to_ifstub(const IPID *ipid, struct apartment **stub_apt,
                               struct stub_manager **stubmgr_ret, struct ifstub **ifstub)
 {
+    struct stub_manager *retired;
+
+    if ((retired = find_retired_stub_manager(ipid, NULL)))
+    {
+        stub_manager_int_release(retired);
+        *stub_apt = NULL;
+        return RPC_E_DISCONNECTED;
+    }
     /* FIXME: hack for IRemUnknown */
     if (ipid->Data2 == 0xffff)
         *stub_apt = apartment_findfromoxid(*(const OXID *)ipid->Data4);
@@ -642,11 +923,11 @@ void stub_manager_release_marshal_data(struct stub_manager *m, ULONG refs, const
         return;
 
     if (ifstub->flags & MSHLFLAGS_TABLEWEAK)
-        refs = 0;
+        stub_manager_ext_release(m, 1, MSHLFLAGS_TABLEWEAK, FALSE);
     else if (ifstub->flags & MSHLFLAGS_TABLESTRONG)
-        refs = 1;
-
-    stub_manager_ext_release(m, refs, tableweak, !tableweak);
+        stub_manager_ext_release(m, 1, MSHLFLAGS_TABLESTRONG, TRUE);
+    else
+        stub_manager_ext_release(m, refs, MSHLFLAGS_NORMAL, !tableweak);
 }
 
 /* is an ifstub table marshaled? */
@@ -789,7 +1070,7 @@ static HRESULT WINAPI Rundown_RemAddRef(IRundown *iface,
             continue;
         }
 
-        stub_manager_ext_addref(stubmgr, InterfaceRefs[i].cPublicRefs, FALSE);
+        stub_manager_ext_addref(stubmgr, InterfaceRefs[i].cPublicRefs, MSHLFLAGS_NORMAL);
         if (InterfaceRefs[i].cPrivateRefs)
             FIXME("Adding %ld refs securely not implemented\n", InterfaceRefs[i].cPrivateRefs);
 
@@ -822,7 +1103,7 @@ static HRESULT WINAPI Rundown_RemRelease(IRundown *iface,
             break;
         }
 
-        stub_manager_ext_release(stubmgr, InterfaceRefs[i].cPublicRefs, FALSE, TRUE);
+        stub_manager_ext_release(stubmgr, InterfaceRefs[i].cPublicRefs, MSHLFLAGS_NORMAL, TRUE);
         if (InterfaceRefs[i].cPrivateRefs)
             FIXME("Releasing %ld refs securely not implemented\n", InterfaceRefs[i].cPrivateRefs);
 
@@ -983,7 +1264,7 @@ HRESULT start_apartment_remote_unknown(struct apartment *apt)
         {
             STDOBJREF stdobjref; /* dummy - not used */
             /* register it with the stub manager */
-            hr = marshal_object(apt, &stdobjref, &IID_IRundown, (IUnknown *)pRundown,
+            hr = marshal_internal_object(apt, &stdobjref, &IID_IRundown, (IUnknown *)pRundown,
                     MSHCTX_DIFFERENTMACHINE, NULL, MSHLFLAGS_NORMAL|MSHLFLAGSP_REMUNKNOWN);
             /* release our reference to the object as the stub manager will manage the life cycle for us */
             IRundown_Release(pRundown);
