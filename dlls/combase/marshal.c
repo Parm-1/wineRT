@@ -32,6 +32,9 @@
 WINE_DEFAULT_DEBUG_CHANNEL(ole);
 
 static HRESULT StdMarshalImpl_Construct(REFIID riid, DWORD dest_context, void *dest_context_data, void **object);
+static void fill_std_objref(OBJREF *objref, const GUID *iid, STDOBJREF *std);
+static HRESULT std_marshal_interface(IMarshal *marshal, IStream *stream, REFIID iid, IUnknown *object,
+        DWORD context, void *context_data, DWORD flags);
 
 HRESULT WINAPI RPC_CreateClientChannel(const OXID *oxid, const IPID *ipid,
                                 const OXID_INFO *oxid_info, const IID *iid,
@@ -541,6 +544,7 @@ done:
 HRESULT WINAPI CoMarshalInterface(IStream *stream, REFIID riid, IUnknown *unk,
         DWORD dest_context, void *pvDestContext, DWORD mshlFlags)
 {
+    BOOL standard = FALSE;
     IMarshal *marshal;
     HRESULT hr;
 
@@ -553,14 +557,20 @@ HRESULT WINAPI CoMarshalInterface(IStream *stream, REFIID riid, IUnknown *unk,
 
     hr = IUnknown_QueryInterface(unk, &IID_IMarshal, (void **)&marshal);
     if (hr != S_OK)
+    {
+        standard = TRUE;
         hr = CoGetStandardMarshal(riid, unk, dest_context, pvDestContext, mshlFlags, &marshal);
+    }
     if (hr != S_OK)
     {
         ERR("Failed to get marshaller, %#lx\n", hr);
         return hr;
     }
 
-    hr = marshal_interface(marshal, stream, riid, unk, dest_context, pvDestContext, mshlFlags);
+    if (standard)
+        hr = std_marshal_interface(marshal, stream, riid, unk, dest_context, pvDestContext, mshlFlags);
+    else
+        hr = marshal_interface(marshal, stream, riid, unk, dest_context, pvDestContext, mshlFlags);
     IMarshal_Release(marshal);
     return hr;
 }
@@ -664,7 +674,7 @@ static HRESULT read_std_objref(IStream *stream, struct OR_STANDARD *obj)
 
 static HRESULT std_release_marshal_data(IStream *stream, struct apartment *owner)
 {
-    struct stub_manager *stubmgr;
+    struct stub_manager *stubmgr = NULL;
     struct OR_STANDARD  obj;
     struct apartment *apt = owner;
     BOOL release_apartment = FALSE;
@@ -684,17 +694,19 @@ static HRESULT std_release_marshal_data(IStream *stream, struct apartment *owner
     /* Apartment teardown has already removed its OXID from the global list. */
     if (!apt || apt->oxid != obj.std.oxid)
     {
-        if (!(apt = apartment_findfromoxid(obj.std.oxid)))
-        {
-            WARN("Could not map OXID %s to apartment object\n",
-                    wine_dbgstr_longlong(obj.std.oxid));
-            return RPC_E_INVALID_OBJREF;
-        }
-        release_apartment = TRUE;
+        apt = apartment_findfromoxid(obj.std.oxid);
+        release_apartment = !!apt;
     }
 
     /* The export may already have been disconnected while a weak packet remained. */
-    if ((stubmgr = get_stub_manager_from_stdobjref(apt, &obj.std)))
+    if (apt) stubmgr = get_stub_manager_from_stdobjref(apt, &obj.std);
+    if (!stubmgr) stubmgr = get_retired_stub_manager(&obj.std);
+    if (!apt && !stubmgr)
+    {
+        WARN("Could not map OXID %s to apartment object\n", wine_dbgstr_longlong(obj.std.oxid));
+        return RPC_E_INVALID_OBJREF;
+    }
+    if (stubmgr)
     {
         stub_manager_release_marshal_data(stubmgr, obj.std.cPublicRefs, &obj.std.ipid, obj.std.flags & SORFP_TABLEWEAK);
         stub_manager_int_release(stubmgr);
@@ -782,11 +794,18 @@ static HRESULT std_unmarshal_interface(MSHCTX dest_context, void *dest_context_d
 
         /* unref the ifstub. FIXME: only do this on success? */
         if (!stub_manager_is_table_marshaled(stubmgr, &obj.std.ipid))
-            stub_manager_ext_release(stubmgr, obj.std.cPublicRefs, obj.std.flags & SORFP_TABLEWEAK, FALSE);
+            stub_manager_ext_release(stubmgr, obj.std.cPublicRefs, MSHLFLAGS_NORMAL, FALSE);
 
         stub_manager_int_release(stubmgr);
         apartment_release(apt);
         return hres;
+    }
+
+    if ((stubmgr = get_retired_stub_manager(&obj.std)))
+    {
+        stub_manager_int_release(stubmgr);
+        apartment_release(apt);
+        return RPC_E_DISCONNECTED;
     }
 
     /* notify stub manager about unmarshal if process-local object.
@@ -909,23 +928,13 @@ static inline HRESULT get_facbuf_for_iid(REFIID riid, IPSFactoryBuffer **facbuf)
     return CoGetClassObject(&clsid, CLSCTX_INPROC_SERVER | CLSCTX_PS_DLL, NULL, &IID_IPSFactoryBuffer, (void **)facbuf);
 }
 
-/* marshals an object into a STDOBJREF structure */
-HRESULT marshal_object(struct apartment *apt, STDOBJREF *stdobjref, REFIID riid, IUnknown *object,
-    DWORD dest_context, void *dest_context_data, MSHLFLAGS mshlflags)
+/* The caller owns the manager reference and handles failed-export cleanup. */
+static HRESULT marshal_stub_manager(struct stub_manager *manager, STDOBJREF *stdobjref, REFIID riid,
+        DWORD dest_context, void *dest_context_data, MSHLFLAGS mshlflags)
 {
-    struct stub_manager *manager;
-    struct ifstub       *ifstub;
-    BOOL                 tablemarshal;
-    HRESULT              hr;
-
-    stdobjref->oxid = apartment_getoxid(apt);
-
-    hr = apartment_createwindowifneeded(apt);
-    if (hr != S_OK)
-        return hr;
-
-    if (!(manager = get_stub_manager_from_object(apt, object, TRUE)))
-        return E_OUTOFMEMORY;
+    struct ifstub *ifstub;
+    BOOL tablemarshal;
+    HRESULT hr = S_OK;
 
     stdobjref->flags = SORF_NULL;
     if (mshlflags & MSHLFLAGS_TABLEWEAK)
@@ -962,42 +971,102 @@ HRESULT marshal_object(struct apartment *apt, STDOBJREF *stdobjref, REFIID riid,
         }
 
         if (hr == S_OK) {
-            ifstub = stub_manager_new_ifstub(manager, stub, riid, dest_context, dest_context_data, mshlflags);
-            if (!ifstub)
-                hr = E_OUTOFMEMORY;
+            hr = stub_manager_new_ifstub(manager, stub, riid, dest_context, dest_context_data, mshlflags, &ifstub);
         }
         if (stub) IRpcStubBuffer_Release(stub);
 
-        if (hr != S_OK) {
-            stub_manager_int_release(manager);
-            /* destroy the stub manager if it has no ifstubs by releasing
-             * zero external references */
-            stub_manager_ext_release(manager, 0, FALSE, TRUE);
-            return hr;
-        }
+        if (hr != S_OK) return hr;
     }
 
     if (!tablemarshal)
     {
         stdobjref->cPublicRefs = NORMALEXTREFS;
-        stub_manager_ext_addref(manager, stdobjref->cPublicRefs, FALSE);
+        if (!stub_manager_ext_addref(manager, stdobjref->cPublicRefs, MSHLFLAGS_NORMAL)) return CO_E_OBJNOTCONNECTED;
     }
     else
     {
         stdobjref->cPublicRefs = 0;
         if (mshlflags & MSHLFLAGS_TABLESTRONG)
-            stub_manager_ext_addref(manager, 1, FALSE);
+        {
+            if (!stub_manager_ext_addref(manager, 1, MSHLFLAGS_TABLESTRONG)) return CO_E_OBJNOTCONNECTED;
+        }
         else
-            stub_manager_ext_addref(manager, 0, TRUE);
+        {
+            if (!stub_manager_ext_addref(manager, 1, MSHLFLAGS_TABLEWEAK)) return CO_E_OBJNOTCONNECTED;
+        }
     }
-
-    /* FIXME: check return value */
-    rpc_register_interface(riid);
 
     stdobjref->ipid = ifstub->ipid;
 
-    stub_manager_int_release(manager);
     return S_OK;
+}
+
+static HRESULT marshal_object_with_role(struct apartment *apt, STDOBJREF *stdobjref, REFIID riid,
+        IUnknown *object, DWORD dest_context, void *dest_context_data, MSHLFLAGS mshlflags, BOOL internal)
+{
+    struct stub_manager *manager;
+    HRESULT hr;
+
+    stdobjref->oxid = apartment_getoxid(apt);
+    if ((hr = apartment_createwindowifneeded(apt)) != S_OK) return hr;
+    manager = internal ? get_internal_stub_manager(apt, object) : get_stub_manager_from_object(apt, object, TRUE);
+    if (!manager) return E_OUTOFMEMORY;
+
+    hr = marshal_stub_manager(manager, stdobjref, riid, dest_context, dest_context_data, mshlflags);
+    if (hr != S_OK)
+    {
+        /* Drop the implicit reference when no interface was exported. */
+        stub_manager_ext_release(manager, 0, MSHLFLAGS_NORMAL, TRUE);
+    }
+    stub_manager_int_release(manager);
+    return hr;
+}
+
+HRESULT marshal_object(struct apartment *apt, STDOBJREF *stdobjref, REFIID iid, IUnknown *object,
+        DWORD context, void *context_data, MSHLFLAGS flags)
+{
+    return marshal_object_with_role(apt, stdobjref, iid, object, context, context_data, flags, FALSE);
+}
+
+HRESULT marshal_internal_object(struct apartment *apt, STDOBJREF *stdobjref, REFIID iid, IUnknown *object,
+        DWORD context, void *context_data, MSHLFLAGS flags)
+{
+    return marshal_object_with_role(apt, stdobjref, iid, object, context, context_data, flags, TRUE);
+}
+
+static HRESULT write_standard_objref(struct apartment *apt, IStream *stream, const OBJREF *objref)
+{
+    const STDOBJREF *std = &objref->u_objref.u_standard.std;
+    struct stub_manager *manager;
+    ULONG written;
+    HRESULT hr;
+
+    hr = IStream_Write(stream, objref, FIELD_OFFSET(OBJREF, u_objref.u_standard.saResAddr.aStringArray), &written);
+    if (FAILED(hr))
+    {
+        manager = get_stub_manager_from_stdobjref(apt, std);
+        if (!manager) manager = get_retired_stub_manager(std);
+        if (manager)
+        {
+            stub_manager_release_marshal_data(manager, std->cPublicRefs, &std->ipid, std->flags & SORFP_TABLEWEAK);
+            stub_manager_int_release(manager);
+        }
+    }
+    return hr;
+}
+
+/* Apartment transport objects must not keep their own surrogate alive. */
+HRESULT marshal_internal_interface(struct apartment *apt, IStream *stream, REFIID iid, IUnknown *object,
+        DWORD context, MSHLFLAGS flags)
+{
+    OBJREF objref;
+    HRESULT hr;
+
+    rpc_start_remoting(apt);
+    fill_std_objref(&objref, iid, NULL);
+    hr = marshal_internal_object(apt, &objref.u_objref.u_standard.std, iid, object, context, NULL, flags);
+    if (SUCCEEDED(hr)) hr = write_standard_objref(apt, stream, &objref);
+    return hr;
 }
 
 /* Client-side identity of the server object */
@@ -2052,11 +2121,105 @@ struct stdmarshal
     LONG refcount;
     DWORD dest_context;
     void *dest_context_data;
+    BOOL bound;
+    struct stub_manager *manager; /* weak reference, protected by marshal_cs */
 };
+
+static CRITICAL_SECTION marshal_cs;
+static CRITICAL_SECTION_DEBUG marshal_cs_debug =
+{
+    0, 0, &marshal_cs,
+    { &marshal_cs_debug.ProcessLocksList, &marshal_cs_debug.ProcessLocksList },
+    0, 0, { (DWORD_PTR)(__FILE__ ": standard marshalers") }
+};
+static CRITICAL_SECTION marshal_cs = { &marshal_cs_debug, -1, 0, 0, 0, 0 };
+
+/* The cached handle does not keep its apartment alive. The manager detaches
+ * it before releasing the object, so its IUnknown remains valid afterward. */
+void disconnect_standard_marshal(struct stub_manager *manager)
+{
+    BOOL cached;
+
+    /* Transport construction can hold apt->cs. An uncached manager needs no
+     * marshaler lock, and cannot acquire a new handle once retired. */
+    EnterCriticalSection(&manager->lock);
+    cached = !!manager->marshal;
+    LeaveCriticalSection(&manager->lock);
+    if (!cached) return;
+
+    EnterCriticalSection(&marshal_cs);
+    EnterCriticalSection(&manager->lock);
+    if (manager->marshal)
+    {
+        manager->marshal->manager = NULL;
+        manager->marshal = NULL;
+    }
+    LeaveCriticalSection(&manager->lock);
+    LeaveCriticalSection(&marshal_cs);
+}
+
+/* Called with marshal_cs held. Destruction cannot clear the weak pointer or
+ * free the manager until this lock is released. OXIDs may be reused, so also
+ * compare the actual apartment. Release a mismatching apartment outside the lock. */
+static struct stub_manager *stdmarshal_get_manager_locked(struct stdmarshal *marshal, struct apartment **apt)
+{
+    struct stub_manager *manager = marshal->manager;
+
+    *apt = NULL;
+    if (!manager) return NULL;
+    /* A late identity owns apartment metadata, but is no longer a member of
+     * an initialized apartment. Its original manager still owns its packets. */
+    if (manager->retired) return stub_manager_try_addref(manager) ? manager : NULL;
+    /* The current apartment remains usable from its shutdown callbacks,
+     * after it has been removed from the process-wide OXID lookup. */
+    if (com_get_current_apt() == manager->apt)
+        *apt = apartment_get_current_or_mta();
+    else
+        *apt = apartment_findfromoxid(apartment_getoxid(manager->apt));
+    if (*apt != manager->apt || !stub_manager_try_addref(manager)) return NULL;
+    return manager;
+}
+
+static struct stub_manager *stdmarshal_get_manager(struct stdmarshal *marshal, struct apartment **apt)
+{
+    struct stub_manager *manager;
+
+    EnterCriticalSection(&marshal_cs);
+    manager = stdmarshal_get_manager_locked(marshal, apt);
+    LeaveCriticalSection(&marshal_cs);
+    if (!manager && *apt)
+    {
+        apartment_release(*apt);
+        *apt = NULL;
+    }
+    return manager;
+}
 
 static inline struct stdmarshal *impl_from_StdMarshal(IMarshal *iface)
 {
     return CONTAINING_RECORD(iface, struct stdmarshal, IMarshal_iface);
+}
+
+/* Public standard marshaling holds a temporary strong connection in addition
+ * to the packet's connection. Keep the manager alive across application calls,
+ * including a reentrant disconnect, and balance the connection on failure. */
+static HRESULT std_marshal_interface(IMarshal *marshal, IStream *stream, REFIID iid, IUnknown *object,
+        DWORD context, void *context_data, DWORD flags)
+{
+    struct apartment *apt;
+    struct stub_manager *manager;
+    HRESULT hr;
+
+    if (!(manager = stdmarshal_get_manager(impl_from_StdMarshal(marshal), &apt))) return CO_E_OBJNOTCONNECTED;
+    if (stub_manager_ext_addref(manager, 1, MSHLFLAGS_TABLESTRONG))
+    {
+        hr = marshal_interface(marshal, stream, iid, object, context, context_data, flags);
+        stub_manager_ext_release(manager, 1, MSHLFLAGS_TABLESTRONG, FAILED(hr));
+    }
+    else hr = CO_E_OBJNOTCONNECTED;
+    stub_manager_int_release(manager);
+    if (apt) apartment_release(apt);
+    return hr;
 }
 
 static HRESULT WINAPI StdMarshalImpl_QueryInterface(IMarshal *iface, REFIID riid, void **ppv)
@@ -2081,10 +2244,33 @@ static ULONG WINAPI StdMarshalImpl_AddRef(IMarshal *iface)
 static ULONG WINAPI StdMarshalImpl_Release(IMarshal *iface)
 {
     struct stdmarshal *marshal = impl_from_StdMarshal(iface);
-    ULONG refcount = InterlockedDecrement(&marshal->refcount);
+    struct stub_manager *manager = NULL, *cached;
+    struct apartment *apt = NULL;
+    ULONG refcount;
 
+    EnterCriticalSection(&marshal_cs);
+    refcount = InterlockedDecrement(&marshal->refcount);
     if (!refcount)
-        free(marshal);
+    {
+        manager = stdmarshal_get_manager_locked(marshal, &apt);
+        if ((cached = marshal->manager))
+        {
+            EnterCriticalSection(&cached->lock);
+            assert(cached->marshal == marshal);
+            cached->marshal = NULL;
+            marshal->manager = NULL;
+            LeaveCriticalSection(&cached->lock);
+        }
+    }
+    LeaveCriticalSection(&marshal_cs);
+
+    if (manager)
+    {
+        stub_manager_ext_release(manager, 0, MSHLFLAGS_NORMAL, FALSE);
+        stub_manager_int_release(manager);
+    }
+    if (apt) apartment_release(apt);
+    if (!refcount) free(marshal);
 
     return refcount;
 }
@@ -2099,6 +2285,21 @@ static HRESULT WINAPI StdMarshalImpl_GetUnmarshalClass(IMarshal *iface, REFIID r
 static HRESULT WINAPI StdMarshalImpl_GetMarshalSizeMax(IMarshal *iface, REFIID riid, void *pv,
         DWORD dwDestContext, void *pvDestContext, DWORD mshlflags, DWORD *pSize)
 {
+    struct stdmarshal *marshal = impl_from_StdMarshal(iface);
+    struct apartment *apt;
+    BOOL initialized;
+
+    if (marshal->bound)
+    {
+        /* Sizing uses the current apartment's object table, independently of
+         * whether this handle's original object is still connected. */
+        if (!(apt = apartment_get_current_or_mta())) return E_UNEXPECTED;
+        EnterCriticalSection(&apt->cs);
+        initialized = apt->object_table_initialized;
+        LeaveCriticalSection(&apt->cs);
+        apartment_release(apt);
+        if (!initialized) return E_UNEXPECTED;
+    }
     *pSize = FIELD_OFFSET(OBJREF, u_objref.u_standard.saResAddr.aStringArray);
     return S_OK;
 }
@@ -2106,33 +2307,56 @@ static HRESULT WINAPI StdMarshalImpl_GetMarshalSizeMax(IMarshal *iface, REFIID r
 static HRESULT WINAPI StdMarshalImpl_MarshalInterface(IMarshal *iface, IStream *stream, REFIID riid, void *pv,
         DWORD dest_context, void *dest_context_data, DWORD mshlflags)
 {
-    ULONG res;
+    struct stdmarshal *marshal = impl_from_StdMarshal(iface);
+    struct stub_manager *manager = NULL;
     HRESULT hr;
     OBJREF objref;
     struct apartment *apt;
 
     TRACE("(...,%s,...)\n", debugstr_guid(riid));
 
-    if (!(apt = apartment_get_current_or_mta()))
+    if (marshal->bound)
+    {
+        if (!(manager = stdmarshal_get_manager(marshal, &apt))) return CO_E_OBJNOTCONNECTED;
+    }
+    else apt = NULL;
+    if (!apt && !(apt = apartment_get_current_or_mta()))
     {
         ERR("Apartment not initialized\n");
+        if (manager) stub_manager_int_release(manager);
         return CO_E_NOTINITIALIZED;
     }
 
+    EnterCriticalSection(&apt->cs);
+    apt->object_table_initialized = TRUE;
+    LeaveCriticalSection(&apt->cs);
     /* make sure this apartment can be reached from other threads / processes */
-    rpc_start_remoting(apt);
+    if (!apt->being_destroyed) rpc_start_remoting(apt);
 
     fill_std_objref(&objref, riid, NULL);
-    hr = marshal_object(apt, &objref.u_objref.u_standard.std, riid, pv, dest_context,
-            dest_context_data, mshlflags);
-    apartment_release(apt);
+    if (manager)
+    {
+        objref.u_objref.u_standard.std.oxid = apartment_getoxid(manager->apt);
+        hr = manager->retired ? S_OK : apartment_createwindowifneeded(apt);
+        if (SUCCEEDED(hr))
+            hr = marshal_stub_manager(manager, &objref.u_objref.u_standard.std, riid,
+                    dest_context, dest_context_data, mshlflags);
+    }
+    else
+        hr = marshal_object(apt, &objref.u_objref.u_standard.std, riid, pv, dest_context,
+                dest_context_data, mshlflags);
     if (hr != S_OK)
     {
         ERR("Failed to create ifstub, hr %#lx\n", hr);
+        if (manager) stub_manager_int_release(manager);
+        apartment_release(apt);
         return hr;
     }
 
-    return IStream_Write(stream, &objref, FIELD_OFFSET(OBJREF, u_objref.u_standard.saResAddr.aStringArray), &res);
+    hr = write_standard_objref(apt, stream, &objref);
+    if (manager) stub_manager_int_release(manager);
+    apartment_release(apt);
+    return hr;
 }
 
 /* helper for StdMarshalImpl_UnmarshalInterface - does the unmarshaling with
@@ -2263,7 +2487,17 @@ static HRESULT WINAPI StdMarshalImpl_ReleaseMarshalData(IMarshal *iface, IStream
 
 static HRESULT WINAPI StdMarshalImpl_DisconnectObject(IMarshal *iface, DWORD reserved)
 {
-    FIXME("(), stub!\n");
+    struct stdmarshal *marshal = impl_from_StdMarshal(iface);
+    struct stub_manager *manager;
+    struct apartment *apt;
+
+    if ((manager = stdmarshal_get_manager(marshal, &apt)))
+    {
+        stub_manager_disconnect(manager, TRUE);
+        stub_manager_release_apartment_ref(manager);
+        stub_manager_int_release(manager);
+        if (apt) apartment_release(apt);
+    }
     return S_OK;
 }
 
@@ -2285,7 +2519,7 @@ static HRESULT StdMarshalImpl_Construct(REFIID riid, DWORD dest_context, void *d
     struct stdmarshal *object;
     HRESULT hr;
 
-    object = malloc(sizeof(*object));
+    object = calloc(1, sizeof(*object));
     if (!object)
         return E_OUTOFMEMORY;
 
@@ -2311,6 +2545,8 @@ HRESULT WINAPI InternalCoStdMarshalObject(REFIID riid, DWORD dest_context, void 
 HRESULT WINAPI CoGetStandardMarshal(REFIID riid, IUnknown *pUnk, DWORD dwDestContext,
         void *dest_context, DWORD flags, IMarshal **marshal)
 {
+    struct stub_manager *manager;
+    struct stdmarshal *object;
     struct apartment *apt;
     HRESULT hr;
 
@@ -2323,7 +2559,51 @@ HRESULT WINAPI CoGetStandardMarshal(REFIID riid, IUnknown *pUnk, DWORD dwDestCon
     TRACE("%s, %p, %lx, %p, %lx, %p\n", debugstr_guid(riid), pUnk, dwDestContext, dest_context, flags, marshal);
 
     if (!(apt = apartment_get_current_or_mta())) return CO_E_NOTINITIALIZED;
-    hr = StdMarshalImpl_Construct(&IID_IMarshal, dwDestContext, dest_context, (void **)marshal);
+    if (!(manager = get_stub_manager_from_object(apt, pUnk, TRUE)))
+    {
+        apartment_release(apt);
+        return E_OUTOFMEMORY;
+    }
+
+    EnterCriticalSection(&marshal_cs);
+    EnterCriticalSection(&apt->cs);
+    EnterCriticalSection(&manager->lock);
+    if (manager->disconnected)
+        hr = CO_E_OBJNOTCONNECTED;
+    else if ((object = manager->marshal))
+    {
+        IMarshal_AddRef(&object->IMarshal_iface);
+        *marshal = &object->IMarshal_iface;
+        hr = S_OK;
+    }
+    else if ((object = calloc(1, sizeof(*object))))
+    {
+        object->IMarshal_iface.lpVtbl = &StdMarshalVtbl;
+        object->refcount = 1;
+        object->dest_context = dwDestContext;
+        object->dest_context_data = dest_context;
+        object->bound = TRUE;
+        object->manager = manager;
+        manager->marshal = object;
+        *marshal = &object->IMarshal_iface;
+        hr = S_OK;
+    }
+    else hr = E_OUTOFMEMORY;
+    if (SUCCEEDED(hr))
+    {
+        if (!manager->apartment_ref)
+        {
+            manager->apartment_ref = TRUE;
+            ++manager->refs;
+        }
+        stub_manager_addref_server_object(manager);
+    }
+    LeaveCriticalSection(&manager->lock);
+    LeaveCriticalSection(&apt->cs);
+    LeaveCriticalSection(&marshal_cs);
+
+    if (FAILED(hr)) stub_manager_ext_release(manager, 0, MSHLFLAGS_NORMAL, FALSE);
+    stub_manager_int_release(manager);
     apartment_release(apt);
     return hr;
 }

@@ -50,6 +50,7 @@ enum comclass_threadingmodel
 static struct apartment *mta;
 static struct apartment *main_sta; /* the first STA */
 static ISurrogate *registered_surrogate; /* protected by apt_cs */
+static ULONG server_object_refs, apartment_teardowns; /* protected by apt_cs */
 static struct list apts = LIST_INIT(apts);
 
 static CRITICAL_SECTION apt_cs;
@@ -333,8 +334,8 @@ HRESULT apartment_get_local_server_stream(struct apartment *apt, IStream **ret)
             hr = CreateStreamOnHGlobal(0, TRUE, &obj->marshal_stream);
             if (SUCCEEDED(hr))
             {
-                hr = CoMarshalInterface(obj->marshal_stream, &IID_IServiceProvider, (IUnknown *)&obj->IServiceProvider_iface,
-                        MSHCTX_LOCAL, NULL, MSHLFLAGS_TABLESTRONG);
+                hr = marshal_internal_interface(apt, obj->marshal_stream, &IID_IServiceProvider,
+                        (IUnknown *)&obj->IServiceProvider_iface, MSHCTX_LOCAL, MSHLFLAGS_TABLESTRONG);
                 if (FAILED(hr))
                     IStream_Release(obj->marshal_stream);
             }
@@ -374,6 +375,7 @@ static struct apartment *apartment_construct(DWORD model)
     list_init(&apt->loaded_dlls);
     apt->ipidc = 0;
     apt->refs = 1;
+    apt->storage_refs = 1;
     apt->remunk_exported = FALSE;
     apt->oidc = 1;
     InitializeCriticalSectionEx(&apt->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO);
@@ -454,6 +456,7 @@ void apartment_release(struct apartment *apt)
     if (apt->being_destroyed)
     {
         LeaveCriticalSection(&apt_cs);
+        apartment_release_storage(apt);
         return;
     }
 
@@ -461,8 +464,7 @@ void apartment_release(struct apartment *apt)
     if (!refcount)
     {
         apt->being_destroyed = TRUE;
-        surrogate = registered_surrogate;
-        registered_surrogate = NULL;
+        ++apartment_teardowns;
         if (apt == mta) mta = NULL;
         else if (apt == main_sta) main_sta = NULL;
         list_remove(&apt->entry);
@@ -472,19 +474,11 @@ void apartment_release(struct apartment *apt)
 
     if (!refcount)
     {
-        struct list *cursor, *cursor2;
+        struct list *cursor;
 
         TRACE("destroying apartment %p, oxid %s\n", apt, wine_dbgstr_longlong(apt->oxid));
 
         apartment_revoke_global_interfaces(apt);
-
-        /* Detach before calling out. A callback may register the next
-         * surrogate, which belongs to a subsequent teardown. */
-        if (surrogate)
-        {
-            ISurrogate_FreeSurrogate(surrogate);
-            ISurrogate_Release(surrogate);
-        }
 
         if (apt->local_server)
         {
@@ -513,26 +507,26 @@ void apartment_release(struct apartment *apt)
         if (apt->win) DestroyWindow(apt->win);
         if (apt->host_apt_tid) PostThreadMessageW(apt->host_apt_tid, WM_QUIT, 0, 0);
 
-        LIST_FOR_EACH_SAFE(cursor, cursor2, &apt->stubmgrs)
-        {
-            struct stub_manager *stubmgr = LIST_ENTRY(cursor, struct stub_manager, entry);
-            /* release the implicit reference given by the fact that the
-             * stub has external references (it must do since it is in the
-             * stub manager list in the apartment and all non-apartment users
-             * must have a ref on the apartment and so it cannot be destroyed).
-             */
-            stub_manager_int_release(stubmgr);
-        }
-
-        /* if this assert fires, then another thread took a reference to a
-         * stub manager without taking a reference to the containing
-         * apartment, which it must do. */
-        assert(list_empty(&apt->stubmgrs));
+        apartment_disconnect_stub_managers(apt);
 
         if (apt->filter) IMessageFilter_Release(apt->filter);
 
         /* free as many unused libraries as possible... */
         apartment_freeunusedlibraries(apt, 0);
+
+        EnterCriticalSection(&apt_cs);
+        --apartment_teardowns;
+        if (!apartment_teardowns && !server_object_refs)
+        {
+            surrogate = registered_surrogate;
+            registered_surrogate = NULL;
+        }
+        LeaveCriticalSection(&apt_cs);
+        if (surrogate)
+        {
+            ISurrogate_FreeSurrogate(surrogate);
+            ISurrogate_Release(surrogate);
+        }
 
         /* Keep DLLs which still report that they are in use. DLLs without
          * DllCanUnloadNow are released with their last apartment. */
@@ -544,16 +538,35 @@ void apartment_release(struct apartment *apt)
             free(apartment_loaded_dll);
         }
 
-        apt->cs.DebugInfo->Spare[0] = 0;
-        DeleteCriticalSection(&apt->cs);
-
-        free(apt);
+        /* Late callback-created identities retain the metadata needed to
+         * release their packets, without reviving this apartment. */
+        apartment_register_retired_stub_managers(apt);
     }
+    apartment_release_storage(apt);
+}
+
+void apartment_addref_storage(struct apartment *apt)
+{
+    InterlockedIncrement(&apt->storage_refs);
+}
+
+void apartment_release_storage(struct apartment *apt)
+{
+    if (InterlockedDecrement(&apt->storage_refs)) return;
+    assert(apt->being_destroyed);
+    assert(list_empty(&apt->stubmgrs));
+    TRACE("freeing apartment metadata %p\n", apt);
+    apt->cs.DebugInfo->Spare[0] = 0;
+    DeleteCriticalSection(&apt->cs);
+    free(apt);
 }
 
 static DWORD apartment_addref(struct apartment *apt)
 {
-    DWORD refs = InterlockedIncrement(&apt->refs);
+    DWORD refs;
+
+    apartment_addref_storage(apt);
+    refs = InterlockedIncrement(&apt->refs);
     TRACE("%s: before = %ld\n", wine_dbgstr_longlong(apt->oxid), refs - 1);
     return refs;
 }
@@ -582,6 +595,34 @@ HRESULT apartment_register_surrogate(ISurrogate *surrogate)
     }
     apartment_release(apt);
     return hr;
+}
+
+void apartment_addref_server_object(void)
+{
+    EnterCriticalSection(&apt_cs);
+    ++server_object_refs;
+    LeaveCriticalSection(&apt_cs);
+}
+
+/* Object resources have already been retired, or only weak exports remain.
+ * Apartment teardown finishes its other cleanup before calling the surrogate. */
+void apartment_release_server_object(void)
+{
+    ISurrogate *surrogate = NULL;
+
+    EnterCriticalSection(&apt_cs);
+    assert(server_object_refs);
+    if (!--server_object_refs && !apartment_teardowns)
+    {
+        surrogate = registered_surrogate;
+        registered_surrogate = NULL;
+    }
+    LeaveCriticalSection(&apt_cs);
+    if (surrogate)
+    {
+        ISurrogate_FreeSurrogate(surrogate);
+        ISurrogate_Release(surrogate);
+    }
 }
 
 /* Gets existing apartment or creates a new one and enters it */
