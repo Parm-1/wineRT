@@ -218,6 +218,7 @@ static int acl_is_valid( const struct acl *acl, data_size_t size )
         {
         case ACCESS_DENIED_ACE_TYPE:
         case ACCESS_ALLOWED_ACE_TYPE:
+        case ACCESS_ALLOWED_CALLBACK_ACE_TYPE:
         case SYSTEM_AUDIT_ACE_TYPE:
         case SYSTEM_ALARM_ACE_TYPE:
         case SYSTEM_MANDATORY_LABEL_ACE_TYPE:

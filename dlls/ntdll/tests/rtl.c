@@ -3726,13 +3726,24 @@ static void test_RtlCreateHeap(void)
 static void test_RtlValidAcl(void)
 {
     static const unsigned int sizes[] = {0, 1, 4, 7, 8};
+    SID_IDENTIFIER_AUTHORITY world_authority = {SECURITY_WORLD_SID_AUTHORITY};
     struct
     {
         ACL acl;
         ACE_HEADER header;
         ACCESS_MASK mask;
     } buffer;
+    struct
+    {
+        ACL acl;
+        ACCESS_ALLOWED_CALLBACK_ACE ace;
+        BYTE sid_buffer[SECURITY_MAX_SID_SIZE];
+    } callback_buffer;
+    ACCESS_ALLOWED_CALLBACK_ACE *callback_ace;
+    PACL callback_acl = &callback_buffer.acl;
     SECURITY_DESCRIPTOR descriptor;
+    PSID callback_sid;
+    ULONG callback_sid_size;
     NTSTATUS status;
     BOOLEAN valid;
     HANDLE event;
@@ -3766,6 +3777,44 @@ static void test_RtlValidAcl(void)
         ok(status == STATUS_INVALID_ACL, "ACE size %u returned %#lx.\n", sizes[i], status);
         CloseHandle(event);
     }
+
+    memset(&callback_buffer, 0, sizeof(callback_buffer));
+    callback_ace = &callback_buffer.ace;
+    callback_sid = (PSID)&callback_ace->SidStart;
+    status = RtlInitializeSid(callback_sid, &world_authority, 1);
+    ok(!status, "RtlInitializeSid returned %#lx.\n", status);
+    *RtlSubAuthoritySid(callback_sid, 0) = SECURITY_WORLD_RID;
+    callback_sid_size = RtlLengthSid(callback_sid);
+
+    callback_acl->AclRevision = ACL_REVISION;
+    callback_acl->AclSize = sizeof(*callback_acl) +
+                            offsetof(ACCESS_ALLOWED_CALLBACK_ACE, SidStart) + callback_sid_size;
+    callback_acl->AceCount = 1;
+    callback_ace->Header.AceType = ACCESS_ALLOWED_CALLBACK_ACE_TYPE;
+    callback_ace->Header.AceSize = callback_acl->AclSize - sizeof(*callback_acl);
+    callback_ace->Mask = EVENT_ALL_ACCESS;
+
+    valid = RtlValidAcl(callback_acl);
+    ok(valid, "RtlValidAcl rejected a callback ACE.\n");
+    ret = InitializeSecurityDescriptor(&descriptor, SECURITY_DESCRIPTOR_REVISION);
+    ok(ret, "InitializeSecurityDescriptor failed, error %lu.\n", GetLastError());
+    ret = SetSecurityDescriptorDacl(&descriptor, TRUE, callback_acl, FALSE);
+    ok(ret, "SetSecurityDescriptorDacl failed, error %lu.\n", GetLastError());
+    event = CreateEventW(NULL, TRUE, FALSE, NULL);
+    ok(!!event, "CreateEventW failed, error %lu.\n", GetLastError());
+    if (!event) return;
+
+    status = NtSetSecurityObject(event, DACL_SECURITY_INFORMATION, &descriptor);
+    ok(!status, "Valid callback ACE returned %#lx.\n", status);
+
+    callback_ace->Header.AceSize = offsetof(ACCESS_ALLOWED_CALLBACK_ACE, SidStart) + sizeof(DWORD);
+    callback_acl->AclSize = sizeof(*callback_acl) + callback_ace->Header.AceSize;
+    valid = RtlValidAcl(callback_acl);
+    todo_wine
+    ok(!valid, "RtlValidAcl accepted a callback ACE with a truncated SID.\n");
+    status = NtSetSecurityObject(event, DACL_SECURITY_INFORMATION, &descriptor);
+    ok(status == STATUS_INVALID_ACL, "Truncated callback ACE returned %#lx.\n", status);
+    CloseHandle(event);
 }
 
 static void test_RtlFirstFreeAce(void)
