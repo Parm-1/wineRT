@@ -763,6 +763,12 @@ DECL_HANDLER(get_security_object)
     if (sd)
     {
         req_sd.control = sd->control & ~SE_SELF_RELATIVE;
+        if (!(req->security_info & DACL_SECURITY_INFORMATION))
+            req_sd.control &= ~(SE_DACL_PRESENT | SE_DACL_DEFAULTED | SE_DACL_AUTO_INHERIT_REQ |
+                                SE_DACL_AUTO_INHERITED | SE_DACL_PROTECTED);
+        if (!(req->security_info & (SACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION)))
+            req_sd.control &= ~(SE_SACL_PRESENT | SE_SACL_DEFAULTED | SE_SACL_AUTO_INHERIT_REQ |
+                                SE_SACL_AUTO_INHERITED | SE_SACL_PROTECTED);
 
         owner = sd_get_owner( sd );
         if (req->security_info & OWNER_SECURITY_INFORMATION)
