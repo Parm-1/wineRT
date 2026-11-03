@@ -26,6 +26,7 @@
 #include "winbase.h"
 #include "winnls.h"
 #include "winreg.h"
+#include "sddl.h"
 
 #include "userenv.h"
 
@@ -457,6 +458,110 @@ static void test_get_user_profile_dir(void)
     CloseHandle( token );
 }
 
+static void test_appcontainer_sid(void)
+{
+    static const struct
+    {
+        const WCHAR *name;
+        const char *sid;
+    }
+    tests[] =
+    {
+        {L"a", "S-1-15-2-3937069567-81109666-199193729-4036909440-616594969-3159470276-4124008600"},
+        {L"A", "S-1-15-2-3937069567-81109666-199193729-4036909440-616594969-3159470276-4124008600"},
+        {L" ", "S-1-15-2-4213022598-793090713-4148984393-3602009588-1948215022-1390471081-538229841"},
+        {L"\x00c4\x0130\x03a3", "S-1-15-2-3929431756-4237912742-1062294836-68329086-3237696507-3831710975-1498453708"},
+        {L"\xd801\xdc00", "S-1-15-2-3181534910-1735801209-3764887847-3250400797-684218384-785044665-1630487877"},
+        {L"\xd801\xdc28", "S-1-15-2-2940431589-1195496372-2892937943-987345255-1537082320-1307465505-1239674143"},
+    };
+    HRESULT (WINAPI *derive_sid)(const WCHAR *, PSID *);
+    PSID sid, expected, copy;
+    WCHAR name[66];
+    HRESULT hr;
+    unsigned int i;
+    BOOL ret;
+
+    derive_sid = (void *)GetProcAddress(GetModuleHandleA("userenv.dll"), "DeriveAppContainerSidFromAppContainerName");
+    if (!derive_sid)
+    {
+        win_skip("DeriveAppContainerSidFromAppContainerName is unavailable.\n");
+        return;
+    }
+
+    sid = (void *)0xdeadbeef;
+    hr = derive_sid(NULL, &sid);
+    ok(hr == E_INVALIDARG, "Unexpected result %#lx.\n", hr);
+    ok(sid == (void *)0xdeadbeef, "Output changed to %p.\n", sid);
+    hr = derive_sid(L"", &sid);
+    ok(hr == E_INVALIDARG, "Unexpected result %#lx.\n", hr);
+    ok(sid == (void *)0xdeadbeef, "Output changed to %p.\n", sid);
+    hr = derive_sid(L"a", NULL);
+    ok(hr == E_INVALIDARG, "Unexpected result %#lx.\n", hr);
+    hr = derive_sid(NULL, NULL);
+    ok(hr == E_INVALIDARG, "Unexpected result %#lx.\n", hr);
+
+    for (i = 0; i < ARRAY_SIZE(tests); ++i)
+    {
+        winetest_push_context("case %u", i);
+        ret = ConvertStringSidToSidA(tests[i].sid, &expected);
+        ok(ret, "Failed to parse expected SID, error %lu.\n", GetLastError());
+        if (ret)
+        {
+            sid = NULL;
+            hr = derive_sid(tests[i].name, &sid);
+            ok(hr == S_OK, "Unexpected result %#lx.\n", hr);
+            if (hr == S_OK)
+            {
+                ok(IsValidSid(sid), "Invalid SID.\n");
+                ok(EqualSid(sid, expected), "Unexpected SID.\n");
+                if (!i)
+                {
+                    copy = NULL;
+                    hr = derive_sid(tests[i].name, &copy);
+                    ok(hr == S_OK, "Unexpected second result %#lx.\n", hr);
+                    if (hr == S_OK)
+                    {
+                        ok(copy != sid, "SID allocation is shared.\n");
+                        if (copy != sid)
+                        {
+                            FreeSid(sid);
+                            ok(EqualSid(copy, expected), "Retained SID changed after freeing the first.\n");
+                        }
+                        sid = copy;
+                    }
+                }
+                ok(!FreeSid(sid), "Failed to free SID.\n");
+            }
+            LocalFree(expected);
+        }
+        winetest_pop_context();
+    }
+
+    for (i = 0; i < 64; ++i) name[i] = 'A';
+    name[63] = 'B';
+    name[64] = 0;
+    ret = ConvertStringSidToSidA("S-1-15-2-3471529413-134888227-2967617623-1905202748-3998509551-1447751109-2863512282", &expected);
+    ok(ret, "Failed to parse boundary SID.\n");
+    if (ret)
+    {
+        sid = NULL;
+        hr = derive_sid(name, &sid);
+        ok(hr == S_OK, "Unexpected result for 64 characters: %#lx.\n", hr);
+        if (hr == S_OK)
+        {
+            ok(EqualSid(sid, expected), "Unexpected boundary SID.\n");
+            FreeSid(sid);
+        }
+        LocalFree(expected);
+    }
+    name[64] = 'C';
+    name[65] = 0;
+    sid = (void *)0xdeadbeef;
+    hr = derive_sid(name, &sid);
+    ok(hr == E_INVALIDARG, "Unexpected result for 65 characters: %#lx.\n", hr);
+    ok(sid == (void *)0xdeadbeef, "Output changed to %p.\n", sid);
+}
+
 START_TEST(userenv)
 {
     pIsWow64Process = (void*)GetProcAddress(GetModuleHandleA("kernel32.dll"), "IsWow64Process");
@@ -464,4 +569,5 @@ START_TEST(userenv)
     test_create_env();
     test_get_profiles_dir();
     test_get_user_profile_dir();
+    test_appcontainer_sid();
 }
