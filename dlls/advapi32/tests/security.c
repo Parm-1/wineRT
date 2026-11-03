@@ -5460,6 +5460,30 @@ static void test_file_creation_access(void)
         }
     }
 
+    SetSecurityDescriptorOwner(&sd, NULL, FALSE);
+    SetSecurityDescriptorGroup(&sd, NULL, FALSE);
+    SetSecurityDescriptorControl(&sd, SE_DACL_AUTO_INHERIT_REQ, SE_DACL_AUTO_INHERIT_REQ);
+    for (directory = 0; directory < 2; directory++)
+    {
+        SECURITY_DESCRIPTOR *created_sd;
+
+        file = NULL;
+        status = NtCreateFile(&file, FILE_ALL_ACCESS, &attr, &io, NULL, 0,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_CREATE,
+                              directory ? FILE_DIRECTORY_FILE : FILE_NON_DIRECTORY_FILE, NULL, 0);
+        ok(!status, "Inheritance request, directory %u returned %#lx\n", directory, status);
+        if (!status && file && (created_sd = test_get_security_descriptor(file, __LINE__)))
+        {
+            ret = GetSecurityDescriptorControl(created_sd, &control, &revision);
+            ok(ret, "Getting descriptor control failed, error %lu\n", GetLastError());
+            ok(!(control & SE_DACL_AUTO_INHERIT_REQ), "Inheritance request persisted in control %#x\n", control);
+            free(created_sd);
+        }
+        if (file) CloseHandle(file);
+        if (directory) RemoveDirectoryA(child);
+        else DeleteFileA(child);
+    }
+
 done:
     if (privilege_changed)
     {

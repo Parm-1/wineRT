@@ -791,7 +791,7 @@ int prepare_file_creation_security( int parent_fd, int directory, unsigned int a
         goto done;
     }
     /* Conversion to automatic inheritance needs rules beyond legacy SACL selection. */
-    if ((creator->control & (SE_DACL_AUTO_INHERIT_REQ | SE_SACL_AUTO_INHERITED)) ||
+    if ((creator->control & SE_SACL_AUTO_INHERITED) ||
         (parent->control & SE_SACL_AUTO_INHERITED))
     {
         set_error( STATUS_NOT_IMPLEMENTED );
@@ -861,7 +861,8 @@ int prepare_file_creation_security( int parent_fd, int directory, unsigned int a
                 goto done;
             }
 
-    control &= ~(SE_SELF_RELATIVE | SE_SACL_PRESENT | SE_SACL_DEFAULTED | SE_SACL_AUTO_INHERIT_REQ);
+    control &= ~(SE_SELF_RELATIVE | SE_DACL_AUTO_INHERIT_REQ | SE_SACL_PRESENT |
+                 SE_SACL_DEFAULTED | SE_SACL_AUTO_INHERIT_REQ);
     if (sacl) control |= SE_SACL_PRESENT;
     sacl_size = sacl && sacl->count ? acl_size_used( sacl ) : 0;
     dacl_size = dacl ? acl_size_used( dacl ) : 0;
