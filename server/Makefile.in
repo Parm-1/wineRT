@@ -8,6 +8,8 @@ SOURCES = \
 	class.c \
 	clipboard.c \
 	completion.c \
+	condition.c \
+	condition.h \
 	console.c \
 	d3dkmt.c \
 	debugger.c \
