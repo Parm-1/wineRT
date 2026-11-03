@@ -4422,7 +4422,8 @@ NTSTATUS WINAPI NtCreateFile( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBU
  done:
     free( unix_name );
     free( nt_name.Buffer );
-    return io->Status = status;
+    if (status == STATUS_SUCCESS) io->Status = status;
+    return status;
 }
 
 
