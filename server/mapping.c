@@ -440,12 +440,42 @@ static int generate_dll_event( struct thread *thread, int code, struct memory_vi
     return 1;
 }
 
+static int associate_process_package( struct process *process, struct fd *image_fd )
+{
+    struct file *file;
+    struct object *obj;
+    const struct security_descriptor *sd;
+    int ret;
+
+    if (process->package_associated || process->package_override || !token_has_package( process->token )) return 1;
+    if (!image_fd) return token_filter_package( process->token, NULL );
+    /* Duplicate the actual image descriptor, including for removable media.
+     * Do not resolve the pathname again or cache association on a mapping. */
+    if (!(file = create_file_for_fd_obj( image_fd, READ_CONTROL,
+                                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE ))) return 0;
+    obj = (struct object *)file;
+    sd = obj->ops->get_sd( obj );
+    ret = !get_error() && token_filter_package( process->token, sd );
+    release_object( file );
+    return ret;
+}
+
+static void destroy_memory_view( struct memory_view *view )
+{
+    if (view->fd) release_object( view->fd );
+    if (view->committed) release_object( view->committed );
+    if (view->shared) release_object( view->shared );
+    free( view );
+}
+
 /* add a view to the process list */
-/* return 1 if this is the main exe view */
-static int add_process_view( struct thread *thread, struct memory_view *view )
+/* return 1 for the main exe, 0 for another view, or -1 on failure */
+static int add_process_view( struct thread *thread, struct memory_view *view, struct fd *image_fd )
 {
     struct process *process = thread->process;
     struct unicode_str name;
+    WCHAR *image = NULL;
+    data_size_t image_len = 0;
 
     if (view->flags & SEC_IMAGE)
     {
@@ -456,11 +486,21 @@ static int add_process_view( struct thread *thread, struct memory_view *view )
         else if (!(view->image.image_charact & IMAGE_FILE_DLL))
         {
             /* main exe */
+            if (get_view_nt_name( view, &name ))
+            {
+                if (!(image = memdup( name.str, name.len ))) return -1;
+                image_len = name.len;
+            }
+            if (!associate_process_package( process, image_fd ))
+            {
+                free( image );
+                return -1;
+            }
             free( process->image );
-            process->image = NULL;
-            if (get_view_nt_name( view, &name ) && (process->image = memdup( name.str, name.len )))
-                process->imagelen = name.len;
+            process->image = image;
+            process->imagelen = image_len;
             process->image_info = view->image;
+            process->package_associated = 1;
             list_add_head( &process->views, &view->entry );
             return 1;
         }
@@ -471,11 +511,8 @@ static int add_process_view( struct thread *thread, struct memory_view *view )
 
 static void free_memory_view( struct memory_view *view )
 {
-    if (view->fd) release_object( view->fd );
-    if (view->committed) release_object( view->committed );
-    if (view->shared) release_object( view->shared );
     list_remove( &view->entry );
-    free( view );
+    destroy_memory_view( view );
 }
 
 /* free all mapped views at process exit */
@@ -1696,7 +1733,7 @@ DECL_HANDLER(map_view)
         view->fd        = !is_fd_removable( mapping->fd ) ? (struct fd *)grab_object( mapping->fd ) : NULL;
         view->committed = mapping->committed ? (struct ranges *)grab_object( mapping->committed ) : NULL;
         view->shared    = NULL;
-        add_process_view( current, view );
+        if (add_process_view( current, view, NULL ) < 0) destroy_memory_view( view );
     }
 
 done:
@@ -1708,6 +1745,7 @@ DECL_HANDLER(map_image_view)
 {
     struct mapping *mapping;
     struct memory_view *view;
+    int main_image;
 
     if (!is_valid_view_addr( current->process, req->base, req->size ))
     {
@@ -1734,7 +1772,12 @@ DECL_HANDLER(map_image_view)
         view->committed = NULL;
         view->shared    = mapping->shared ? (struct shared_map *)grab_object( mapping->shared ) : NULL;
         view->image     = mapping->image;
-        if (add_process_view( current, view ))
+        if ((main_image = add_process_view( current, view, mapping->fd )) < 0)
+        {
+            destroy_memory_view( view );
+            goto done;
+        }
+        if (main_image)
         {
             current->entry_point = view->base + req->entry;
             if (view->image.image_flags & IMAGE_FLAGS_ComPlusNativeReady)
@@ -1762,6 +1805,7 @@ done:
 DECL_HANDLER(map_builtin_view)
 {
     struct memory_view *view;
+    int main_image;
     const struct pe_image_info *image = get_req_data();
     data_size_t namelen = get_req_data_size() - sizeof(*image);
 
@@ -1782,7 +1826,12 @@ DECL_HANDLER(map_builtin_view)
         view->image   = *image;
         view->namelen = namelen;
         memcpy( view->name, image + 1, namelen );
-        if (add_process_view( current, view ))
+        if ((main_image = add_process_view( current, view, NULL )) < 0)
+        {
+            destroy_memory_view( view );
+            return;
+        }
+        if (main_image)
         {
             current->entry_point = view->base + image->entry_point;
             current->process->machine = image->machine;

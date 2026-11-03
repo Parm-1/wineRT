@@ -729,6 +729,9 @@ struct process *create_process( int fd, struct process *parent, unsigned int fla
     process->winstation      = 0;
     process->desktop         = 0;
     process->token           = NULL;
+    process->desktop_policy  = 0;
+    process->package_override = 0;
+    process->package_associated = 0;
     process->trace_data      = 0;
     process->rawinput_devices = NULL;
     process->rawinput_device_count = 0;
@@ -1231,6 +1234,20 @@ DECL_HANDLER(new_process)
     }
     if (params.root) release_object( params.root );  /* unused */
 
+    if (req->desktop_policy & ~(DESKTOP_APP_POLICY_ENABLE | DESKTOP_APP_POLICY_DISABLE | DESKTOP_APP_POLICY_OVERRIDE))
+    {
+        set_error( STATUS_INVALID_PARAMETER );
+        close( socket_fd );
+        return;
+    }
+    /* The precedence of contradictory enable/disable flags is not implemented. */
+    if ((req->desktop_policy & (DESKTOP_APP_POLICY_ENABLE | DESKTOP_APP_POLICY_DISABLE)) ==
+        (DESKTOP_APP_POLICY_ENABLE | DESKTOP_APP_POLICY_DISABLE))
+    {
+        set_error( STATUS_NOT_IMPLEMENTED );
+        close( socket_fd );
+        return;
+    }
     if (fcntl( socket_fd, F_SETFL, O_NONBLOCK ) == -1)
     {
         set_error( STATUS_INVALID_HANDLE );
@@ -1379,6 +1396,11 @@ DECL_HANDLER(new_process)
                                     handles, req->handles_size / sizeof(*handles), token )))
         goto done;
 
+    process->desktop_policy = parent->desktop_policy;
+    if (req->desktop_policy & DESKTOP_APP_POLICY_ENABLE) process->desktop_policy = 0;
+    if (req->desktop_policy & DESKTOP_APP_POLICY_DISABLE) process->desktop_policy = DESKTOP_APP_POLICY_DISABLE;
+    process->package_override = !!(process->desktop_policy & DESKTOP_APP_POLICY_DISABLE) ||
+                                !!(req->desktop_policy & DESKTOP_APP_POLICY_OVERRIDE);
     process->machine = req->machine;
     process->startup_info = (struct startup_info *)grab_object( info );
 

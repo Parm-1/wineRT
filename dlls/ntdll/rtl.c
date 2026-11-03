@@ -31,9 +31,11 @@
 #include "winbase.h"
 #include "winternl.h"
 #include "ntuser.h"
+#include "appmodel.h"
 #include "zlib.h"
 #include "wine/debug.h"
 #include "wine/exception.h"
+#include "wine/server.h"
 #include "ntdll_misc.h"
 #include "ddk/ntifs.h"
 
@@ -1623,11 +1625,52 @@ void * WINAPI RtlLookupElementGenericTableAvl(PRTL_AVL_TABLE table, void *buffer
 /*********************************************************************
  *           RtlQueryPackageIdentity [NTDLL.@]
  */
+static NTSTATUS copy_package_name( WCHAR *dest, SIZE_T *size, const WCHAR *source, SIZE_T length )
+{
+    SIZE_T capacity = *size / sizeof(WCHAR);
+
+    if (!capacity) return STATUS_INVALID_PARAMETER;
+    if (capacity < length)
+    {
+        memcpy( dest, source, (capacity - 1) * sizeof(WCHAR) );
+        dest[capacity - 1] = dest[0] = 0;
+        return STATUS_BUFFER_OVERFLOW;
+    }
+    memcpy( dest, source, length * sizeof(WCHAR) );
+    *size = length * sizeof(WCHAR);
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS WINAPI RtlQueryPackageIdentity(HANDLE token, WCHAR *fullname, SIZE_T *fullname_size,
                                         WCHAR *appid, SIZE_T *appid_size, BOOLEAN *packaged)
 {
-    FIXME("(%p, %p, %p, %p, %p, %p): stub\n", token, fullname, fullname_size, appid, appid_size, packaged);
-    return STATUS_NOT_FOUND;
+    WCHAR names[PACKAGE_FULL_NAME_MAX_LENGTH + PACKAGE_RELATIVE_APPLICATION_ID_MAX_LENGTH + 2];
+    SIZE_T full_length = 0, app_length = 0;
+    NTSTATUS status;
+
+    TRACE("(%p, %p, %p, %p, %p, %p)\n", token, fullname, fullname_size, appid, appid_size, packaged);
+
+    SERVER_START_REQ( get_token_package )
+    {
+        req->token = wine_server_obj_handle( token );
+        req->info_class = TOKEN_PACKAGE_INFO_IDENTITY;
+        wine_server_set_reply( req, names, sizeof(names) );
+        status = wine_server_call( req );
+        full_length = reply->full_name_size / sizeof(WCHAR);
+        app_length = reply->app_id_size / sizeof(WCHAR);
+    }
+    SERVER_END_REQ;
+    if (status) return status;
+
+    if (fullname || fullname_size)
+    {
+        if (!fullname || !fullname_size) return STATUS_INVALID_PARAMETER;
+        if ((status = copy_package_name( fullname, fullname_size, names, full_length ))) return status;
+    }
+    if (appid && (status = copy_package_name( appid, appid_size, names + full_length, app_length )))
+        return status;
+    if (packaged) *packaged = TRUE;
+    return STATUS_SUCCESS;
 }
 
 /*********************************************************************

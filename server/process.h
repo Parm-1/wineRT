@@ -96,6 +96,9 @@ struct process
     struct list          rawinput_entry;  /* entry in the rawinput process list */
     struct list          kernel_object;   /* list of kernel object pointers */
     struct pe_image_info image_info;      /* main exe image info */
+    unsigned int         desktop_policy;  /* inherited desktop app policy */
+    int                  package_override; /* retain package for this creation */
+    int                  package_associated; /* main image association is fixed */
 };
 
 /* process functions */

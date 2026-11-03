@@ -700,6 +700,7 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
     struct pe_image_info pe_info;
     ULONG process_id, thread_id;
     USHORT machine = 0;
+    unsigned int desktop_policy = 0;
     HANDLE parent = 0, debug = 0, token = 0;
     UNICODE_STRING nt_name, path = {0};
     OBJECT_ATTRIBUTES attr, empty_attr = { sizeof(empty_attr) };
@@ -744,6 +745,11 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
             break;
         case PS_ATTRIBUTE_MACHINE_TYPE:
             machine = ps_attr->Attributes[i].Value;
+            break;
+        case PS_ATTRIBUTE_DESKTOP_APP_POLICY:
+            if (ps_attr->Attributes[i].Size != sizeof(desktop_policy) ||
+                !ps_attr->Attributes[i].ValuePtr) return STATUS_INVALID_PARAMETER;
+            desktop_policy = *(const unsigned int *)ps_attr->Attributes[i].ValuePtr;
             break;
         default:
             if (ps_attr->Attributes[i].Attribute & PS_ATTRIBUTE_INPUT)
@@ -830,6 +836,7 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
         req->info_size      = startup_info_size;
         req->handles_size   = handles_size;
         req->jobs_size      = jobs_size;
+        req->desktop_policy = desktop_policy;
         wine_server_add_data( req, objattr, attr_len );
         wine_server_add_data( req, handles, handles_size );
         wine_server_add_data( req, jobs, jobs_size );

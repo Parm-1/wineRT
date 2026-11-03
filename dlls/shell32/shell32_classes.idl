@@ -63,6 +63,12 @@ coclass KnownFolderManager { interface IKnownFolderManager; }
 ] coclass QueryAssociations { interface IQueryAssociations; }
 
 [
+    helpstring("Application Activation Manager"),
+    threading(both),
+    uuid(45ba127d-10a8-46ea-8ab7-56ea9078943c)
+] coclass ApplicationActivationManager { interface IApplicationActivationManager; }
+
+[
     helpstring("Manage Application associations"),
     threading(apartment),
     uuid(591209c7-767b-42b2-9fba-44ee4615f2c7)

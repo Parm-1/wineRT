@@ -262,7 +262,7 @@ static NTSTATUS create_nt_process( HANDLE token, HANDLE debug, SECURITY_ATTRIBUT
 {
     OBJECT_ATTRIBUTES process_attr, thread_attr;
     PS_CREATE_INFO create_info;
-    ULONG_PTR buffer[offsetof( PS_ATTRIBUTE_LIST, Attributes[9] ) / sizeof(ULONG_PTR)];
+    ULONG_PTR buffer[offsetof( PS_ATTRIBUTE_LIST, Attributes[10] ) / sizeof(ULONG_PTR)];
     PS_ATTRIBUTE_LIST *attr = (PS_ATTRIBUTE_LIST *)buffer;
     UNICODE_STRING nameW;
     NTSTATUS status;
@@ -348,6 +348,13 @@ static NTSTATUS create_nt_process( HANDLE token, HANDLE debug, SECURITY_ATTRIBUT
             attr->Attributes[pos].Attribute    = PS_ATTRIBUTE_MACHINE_TYPE;
             attr->Attributes[pos].Size         = sizeof(USHORT);
             attr->Attributes[pos].Value        = *(USHORT *)attrs->attrs[i].value;
+            attr->Attributes[pos].ReturnLength = NULL;
+            pos++;
+            break;
+        case PROC_THREAD_ATTRIBUTE_DESKTOP_APP_POLICY:
+            attr->Attributes[pos].Attribute    = PS_ATTRIBUTE_DESKTOP_APP_POLICY;
+            attr->Attributes[pos].Size         = attrs->attrs[i].size;
+            attr->Attributes[pos].ValuePtr     = attrs->attrs[i].value;
             attr->Attributes[pos].ReturnLength = NULL;
             pos++;
             break;

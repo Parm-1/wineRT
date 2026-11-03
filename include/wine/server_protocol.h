@@ -1131,12 +1131,12 @@ struct new_process_request
     data_size_t  info_size;
     data_size_t  handles_size;
     data_size_t  jobs_size;
+    unsigned int desktop_policy;
     /* VARARG(objattr,object_attributes); */
     /* VARARG(handles,uints,handles_size); */
     /* VARARG(jobs,uints,jobs_size); */
     /* VARARG(info,startup_info,info_size); */
     /* VARARG(env,unicode_str); */
-    char __pad_52[4];
 };
 struct new_process_reply
 {
@@ -1146,6 +1146,10 @@ struct new_process_reply
     obj_handle_t handle;
     char __pad_20[4];
 };
+
+#define DESKTOP_APP_POLICY_ENABLE   0x01
+#define DESKTOP_APP_POLICY_DISABLE  0x02
+#define DESKTOP_APP_POLICY_OVERRIDE 0x04
 
 
 
@@ -6269,6 +6273,48 @@ struct register_process_pidfd_reply
 };
 
 
+/* Create a primary token with full-trust package metadata. Security attributes
+ * come from the source token; this does not create AppContainer privileges. */
+struct create_package_token_request
+{
+    struct request_header __header;
+    obj_handle_t        token;
+    unsigned int        access;
+    data_size_t         full_name_size;
+    data_size_t         app_id_size;
+    /* VARARG(names,unicode_str); */
+    char __pad_28[4];
+};
+struct create_package_token_reply
+{
+    struct reply_header __header;
+    obj_handle_t        handle;
+    char __pad_12[4];
+};
+
+
+
+struct get_token_package_request
+{
+    struct request_header __header;
+    obj_handle_t        token;
+    unsigned int        info_class;
+    char __pad_20[4];
+};
+struct get_token_package_reply
+{
+    struct reply_header __header;
+    data_size_t         full_name_size;
+    data_size_t         app_id_size;
+    data_size_t         path_size;
+    /* VARARG(names,unicode_str); */
+    char __pad_20[4];
+};
+
+#define TOKEN_PACKAGE_INFO_IDENTITY 0
+#define TOKEN_PACKAGE_INFO_PATH     1
+
+
 enum request
 {
     REQ_new_process,
@@ -6580,6 +6626,8 @@ enum request
     REQ_d3dkmt_sync_signal,
     REQ_alpc_create_port,
     REQ_register_process_pidfd,
+    REQ_create_package_token,
+    REQ_get_token_package,
     REQ_NB_REQUESTS
 };
 
@@ -6896,6 +6944,8 @@ union generic_request
     struct d3dkmt_sync_signal_request d3dkmt_sync_signal_request;
     struct alpc_create_port_request alpc_create_port_request;
     struct register_process_pidfd_request register_process_pidfd_request;
+    struct create_package_token_request create_package_token_request;
+    struct get_token_package_request get_token_package_request;
 };
 union generic_reply
 {
@@ -7210,8 +7260,10 @@ union generic_reply
     struct d3dkmt_sync_signal_reply d3dkmt_sync_signal_reply;
     struct alpc_create_port_reply alpc_create_port_reply;
     struct register_process_pidfd_reply register_process_pidfd_reply;
+    struct create_package_token_reply create_package_token_reply;
+    struct get_token_package_reply get_token_package_reply;
 };
 
-#define SERVER_PROTOCOL_VERSION 980
+#define SERVER_PROTOCOL_VERSION 981
 
 #endif /* __WINE_WINE_SERVER_PROTOCOL_H */
