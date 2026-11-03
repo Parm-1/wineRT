@@ -5287,7 +5287,7 @@ static void test_file_creation_access(void)
     PSID owner;
     BOOL defaulted, ret, privilege_changed = FALSE;
     NTSTATUS status, expected;
-    unsigned int i, directory;
+    unsigned int i, directory, explicit_sd;
     int length;
 
     GetTempPathA(ARRAY_SIZE(temp), temp);
@@ -5482,6 +5482,66 @@ static void test_file_creation_access(void)
         if (file) CloseHandle(file);
         if (directory) RemoveDirectoryA(child);
         else DeleteFileA(child);
+    }
+
+    ret = InitializeAcl(acl, sizeof(acl_buffer), ACL_REVISION) &&
+          AddAccessAllowedAceEx(acl, ACL_REVISION, OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE, FILE_ALL_ACCESS, world);
+    ok(ret, "Preparing inherited DACL failed, error %lu\n", GetLastError());
+    if (!ret) goto done;
+    for (i = 0; i < 2; i++)
+    {
+        SECURITY_DESCRIPTOR child_sd;
+        SECURITY_ATTRIBUTES sa = {sizeof(sa), &child_sd, FALSE};
+
+        sd.Control = SE_DACL_PRESENT | SE_DACL_PROTECTED;
+        if (i) sd.Control |= SE_DACL_AUTO_INHERIT_REQ | SE_DACL_AUTO_INHERITED;
+        status = NtSetSecurityObject(parent, DACL_SECURITY_INFORMATION, &sd);
+        ok(!status, "Setting inheritance model %u returned %#lx\n", i, status);
+        if (status) break;
+        InitializeSecurityDescriptor(&child_sd, SECURITY_DESCRIPTOR_REVISION);
+        SetSecurityDescriptorOwner(&child_sd, owner, FALSE);
+        child_sd.Control |= SE_DACL_AUTO_INHERIT_REQ | SE_DACL_AUTO_INHERITED;
+        for (explicit_sd = 0; explicit_sd < 2; explicit_sd++)
+        {
+            for (directory = 0; directory < 2; directory++)
+            {
+                SECURITY_DESCRIPTOR *created_sd;
+                BOOL created;
+
+                winetest_push_context("parent model %u, explicit descriptor %u, directory %u", i, explicit_sd, directory);
+                if (directory)
+                {
+                    created = CreateDirectoryA(child, explicit_sd ? &sa : NULL);
+                    file = created ? CreateFileA(child, READ_CONTROL, FILE_SHARE_READ | FILE_SHARE_WRITE |
+                           FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL) : INVALID_HANDLE_VALUE;
+                }
+                else
+                {
+                    file = CreateFileA(child, READ_CONTROL, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                       explicit_sd ? &sa : NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+                    created = file != INVALID_HANDLE_VALUE;
+                }
+                ok(created && file != INVALID_HANDLE_VALUE, "Creating inherited child failed, error %lu\n", GetLastError());
+                if (file != INVALID_HANDLE_VALUE)
+                {
+                    if ((created_sd = test_get_security_descriptor(file, __LINE__)))
+                    {
+                        ret = GetSecurityDescriptorControl(created_sd, &control, &revision);
+                        ok(ret, "Getting inherited descriptor control failed, error %lu\n", GetLastError());
+                        ok((control & (SE_DACL_AUTO_INHERIT_REQ | SE_DACL_AUTO_INHERITED)) ==
+                           (i ? SE_DACL_AUTO_INHERITED : 0), "Unexpected inherited control %#x\n", control);
+                        free(created_sd);
+                    }
+                    CloseHandle(file);
+                }
+                if (created)
+                {
+                    ret = directory ? RemoveDirectoryA(child) : DeleteFileA(child);
+                    ok(ret, "Removing inherited child failed, error %lu\n", GetLastError());
+                }
+                winetest_pop_context();
+            }
+        }
     }
 
 done:

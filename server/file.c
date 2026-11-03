@@ -837,6 +837,9 @@ int prepare_file_creation_security( int parent_fd, int directory, unsigned int a
     {
         dacl = inherited && inherited->count ? inherited : explicit_dacl ? creator_acl : token_get_default_dacl( token );
         control = (control & ~SE_DACL_DEFAULTED) | SE_DACL_AUTO_INHERITED;
+        /* An inherited-only DACL retains the parent's inheritance model. */
+        if (inherited && inherited->count)
+            control = (control & ~SE_DACL_AUTO_INHERITED) | (parent->control & SE_DACL_AUTO_INHERITED);
     }
     parent_acl = sd_get_sacl( parent, &present );
     if (!present) parent_acl = NULL;
