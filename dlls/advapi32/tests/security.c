@@ -5328,6 +5328,7 @@ static void test_file_creation_access(void)
             expected = masks[i] & (directory ? FILE_ADD_SUBDIRECTORY : FILE_ADD_FILE)
                        ? STATUS_SUCCESS : STATUS_ACCESS_DENIED;
             file = NULL;
+            io.Status = (NTSTATUS)0xdeadbeef;
             status = NtCreateFile(&file, FILE_ALL_ACCESS, &attr, &io, NULL, 0,
                                   FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_CREATE,
                                   directory ? FILE_DIRECTORY_FILE : FILE_NON_DIRECTORY_FILE, NULL, 0);
@@ -5335,8 +5336,11 @@ static void test_file_creation_access(void)
                masks[i], directory, status, expected);
             if (file) CloseHandle(file);
             if (expected == STATUS_ACCESS_DENIED)
+            {
+                ok(io.Status == (NTSTATUS)0xdeadbeef, "Rejected creation changed I/O status to %#lx\n", io.Status);
                 ok(GetFileAttributesA(child) == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_FILE_NOT_FOUND,
                    "Rejected creation left a child, error %lu\n", GetLastError());
+            }
             if (directory) RemoveDirectoryA(child);
             else DeleteFileA(child);
         }
@@ -5416,6 +5420,7 @@ static void test_file_creation_access(void)
             SECURITY_DESCRIPTOR *created_sd;
 
             file = NULL;
+            io.Status = (NTSTATUS)0xdeadbeef;
             status = NtCreateFile(&file, FILE_ALL_ACCESS, &attr, &io, NULL, 0,
                                   FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_CREATE,
                                   directory ? FILE_DIRECTORY_FILE : FILE_NON_DIRECTORY_FILE, NULL, 0);
@@ -5434,8 +5439,11 @@ static void test_file_creation_access(void)
             }
             if (file) CloseHandle(file);
             if (expected == STATUS_INVALID_OWNER)
+            {
+                ok(io.Status == (NTSTATUS)0xdeadbeef, "Rejected owner changed I/O status to %#lx\n", io.Status);
                 ok(GetFileAttributesA(child) == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_FILE_NOT_FOUND,
                    "Rejected owner left a child, error %lu\n", GetLastError());
+            }
             if (directory) RemoveDirectoryA(child);
             else DeleteFileA(child);
         }
