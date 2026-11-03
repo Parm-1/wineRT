@@ -179,8 +179,11 @@ static HRESULT WINAPI package_manager_FindPackages( IPackageManager *iface, IIte
 
 static HRESULT WINAPI package_manager_FindPackagesByUserSecurityId( IPackageManager *iface, HSTRING sid, IIterable_Package **packages )
 {
-    FIXME( "iface %p, sid %s, packages %p stub!\n", iface, debugstr_hstring(sid), packages );
-    return E_NOTIMPL;
+    TRACE( "iface %p, sid %s, packages %p.\n", iface, debugstr_hstring(sid), packages );
+    if (!packages) return E_POINTER;
+    *packages = NULL;
+    if (WindowsGetStringLen( sid )) return E_NOTIMPL;
+    return packages_enumerate( NULL, NULL, NULL, packages );
 }
 
 static HRESULT WINAPI package_manager_FindPackagesByNamePublisher( IPackageManager *iface, HSTRING name, HSTRING publisher, IIterable_Package **packages )
@@ -194,8 +197,12 @@ static HRESULT WINAPI package_manager_FindPackagesByNamePublisher( IPackageManag
 static HRESULT WINAPI package_manager_FindPackagesByUserSecurityIdNamePublisher( IPackageManager *iface, HSTRING sid,
     HSTRING name, HSTRING publisher, IIterable_Package **packages )
 {
-    FIXME( "iface %p, sid %s, name %s, publisher %s, packages %p stub!\n", iface, debugstr_hstring(sid), debugstr_hstring(name), debugstr_hstring(publisher), packages );
-    return E_NOTIMPL;
+    TRACE( "iface %p, sid %s, name %s, publisher %s, packages %p.\n", iface, debugstr_hstring(sid), debugstr_hstring(name), debugstr_hstring(publisher), packages );
+    if (!packages) return E_POINTER;
+    *packages = NULL;
+    if (!WindowsGetStringLen( name ) || !WindowsGetStringLen( publisher )) return E_INVALIDARG;
+    if (WindowsGetStringLen( sid )) return E_NOTIMPL;
+    return packages_enumerate( name, publisher, NULL, packages );
 }
 
 static HRESULT WINAPI package_manager_FindUsers( IPackageManager *iface, HSTRING name, IIterable_PackageUserInformation **users )
@@ -233,14 +240,21 @@ static HRESULT WINAPI package_manager_FindPackagesByPackageFamilyName( IPackageM
 static HRESULT WINAPI package_manager_FindPackagesByUserSecurityIdPackageFamilyName( IPackageManager *iface, HSTRING sid,
     HSTRING family_name, IIterable_Package **packages )
 {
-    FIXME( "iface %p, sid %s, family_name %s, packages %p stub!\n", iface, debugstr_hstring(sid), debugstr_hstring(family_name), packages );
-    return E_NOTIMPL;
+    TRACE( "iface %p, sid %s, family_name %s, packages %p.\n", iface, debugstr_hstring(sid), debugstr_hstring(family_name), packages );
+    if (!packages) return E_POINTER;
+    *packages = NULL;
+    if (!WindowsGetStringLen( family_name )) return E_INVALIDARG;
+    if (WindowsGetStringLen( sid )) return E_NOTIMPL;
+    return packages_enumerate( NULL, NULL, family_name, packages );
 }
 
 static HRESULT WINAPI package_manager_FindPackageByUserSecurityIdPackageFullName( IPackageManager *iface, HSTRING sid, HSTRING name, IPackage **package )
 {
-    FIXME( "iface %p, sid %s, name %s, package %p stub!\n", iface, debugstr_hstring(sid), debugstr_hstring(name), package );
-    return E_NOTIMPL;
+    TRACE( "iface %p, sid %s, name %s, package %p.\n", iface, debugstr_hstring(sid), debugstr_hstring(name), package );
+    if (!package) return E_POINTER;
+    *package = NULL;
+    if (WindowsGetStringLen( sid )) return E_NOTIMPL;
+    return package_lookup( name, package );
 }
 
 static const struct IPackageManagerVtbl package_manager_vtbl =

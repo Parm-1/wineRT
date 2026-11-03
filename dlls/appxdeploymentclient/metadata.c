@@ -1,0 +1,898 @@
+/* Package metadata objects
+ *
+ * Copyright (C) 2023 Mohamad Al-Jaf
+ * Copyright 2026 Parminder Sandhal
+ *
+ * This library is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * This library is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with this library; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+ */
+
+#include "private.h"
+#include "appmodel.h"
+#include "winreg.h"
+#include "wine/appmodel.h"
+#include "wine/debug.h"
+
+WINE_DEFAULT_DEBUG_CHANNEL(appx);
+
+struct storage_folder
+{
+    IStorageFolder IStorageFolder_iface;
+    IStorageItem IStorageItem_iface;
+    LONG ref;
+    HSTRING path;
+};
+
+static inline struct storage_folder *impl_from_IStorageFolder( IStorageFolder *iface )
+{
+    return CONTAINING_RECORD( iface, struct storage_folder, IStorageFolder_iface );
+}
+
+static HRESULT WINAPI storage_folder_QueryInterface( IStorageFolder *iface, REFIID iid, void **out )
+{
+    struct storage_folder *impl = impl_from_IStorageFolder( iface );
+
+    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
+
+    if (IsEqualGUID( iid, &IID_IUnknown ) ||
+        IsEqualGUID( iid, &IID_IInspectable ) ||
+        IsEqualGUID( iid, &IID_IAgileObject ) ||
+        IsEqualGUID( iid, &IID_IStorageFolder ))
+    {
+        *out = &impl->IStorageFolder_iface;
+        IInspectable_AddRef( *out );
+        return S_OK;
+    }
+
+    if (IsEqualGUID( iid, &IID_IStorageItem ))
+    {
+        *out = &impl->IStorageItem_iface;
+        IInspectable_AddRef( *out );
+        return S_OK;
+    }
+
+    FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+
+static ULONG WINAPI storage_folder_AddRef( IStorageFolder *iface )
+{
+    struct storage_folder *impl = impl_from_IStorageFolder( iface );
+    ULONG ref = InterlockedIncrement( &impl->ref );
+    TRACE( "iface %p increasing refcount to %lu.\n", iface, ref );
+    return ref;
+}
+
+static ULONG WINAPI storage_folder_Release( IStorageFolder *iface )
+{
+    struct storage_folder *impl = impl_from_IStorageFolder( iface );
+    ULONG ref = InterlockedDecrement( &impl->ref );
+
+    TRACE( "iface %p decreasing refcount to %lu.\n", iface, ref );
+
+    if (!ref)
+    {
+        WindowsDeleteString( impl->path );
+        free( impl );
+    }
+    return ref;
+}
+
+static HRESULT WINAPI storage_folder_GetIids( IStorageFolder *iface, ULONG *iid_count, IID **iids )
+{
+    FIXME( "iface %p, iid_count %p, iids %p stub!\n", iface, iid_count, iids );
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI storage_folder_GetRuntimeClassName( IStorageFolder *iface, HSTRING *class_name )
+{
+    FIXME( "iface %p, class_name %p stub!\n", iface, class_name );
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI storage_folder_GetTrustLevel( IStorageFolder *iface, TrustLevel *trust_level )
+{
+    FIXME( "iface %p, trust_level %p stub!\n", iface, trust_level );
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI storage_folder_CreateFileAsyncOverloadDefaultOptions( IStorageFolder *iface, HSTRING name,
+                                                                            IAsyncOperation_StorageFile **operation )
+{
+    FIXME( "iface %p, name %s, operation %p stub!\n", iface, debugstr_hstring(name), operation );
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI storage_folder_CreateFileAsync( IStorageFolder *iface, HSTRING name, CreationCollisionOption options,
+                                                      IAsyncOperation_StorageFile **operation )
+{
+    FIXME( "iface %p, name %s, options %d, operation %p stub!\n", iface, debugstr_hstring(name), options, operation );
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI storage_folder_CreateFolderAsyncOverloadDefaultOptions( IStorageFolder *iface, HSTRING name,
+                                                                              IAsyncOperation_StorageFolder **operation )
+{
+    FIXME( "iface %p, name %s, operation %p stub!\n", iface, debugstr_hstring(name), operation );
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI storage_folder_CreateFolderAsync( IStorageFolder *iface, HSTRING name, CreationCollisionOption options,
+                                                        IAsyncOperation_StorageFolder **operation )
+{
+    FIXME( "iface %p, name %s, options %d, operation %p stub!\n", iface, debugstr_hstring(name), options, operation );
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI storage_folder_GetFileAsync( IStorageFolder *iface, HSTRING name, IAsyncOperation_StorageFile **operation )
+{
+    FIXME( "iface %p, name %s, operation %p stub!\n", iface, debugstr_hstring(name), operation );
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI storage_folder_GetFolderAsync( IStorageFolder *iface, HSTRING name, IAsyncOperation_StorageFolder **operation )
+{
+    FIXME( "iface %p, name %s, operation %p stub!\n", iface, debugstr_hstring(name), operation );
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI storage_folder_GetItemAsync( IStorageFolder *iface, HSTRING name, IAsyncOperation_IStorageItem **operation )
+{
+    FIXME( "iface %p, name %s, operation %p stub!\n", iface, debugstr_hstring(name), operation );
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI storage_folder_GetFilesAsyncOverloadDefaultOptionsStartAndCount( IStorageFolder *iface,
+                                                                                       IAsyncOperation_IVectorView_StorageFile **operation )
+{
+    FIXME( "iface %p, operation %p stub!\n", iface, operation );
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI storage_folder_GetFoldersAsyncOverloadDefaultOptionsStartAndCount( IStorageFolder *iface,
+                                                                                         IAsyncOperation_IVectorView_StorageFolder **operation )
+{
+    FIXME( "iface %p, operation %p stub!\n", iface, operation );
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI storage_folder_GetItemsAsyncOverloadDefaultStartAndCount( IStorageFolder *iface,
+                                                                                IAsyncOperation_IVectorView_IStorageItem **operation )
+{
+    FIXME( "iface %p, operation %p stub!\n", iface, operation );
+    return E_NOTIMPL;
+}
+
+static const struct IStorageFolderVtbl storage_folder_vtbl =
+{
+    storage_folder_QueryInterface,
+    storage_folder_AddRef,
+    storage_folder_Release,
+    /* IInspectable methods */
+    storage_folder_GetIids,
+    storage_folder_GetRuntimeClassName,
+    storage_folder_GetTrustLevel,
+    /* IStorageFolder methods */
+    storage_folder_CreateFileAsyncOverloadDefaultOptions,
+    storage_folder_CreateFileAsync,
+    storage_folder_CreateFolderAsyncOverloadDefaultOptions,
+    storage_folder_CreateFolderAsync,
+    storage_folder_GetFileAsync,
+    storage_folder_GetFolderAsync,
+    storage_folder_GetItemAsync,
+    storage_folder_GetFilesAsyncOverloadDefaultOptionsStartAndCount,
+    storage_folder_GetFoldersAsyncOverloadDefaultOptionsStartAndCount,
+    storage_folder_GetItemsAsyncOverloadDefaultStartAndCount,
+};
+
+DEFINE_IINSPECTABLE( storage_item, IStorageItem, struct storage_folder, IStorageFolder_iface )
+
+static HRESULT WINAPI storage_item_RenameAsyncOverloadDefaultOptions( IStorageItem *iface, HSTRING name, IAsyncAction **operation )
+{
+    FIXME( "iface %p, name %s, operation %p stub!\n", iface, debugstr_hstring(name), operation );
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI storage_item_RenameAsync( IStorageItem *iface, HSTRING name, NameCollisionOption option, IAsyncAction **operation )
+{
+    FIXME( "iface %p, name %s, option %d, operation %p stub!\n", iface, debugstr_hstring(name), option, operation );
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI storage_item_DeleteAsyncOverloadDefaultOptions( IStorageItem *iface, IAsyncAction **operation )
+{
+    FIXME( "iface %p, operation %p stub!\n", iface, operation );
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI storage_item_DeleteAsync( IStorageItem *iface, StorageDeleteOption option, IAsyncAction **operation )
+{
+    FIXME( "iface %p, option %d, operation %p stub!\n", iface, option, operation );
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI storage_item_GetBasicPropertiesAsync( IStorageItem *iface, IAsyncOperation_BasicProperties **operation )
+{
+    FIXME( "iface %p, operation %p stub!\n", iface, operation );
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI storage_item_get_Name( IStorageItem *iface, HSTRING *value )
+{
+    FIXME( "iface %p, value %p stub!\n", iface, value );
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI storage_item_get_Path( IStorageItem *iface, HSTRING *value )
+{
+    struct storage_folder *impl = impl_from_IStorageItem( iface );
+
+    TRACE( "iface %p, value %p.\n", iface, value );
+    return WindowsDuplicateString( impl->path, value );
+}
+
+static HRESULT WINAPI storage_item_get_Attributes( IStorageItem *iface, FileAttributes *value )
+{
+    FIXME( "iface %p, value %p stub!\n", iface, value );
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI storage_item_get_DateCreated( IStorageItem *iface, DateTime *value )
+{
+    FIXME( "iface %p, value %p stub!\n", iface, value );
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI storage_item_IsOfType( IStorageItem *iface, StorageItemTypes type, boolean *value )
+{
+    FIXME( "iface %p, type %d, value %p stub!\n", iface, type, value );
+    return E_NOTIMPL;
+}
+
+static const struct IStorageItemVtbl storage_item_vtbl =
+{
+    storage_item_QueryInterface,
+    storage_item_AddRef,
+    storage_item_Release,
+    /* IInspectable methods */
+    storage_item_GetIids,
+    storage_item_GetRuntimeClassName,
+    storage_item_GetTrustLevel,
+    /* IStorageItem methods */
+    storage_item_RenameAsyncOverloadDefaultOptions,
+    storage_item_RenameAsync,
+    storage_item_DeleteAsyncOverloadDefaultOptions,
+    storage_item_DeleteAsync,
+    storage_item_GetBasicPropertiesAsync,
+    storage_item_get_Name,
+    storage_item_get_Path,
+    storage_item_get_Attributes,
+    storage_item_get_DateCreated,
+    storage_item_IsOfType,
+};
+
+
+enum package_string { ID_NAME, ID_PUBLISHER, ID_RESOURCE, ID_PUBLISHER_ID, ID_FULL_NAME, ID_FAMILY_NAME, ID_STRING_COUNT };
+
+struct package_id
+{
+    IPackageId IPackageId_iface;
+    LONG ref;
+    HSTRING strings[ID_STRING_COUNT];
+    PackageVersion version;
+    ProcessorArchitecture architecture;
+};
+
+struct package
+{
+    IPackage IPackage_iface;
+    LONG ref;
+    struct package_id *id;
+    struct wine_package_data *data;
+};
+
+static struct package_id *impl_from_IPackageId( IPackageId *iface )
+{
+    return CONTAINING_RECORD( iface, struct package_id, IPackageId_iface );
+}
+
+static HRESULT WINAPI package_id_QueryInterface( IPackageId *iface, REFIID iid, void **out )
+{
+    if (!out) return E_POINTER;
+    *out = NULL;
+    if (!IsEqualGUID( iid, &IID_IUnknown ) && !IsEqualGUID( iid, &IID_IInspectable ) &&
+        !IsEqualGUID( iid, &IID_IAgileObject ) && !IsEqualGUID( iid, &IID_IPackageId )) return E_NOINTERFACE;
+    IPackageId_AddRef( (*out = iface) );
+    return S_OK;
+}
+
+static ULONG WINAPI package_id_AddRef( IPackageId *iface )
+{
+    return InterlockedIncrement( &impl_from_IPackageId( iface )->ref );
+}
+
+static ULONG WINAPI package_id_Release( IPackageId *iface )
+{
+    struct package_id *impl = impl_from_IPackageId( iface );
+    ULONG ref = InterlockedDecrement( &impl->ref );
+    unsigned int i;
+
+    if (!ref)
+    {
+        for (i = 0; i < ARRAY_SIZE(impl->strings); ++i) WindowsDeleteString( impl->strings[i] );
+        free( impl );
+    }
+    return ref;
+}
+
+static HRESULT get_iid( REFIID iid, ULONG *count, IID **iids )
+{
+    if (!count || !iids) return E_POINTER;
+    *count = 0;
+    if (!(*iids = CoTaskMemAlloc( sizeof(**iids) ))) return E_OUTOFMEMORY;
+    **iids = *iid;
+    *count = 1;
+    return S_OK;
+}
+
+static HRESULT WINAPI package_id_GetIids( IPackageId *iface, ULONG *count, IID **iids )
+{
+    return get_iid( &IID_IPackageId, count, iids );
+}
+
+static HRESULT WINAPI package_id_GetRuntimeClassName( IPackageId *iface, HSTRING *value )
+{
+    static const WCHAR name[] = L"Windows.ApplicationModel.PackageId";
+    return WindowsCreateString( name, ARRAY_SIZE(name) - 1, value );
+}
+
+static HRESULT WINAPI package_id_GetTrustLevel( IPackageId *iface, TrustLevel *value )
+{
+    if (!value) return E_POINTER;
+    *value = BaseTrust;
+    return S_OK;
+}
+
+#define DEFINE_ID_STRING( method, member ) \
+static HRESULT WINAPI package_id_get_##method( IPackageId *iface, HSTRING *value ) \
+{ \
+    return WindowsDuplicateString( impl_from_IPackageId( iface )->strings[member], value ); \
+}
+
+DEFINE_ID_STRING( Name, ID_NAME )
+DEFINE_ID_STRING( Publisher, ID_PUBLISHER )
+DEFINE_ID_STRING( ResourceId, ID_RESOURCE )
+DEFINE_ID_STRING( PublisherId, ID_PUBLISHER_ID )
+DEFINE_ID_STRING( FullName, ID_FULL_NAME )
+DEFINE_ID_STRING( FamilyName, ID_FAMILY_NAME )
+#undef DEFINE_ID_STRING
+
+static HRESULT WINAPI package_id_get_Version( IPackageId *iface, PackageVersion *value )
+{
+    if (!value) return E_POINTER;
+    *value = impl_from_IPackageId( iface )->version;
+    return S_OK;
+}
+
+static HRESULT WINAPI package_id_get_Architecture( IPackageId *iface, ProcessorArchitecture *value )
+{
+    if (!value) return E_POINTER;
+    *value = impl_from_IPackageId( iface )->architecture;
+    return S_OK;
+}
+
+static const struct IPackageIdVtbl package_id_vtbl =
+{
+    package_id_QueryInterface,
+    package_id_AddRef,
+    package_id_Release,
+    package_id_GetIids,
+    package_id_GetRuntimeClassName,
+    package_id_GetTrustLevel,
+    package_id_get_Name,
+    package_id_get_Version,
+    package_id_get_Architecture,
+    package_id_get_ResourceId,
+    package_id_get_Publisher,
+    package_id_get_PublisherId,
+    package_id_get_FullName,
+    package_id_get_FamilyName,
+};
+
+static struct package *impl_from_IPackage( IPackage *iface )
+{
+    return CONTAINING_RECORD( iface, struct package, IPackage_iface );
+}
+
+static HRESULT WINAPI package_QueryInterface( IPackage *iface, REFIID iid, void **out )
+{
+    if (!out) return E_POINTER;
+    *out = NULL;
+    if (!IsEqualGUID( iid, &IID_IUnknown ) && !IsEqualGUID( iid, &IID_IInspectable ) &&
+        !IsEqualGUID( iid, &IID_IAgileObject ) && !IsEqualGUID( iid, &IID_IPackage )) return E_NOINTERFACE;
+    IPackage_AddRef( (*out = iface) );
+    return S_OK;
+}
+
+static ULONG WINAPI package_AddRef( IPackage *iface )
+{
+    return InterlockedIncrement( &impl_from_IPackage( iface )->ref );
+}
+
+static ULONG WINAPI package_Release( IPackage *iface )
+{
+    struct package *impl = impl_from_IPackage( iface );
+    ULONG ref = InterlockedDecrement( &impl->ref );
+
+    if (!ref)
+    {
+        IPackageId_Release( &impl->id->IPackageId_iface );
+        HeapFree( GetProcessHeap(), 0, impl->data );
+        free( impl );
+    }
+    return ref;
+}
+
+static HRESULT WINAPI package_GetIids( IPackage *iface, ULONG *count, IID **iids )
+{
+    return get_iid( &IID_IPackage, count, iids );
+}
+
+static HRESULT WINAPI package_GetRuntimeClassName( IPackage *iface, HSTRING *value )
+{
+    static const WCHAR name[] = L"Windows.ApplicationModel.Package";
+    return WindowsCreateString( name, ARRAY_SIZE(name) - 1, value );
+}
+
+static HRESULT WINAPI package_GetTrustLevel( IPackage *iface, TrustLevel *value )
+{
+    if (!value) return E_POINTER;
+    *value = BaseTrust;
+    return S_OK;
+}
+
+static HRESULT WINAPI package_get_Id( IPackage *iface, IPackageId **out )
+{
+    struct package *impl = impl_from_IPackage( iface );
+
+    if (!out) return E_POINTER;
+    IPackageId_AddRef( (*out = &impl->id->IPackageId_iface) );
+    return S_OK;
+}
+
+static HRESULT WINAPI package_get_InstalledLocation( IPackage *iface, IStorageFolder **out )
+{
+    struct package *impl = impl_from_IPackage( iface );
+    const WCHAR *path = wine_package_string( impl->data, impl->data->path );
+    struct storage_folder *folder;
+    HRESULT hr;
+
+    if (!out) return E_POINTER;
+    *out = NULL;
+    if (!(folder = calloc( 1, sizeof(*folder) ))) return E_OUTOFMEMORY;
+    if (FAILED(hr = WindowsCreateString( path, wcslen( path ), &folder->path )))
+    {
+        free( folder );
+        return hr;
+    }
+    folder->IStorageFolder_iface.lpVtbl = &storage_folder_vtbl;
+    folder->IStorageItem_iface.lpVtbl = &storage_item_vtbl;
+    folder->ref = 1;
+    *out = &folder->IStorageFolder_iface;
+    return S_OK;
+}
+
+static HRESULT WINAPI package_get_IsFramework( IPackage *iface, boolean *value )
+{
+    FIXME( "iface %p, value %p stub!\n", iface, value );
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI package_get_Dependencies( IPackage *iface, IVectorView_Package **value )
+{
+    FIXME( "iface %p, value %p stub!\n", iface, value );
+    return E_NOTIMPL;
+}
+
+static const struct IPackageVtbl package_vtbl =
+{
+    package_QueryInterface,
+    package_AddRef,
+    package_Release,
+    package_GetIids,
+    package_GetRuntimeClassName,
+    package_GetTrustLevel,
+    package_get_Id,
+    package_get_InstalledLocation,
+    package_get_IsFramework,
+    package_get_Dependencies,
+};
+
+/* Transfers the registry snapshot on success. The Id object owns its strings
+ * independently, so callers can retain it after releasing the Package. */
+static HRESULT package_create( const WCHAR *full_name, struct wine_package_data *data, IPackage **out )
+{
+    WCHAR family[PACKAGE_FAMILY_NAME_MAX_LENGTH + 1];
+    const WCHAR *strings[ID_STRING_COUNT];
+    struct package_id *id;
+    struct package *impl;
+    unsigned int i;
+    HRESULT hr;
+
+    *out = NULL;
+    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
+    if (!(id = calloc( 1, sizeof(*id) )))
+    {
+        free( impl );
+        return E_OUTOFMEMORY;
+    }
+    id->IPackageId_iface.lpVtbl = &package_id_vtbl;
+    id->ref = 1;
+    strings[ID_NAME] = wine_package_string( data, data->name );
+    strings[ID_PUBLISHER] = wine_package_string( data, data->publisher );
+    strings[ID_RESOURCE] = wine_package_string( data, data->resource_id );
+    strings[ID_PUBLISHER_ID] = wine_package_string( data, data->publisher_id );
+    strings[ID_FULL_NAME] = full_name;
+    swprintf( family, ARRAY_SIZE(family), L"%s_%s", strings[ID_NAME], strings[ID_PUBLISHER_ID] );
+    strings[ID_FAMILY_NAME] = family;
+    for (i = 0; i < ARRAY_SIZE(strings); ++i)
+        if (FAILED(hr = WindowsCreateString( strings[i], wcslen( strings[i] ), &id->strings[i] )))
+        {
+            IPackageId_Release( &id->IPackageId_iface );
+            free( impl );
+            return hr;
+        }
+    id->version.Major = data->version >> 48;
+    id->version.Minor = data->version >> 32;
+    id->version.Build = data->version >> 16;
+    id->version.Revision = data->version;
+    id->architecture = data->architecture;
+    impl->IPackage_iface.lpVtbl = &package_vtbl;
+    impl->ref = 1;
+    impl->id = id;
+    impl->data = data;
+    *out = &impl->IPackage_iface;
+    return S_OK;
+}
+
+HRESULT package_lookup( HSTRING name, IPackage **out )
+{
+    const WCHAR *full_name = WindowsGetStringRawBuffer( name, NULL );
+    struct wine_package_data *data;
+    BOOL embedded;
+    UINT32 size = 0;
+    HKEY key;
+    LONG status;
+    HRESULT hr;
+
+    if (!out) return E_POINTER;
+    *out = NULL;
+    if (!WindowsGetStringLen( name ) || WindowsGetStringLen( name ) > PACKAGE_FULL_NAME_MAX_LENGTH)
+        return E_INVALIDARG;
+    if (FAILED(hr = WindowsStringHasEmbeddedNull( name, &embedded ))) return hr;
+    if (embedded || PackageIdFromFullName( full_name, 0, &size, NULL ) != ERROR_INSUFFICIENT_BUFFER) return E_INVALIDARG;
+    status = RegOpenKeyExW( HKEY_CURRENT_USER, WINE_PACKAGE_REGISTRY_KEY, 0, KEY_QUERY_VALUE, &key );
+    if (status == ERROR_FILE_NOT_FOUND) return S_OK;
+    if (status) return HRESULT_FROM_WIN32( status );
+    status = wine_package_read( key, full_name, &data );
+    RegCloseKey( key );
+    if (status == ERROR_FILE_NOT_FOUND) return S_OK;
+    if (status) return HRESULT_FROM_WIN32( status );
+    hr = package_create( full_name, data, out );
+    if (FAILED(hr)) HeapFree( GetProcessHeap(), 0, data );
+    return hr;
+}
+
+struct packages
+{
+    IIterable_Package IIterable_Package_iface;
+    LONG ref;
+    UINT32 count;
+    IPackage **items;
+};
+
+struct package_iterator
+{
+    IIterator_Package IIterator_Package_iface;
+    LONG ref;
+    struct packages *packages;
+    SRWLOCK lock;
+    UINT32 index;
+};
+
+static struct packages *impl_from_IIterable_Package( IIterable_Package *iface )
+{
+    return CONTAINING_RECORD( iface, struct packages, IIterable_Package_iface );
+}
+
+static struct package_iterator *impl_from_IIterator_Package( IIterator_Package *iface )
+{
+    return CONTAINING_RECORD( iface, struct package_iterator, IIterator_Package_iface );
+}
+
+static HRESULT WINAPI packages_QueryInterface( IIterable_Package *iface, REFIID iid, void **out )
+{
+    if (!out) return E_POINTER;
+    *out = NULL;
+    if (!IsEqualGUID( iid, &IID_IUnknown ) && !IsEqualGUID( iid, &IID_IInspectable ) &&
+        !IsEqualGUID( iid, &IID_IAgileObject ) && !IsEqualGUID( iid, &IID_IIterable_Package )) return E_NOINTERFACE;
+    IIterable_Package_AddRef( (*out = iface) );
+    return S_OK;
+}
+
+static ULONG WINAPI packages_AddRef( IIterable_Package *iface )
+{
+    return InterlockedIncrement( &impl_from_IIterable_Package( iface )->ref );
+}
+
+static ULONG WINAPI packages_Release( IIterable_Package *iface )
+{
+    struct packages *impl = impl_from_IIterable_Package( iface );
+    ULONG ref = InterlockedDecrement( &impl->ref );
+    UINT32 i;
+
+    if (!ref)
+    {
+        for (i = 0; i < impl->count; ++i) IPackage_Release( impl->items[i] );
+        free( impl->items );
+        free( impl );
+    }
+    return ref;
+}
+
+static HRESULT WINAPI packages_GetIids( IIterable_Package *iface, ULONG *count, IID **iids )
+{
+    return get_iid( &IID_IIterable_Package, count, iids );
+}
+
+static HRESULT WINAPI packages_GetRuntimeClassName( IIterable_Package *iface, HSTRING *value )
+{
+    FIXME( "iface %p, value %p stub!\n", iface, value );
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI packages_GetTrustLevel( IIterable_Package *iface, TrustLevel *value )
+{
+    if (!value) return E_POINTER;
+    *value = BaseTrust;
+    return S_OK;
+}
+
+static HRESULT WINAPI iterator_QueryInterface( IIterator_Package *iface, REFIID iid, void **out )
+{
+    if (!out) return E_POINTER;
+    *out = NULL;
+    if (!IsEqualGUID( iid, &IID_IUnknown ) && !IsEqualGUID( iid, &IID_IInspectable ) &&
+        !IsEqualGUID( iid, &IID_IAgileObject ) && !IsEqualGUID( iid, &IID_IIterator_Package )) return E_NOINTERFACE;
+    IIterator_Package_AddRef( (*out = iface) );
+    return S_OK;
+}
+
+static ULONG WINAPI iterator_AddRef( IIterator_Package *iface )
+{
+    return InterlockedIncrement( &impl_from_IIterator_Package( iface )->ref );
+}
+
+static ULONG WINAPI iterator_Release( IIterator_Package *iface )
+{
+    struct package_iterator *impl = impl_from_IIterator_Package( iface );
+    ULONG ref = InterlockedDecrement( &impl->ref );
+
+    if (!ref)
+    {
+        IIterable_Package_Release( &impl->packages->IIterable_Package_iface );
+        free( impl );
+    }
+    return ref;
+}
+
+static HRESULT WINAPI iterator_GetIids( IIterator_Package *iface, ULONG *count, IID **iids )
+{
+    return get_iid( &IID_IIterator_Package, count, iids );
+}
+
+static HRESULT WINAPI iterator_GetRuntimeClassName( IIterator_Package *iface, HSTRING *value )
+{
+    FIXME( "iface %p, value %p stub!\n", iface, value );
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI iterator_GetTrustLevel( IIterator_Package *iface, TrustLevel *value )
+{
+    if (!value) return E_POINTER;
+    *value = BaseTrust;
+    return S_OK;
+}
+
+static HRESULT WINAPI iterator_get_Current( IIterator_Package *iface, IPackage **value )
+{
+    struct package_iterator *impl = impl_from_IIterator_Package( iface );
+    HRESULT hr = S_OK;
+
+    if (!value) return E_POINTER;
+    *value = NULL;
+    AcquireSRWLockShared( &impl->lock );
+    if (impl->index == impl->packages->count) hr = E_BOUNDS;
+    else IPackage_AddRef( (*value = impl->packages->items[impl->index]) );
+    ReleaseSRWLockShared( &impl->lock );
+    return hr;
+}
+
+static HRESULT WINAPI iterator_get_HasCurrent( IIterator_Package *iface, boolean *value )
+{
+    struct package_iterator *impl = impl_from_IIterator_Package( iface );
+
+    if (!value) return E_POINTER;
+    AcquireSRWLockShared( &impl->lock );
+    *value = impl->index < impl->packages->count;
+    ReleaseSRWLockShared( &impl->lock );
+    return S_OK;
+}
+
+static HRESULT WINAPI iterator_MoveNext( IIterator_Package *iface, boolean *value )
+{
+    struct package_iterator *impl = impl_from_IIterator_Package( iface );
+
+    if (!value) return E_POINTER;
+    AcquireSRWLockExclusive( &impl->lock );
+    if (impl->index < impl->packages->count) ++impl->index;
+    *value = impl->index < impl->packages->count;
+    ReleaseSRWLockExclusive( &impl->lock );
+    return S_OK;
+}
+
+static HRESULT WINAPI iterator_GetMany( IIterator_Package *iface, UINT32 capacity, IPackage **items, UINT32 *count )
+{
+    struct package_iterator *impl = impl_from_IIterator_Package( iface );
+    UINT32 i;
+
+    if (!count || (capacity && !items)) return E_POINTER;
+    AcquireSRWLockExclusive( &impl->lock );
+    *count = min( capacity, impl->packages->count - impl->index );
+    for (i = 0; i < *count; ++i)
+        IPackage_AddRef( (items[i] = impl->packages->items[impl->index++]) );
+    ReleaseSRWLockExclusive( &impl->lock );
+    return S_OK;
+}
+
+static const struct IIterator_PackageVtbl iterator_vtbl =
+{
+    iterator_QueryInterface,
+    iterator_AddRef,
+    iterator_Release,
+    iterator_GetIids,
+    iterator_GetRuntimeClassName,
+    iterator_GetTrustLevel,
+    iterator_get_Current,
+    iterator_get_HasCurrent,
+    iterator_MoveNext,
+    iterator_GetMany,
+};
+
+static HRESULT WINAPI packages_First( IIterable_Package *iface, IIterator_Package **out )
+{
+    struct package_iterator *iterator;
+
+    if (!out) return E_POINTER;
+    *out = NULL;
+    if (!(iterator = calloc( 1, sizeof(*iterator) ))) return E_OUTOFMEMORY;
+    iterator->IIterator_Package_iface.lpVtbl = &iterator_vtbl;
+    iterator->ref = 1;
+    iterator->packages = impl_from_IIterable_Package( iface );
+    InitializeSRWLock( &iterator->lock );
+    IIterable_Package_AddRef( iface );
+    *out = &iterator->IIterator_Package_iface;
+    return S_OK;
+}
+
+static const struct IIterable_PackageVtbl packages_vtbl =
+{
+    packages_QueryInterface,
+    packages_AddRef,
+    packages_Release,
+    packages_GetIids,
+    packages_GetRuntimeClassName,
+    packages_GetTrustLevel,
+    packages_First,
+};
+
+HRESULT packages_enumerate( HSTRING name, HSTRING publisher, HSTRING family, IIterable_Package **out )
+{
+    WCHAR full_name[PACKAGE_FULL_NAME_MAX_LENGTH + 1];
+    WCHAR family_name[PACKAGE_FAMILY_NAME_MAX_LENGTH + 1];
+    struct wine_package_data *data = NULL;
+    SIZE_T capacity = 0, next_capacity;
+    struct packages *impl;
+    IPackage *package, **items;
+    DWORD index, length;
+    BOOL embedded;
+    HKEY key;
+    LONG status;
+    HRESULT hr;
+
+    if (!out) return E_POINTER;
+    *out = NULL;
+    if (FAILED(hr = WindowsStringHasEmbeddedNull( name, &embedded ))) return hr;
+    if (embedded) return E_INVALIDARG;
+    if (FAILED(hr = WindowsStringHasEmbeddedNull( publisher, &embedded ))) return hr;
+    if (embedded) return E_INVALIDARG;
+    if (FAILED(hr = WindowsStringHasEmbeddedNull( family, &embedded ))) return hr;
+    if (embedded) return E_INVALIDARG;
+    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
+    impl->IIterable_Package_iface.lpVtbl = &packages_vtbl;
+    impl->ref = 1;
+    status = RegOpenKeyExW( HKEY_CURRENT_USER, WINE_PACKAGE_REGISTRY_KEY, 0, KEY_QUERY_VALUE, &key );
+    if (status == ERROR_FILE_NOT_FOUND) goto success;
+    if (status)
+    {
+        hr = HRESULT_FROM_WIN32( status );
+        goto failed;
+    }
+    hr = S_OK;
+    for (index = 0;; ++index)
+    {
+        length = ARRAY_SIZE(full_name);
+        status = RegEnumValueW( key, index, full_name, &length, NULL, NULL, NULL, NULL );
+        if (status == ERROR_NO_MORE_ITEMS) break;
+        if (status)
+        {
+            hr = HRESULT_FROM_WIN32( status );
+            break;
+        }
+        status = wine_package_read( key, full_name, &data );
+        if (status == ERROR_FILE_NOT_FOUND) continue;
+        if (status)
+        {
+            hr = HRESULT_FROM_WIN32( status );
+            break;
+        }
+        swprintf( family_name, ARRAY_SIZE(family_name), L"%s_%s",
+                  wine_package_string( data, data->name ), wine_package_string( data, data->publisher_id ) );
+        if ((name && wcscmp( WindowsGetStringRawBuffer( name, NULL ), wine_package_string( data, data->name ) )) ||
+            (publisher && wcscmp( WindowsGetStringRawBuffer( publisher, NULL ), wine_package_string( data, data->publisher ) )) ||
+            (family && wcscmp( WindowsGetStringRawBuffer( family, NULL ), family_name )))
+        {
+            HeapFree( GetProcessHeap(), 0, data );
+            data = NULL;
+            continue;
+        }
+        if (impl->count == capacity)
+        {
+            next_capacity = capacity ? capacity * 2 : 8;
+            if (next_capacity <= capacity || next_capacity > MAXDWORD ||
+                next_capacity > ~(SIZE_T)0 / sizeof(*items) ||
+                !(items = realloc( impl->items, next_capacity * sizeof(*items) )))
+            {
+                hr = E_OUTOFMEMORY;
+                break;
+            }
+            capacity = next_capacity;
+            impl->items = items;
+        }
+        if (FAILED(hr = package_create( full_name, data, &package ))) break;
+        data = NULL;
+        impl->items[impl->count++] = package;
+    }
+    RegCloseKey( key );
+    HeapFree( GetProcessHeap(), 0, data );
+    if (FAILED(hr)) goto failed;
+
+success:
+    *out = &impl->IIterable_Package_iface;
+    return S_OK;
+failed:
+    IIterable_Package_Release( &impl->IIterable_Package_iface );
+    return hr;
+}

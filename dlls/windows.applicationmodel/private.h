@@ -35,6 +35,8 @@
 #define WIDL_using_Windows_ApplicationModel
 #define WIDL_using_Windows_Storage
 #include "windows.applicationmodel.h"
+#define WIDL_using_Windows_Management_Deployment
+#include "windows.management.deployment.h"
 
 extern IActivationFactory *package_factory;
 extern IActivationFactory *design_mode_factory;
