@@ -1,5 +1,5 @@
 /*
- * Discretionary ACL inheritance
+ * ACL inheritance
  *
  * Copyright 2026 Parminder Sandhal
  *
@@ -40,6 +40,7 @@ struct acl_builder
     struct acl *acl;
     struct ace *scratch;
     size_t capacity, used;
+    int deduplicate;
 };
 
 static int compare_entry( const void *key, const struct rb_entry *entry )
@@ -106,6 +107,15 @@ static unsigned int append_entry( struct acl_builder *builder, const struct ace 
     memcpy( ace + 1, sid, new_size );
     memcpy( (char *)(ace + 1) + new_size, (const char *)(source + 1) + old_size, tail_size );
 
+    if (!builder->deduplicate)
+    {
+        if (size > builder->capacity - builder->used) return STATUS_INVALID_ACL;
+        memcpy( (char *)builder->acl + builder->used, ace, size );
+        builder->used += size;
+        builder->acl->count++;
+        return STATUS_SUCCESS;
+    }
+
     /* An already-effective entry can make this copy inherit-only, but must
      * not discard permissions that still need to reach the next generation. */
     if (!(ace->flags & INHERIT_ONLY_ACE) && rb_get( &builder->effective_tree, ace ))
@@ -128,12 +138,12 @@ static unsigned int append_entry( struct acl_builder *builder, const struct ace 
     return STATUS_SUCCESS;
 }
 
-/* Transform only the parent's inheritable DACL entries. Protection, explicit
- * child entries and absent/null DACL selection belong to the caller. Returned
+/* Transform only the parent's inheritable entries. Protection, explicit
+ * child entries and absent/null ACL selection belong to the caller. Returned
  * ACLs are owned allocations; borrowed input bytes are never changed. */
-unsigned int inherit_dacl( const struct acl *parent, size_t size, int container,
-                           const struct sid *owner, const struct sid *group,
-                           const struct generic_map *mapping, struct acl **result )
+static unsigned int inherit_acl( const struct acl *parent, size_t size, int container, int dacl,
+                                 const struct sid *owner, const struct sid *group,
+                                 const struct generic_map *mapping, struct acl **result )
 {
     const struct ace *ace;
     const struct sid *sid, *mapped_sid;
@@ -161,16 +171,20 @@ unsigned int inherit_dacl( const struct acl *parent, size_t size, int container,
         if (!(ace->flags & (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE))) continue;
         if (!container && !(ace->flags & OBJECT_INHERIT_ACE)) continue;
         if (container && !(ace->flags & CONTAINER_INHERIT_ACE) && (ace->flags & NO_PROPAGATE_INHERIT_ACE)) continue;
-        switch (ace->type)
+        if (dacl)
         {
-        case ACCESS_ALLOWED_ACE_TYPE:
-        case ACCESS_DENIED_ACE_TYPE:
-        case ACCESS_ALLOWED_CALLBACK_ACE_TYPE:
-        case ACCESS_DENIED_CALLBACK_ACE_TYPE:
-            break;
-        default:
-            return STATUS_NOT_IMPLEMENTED;
+            switch (ace->type)
+            {
+            case ACCESS_ALLOWED_ACE_TYPE:
+            case ACCESS_DENIED_ACE_TYPE:
+            case ACCESS_ALLOWED_CALLBACK_ACE_TYPE:
+            case ACCESS_DENIED_CALLBACK_ACE_TYPE:
+                break;
+            default:
+                return STATUS_NOT_IMPLEMENTED;
+            }
         }
+        else if (ace->type != SYSTEM_AUDIT_ACE_TYPE) return STATUS_NOT_IMPLEMENTED;
         sid = (const struct sid *)(ace + 1);
         if (!valid_sid( sid, ace->size - sizeof(*ace) )) return STATUS_INVALID_ACL;
         /* A replacement SID cannot exceed the largest valid Windows SID. */
@@ -181,13 +195,14 @@ unsigned int inherit_dacl( const struct acl *parent, size_t size, int container,
     }
     capacity = min( capacity, MAX_ACL_LEN );
     scratch_size = (scratch_size + sizeof(unsigned int) - 1) & ~(sizeof(unsigned int) - 1);
-    entries_size = entry_count * sizeof(*builder.entries);
+    entries_size = dacl ? entry_count * sizeof(*builder.entries) : 0;
     if (!(workspace = malloc( entries_size + scratch_size + capacity ))) return STATUS_NO_MEMORY;
     builder.entries = workspace;
     builder.scratch = (struct ace *)((char *)workspace + entries_size);
     builder.acl = (struct acl *)((char *)builder.scratch + scratch_size);
     builder.capacity = capacity;
     builder.used = sizeof(*builder.acl);
+    builder.deduplicate = dacl;
     memset( builder.acl, 0, sizeof(*builder.acl) );
     builder.acl->revision = parent->revision;
     rb_init( &builder.tree, compare_entry );
@@ -200,7 +215,7 @@ unsigned int inherit_dacl( const struct acl *parent, size_t size, int container,
         if (!container && !(flags & OBJECT_INHERIT_ACE)) continue;
         if (container && !(flags & CONTAINER_INHERIT_ACE) && (flags & NO_PROPAGATE_INHERIT_ACE)) continue;
         sid = (const struct sid *)(ace + 1);
-        flags |= INHERITED_ACE;
+        if (dacl) flags |= INHERITED_ACE;
         if (container && !(flags & CONTAINER_INHERIT_ACE))
         {
             status = append_entry( &builder, ace, flags | INHERIT_ONLY_ACE, ace->mask, sid );
@@ -231,4 +246,18 @@ unsigned int inherit_dacl( const struct acl *parent, size_t size, int container,
     }
     free( workspace );
     return status;
+}
+
+unsigned int inherit_dacl( const struct acl *parent, size_t size, int container,
+                           const struct sid *owner, const struct sid *group,
+                           const struct generic_map *mapping, struct acl **result )
+{
+    return inherit_acl( parent, size, container, 1, owner, group, mapping, result );
+}
+
+unsigned int inherit_sacl( const struct acl *parent, size_t size, int container,
+                           const struct sid *owner, const struct sid *group,
+                           const struct generic_map *mapping, struct acl **result )
+{
+    return inherit_acl( parent, size, container, 0, owner, group, mapping, result );
 }

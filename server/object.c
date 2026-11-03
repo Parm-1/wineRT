@@ -652,7 +652,7 @@ struct object *get_obj_sync( struct object *obj )
 
 /* functions for unimplemented/default object operations */
 
-static data_size_t acl_size_used( const struct acl *acl )
+data_size_t acl_size_used( const struct acl *acl )
 {
     const struct ace *ace;
     data_size_t size = sizeof(*acl);
