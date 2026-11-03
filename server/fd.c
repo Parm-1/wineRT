@@ -1864,6 +1864,12 @@ void set_fd_user( struct fd *fd, const struct fd_ops *user_ops, struct object *u
     fd->user   = user;
 }
 
+/* Disposition checks can require rights that the returned handle does not have. */
+void restrict_fd_access( struct fd *fd, unsigned int access )
+{
+    fd->access &= access;
+}
+
 char *dup_fd_name( struct fd *root, const char *name )
 {
     char *ret;
@@ -1917,37 +1923,248 @@ struct unicode_str get_nt_name( struct fd *fd )
     return name;
 }
 
-static int open_file_or_dir( const char *name, unsigned int access, int flags, mode_t mode )
+/* Hold the directory used by openat(), including for a relative symlink target.
+ * Keep trailing slashes on the last component so the kernel still checks them. */
+static int open_parent_fd( int root, const char *name, char **last )
 {
-    int fd, rw_mode = O_RDONLY;
+    char *path, *end, *slash;
+    const char *parent;
+    int fd, err;
 
-    if (access & (FILE_WRITE_DATA | FILE_APPEND_DATA))
-        rw_mode = (access & FILE_READ_DATA) ? O_RDWR : O_WRONLY;
-
-    fd = open( name, rw_mode | flags | O_NONBLOCK, mode );
-
-    /* if we tried to open a directory for write access, retry read-only */
-    if (fd == -1 && errno == EISDIR && (rw_mode != O_RDONLY || (flags & O_CREAT)))
-        fd = open( name, O_RDONLY | O_NONBLOCK, mode );
-
+    if (!(path = strdup( name )))
+    {
+        errno = ENOMEM;
+        return -1;
+    }
+    end = path + strlen( path );
+    while (end > path && end[-1] == '/') end--;
+    slash = end;
+    while (slash > path && slash[-1] != '/') slash--;
+    if (end == path)
+    {
+        parent = "/";
+        *last = strdup( "." );
+    }
+    else if (slash > path)
+    {
+        *last = strdup( slash );
+        if (slash == path + 1) parent = "/";
+        else
+        {
+            slash[-1] = 0;
+            parent = path;
+        }
+    }
+    else
+    {
+        parent = ".";
+        *last = strdup( path );
+    }
+    if (!*last)
+    {
+        free( path );
+        errno = ENOMEM;
+        return -1;
+    }
+    fd = openat( root, parent, O_RDONLY | O_DIRECTORY | O_CLOEXEC );
+#ifdef O_PATH
+    if (fd == -1 && errno == EACCES)
+        fd = openat( root, parent, O_PATH | O_DIRECTORY | O_CLOEXEC );
+#elif defined(O_SEARCH)
+    if (fd == -1 && errno == EACCES)
+        fd = openat( root, parent, O_SEARCH | O_DIRECTORY | O_CLOEXEC );
+#endif
+    err = errno;
+    free( path );
+    errno = err;
     return fd;
 }
 
-/* open() wrapper that returns a struct fd with no fd user set */
-struct fd *open_fd( struct fd *root, const char *name, struct unicode_str nt_name,
-                    mode_t *mode, unsigned int access, unsigned int sharing,
-                    unsigned int disposition, unsigned int options )
+static char *read_fd_symlink( int parent, const char *name )
+{
+    char *buffer;
+    size_t size = 128;
+    ssize_t len;
+
+    for (;;)
+    {
+        if (!(buffer = malloc( size + 1 )))
+        {
+            errno = ENOMEM;
+            return NULL;
+        }
+        len = readlinkat( parent, name, buffer, size );
+        if (len >= 0 && (size_t)len < size)
+        {
+            buffer[len] = 0;
+            return buffer;
+        }
+        free( buffer );
+        if (len < 0) return NULL;
+        if (size > SIZE_MAX / 2 - 1)
+        {
+            errno = ENAMETOOLONG;
+            return NULL;
+        }
+        size *= 2;
+    }
+}
+
+/* This lookup does not establish actual creation. */
+static int check_existing_file( int parent, const char *name, int *exists )
 {
     struct stat st;
+
+    *exists = !fstatat( parent, name, &st, AT_SYMLINK_NOFOLLOW );
+    if (*exists) return 1;
+    if (errno != ENOENT)
+    {
+        file_set_error();
+        return 0;
+    }
+    return 1;
+}
+
+static void free_creation_security( struct file_creation_security *security )
+{
+    if (!security) return;
+    free( security->sd );
+    free( security->xattr );
+    memset( security, 0, sizeof(*security) );
+}
+
+/* Avoid removing an already-replaced object on failed open.  A concurrent host
+ * rename between this identity check and unlinkat() is not excluded. */
+static void remove_created_file( int parent, const char *name, int unix_fd )
+{
+    struct stat created, named;
+
+    if (unix_fd == -1 || fstat( unix_fd, &created ) == -1 ||
+        fstatat( parent, name, &named, AT_SYMLINK_NOFOLLOW ) == -1 ||
+        created.st_dev != named.st_dev || created.st_ino != named.st_ino) return;
+    if (S_ISDIR(created.st_mode)) unlinkat( parent, name, AT_REMOVEDIR );
+    else if (S_ISREG(created.st_mode)) unlinkat( parent, name, 0 );
+}
+
+void finish_file_creation( struct file_open_access *granted, int published )
+{
+    struct fd *fd = granted->creation_fd;
+    unsigned int error;
+
+    if (!fd) return;
+    error = get_error();
+    if (published)
+        fd->closed->disp_flags = (fd->options & FILE_DELETE_ON_CLOSE) ? FILE_DISPOSITION_DELETE : 0;
+    else
+        remove_created_file( granted->creation_parent_fd, granted->creation_name, fd->unix_fd );
+
+    close( granted->creation_parent_fd );
+    free( granted->creation_name );
+    granted->creation_fd = NULL;
+    granted->creation_parent_fd = -1;
+    granted->creation_name = NULL;
+    release_object( fd );
+    set_error( error );
+}
+
+/* Detect actual creation from the exclusive filesystem operation. */
+static int open_unix_file( int parent, const char *name, int flags, int rw_mode, int create_mode,
+                          mode_t mode, unsigned int access, const struct security_descriptor *creator,
+                          struct file_creation_security *security, int *created )
+{
+    int fd, exists, err;
+
+    *created = 0;
+    flags |= O_NOFOLLOW;
+    if (flags & O_CREAT)
+    {
+        if (!(flags & O_EXCL))
+        {
+            fd = openat( parent, name, (flags & ~O_CREAT) | rw_mode, mode );
+            if (fd != -1 || errno != ENOENT) return fd;
+        }
+        else if (security)
+        {
+            if (!check_existing_file( parent, name, &exists )) return -1;
+            if (exists)
+            {
+                errno = EEXIST;
+                return -1;
+            }
+        }
+        if (security && !prepare_file_creation_security( parent, 0, access, creator, security )) return -1;
+        fd = openat( parent, name, flags | O_EXCL | create_mode, mode );
+        if (fd != -1)
+        {
+            *created = 1;
+            return fd;
+        }
+        err = errno;
+        free_creation_security( security );
+        errno = err;
+        if (errno != EEXIST || (flags & O_EXCL)) return -1;
+        flags &= ~(O_CREAT | O_EXCL);
+    }
+    return openat( parent, name, flags | rw_mode, mode );
+}
+
+static int get_file_backing_mode( unsigned int access )
+{
+    if (access & MAXIMUM_ALLOWED) return O_RDWR;
+    if (access & (FILE_WRITE_DATA | FILE_APPEND_DATA))
+        return (access & FILE_READ_DATA) ? O_RDWR : O_WRONLY;
+    return O_RDONLY;
+}
+
+/* openat() wrapper that returns a struct fd with no fd user set */
+struct fd *open_fd( struct fd *root, const char *name, struct unicode_str nt_name,
+                    mode_t *mode, unsigned int access, unsigned int sharing,
+                    unsigned int disposition, unsigned int options,
+                    const struct security_descriptor *creator,
+                    struct security_descriptor **sd, struct file_open_access *granted )
+{
+    struct file_creation_security creation = {0};
+    struct stat st, created_dir;
     struct closed_fd *closed_fd;
     struct fd *fd;
     int root_fd = -1;
-    char *path;
+    int rw_mode, create_mode, flags = O_NONBLOCK;
+    int parent_fd = -1, lookup_root = AT_FDCWD, created = 0, dir_created = 0;
+    unsigned int operation_access = 0, symlinks = 0, error;
+    char *path, *last = NULL, *target = NULL;
 
-    if ((options & FILE_DELETE_ON_CLOSE) && !(access & DELETE))
+    assert( !sd || granted );
+    if (sd) *sd = NULL;
+    if (granted) memset( granted, 0, sizeof(*granted) );
+    if (((options & FILE_DELETE_ON_CLOSE) && !(access & DELETE)) ||
+        ((options & FILE_DIRECTORY_FILE) && is_replace_file_disposition( disposition )))
     {
         set_error( STATUS_INVALID_PARAMETER );
         return NULL;
+    }
+
+    /* Replacing an existing file can need rights beyond the returned handle. */
+    switch (disposition)
+    {
+    case FILE_OPEN:
+        break;
+    case FILE_CREATE:
+        flags |= O_CREAT | O_EXCL;
+        break;
+    case FILE_OPEN_IF:
+        flags |= O_CREAT;
+        break;
+    case FILE_OVERWRITE_IF:
+        flags |= O_CREAT;
+        /* fall through */
+    case FILE_OVERWRITE:
+        operation_access = FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES;
+        break;
+    case FILE_SUPERSEDE:
+        flags |= O_CREAT;
+        /* Wine implements replacement using the opened inode. */
+        operation_access = DELETE | FILE_WRITE_DATA;
+        break;
     }
 
     if (!(fd = alloc_fd_object())) return NULL;
@@ -1970,62 +2187,144 @@ struct fd *open_fd( struct fd *root, const char *name, struct unicode_str nt_nam
         }
     }
 
-    if (options & FILE_DIRECTORY_FILE)
+resolve:
+    free( last );
+    last = NULL;
     {
-        switch (disposition)
-        {
-        case FILE_CREATE:
-        case FILE_OPEN_IF:
-            if (mkdir( name, *mode ) != -1) break;
-            if (errno == EEXIST && disposition == FILE_OPEN_IF) break;
-            file_set_error();
-            goto error;
-        case FILE_OPEN:
-            break;
-        case FILE_SUPERSEDE:
-        case FILE_OVERWRITE:
-        case FILE_OVERWRITE_IF:
-            set_error( STATUS_INVALID_PARAMETER );
-            goto error;
-        }
-        fd->unix_fd = open( name, O_RDONLY | O_NONBLOCK, *mode );
+        int parent = open_parent_fd( lookup_root, target ? target : name, &last );
+        int err = errno;
+        if (parent_fd != -1) close( parent_fd );
+        parent_fd = parent;
+        errno = err;
     }
-    else
+    if (parent_fd == -1)
     {
-        switch (disposition)
-        {
-        case FILE_OPEN:
-            fd->unix_fd = open_file_or_dir( name, access, 0, *mode );
-            break;
-        case FILE_CREATE:
-            fd->unix_fd = open_file_or_dir( name, access, O_CREAT | O_EXCL, *mode );
-            break;
-        case FILE_OVERWRITE:
-            fd->unix_fd = open_file_or_dir( name, access | FILE_WRITE_DATA, 0, *mode );
-            break;
-        case FILE_OVERWRITE_IF:
-            fd->unix_fd = open_file_or_dir( name, access | FILE_WRITE_DATA, O_CREAT, *mode );
-            break;
-        case FILE_OPEN_IF:
-        case FILE_SUPERSEDE:
-            fd->unix_fd = open_file_or_dir( name, access, O_CREAT, *mode );
-            break;
-        }
-    }
-
-    if (fd->unix_fd == -1)
-    {
-        /* check for trailing slash on file path */
-        if ((errno == ENOENT || (errno == ENOTDIR && !(options & FILE_DIRECTORY_FILE))) && name[strlen(name) - 1] == '/')
-            set_error( STATUS_OBJECT_NAME_INVALID );
-        else
-            file_set_error();
+        file_set_error();
         goto error;
     }
 
+    /* create the directory if needed */
+    if ((options & FILE_DIRECTORY_FILE) && (flags & O_CREAT))
+    {
+        int exists = 0;
+
+        if (sd && !check_existing_file( parent_fd, last, &exists )) goto error;
+        if (exists)
+        {
+            if (flags & O_EXCL)
+            {
+                set_error( STATUS_OBJECT_NAME_COLLISION );
+                goto error;
+            }
+        }
+        else
+        {
+            if (sd && !prepare_file_creation_security( parent_fd, 1, access, creator, &creation )) goto error;
+            if (mkdirat( parent_fd, last, *mode ) == -1)
+            {
+                if (errno != EEXIST || (flags & O_EXCL))
+                {
+                    file_set_error();
+                    goto error;
+                }
+                free_creation_security( &creation );
+            }
+            else
+            {
+                if (fstatat( parent_fd, last, &created_dir, AT_SYMLINK_NOFOLLOW ) == -1)
+                {
+                    file_set_error();
+                    goto error;
+                }
+                if (!S_ISDIR(created_dir.st_mode))
+                {
+                    set_error( STATUS_FILE_LOCK_CONFLICT );
+                    goto error;
+                }
+                dir_created = 1;
+            }
+        }
+        flags &= ~(O_CREAT | O_EXCL);
+    }
+
+    if (options & FILE_DIRECTORY_FILE) rw_mode = create_mode = O_RDONLY;
+    else
+    {
+        rw_mode = get_file_backing_mode( access | operation_access );
+        create_mode = get_file_backing_mode( access );
+    }
+
+    if ((fd->unix_fd = open_unix_file( parent_fd, last, flags, rw_mode, create_mode, *mode,
+                                      access, creator, sd ? &creation : NULL, &created )) == -1)
+    {
+        if (get_error()) goto error;
+        /* if we tried to open a directory for write access, retry read-only */
+        if (errno == EISDIR)
+        {
+            if (rw_mode != O_RDONLY || (flags & O_CREAT))
+            {
+                rw_mode = O_RDONLY;
+                fd->unix_fd = open_unix_file( parent_fd, last, flags & ~(O_CREAT | O_EXCL), rw_mode,
+                                              create_mode, *mode, access, creator, sd ? &creation : NULL, &created );
+            }
+        }
+        else if ((access & MAXIMUM_ALLOWED) && (errno == EACCES || errno == EROFS))
+        {
+            rw_mode = O_RDONLY;
+            fd->unix_fd = open_unix_file( parent_fd, last, flags, rw_mode, rw_mode, *mode,
+                                          access, creator, sd ? &creation : NULL, &created );
+        }
+
+        if (fd->unix_fd == -1)
+        {
+            if (get_error()) goto error;
+            if (errno == ELOOP && !dir_created)
+            {
+                char *link;
+
+                if (symlinks++ == 40)
+                {
+                    file_set_error();
+                    goto error;
+                }
+                if (!(link = read_fd_symlink( parent_fd, last )))
+                {
+                    file_set_error();
+                    goto error;
+                }
+                free( target );
+                target = link;
+                lookup_root = parent_fd;
+                goto resolve;
+            }
+            /* check for trailing slash on file path */
+            if ((errno == ENOENT || (errno == ENOTDIR && !(options & FILE_DIRECTORY_FILE))) && name[strlen(name) - 1] == '/')
+                set_error( STATUS_OBJECT_NAME_INVALID );
+            else
+                file_set_error();
+            goto error;
+        }
+    }
+
+    if (fstat( fd->unix_fd, &st ) == -1)
+    {
+        file_set_error();
+        goto error;
+    }
+    if (dir_created &&
+        (!S_ISDIR(st.st_mode) || st.st_dev != created_dir.st_dev || st.st_ino != created_dir.st_ino))
+    {
+        set_error( STATUS_FILE_LOCK_CONFLICT );
+        goto error;
+    }
+    created |= dir_created;
+
     fd->nt_name = dup_nt_name( root, nt_name, &fd->nt_namelen );
-    fd->unix_name = NULL;
-    fstat( fd->unix_fd, &st );
+    if (sd && !fd->nt_name && (root ? root->nt_namelen : nt_name.len))
+    {
+        if (!get_error()) set_error( STATUS_NO_MEMORY );
+        goto error;
+    }
     *mode = st.st_mode;
 
     /* only bother with an inode for normal files and directories */
@@ -2057,6 +2356,41 @@ struct fd *open_fd( struct fd *root, const char *name, struct unicode_str nt_nam
         list_add_head( &inode->open, &fd->inode_entry );
         closed_fd = NULL;
 
+        /* Check the opened inode before truncation or delete-on-close can
+         * change it. Keep its descriptor for the subsequent handle grant. */
+        if (sd && created)
+            access = creation.access;
+        else if (sd)
+        {
+            unsigned int required = access | operation_access;
+            int parent = parent_fd;
+#ifdef O_PATH
+            int parent_flags = fcntl( parent, F_GETFL );
+            if (parent_flags == -1)
+            {
+                file_set_error();
+                goto error;
+            }
+            if (parent_flags & O_PATH) parent = -1;
+#endif
+            /* Directory parent grants need a separate directory-open contract. */
+            if (!S_ISREG(st.st_mode)) parent = -1;
+            access = required;
+            if (!check_file_access( fd->unix_fd, parent, &access, sd )) goto error;
+            if (S_ISREG(st.st_mode))
+            {
+                if (!created && !(st.st_mode & (S_IWUSR | S_IWGRP | S_IWOTH)))
+                    access &= ~(FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_DELETE_CHILD);
+                if (rw_mode == O_RDONLY) access &= ~(FILE_WRITE_DATA | FILE_APPEND_DATA);
+                if (rw_mode == O_WRONLY) access &= ~FILE_READ_DATA;
+            }
+            if (!access || ((required & ~MAXIMUM_ALLOWED) & ~access))
+            {
+                set_error( STATUS_ACCESS_DENIED );
+                goto error;
+            }
+        }
+
         /* check directory options */
         if ((options & FILE_DIRECTORY_FILE) && !S_ISDIR(st.st_mode))
         {
@@ -2083,16 +2417,31 @@ struct fd *open_fd( struct fd *root, const char *name, struct unicode_str nt_nam
             goto error;
         }
 
-        fd->closed->disp_flags = (options & FILE_DELETE_ON_CLOSE) ? FILE_DISPOSITION_DELETE : 0;
-
-        if (is_replace_file_disposition( disposition ))
+        if (!created && is_replace_file_disposition( disposition ))
         {
             if (S_ISDIR(st.st_mode))
             {
                 set_error( STATUS_OBJECT_NAME_COLLISION );
                 goto error;
             }
-            ftruncate( fd->unix_fd, 0 );
+            if (ftruncate( fd->unix_fd, 0 ) == -1)
+            {
+                file_set_error();
+                goto error;
+            }
+        }
+        if (sd && created)
+        {
+            if (!store_file_creation_security( fd->unix_fd, &creation, st.st_mode, st.st_uid )) goto error;
+            *sd = creation.sd;
+            creation.sd = NULL;
+        }
+        if (!sd || !created)
+            fd->closed->disp_flags = (options & FILE_DELETE_ON_CLOSE) ? FILE_DISPOSITION_DELETE : 0;
+        if (granted && sd && *sd)
+        {
+            granted->access = access;
+            granted->checked = 1;
         }
     }
     else  /* special file */
@@ -2118,13 +2467,42 @@ struct fd *open_fd( struct fd *root, const char *name, struct unicode_str nt_nam
     }
 #endif
 
+    if (granted)
+    {
+        granted->created = created;
+        if (sd && created)
+        {
+            /* Keep the directory and inode live until handle publication. */
+            granted->creation_fd = (struct fd *)grab_object( fd );
+            granted->creation_parent_fd = parent_fd;
+            granted->creation_name = last;
+            parent_fd = -1;
+            last = NULL;
+        }
+    }
+    free_creation_security( &creation );
+    if (parent_fd != -1) close( parent_fd );
+    free( last );
+    free( target );
     if (root_fd != -1) fchdir( server_dir_fd ); /* go back to the server dir */
     return fd;
 
 error:
+    error = get_error();
+    if (sd && created) remove_created_file( parent_fd, last, fd->unix_fd );
+    free_creation_security( &creation );
+    if (sd)
+    {
+        free( *sd );
+        *sd = NULL;
+    }
     release_object( fd );
     free( closed_fd );
+    if (parent_fd != -1) close( parent_fd );
+    free( last );
+    free( target );
     if (root_fd != -1) fchdir( server_dir_fd ); /* go back to the server dir */
+    set_error( error );
     return NULL;
 }
 
@@ -3062,6 +3440,7 @@ static unsigned int get_set_info_class_access( unsigned int class )
 {
     switch (class)
     {
+        case FileBasicInformation:
         case FilePipeInformation: return FILE_WRITE_ATTRIBUTES;
         default: return 0;
     }
@@ -3110,6 +3489,7 @@ DECL_HANDLER(open_file_object)
     struct object_params params = { .name = get_req_unicode_str(), .attr = req->attributes };
     struct fd *fd;
     struct async *async;
+    struct file_open_access granted = {0};
 
     if (req->rootdir && !(params.root = get_handle_obj( current->process, req->rootdir, 0, NULL ))) return;
 
@@ -3118,11 +3498,14 @@ DECL_HANDLER(open_file_object)
     if (!obj) return;
 
     if (!obj->ops->open_file) set_error( STATUS_OBJECT_TYPE_MISMATCH );
-    else if ((result = obj->ops->open_file( obj, req->access, req->sharing, req->options )))
+    else if ((result = obj->ops->open_file( obj, req->access, req->sharing, req->options, &granted )))
     {
         struct async_data async_data = {.user = req->async_user};
 
-        reply->handle = alloc_handle( current->process, result, req->access, req->attributes );
+        if (granted.checked)
+            reply->handle = alloc_handle_no_access_check( current->process, result, granted.access, req->attributes );
+        else
+            reply->handle = alloc_handle( current->process, result, req->access, req->attributes );
         async_data.handle = reply->handle;
 
         if (reply->handle && (fd = get_obj_fd( result )))
@@ -3135,7 +3518,6 @@ DECL_HANDLER(open_file_object)
             }
             release_object( fd );
         }
-
         release_object( result );
     }
     release_object( obj );
@@ -3165,7 +3547,7 @@ DECL_HANDLER(get_handle_fd)
 {
     struct fd *fd;
 
-    if ((fd = get_handle_fd_obj( current->process, req->handle, 0 )))
+    if ((fd = get_handle_fd_obj( current->process, req->handle, req->access )))
     {
         int unix_fd = get_unix_fd( fd );
         reply->cacheable = fd->cacheable;

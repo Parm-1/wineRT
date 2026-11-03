@@ -94,7 +94,8 @@ static int file_set_sd( struct object *obj, const struct security_descriptor *sd
 static struct object *file_lookup_name( struct object *obj, struct unicode_str *name,
                                       unsigned int attr, struct object *root );
 static struct object *file_open_file( struct object *obj, unsigned int access,
-                                      unsigned int sharing, unsigned int options );
+                                      unsigned int sharing, unsigned int options,
+                                      struct file_open_access *granted );
 static struct list *file_get_kernel_obj_list( struct object *obj );
 static void file_destroy( struct object *obj );
 
@@ -210,12 +211,14 @@ static struct object *create_file( struct fd *root, const char *nameptr, data_si
                                    struct unicode_str nt_name, unsigned int access,
                                    unsigned int sharing, unsigned int disposition,
                                    unsigned int options, unsigned int attrs,
-                                   const struct security_descriptor *sd )
+                                   const struct security_descriptor *sd, struct file_open_access *granted )
 {
     struct object *obj = NULL;
+    struct security_descriptor *file_sd = NULL;
     struct fd *fd;
     char *name;
     mode_t mode;
+    unsigned int requested = map_access( access, &file_type.mapping );
 
     if (!len || ((nameptr[0] == '/') ^ !root) || (nt_name.len && ((nt_name.str[0] == '\\') ^ !root)))
     {
@@ -226,14 +229,7 @@ static struct object *create_file( struct fd *root, const char *nameptr, data_si
     memcpy( name, nameptr, len );
     name[len] = 0;
 
-    if (sd)
-    {
-        const struct sid *owner = sd_get_owner( sd );
-        if (!owner)
-            owner = token_get_owner( current->process->token );
-        mode = sd_to_mode( sd, owner );
-    }
-    else if (options & FILE_DIRECTORY_FILE)
+    if (options & FILE_DIRECTORY_FILE)
         mode = (attrs & FILE_ATTRIBUTE_READONLY) ? 0555 : 0777;
     else
         mode = (attrs & FILE_ATTRIBUTE_READONLY) ? 0444 : 0666;
@@ -248,10 +244,15 @@ static struct object *create_file( struct fd *root, const char *nameptr, data_si
             mode |= S_IXOTH;
     }
 
-    access = map_access( access, &file_type.mapping );
-
-    fd = open_fd( root, name, nt_name, &mode, access, sharing, disposition, options );
+    access = requested;
+    fd = open_fd( root, name, nt_name, &mode, access, sharing, disposition, options, sd, &file_sd, granted );
     if (!fd) goto done;
+    if (granted->checked)
+    {
+        if (!(requested & MAXIMUM_ALLOWED)) granted->access &= requested;
+        access = granted->access;
+        restrict_fd_access( fd, access );
+    }
 
     if (S_ISDIR(mode))
         obj = create_dir_obj( fd, access, mode );
@@ -260,6 +261,8 @@ static struct object *create_file( struct fd *root, const char *nameptr, data_si
     else
         obj = create_file_obj( fd, access, mode );
 
+    if (obj) obj->sd = file_sd;
+    else free( file_sd );
     release_object( fd );
 
 done:
@@ -525,30 +528,68 @@ static unsigned char *pack_file_sd_xattr( const struct security_descriptor *sd, 
     return buffer;
 }
 
-struct security_descriptor *get_file_security_descriptor( struct object *obj, int unix_fd,
-                                                          mode_t *cached_mode, uid_t *cached_uid )
+static void set_file_sd_xattr_identity( unsigned char *buffer, mode_t mode, uid_t uid )
+{
+    unsigned int stored_mode = mode & FILE_SD_MODE_MASK;
+    unsigned int uid_low = (unsigned long long)uid, uid_high = (unsigned long long)uid >> 32;
+
+    buffer += sizeof(file_sd_xattr_magic);
+    memcpy( buffer, &stored_mode, sizeof(stored_mode) );
+    memcpy( buffer + sizeof(stored_mode), &uid_low, sizeof(uid_low) );
+    memcpy( buffer + sizeof(stored_mode) + sizeof(uid_low), &uid_high, sizeof(uid_high) );
+}
+
+/* Windows WRITE_DAC does not imply FILE_WRITE_DATA. A Unix owner can still
+ * update security on a read-only file, but user xattrs need write permission. */
+static int write_file_sd_xattr( int unix_fd, const void *data, size_t size,
+                                mode_t mode, uid_t uid )
+{
+    int ret, err, chmod_done = !(mode & S_IWUSR) && uid == geteuid();
+
+    if (chmod_done && fchmod( unix_fd, mode | S_IWUSR ) == -1)
+    {
+        file_set_error();
+        return 0;
+    }
+    ret = set_fd_xattr( unix_fd, XATTR_SECURITY_DESCRIPTOR, data, size );
+    err = errno;
+    if (chmod_done && fchmod( unix_fd, mode ) == -1)
+    {
+        file_set_error();
+        return 0;
+    }
+    if (ret < 0)
+    {
+        errno = err;
+        file_set_xattr_error();
+        return 0;
+    }
+    return 1;
+}
+
+static struct security_descriptor *read_file_security_descriptor( int unix_fd,
+                                                                  mode_t *mode, uid_t *uid )
 {
     struct stat st, new_st;
     struct security_descriptor *sd;
     unsigned int attempt;
     int ret = 0;
 
-    if (unix_fd == -1) return obj->sd;
     for (attempt = 0; attempt < 3; attempt++)
     {
         if (fstat( unix_fd, &st ) == -1)
         {
             file_set_error();
-            return obj->sd;
+            return NULL;
         }
 
         ret = read_file_sd_xattr( unix_fd, st.st_mode, st.st_uid, &sd );
-        if (ret < 0) return obj->sd;
+        if (ret < 0) return NULL;
         if (fstat( unix_fd, &new_st ) == -1)
         {
             free( sd );
             file_set_error();
-            return obj->sd;
+            return NULL;
         }
         if (((st.st_mode ^ new_st.st_mode) & FILE_SD_MODE_MASK) || st.st_uid != new_st.st_uid)
         {
@@ -558,16 +599,335 @@ struct security_descriptor *get_file_security_descriptor( struct object *obj, in
         if (!ret)
             sd = mode_to_sd( new_st.st_mode, security_unix_uid_to_sid( new_st.st_uid ),
                              token_get_primary_group( current->process->token ));
-        if (!sd) return obj->sd;
+        if (!sd) return NULL;
 
-        *cached_mode = new_st.st_mode;
-        *cached_uid = new_st.st_uid;
-        free( obj->sd );
-        obj->sd = sd;
+        *mode = new_st.st_mode;
+        *uid = new_st.st_uid;
         return sd;
     }
     set_error( STATUS_FILE_LOCK_CONFLICT );
+    return NULL;
+}
+
+struct security_descriptor *get_file_security_descriptor( struct object *obj, int unix_fd,
+                                                          mode_t *cached_mode, uid_t *cached_uid )
+{
+    struct security_descriptor *sd;
+
+    if (unix_fd == -1) return obj->sd;
+    if ((sd = read_file_security_descriptor( unix_fd, cached_mode, cached_uid )))
+    {
+        free( obj->sd );
+        obj->sd = sd;
+    }
     return obj->sd;
+}
+
+struct creation_ace
+{
+    const struct ace *ace;
+    unsigned int mask;
+    unsigned int index;
+    int inherited;
+};
+
+static int compare_creation_ace( const void *left, const void *right )
+{
+    const struct ace *a = ((const struct creation_ace *)left)->ace;
+    const struct ace *b = ((const struct creation_ace *)right)->ace;
+    unsigned int a_flags = a->flags & ~INHERITED_ACE, b_flags = b->flags & ~INHERITED_ACE;
+
+    if (a->type != b->type) return a->type < b->type ? -1 : 1;
+    if (a_flags != b_flags) return a_flags < b_flags ? -1 : 1;
+    if (((const struct creation_ace *)left)->mask != ((const struct creation_ace *)right)->mask)
+        return ((const struct creation_ace *)left)->mask < ((const struct creation_ace *)right)->mask ? -1 : 1;
+    if (a->size != b->size) return a->size < b->size ? -1 : 1;
+    return memcmp( a + 1, b + 1, a->size - sizeof(*a) );
+}
+
+/* Index creator entries without reordering the descriptor itself. Callback
+ * conditions and propagation flags are part of the key, not just the SID. */
+static int compare_creation_index( const void *left, const void *right )
+{
+    unsigned int a = ((const struct creation_ace *)left)->index;
+    unsigned int b = ((const struct creation_ace *)right)->index;
+    return a < b ? -1 : a > b;
+}
+
+static struct acl *create_explicit_file_dacl( const struct acl *creator, const struct acl *inherited,
+                                              unsigned int *control )
+{
+    struct creation_ace *entries = NULL, key, *entry, *last;
+    struct acl *result;
+    const struct ace *ace;
+    struct ace *out;
+    unsigned int i, types_after = 0;
+    int convert = inherited && inherited->count && !(*control & SE_DACL_PROTECTED);
+
+    if (!creator->count) convert = 0;
+    if (convert)
+    {
+        if (!(entries = mem_alloc( creator->count * sizeof(*entries) ))) return NULL;
+        for (i = 0, ace = ace_first( creator ); i < creator->count; i++, ace = ace_next( ace ))
+        {
+            entries[i].ace = ace;
+            entries[i].mask = (ace->flags & INHERIT_ONLY_ACE) ? ace->mask : map_access( ace->mask, &file_type.mapping );
+            entries[i].index = i;
+            entries[i].inherited = 0;
+            if (ace->type != ACCESS_ALLOWED_ACE_TYPE && ace->type != ACCESS_DENIED_ACE_TYPE) convert = 0;
+        }
+        if (convert) qsort( entries, creator->count, sizeof(*entries), compare_creation_ace );
+    }
+    for (i = 0, ace = inherited ? ace_first( inherited ) : NULL; convert && i < inherited->count; i++, ace = ace_next( ace ))
+    {
+        if (ace->type != ACCESS_ALLOWED_ACE_TYPE && ace->type != ACCESS_DENIED_ACE_TYPE)
+        {
+            convert = 0;
+            break;
+        }
+        key.ace = ace;
+        key.mask = ace->mask;
+        entry = bsearch( &key, entries, creator->count, sizeof(*entries), compare_creation_ace );
+        if (!entry)
+        {
+            convert = 0;
+            break;
+        }
+        /* Prefer a later duplicate to avoid moving an inherited entry across
+         * an intervening explicit denial or grant. */
+        while (entry > entries && !compare_creation_ace( &key, entry - 1 )) entry--;
+        last = entry;
+        for (; entry < entries + creator->count && !compare_creation_ace( &key, entry ); entry++)
+            if (entry->index > last->index) last = entry;
+        if (last->inherited) convert = 0;
+        last->inherited = 1;
+    }
+    if (convert)
+    {
+        unsigned int next = 0;
+
+        qsort( entries, creator->count, sizeof(*entries), compare_creation_index );
+        for (i = 0, ace = ace_first( inherited ); i < inherited->count; i++, ace = ace_next( ace ))
+        {
+            while (next < creator->count && !entries[next].inherited) next++;
+            if (next == creator->count || entries[next++].ace->type != ace->type) convert = 0;
+        }
+        for (i = creator->count; i > 0; i--)
+        {
+            unsigned int type = entries[i - 1].ace->type;
+            if (entries[i - 1].inherited)
+            {
+                if (types_after & ~(1u << type)) convert = 0;
+            }
+            else types_after |= 1u << type;
+        }
+    }
+    if (!convert)
+    {
+        if (inherited && inherited->count) *control |= SE_DACL_PROTECTED;
+        result = memdup( creator, creator->size );
+    }
+    else if ((result = mem_alloc( creator->size )))
+    {
+        *result = *creator;
+        result->revision = max( result->revision, inherited->revision );
+        out = (struct ace *)(result + 1);
+        for (i = 0; i < creator->count; i++)
+            if (!entries[i].inherited)
+            {
+                memcpy( out, entries[i].ace, entries[i].ace->size );
+                out = ace_next( out );
+            }
+        memcpy( out, inherited + 1, inherited->size - sizeof(*inherited) );
+        result->size = (char *)out - (char *)result + inherited->size - sizeof(*inherited);
+    }
+    free( entries );
+    return result;
+}
+
+int prepare_file_creation_security( int parent_fd, int directory, unsigned int access,
+                                    const struct security_descriptor *creator,
+                                    struct file_creation_security *security )
+{
+    static const struct security_descriptor empty;
+    struct token *token = thread_get_impersonation_token( current );
+    struct security_descriptor *parent = NULL, *sd = NULL, *selection = NULL;
+    const struct acl *parent_acl, *creator_acl, *dacl;
+    const struct sid *owner, *group;
+    struct acl *inherited = NULL, *explicit_acl = NULL;
+    unsigned int ret, status, granted, control;
+    mode_t mode;
+    uid_t uid;
+    int present, explicit_dacl;
+
+    memset( security, 0, sizeof(*security) );
+    if (!creator) creator = &empty;
+    if (!(parent = read_file_security_descriptor( parent_fd, &mode, &uid ))) return 0;
+    ret = token_access_check( token, parent, directory ? FILE_ADD_SUBDIRECTORY : FILE_ADD_FILE,
+                              NULL, NULL, &file_type.mapping, &granted, &status );
+    if (ret || status)
+    {
+        set_error( ret ? ret : status );
+        goto done;
+    }
+    if (((access & ACCESS_SYSTEM_SECURITY) || (creator->control & SE_SACL_PRESENT)) &&
+        !thread_single_check_privilege( current, SeSecurityPrivilege ))
+    {
+        set_error( STATUS_PRIVILEGE_NOT_HELD );
+        goto done;
+    }
+    /* SACL assignment and requested automatic inheritance need their own rules. */
+    if ((creator->control & SE_SACL_PRESENT) || (parent->control & SE_SACL_PRESENT) ||
+        (creator->control & (SE_DACL_AUTO_INHERIT_REQ | SE_SACL_AUTO_INHERIT_REQ)))
+    {
+        set_error( STATUS_NOT_IMPLEMENTED );
+        goto done;
+    }
+    owner = sd_get_owner( creator );
+    group = sd_get_group( creator );
+    if (owner && !token_is_valid_owner( token, owner ) &&
+        !thread_single_check_privilege( current, SeRestorePrivilege ))
+    {
+        set_error( STATUS_INVALID_OWNER );
+        goto done;
+    }
+    if (!owner) owner = token_get_owner( token );
+    if (!group) group = token_get_primary_group( token );
+    if (!owner || !group)
+    {
+        set_error( STATUS_INVALID_SECURITY_DESCR );
+        goto done;
+    }
+    parent_acl = sd_get_dacl( parent, &present );
+    creator_acl = sd_get_dacl( creator, &explicit_dacl );
+    control = creator->control & ~(SE_OWNER_DEFAULTED | SE_GROUP_DEFAULTED);
+    if (!(control & SE_DACL_PROTECTED) && (!explicit_dacl || creator_acl || (control & SE_DACL_DEFAULTED)))
+    {
+        status = inherit_dacl( parent_acl, parent->dacl_len, directory, owner, group, &file_type.mapping, &inherited );
+        if (status)
+        {
+            set_error( status );
+            goto done;
+        }
+    }
+    if (explicit_dacl && !(control & SE_DACL_DEFAULTED))
+    {
+        dacl = creator_acl;
+        if (dacl)
+        {
+            if (!(explicit_acl = create_explicit_file_dacl( dacl, inherited, &control ))) goto done;
+            dacl = explicit_acl;
+        }
+    }
+    else
+    {
+        dacl = inherited && inherited->count ? inherited : explicit_dacl ? creator_acl : token_get_default_dacl( token );
+        control = (control & ~SE_DACL_DEFAULTED) | SE_DACL_AUTO_INHERITED;
+    }
+    if (!(selection = mem_alloc( sizeof(*selection) + (dacl ? dacl->size : 0) ))) goto done;
+    memset( selection, 0, sizeof(*selection) );
+    selection->control = control | SE_DACL_PRESENT;
+    if (dacl)
+    {
+        struct ace *ace;
+        unsigned int i;
+
+        selection->dacl_len = dacl->size;
+        memcpy( selection + 1, dacl, dacl->size );
+        for (i = 0, ace = ace_first( (struct acl *)(selection + 1) ); i < dacl->count; i++, ace = ace_next( ace ))
+            if (!(ace->flags & INHERIT_ONLY_ACE)) ace->mask = map_access( ace->mask, &file_type.mapping );
+    }
+    if (!(sd = merge_security_descriptor( creator, selection, OWNER_SECURITY_INFORMATION |
+                                          GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, token ))) goto done;
+    if (!(security->xattr = pack_file_sd_xattr( sd, 0, 0, &security->xattr_size ))) goto done;
+    security->sd = sd;
+    sd = NULL;
+    security->access = (access & MAXIMUM_ALLOWED) ? (access & ~MAXIMUM_ALLOWED) | FILE_ALL_ACCESS : access;
+done:
+    free( sd );
+    free( selection );
+    free( inherited );
+    free( explicit_acl );
+    free( parent );
+    return security->sd != NULL;
+}
+
+int store_file_creation_security( int unix_fd, struct file_creation_security *security,
+                                  mode_t mode, uid_t uid )
+{
+    set_file_sd_xattr_identity( security->xattr, mode, uid );
+    return write_file_sd_xattr( unix_fd, security->xattr, security->xattr_size, mode, uid );
+}
+
+int check_file_access( int unix_fd, int parent_fd, unsigned int *access, struct security_descriptor **sd )
+{
+    struct token *token = thread_get_impersonation_token( current );
+    struct security_descriptor *parent_sd;
+    unsigned int ret, status, parent_status, granted = 0, parent_access = 0, requested = *access;
+    mode_t mode;
+    uid_t uid;
+
+    if (!(*sd = read_file_security_descriptor( unix_fd, &mode, &uid ))) return 0;
+
+    ret = token_access_check( token, *sd, requested, NULL, NULL, &file_type.mapping, &granted, &status );
+    if (ret || (status && status != STATUS_ACCESS_DENIED))
+    {
+        set_error( ret ? ret : status );
+        return 0;
+    }
+    /* The parent can add rights, but cannot revoke an access already granted. */
+    if (!status && (!(requested & MAXIMUM_ALLOWED) ||
+                    (granted & (FILE_READ_ATTRIBUTES | DELETE)) == (FILE_READ_ATTRIBUTES | DELETE)))
+    {
+        *access = granted;
+        return 1;
+    }
+
+    if (parent_fd != -1 && (requested & (MAXIMUM_ALLOWED | FILE_READ_ATTRIBUTES | DELETE)))
+    {
+        if ((parent_sd = read_file_security_descriptor( parent_fd, &mode, &uid )))
+        {
+            ret = token_access_check( token, parent_sd, MAXIMUM_ALLOWED, NULL, NULL,
+                                      &file_type.mapping, &parent_access, &parent_status );
+            free( parent_sd );
+            if (ret)
+            {
+                set_error( ret );
+                return 0;
+            }
+            if (parent_status) parent_access = 0;
+            parent_access = ((parent_access & FILE_LIST_DIRECTORY) ? FILE_READ_ATTRIBUTES : 0) |
+                            ((parent_access & FILE_DELETE_CHILD) ? DELETE : 0);
+            if (!(requested & MAXIMUM_ALLOWED)) parent_access &= requested;
+        }
+        else if (get_error() == STATUS_ACCESS_DENIED)
+            clear_error();  /* Host permissions can prevent reading the parent's descriptor. */
+        else return 0;
+    }
+
+    if (!status)
+    {
+        *access = granted | parent_access;
+        return 1;
+    }
+    if (!parent_access)
+    {
+        set_error( status );
+        return 0;
+    }
+    if (requested & ~parent_access)
+    {
+        ret = token_access_check( token, *sd, requested & ~parent_access, NULL, NULL,
+                                  &file_type.mapping, &granted, &status );
+        /* A maximum-access request can be satisfied entirely by the parent. */
+        if (!ret && status == STATUS_ACCESS_DENIED && parent_access &&
+            !(requested & ~(MAXIMUM_ALLOWED | parent_access))) status = STATUS_SUCCESS;
+    }
+    else ret = status = STATUS_SUCCESS;
+    if (ret) status = ret;
+    if (status) set_error( status );
+    else *access = granted | parent_access;
+    return !status;
 }
 
 static struct security_descriptor *file_get_sd( struct object *obj )
@@ -663,11 +1023,8 @@ int set_file_security_descriptor( struct object *obj, int unix_fd,
 {
     struct security_descriptor *new_sd;
     unsigned char *xattr;
-    const struct sid *owner;
     struct stat st;
-    mode_t mode;
     size_t xattr_size;
-    int chmod_done = 0;
 
     set_info &= OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION |
                 SACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION;
@@ -685,61 +1042,25 @@ int set_file_security_descriptor( struct object *obj, int unix_fd,
         return 0;
     }
     if (!(new_sd = merge_security_descriptor( obj->sd, sd, set_info, current->process->token ))) return 0;
-    mode = st.st_mode;
-
-    if (set_info & OWNER_SECURITY_INFORMATION)
+    if ((set_info & OWNER_SECURITY_INFORMATION) && !sd_get_owner( new_sd ))
     {
-        owner = sd_get_owner( new_sd );
-        if (!owner)
-        {
-            free( new_sd );
-            set_error( STATUS_INVALID_SECURITY_DESCR );
-            return 0;
-        }
-    }
-    else if (new_sd->owner_len)
-        owner = sd_get_owner( new_sd );
-    else
-        owner = token_get_owner( current->process->token );
-
-    if (set_info & DACL_SECURITY_INFORMATION)
-    {
-        /* keep the bits that we don't map to access rights in the ACL */
-        mode = st.st_mode & (S_ISUID|S_ISGID|S_ISVTX);
-        mode |= sd_to_mode( new_sd, owner );
+        free( new_sd );
+        set_error( STATUS_INVALID_SECURITY_DESCR );
+        return 0;
     }
 
-    if (!(xattr = pack_file_sd_xattr( new_sd, mode, st.st_uid, &xattr_size )))
+    /* Persist the Windows DACL without changing data permissions or the DOS
+     * read-only attribute. File opens check the persisted descriptor. */
+    if (!(xattr = pack_file_sd_xattr( new_sd, st.st_mode, st.st_uid, &xattr_size )))
     {
         free( new_sd );
         return 0;
     }
 
-    if (set_info & DACL_SECURITY_INFORMATION)
+    if (!write_file_sd_xattr( unix_fd, xattr, xattr_size, st.st_mode, st.st_uid ))
     {
-        if (((st.st_mode ^ mode) & FILE_SD_MODE_MASK) && fchmod( unix_fd, mode ) == -1)
-        {
-            free( xattr );
-            free( new_sd );
-            file_set_error();
-            return 0;
-        }
-        chmod_done = ((st.st_mode ^ mode) & FILE_SD_MODE_MASK) != 0;
-    }
-
-    if (set_fd_xattr( unix_fd, XATTR_SECURITY_DESCRIPTOR, xattr, xattr_size ) < 0)
-    {
-        int err = errno;
-
         free( xattr );
         free( new_sd );
-        if (chmod_done && fchmod( unix_fd, st.st_mode ) == -1)
-        {
-            file_set_error();
-            return 0;
-        }
-        errno = err;
-        file_set_xattr_error();
         return 0;
     }
 
@@ -752,6 +1073,55 @@ int set_file_security_descriptor( struct object *obj, int unix_fd,
         *cached_uid = st.st_uid;
     }
     return 1;
+}
+
+/* A Windows attribute update preserves the DACL, while an unrelated host
+ * chmod still invalidates its mode sentinel. Keep this update in the server. */
+static void set_file_readonly( int unix_fd, int readonly, mode_t mask )
+{
+    struct security_descriptor *sd = NULL;
+    unsigned char *old_xattr = NULL, *new_xattr = NULL;
+    size_t old_size, new_size;
+    unsigned int status;
+    struct stat st;
+    mode_t mode;
+    int ret;
+
+    if (fstat( unix_fd, &st ) == -1)
+    {
+        file_set_error();
+        return;
+    }
+    mode = st.st_mode;
+    if (readonly)
+    {
+        if (!S_ISDIR(mode)) mode &= ~0222;
+    }
+    else mode |= (0600 | ((mode & 044) >> 1)) & ~(mask & 0777);
+    if (mode == st.st_mode) return;
+
+    if ((ret = read_file_sd_xattr( unix_fd, st.st_mode, st.st_uid, &sd )) < 0) return;
+    if (ret)
+    {
+        if (!(old_xattr = pack_file_sd_xattr( sd, st.st_mode, st.st_uid, &old_size )) ||
+            !(new_xattr = pack_file_sd_xattr( sd, mode, st.st_uid, &new_size ))) goto done;
+    }
+    if (fchmod( unix_fd, mode ) == -1)
+    {
+        file_set_error();
+        goto done;
+    }
+    if (new_xattr && !write_file_sd_xattr( unix_fd, new_xattr, new_size, mode, st.st_uid ))
+    {
+        status = get_error();
+        if (fchmod( unix_fd, st.st_mode ) == -1) file_set_error();
+        else if (write_file_sd_xattr( unix_fd, old_xattr, old_size, st.st_mode, st.st_uid ))
+            set_error( status );
+    }
+done:
+    free( old_xattr );
+    free( new_xattr );
+    free( sd );
 }
 
 static int file_set_sd( struct object *obj, const struct security_descriptor *sd,
@@ -774,7 +1144,8 @@ static struct object *file_lookup_name( struct object *obj, struct unicode_str *
 }
 
 static struct object *file_open_file( struct object *obj, unsigned int access,
-                                      unsigned int sharing, unsigned int options )
+                                      unsigned int sharing, unsigned int options,
+                                      struct file_open_access *granted )
 {
     struct file *file = (struct file *)obj;
     struct object *new_file = NULL;
@@ -785,7 +1156,7 @@ static struct object *file_open_file( struct object *obj, unsigned int access,
     if ((unix_name = dup_fd_name( file->fd, "" )))
     {
         new_file = create_file( NULL, unix_name, strlen(unix_name), get_nt_name(file->fd), access,
-                                sharing, FILE_OPEN, options, 0, NULL );
+                                sharing, FILE_OPEN, options, 0, NULL, granted );
         free( unix_name );
     }
     else set_error( STATUS_OBJECT_TYPE_MISMATCH );
@@ -859,6 +1230,7 @@ int get_file_unix_fd( struct file *file )
 DECL_HANDLER(create_file)
 {
     struct object *file;
+    struct file_open_access granted = {0};
     struct fd *root_fd = NULL;
     struct object_params params;
     const char *name;
@@ -886,12 +1258,19 @@ DECL_HANDLER(create_file)
     name = get_req_data_after_objattr( &params, &name_len );
 
     reply->handle = 0;
-    if ((file = create_file( root_fd, name, name_len, params.name, req->access, req->sharing,
-                             req->create, req->options, req->attrs, params.sd )))
+    reply->created = 0;
+    file = create_file( root_fd, name, name_len, params.name, req->access, req->sharing,
+                        req->create, req->options, req->attrs, params.sd, &granted );
+    if (file)
     {
-        reply->handle = alloc_handle( current->process, file, req->access, params.attr );
-        release_object( file );
+        if (granted.checked)
+            reply->handle = alloc_handle_no_access_check( current->process, file, granted.access, params.attr );
+        else
+            reply->handle = alloc_handle( current->process, file, req->access, params.attr );
+        if (reply->handle) reply->created = granted.created;
     }
+    finish_file_creation( &granted, reply->handle != 0 );
+    if (file) release_object( file );
     if (root_fd) release_object( root_fd );
 }
 
@@ -912,6 +1291,21 @@ DECL_HANDLER(alloc_file_handle)
         reply->handle = alloc_handle( current->process, file, req->access, req->attributes );
         release_object( file );
     }
+}
+
+DECL_HANDLER(set_fd_readonly)
+{
+    struct object *obj = get_handle_obj( current->process, req->handle, FILE_WRITE_ATTRIBUTES, NULL );
+    struct fd *fd;
+    int unix_fd;
+
+    if (!obj) return;
+    if ((fd = get_obj_fd( obj )))
+    {
+        if ((unix_fd = get_unix_fd( fd )) != -1) set_file_readonly( unix_fd, req->readonly, req->mask );
+        release_object( fd );
+    }
+    release_object( obj );
 }
 
 /* lock a region of a file */

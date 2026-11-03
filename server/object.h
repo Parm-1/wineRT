@@ -38,6 +38,7 @@ struct thread;
 struct process;
 struct token;
 struct file;
+struct fd;
 struct wait_queue_entry;
 struct async;
 struct async_queue;
@@ -52,6 +53,17 @@ struct unicode_str
 };
 
 static const struct unicode_str empty_str;
+
+/* Checked access and pending creation state for this open only. */
+struct file_open_access
+{
+    unsigned int access;
+    int checked;
+    int created;
+    struct fd *creation_fd;
+    int creation_parent_fd;
+    char *creation_name;
+};
 
 /* object type descriptor */
 struct type_descr
@@ -120,7 +132,7 @@ struct object_ops
     void (*unlink_name)(struct object *, struct object_name *);
     /* open a file object to access this object */
     struct object *(*open_file)(struct object *, unsigned int access, unsigned int sharing,
-                                unsigned int options);
+                                unsigned int options, struct file_open_access *granted);
     /* return list of kernel objects */
     struct list *(*get_kernel_obj_list)(struct object *);
     /* close a handle to this object */

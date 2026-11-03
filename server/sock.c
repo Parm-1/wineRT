@@ -3878,7 +3878,8 @@ static void socket_device_dump( struct object *obj, int verbose );
 static struct object *socket_device_lookup_name( struct object *obj, struct unicode_str *name,
                                                  unsigned int attr, struct object *root );
 static struct object *socket_device_open_file( struct object *obj, unsigned int access,
-                                               unsigned int sharing, unsigned int options );
+                                               unsigned int sharing, unsigned int options,
+                                               struct file_open_access *granted );
 
 static const struct object_ops socket_device_ops =
 {
@@ -3902,7 +3903,8 @@ static struct object *socket_device_lookup_name( struct object *obj, struct unic
 }
 
 static struct object *socket_device_open_file( struct object *obj, unsigned int access,
-                                               unsigned int sharing, unsigned int options )
+                                               unsigned int sharing, unsigned int options,
+                                               struct file_open_access *granted )
 {
     struct sock *sock;
 

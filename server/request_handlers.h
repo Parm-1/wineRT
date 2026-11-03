@@ -318,6 +318,7 @@ DECL_HANDLER(alpc_create_port);
 DECL_HANDLER(register_process_pidfd);
 DECL_HANDLER(create_package_token);
 DECL_HANDLER(get_token_package);
+DECL_HANDLER(set_fd_readonly);
 
 typedef void (*req_handler)( const void *req, void *reply );
 static const req_handler req_handlers[REQ_NB_REQUESTS] =
@@ -633,6 +634,7 @@ static const req_handler req_handlers[REQ_NB_REQUESTS] =
     (req_handler)req_register_process_pidfd,
     (req_handler)req_create_package_token,
     (req_handler)req_get_token_package,
+    (req_handler)req_set_fd_readonly,
 };
 
 C_ASSERT( sizeof(abstime_t) == 8 );
@@ -986,6 +988,7 @@ C_ASSERT( offsetof(struct create_file_request, options) == 24 );
 C_ASSERT( offsetof(struct create_file_request, attrs) == 28 );
 C_ASSERT( sizeof(struct create_file_request) == 32 );
 C_ASSERT( offsetof(struct create_file_reply, handle) == 8 );
+C_ASSERT( offsetof(struct create_file_reply, created) == 12 );
 C_ASSERT( sizeof(struct create_file_reply) == 16 );
 C_ASSERT( offsetof(struct open_file_object_request, access) == 12 );
 C_ASSERT( offsetof(struct open_file_object_request, attributes) == 16 );
@@ -1008,7 +1011,8 @@ C_ASSERT( sizeof(struct get_handle_unix_name_request) == 16 );
 C_ASSERT( offsetof(struct get_handle_unix_name_reply, name_len) == 8 );
 C_ASSERT( sizeof(struct get_handle_unix_name_reply) == 16 );
 C_ASSERT( offsetof(struct get_handle_fd_request, handle) == 12 );
-C_ASSERT( sizeof(struct get_handle_fd_request) == 16 );
+C_ASSERT( offsetof(struct get_handle_fd_request, access) == 16 );
+C_ASSERT( sizeof(struct get_handle_fd_request) == 24 );
 C_ASSERT( offsetof(struct get_handle_fd_reply, type) == 8 );
 C_ASSERT( offsetof(struct get_handle_fd_reply, cacheable) == 12 );
 C_ASSERT( offsetof(struct get_handle_fd_reply, access) == 16 );
@@ -2420,3 +2424,7 @@ C_ASSERT( offsetof(struct get_token_package_reply, full_name_size) == 8 );
 C_ASSERT( offsetof(struct get_token_package_reply, app_id_size) == 12 );
 C_ASSERT( offsetof(struct get_token_package_reply, path_size) == 16 );
 C_ASSERT( sizeof(struct get_token_package_reply) == 24 );
+C_ASSERT( offsetof(struct set_fd_readonly_request, handle) == 12 );
+C_ASSERT( offsetof(struct set_fd_readonly_request, readonly) == 16 );
+C_ASSERT( offsetof(struct set_fd_readonly_request, mask) == 20 );
+C_ASSERT( sizeof(struct set_fd_readonly_request) == 24 );

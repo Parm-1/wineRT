@@ -72,7 +72,8 @@ static struct object *console_get_sync( struct object *obj );
 static struct object *console_lookup_name( struct object *obj, struct unicode_str *name,
                                            unsigned int attr, struct object *root );
 static struct object *console_open_file( struct object *obj, unsigned int access,
-                                         unsigned int sharing, unsigned int options );
+                                         unsigned int sharing, unsigned int options,
+                                         struct file_open_access *granted );
 
 static const struct object_ops console_ops =
 {
@@ -133,7 +134,8 @@ static struct object *console_server_get_sync( struct object *obj );
 static struct object *console_server_lookup_name( struct object *obj, struct unicode_str *name,
                                                 unsigned int attr, struct object *root );
 static struct object *console_server_open_file( struct object *obj, unsigned int access,
-                                                unsigned int sharing, unsigned int options );
+                                                unsigned int sharing, unsigned int options,
+                                                struct file_open_access *granted );
 
 static const struct object_ops console_server_ops =
 {
@@ -182,7 +184,8 @@ static void screen_buffer_destroy( struct object *obj );
 static struct fd *screen_buffer_get_fd( struct object *obj );
 static struct object *screen_buffer_get_sync( struct object *obj );
 static struct object *screen_buffer_open_file( struct object *obj, unsigned int access,
-                                               unsigned int sharing, unsigned int options );
+                                               unsigned int sharing, unsigned int options,
+                                               struct file_open_access *granted );
 
 static const struct object_ops screen_buffer_ops =
 {
@@ -212,7 +215,8 @@ static void console_device_dump( struct object *obj, int verbose );
 static struct object *console_device_lookup_name( struct object *obj, struct unicode_str *name,
                                                 unsigned int attr, struct object *root );
 static struct object *console_device_open_file( struct object *obj, unsigned int access,
-                                                unsigned int sharing, unsigned int options );
+                                                unsigned int sharing, unsigned int options,
+                                                struct file_open_access *granted );
 
 static const struct object_ops console_device_ops =
 {
@@ -234,7 +238,8 @@ struct console_input
 
 static void console_input_dump( struct object *obj, int verbose );
 static struct object *console_input_open_file( struct object *obj, unsigned int access,
-                                               unsigned int sharing, unsigned int options );
+                                               unsigned int sharing, unsigned int options,
+                                               struct file_open_access *granted );
 static struct fd *console_input_get_fd( struct object *obj );
 static struct object *console_input_get_sync( struct object *obj );
 static void console_input_destroy( struct object *obj );
@@ -278,7 +283,8 @@ static void console_output_dump( struct object *obj, int verbose );
 static struct fd *console_output_get_fd( struct object *obj );
 static struct object *console_output_get_sync( struct object *obj );
 static struct object *console_output_open_file( struct object *obj, unsigned int access,
-                                                unsigned int sharing, unsigned int options );
+                                                unsigned int sharing, unsigned int options,
+                                                struct file_open_access *granted );
 static void console_output_destroy( struct object *obj );
 
 static const struct object_ops console_output_ops =
@@ -316,7 +322,8 @@ static struct fd *console_connection_get_fd( struct object *obj );
 static struct object *console_connection_lookup_name( struct object *obj, struct unicode_str *name,
                                                     unsigned int attr, struct object *root );
 static struct object *console_connection_open_file( struct object *obj, unsigned int access,
-                                                    unsigned int sharing, unsigned int options );
+                                                    unsigned int sharing, unsigned int options,
+                                                    struct file_open_access *granted );
 static int console_connection_close_handle( struct object *obj, struct process *process, obj_handle_t handle );
 static void console_connection_destroy( struct object *obj );
 
@@ -697,7 +704,8 @@ static struct object *console_lookup_name( struct object *obj, struct unicode_st
 }
 
 static struct object *console_open_file( struct object *obj, unsigned int access,
-                                               unsigned int sharing, unsigned int options )
+                                               unsigned int sharing, unsigned int options,
+                                               struct file_open_access *granted )
 {
     return grab_object( obj );
 }
@@ -729,7 +737,8 @@ static void screen_buffer_destroy( struct object *obj )
 }
 
 static struct object *screen_buffer_open_file( struct object *obj, unsigned int access,
-                                               unsigned int sharing, unsigned int options )
+                                               unsigned int sharing, unsigned int options,
+                                               struct file_open_access *granted )
 {
     return grab_object( obj );
 }
@@ -820,7 +829,8 @@ static struct object *console_server_get_sync( struct object *obj )
 }
 
 static struct object *console_server_open_file( struct object *obj, unsigned int access,
-                                                unsigned int sharing, unsigned int options )
+                                                unsigned int sharing, unsigned int options,
+                                                struct file_open_access *granted )
 {
     return grab_object( obj );
 }
@@ -1132,7 +1142,8 @@ static struct object *console_connection_lookup_name( struct object *obj, struct
 }
 
 static struct object *console_connection_open_file( struct object *obj, unsigned int access,
-                                                    unsigned int sharing, unsigned int options )
+                                                    unsigned int sharing, unsigned int options,
+                                                    struct file_open_access *granted )
 {
     return grab_object( obj );
 }
@@ -1277,7 +1288,8 @@ static struct object *console_device_lookup_name( struct object *obj, struct uni
 }
 
 static struct object *console_device_open_file( struct object *obj, unsigned int access,
-                                                unsigned int sharing, unsigned int options )
+                                                unsigned int sharing, unsigned int options,
+                                                struct file_open_access *granted )
 {
     int is_output;
     access = default_map_access( obj, access );
@@ -1315,7 +1327,8 @@ static struct object *console_input_get_sync( struct object *obj )
 }
 
 static struct object *console_input_open_file( struct object *obj, unsigned int access,
-                                               unsigned int sharing, unsigned int options )
+                                               unsigned int sharing, unsigned int options,
+                                               struct file_open_access *granted )
 {
     return grab_object( obj );
 }
@@ -1386,7 +1399,8 @@ static struct object *console_output_get_sync( struct object *obj )
 }
 
 static struct object *console_output_open_file( struct object *obj, unsigned int access,
-                                                unsigned int sharing, unsigned int options )
+                                                unsigned int sharing, unsigned int options,
+                                                struct file_open_access *granted )
 {
     return grab_object( obj );
 }

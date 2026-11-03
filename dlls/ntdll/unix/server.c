@@ -1163,21 +1163,27 @@ int server_get_unix_fd( HANDLE handle, unsigned int wanted_access, int *unix_fd,
     obj_handle_t fd_handle;
     int ret, fd = -1;
     unsigned int access = 0;
+    int use_cache;
 
     *unix_fd = -1;
     *needs_close = 0;
-    wanted_access &= FILE_READ_DATA | FILE_WRITE_DATA | FILE_APPEND_DATA;
+    wanted_access &= FILE_READ_DATA | FILE_WRITE_DATA | FILE_APPEND_DATA |
+                     FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES;
+    /* Cached entries contain only data-access bits. Attribute operations
+     * need an uncached fd obtained with the full required handle access. */
+    use_cache = !(wanted_access & (FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES));
 
-    ret = get_cached_fd( handle, &fd, type, &access, options );
+    ret = use_cache ? get_cached_fd( handle, &fd, type, &access, options ) : STATUS_INVALID_HANDLE;
     if (ret != STATUS_INVALID_HANDLE) goto done;
 
     server_enter_uninterrupted_section( &fd_cache_mutex, &sigset );
-    ret = get_cached_fd( handle, &fd, type, &access, options );
+    ret = use_cache ? get_cached_fd( handle, &fd, type, &access, options ) : STATUS_INVALID_HANDLE;
     if (ret == STATUS_INVALID_HANDLE)
     {
         SERVER_START_REQ( get_handle_fd )
         {
             req->handle = wine_server_obj_handle( handle );
+            req->access = wanted_access;
             if (!(ret = wine_server_call( req )))
             {
                 if (type) *type = reply->type;
@@ -1186,13 +1192,13 @@ int server_get_unix_fd( HANDLE handle, unsigned int wanted_access, int *unix_fd,
                 if ((fd = wine_server_receive_fd( &fd_handle )) != -1)
                 {
                     assert( wine_server_ptr_handle(fd_handle) == handle );
-                    *needs_close = (!reply->cacheable ||
+                    *needs_close = (!use_cache || !reply->cacheable ||
                                     !add_fd_to_cache( handle, fd, reply->type,
                                                       reply->access, reply->options ));
                 }
                 else ret = STATUS_TOO_MANY_OPENED_FILES;
             }
-            else if (reply->cacheable)
+            else if (use_cache && reply->cacheable)
             {
                 add_fd_to_cache( handle, ret, FD_TYPE_INVALID, 0, 0 );
             }

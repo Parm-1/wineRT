@@ -128,7 +128,8 @@ static void device_dump( struct object *obj, int verbose );
 static bool device_init( struct object *obj, const void *init_data );
 static void device_destroy( struct object *obj );
 static struct object *device_open_file( struct object *obj, unsigned int access,
-                                        unsigned int sharing, unsigned int options );
+                                        unsigned int sharing, unsigned int options,
+                                        struct file_open_access *granted );
 static struct list *device_get_kernel_obj_list( struct object *obj );
 
 static const struct object_ops device_ops =
@@ -390,7 +391,8 @@ static void add_irp_to_queue( struct device_manager *manager, struct irp_call *i
 }
 
 static struct object *device_open_file( struct object *obj, unsigned int access,
-                                        unsigned int sharing, unsigned int options )
+                                        unsigned int sharing, unsigned int options,
+                                        struct file_open_access *granted )
 {
     struct device *device = (struct device *)obj;
     struct device_file *file;
@@ -411,7 +413,8 @@ static struct object *device_open_file( struct object *obj, unsigned int access,
             mode_t mode = 0666;
             access = map_obj_access( &file->obj, access );
             nt_name.str = fullname;
-            file->fd = open_fd( NULL, device->unix_path, nt_name, &mode, access, sharing, FILE_OPEN, options );
+            file->fd = open_fd( NULL, device->unix_path, nt_name, &mode, access, sharing, FILE_OPEN,
+                                options, NULL, NULL, NULL );
             if (file->fd) set_fd_user( file->fd, &device_file_fd_ops, &file->obj );
             free( fullname );
         }

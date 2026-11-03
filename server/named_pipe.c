@@ -117,7 +117,8 @@ static bool named_pipe_init( struct object *obj, const void *init_data );
 static WCHAR *named_pipe_get_full_name( struct object *obj, data_size_t max, data_size_t *ret_len );
 static int named_pipe_link_name( struct object *obj, struct object_name *name, struct object *parent );
 static struct object *named_pipe_open_file( struct object *obj, unsigned int access,
-                                            unsigned int sharing, unsigned int options );
+                                            unsigned int sharing, unsigned int options,
+                                            struct file_open_access *granted );
 static void named_pipe_destroy( struct object *obj );
 
 static struct type_descr named_pipe_type =
@@ -165,7 +166,8 @@ static void pipe_server_dump( struct object *obj, int verbose );
 static struct object *pipe_server_lookup_name( struct object *obj, struct unicode_str *name,
                                                unsigned int attr, struct object *root );
 static struct object *pipe_server_open_file( struct object *obj, unsigned int access,
-                                             unsigned int sharing, unsigned int options );
+                                             unsigned int sharing, unsigned int options,
+                                             struct file_open_access *granted );
 static void pipe_server_destroy( struct object *obj);
 static void pipe_server_ioctl( struct fd *fd, ioctl_code_t code, struct async *async );
 
@@ -235,7 +237,8 @@ static WCHAR *named_pipe_device_get_full_name( struct object *obj, data_size_t m
 static struct object *named_pipe_device_lookup_name( struct object *obj,
     struct unicode_str *name, unsigned int attr, struct object *root );
 static struct object *named_pipe_device_open_file( struct object *obj, unsigned int access,
-                                                   unsigned int sharing, unsigned int options );
+                                                   unsigned int sharing, unsigned int options,
+                                                   struct file_open_access *granted );
 static void named_pipe_device_destroy( struct object *obj );
 
 static const struct object_ops named_pipe_device_ops =
@@ -284,7 +287,8 @@ static void named_pipe_dir_ioctl( struct fd *fd, ioctl_code_t code, struct async
 static struct object *named_pipe_dir_lookup_name( struct object *obj, struct unicode_str *name,
                                                   unsigned int attr, struct object *root );
 static struct object *named_pipe_dir_open_file( struct object *obj, unsigned int access,
-                                                unsigned int sharing, unsigned int options );
+                                                unsigned int sharing, unsigned int options,
+                                                struct file_open_access *granted );
 static void named_pipe_dir_destroy( struct object *obj );
 
 static const struct object_ops named_pipe_dir_ops =
@@ -460,11 +464,12 @@ static struct object *pipe_server_lookup_name( struct object *obj, struct unicod
 }
 
 static struct object *pipe_server_open_file( struct object *obj, unsigned int access,
-                                             unsigned int sharing, unsigned int options )
+                                             unsigned int sharing, unsigned int options,
+                                             struct file_open_access *granted )
 {
     struct pipe_server *server = (struct pipe_server *)obj;
 
-    return named_pipe_open_file(  &server->pipe_end.pipe->obj, access, sharing, options );
+    return named_pipe_open_file( &server->pipe_end.pipe->obj, access, sharing, options, granted );
 }
 
 static void pipe_server_destroy( struct object *obj )
@@ -532,7 +537,8 @@ static struct object *named_pipe_device_lookup_name( struct object *obj, struct 
 }
 
 static struct object *named_pipe_device_open_file( struct object *obj, unsigned int access,
-                                                   unsigned int sharing, unsigned int options )
+                                                   unsigned int sharing, unsigned int options,
+                                                   struct file_open_access *granted )
 {
     struct named_pipe_device_file *file;
 
@@ -640,7 +646,8 @@ static struct object *named_pipe_dir_lookup_name( struct object *obj, struct uni
 }
 
 static struct object *named_pipe_dir_open_file( struct object *obj, unsigned int access,
-                                                unsigned int sharing, unsigned int options )
+                                                unsigned int sharing, unsigned int options,
+                                                struct file_open_access *granted )
 {
     struct named_pipe_device_file *dir = (struct named_pipe_device_file *)obj;
 
@@ -1462,7 +1469,8 @@ static int named_pipe_link_name( struct object *obj, struct object_name *name, s
 }
 
 static struct object *named_pipe_open_file( struct object *obj, unsigned int access,
-                                            unsigned int sharing, unsigned int options )
+                                            unsigned int sharing, unsigned int options,
+                                            struct file_open_access *granted )
 {
     struct named_pipe *pipe = (struct named_pipe *)obj;
     struct pipe_server *server;

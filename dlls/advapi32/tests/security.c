@@ -1716,6 +1716,114 @@ static TOKEN_USER *get_alloc_token_user( HANDLE token )
     return token_user;
 }
 
+static void test_AccessCheck_owner(void)
+{
+    static const struct
+    {
+        unsigned int kind;
+        DWORD requested, granted;
+    } tests[] =
+    {
+        {0, READ_CONTROL | WRITE_DAC, READ_CONTROL | WRITE_DAC},
+        {0, DELETE, 0},
+        {0, MAXIMUM_ALLOWED, READ_CONTROL | WRITE_DAC},
+        {0, MAXIMUM_ALLOWED | FILE_WRITE_DATA, 0},
+        {1, MAXIMUM_ALLOWED, READ_CONTROL | WRITE_DAC | FILE_READ_DATA},
+        {2, MAXIMUM_ALLOWED, READ_CONTROL | WRITE_DAC},
+        {3, MAXIMUM_ALLOWED, READ_CONTROL | WRITE_DAC | FILE_READ_DATA},
+        {4, WRITE_DAC, 0},
+        {4, MAXIMUM_ALLOWED, READ_CONTROL},
+        {5, MAXIMUM_ALLOWED, FILE_READ_DATA},
+        {6, MAXIMUM_ALLOWED, READ_CONTROL | WRITE_DAC},
+        {7, FILE_READ_DATA | FILE_WRITE_DATA, FILE_READ_DATA | FILE_WRITE_DATA},
+    };
+    GENERIC_MAPPING mapping = {FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_GENERIC_EXECUTE, FILE_ALL_ACCESS};
+    SID owner_rights = {SID_REVISION, 1, {SECURITY_CREATOR_SID_AUTHORITY}, {SECURITY_CREATOR_OWNER_RIGHTS_RID}};
+    SECURITY_DESCRIPTOR sd;
+    PRIVILEGE_SET privileges;
+    HANDLE process, token;
+    TOKEN_USER *user;
+    DWORD size, granted;
+    BOOL ret, status;
+    unsigned int i;
+    ACL *acl;
+
+    ret = OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE, &process);
+    ok(ret, "OpenProcessToken failed, error %lu\n", GetLastError());
+    if (!ret) return;
+    ret = DuplicateToken(process, SecurityImpersonation, &token);
+    ok(ret, "DuplicateToken failed, error %lu\n", GetLastError());
+    CloseHandle(process);
+    if (!ret) return;
+    user = get_alloc_token_user(token);
+    acl = malloc(256);
+    if (!acl || !user) goto done;
+
+    ret = InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION);
+    ok(ret, "InitializeSecurityDescriptor failed, error %lu\n", GetLastError());
+    ret = SetSecurityDescriptorOwner(&sd, user->User.Sid, FALSE);
+    ok(ret, "SetSecurityDescriptorOwner failed, error %lu\n", GetLastError());
+    ret = SetSecurityDescriptorGroup(&sd, user->User.Sid, FALSE);
+    ok(ret, "SetSecurityDescriptorGroup failed, error %lu\n", GetLastError());
+    ret = InitializeAcl(acl, 256, ACL_REVISION);
+    ok(ret, "InitializeAcl failed, error %lu\n", GetLastError());
+    ret = SetSecurityDescriptorDacl(&sd, TRUE, acl, FALSE);
+    ok(ret, "SetSecurityDescriptorDacl failed, error %lu\n", GetLastError());
+
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        winetest_push_context("test %u", i);
+        ret = InitializeAcl(acl, 256, ACL_REVISION);
+        ok(ret, "InitializeAcl failed, error %lu\n", GetLastError());
+        switch (tests[i].kind)
+        {
+        case 0: break; /* Empty DACL. */
+        case 1: case 7: /* An earlier allow survives a later deny. */
+            ret = AddAccessAllowedAce(acl, ACL_REVISION, FILE_READ_DATA, user->User.Sid);
+            ok(ret, "AddAccessAllowedAce failed, error %lu\n", GetLastError());
+            ret = AddAccessDeniedAce(acl, ACL_REVISION, FILE_READ_DATA, user->User.Sid);
+            ok(ret, "AddAccessDeniedAce failed, error %lu\n", GetLastError());
+            if (tests[i].kind == 7)
+            {
+                ret = AddAccessAllowedAce(acl, ACL_REVISION, FILE_WRITE_DATA, user->User.Sid);
+                ok(ret, "AddAccessAllowedAce failed, error %lu\n", GetLastError());
+            }
+            break;
+        case 2: case 3: /* Denial cannot revoke the owner's implicit rights. */
+            ret = AddAccessDeniedAce(acl, ACL_REVISION,
+                                    tests[i].kind == 2 ? FILE_READ_DATA : STANDARD_RIGHTS_ALL, user->User.Sid);
+            ok(ret, "AddAccessDeniedAce failed, error %lu\n", GetLastError());
+            ret = AddAccessAllowedAce(acl, ACL_REVISION, FILE_READ_DATA, user->User.Sid);
+            ok(ret, "AddAccessAllowedAce failed, error %lu\n", GetLastError());
+            break;
+        case 4: case 6: /* Only an effective OWNER RIGHTS ACE suppresses implicit rights. */
+            ret = AddAccessAllowedAceEx(acl, ACL_REVISION,
+                    tests[i].kind == 6 ? INHERIT_ONLY_ACE | OBJECT_INHERIT_ACE : 0, READ_CONTROL, &owner_rights);
+            ok(ret, "AddAccessAllowedAceEx failed, error %lu\n", GetLastError());
+            break;
+        case 5:
+            ret = AddAccessDeniedAce(acl, ACL_REVISION, READ_CONTROL | WRITE_DAC, &owner_rights);
+            ok(ret, "AddAccessDeniedAce failed, error %lu\n", GetLastError());
+            ret = AddAccessAllowedAce(acl, ACL_REVISION, FILE_READ_DATA, user->User.Sid);
+            ok(ret, "AddAccessAllowedAce failed, error %lu\n", GetLastError());
+            break;
+        }
+        size = sizeof(privileges);
+        granted = 0xdeadbeef;
+        status = 0xdeadbeef;
+        ret = AccessCheck(&sd, token, tests[i].requested, &mapping, &privileges, &size, &granted, &status);
+        ok(ret, "AccessCheck failed, error %lu\n", GetLastError());
+        ok(status == !!tests[i].granted, "Access status %d, expected %d\n", status, !!tests[i].granted);
+        ok(granted == tests[i].granted, "Granted access %#lx, expected %#lx\n", granted, tests[i].granted);
+        winetest_pop_context();
+    }
+
+done:
+    free(acl);
+    free(user);
+    CloseHandle(token);
+}
+
 static TOKEN_OWNER *get_alloc_token_owner( HANDLE token )
 {
     TOKEN_OWNER *token_owner;
@@ -3486,7 +3594,7 @@ static void get_nt_pathW(const char *name, UNICODE_STRING *nameW)
 }
 
 static void test_inherited_dacl(PACL dacl, PSID admin_sid, PSID user_sid, DWORD flags, DWORD mask,
-                                BOOL todo_count, BOOL todo_sid, BOOL todo_flags, int line)
+                                int line)
 {
     ACL_SIZE_INFORMATION acl_size;
     ACCESS_ALLOWED_ACE *ace;
@@ -3495,8 +3603,8 @@ static void test_inherited_dacl(PACL dacl, PSID admin_sid, PSID user_sid, DWORD 
     bret = GetAclInformation(dacl, &acl_size, sizeof(acl_size), AclSizeInformation);
     ok_(__FILE__, line)(bret, "GetAclInformation failed\n");
 
-    todo_wine_if (todo_count)
-        ok_(__FILE__, line)(acl_size.AceCount == 2,
+    if (!bret) return;
+    ok_(__FILE__, line)(acl_size.AceCount == 2,
             "GetAclInformation returned unexpected entry count (%ld != 2)\n",
             acl_size.AceCount);
 
@@ -3504,13 +3612,12 @@ static void test_inherited_dacl(PACL dacl, PSID admin_sid, PSID user_sid, DWORD 
     {
         bret = GetAce(dacl, 0, (VOID **)&ace);
         ok_(__FILE__, line)(bret, "Failed to get Current User ACE\n");
+        if (!bret) return;
 
         bret = EqualSid(&ace->SidStart, user_sid);
-        todo_wine_if (todo_sid)
-            ok_(__FILE__, line)(bret, "Current User ACE (%s) != Current User SID (%s)\n", debugstr_sid(&ace->SidStart), debugstr_sid(user_sid));
+        ok_(__FILE__, line)(bret, "Current User ACE (%s) != Current User SID (%s)\n", debugstr_sid(&ace->SidStart), debugstr_sid(user_sid));
 
-        todo_wine_if (todo_flags)
-            ok_(__FILE__, line)(((ACE_HEADER *)ace)->AceFlags == flags,
+        ok_(__FILE__, line)(((ACE_HEADER *)ace)->AceFlags == flags,
                 "Current User ACE has unexpected flags (0x%x != 0x%lx)\n",
                 ((ACE_HEADER *)ace)->AceFlags, flags);
 
@@ -3522,13 +3629,12 @@ static void test_inherited_dacl(PACL dacl, PSID admin_sid, PSID user_sid, DWORD 
     {
         bret = GetAce(dacl, 1, (VOID **)&ace);
         ok_(__FILE__, line)(bret, "Failed to get Administators Group ACE\n");
+        if (!bret) return;
 
         bret = EqualSid(&ace->SidStart, admin_sid);
-        todo_wine_if (todo_sid)
-            ok_(__FILE__, line)(bret, "Administators Group ACE (%s) != Administators Group SID (%s)\n", debugstr_sid(&ace->SidStart), debugstr_sid(admin_sid));
+        ok_(__FILE__, line)(bret, "Administators Group ACE (%s) != Administators Group SID (%s)\n", debugstr_sid(&ace->SidStart), debugstr_sid(admin_sid));
 
-        todo_wine_if (todo_flags)
-            ok_(__FILE__, line)(((ACE_HEADER *)ace)->AceFlags == flags,
+        ok_(__FILE__, line)(((ACE_HEADER *)ace)->AceFlags == flags,
                 "Administators Group ACE has unexpected flags (0x%x != 0x%lx)\n",
                 ((ACE_HEADER *)ace)->AceFlags, flags);
 
@@ -3612,7 +3718,7 @@ static void test_CreateDirectoryA(void)
     }
     ok(!error, "GetNamedSecurityInfo failed with error %ld\n", error);
     test_inherited_dacl(pDacl, admin_sid, user_sid, OBJECT_INHERIT_ACE|CONTAINER_INHERIT_ACE,
-                        0x1f01ff, FALSE, TRUE, FALSE, __LINE__);
+                        0x1f01ff, __LINE__);
     LocalFree(pSD);
 
     /* Test inheritance of ACLs in CreateFile without security descriptor */
@@ -3628,7 +3734,7 @@ static void test_CreateDirectoryA(void)
                                   (PSID *)&owner, NULL, &pDacl, NULL, &pSD);
     ok(error == ERROR_SUCCESS, "Failed to get permissions on file\n");
     test_inherited_dacl(pDacl, admin_sid, user_sid, INHERITED_ACE,
-                        0x1f01ff, TRUE, TRUE, TRUE, __LINE__);
+                        0x1f01ff, __LINE__);
     LocalFree(pSD);
     CloseHandle(hTemp);
 
@@ -3658,7 +3764,6 @@ static void test_CreateDirectoryA(void)
     ok(error == ERROR_SUCCESS, "GetNamedSecurityInfo failed with error %ld\n", error);
     bret = GetAclInformation(pDacl, &acl_size, sizeof(acl_size), AclSizeInformation);
     ok(bret, "GetAclInformation failed\n");
-    todo_wine
     ok(acl_size.AceCount == 0, "GetAclInformation returned unexpected entry count (%ld != 0).\n",
                                acl_size.AceCount);
     LocalFree(pSD);
@@ -3672,7 +3777,6 @@ static void test_CreateDirectoryA(void)
     {
         bret = GetAclInformation(pDacl, &acl_size, sizeof(acl_size), AclSizeInformation);
         ok(bret, "GetAclInformation failed\n");
-        todo_wine
         ok(acl_size.AceCount == 0, "GetAclInformation returned unexpected entry count (%ld != 0).\n",
                                    acl_size.AceCount);
         LocalFree(pSD);
@@ -3701,7 +3805,7 @@ static void test_CreateDirectoryA(void)
                                   (PSID *)&owner, NULL, &pDacl, NULL, &pSD);
     ok(error == ERROR_SUCCESS, "Failed to get permissions on file\n");
     test_inherited_dacl(pDacl, admin_sid, user_sid, INHERITED_ACE,
-                        0x1f01ff, TRUE, TRUE, TRUE, __LINE__);
+                        0x1f01ff, __LINE__);
     LocalFree(pSD);
     CloseHandle(hTemp);
 
@@ -3737,7 +3841,6 @@ static void test_CreateDirectoryA(void)
     ok(error == ERROR_SUCCESS, "GetNamedSecurityInfo failed with error %ld\n", error);
     bret = GetAclInformation(pDacl, &acl_size, sizeof(acl_size), AclSizeInformation);
     ok(bret, "GetAclInformation failed\n");
-    todo_wine
     ok(acl_size.AceCount == 0, "GetAclInformation returned unexpected entry count (%ld != 0).\n",
                                acl_size.AceCount);
     LocalFree(pSD);
@@ -3751,7 +3854,6 @@ static void test_CreateDirectoryA(void)
     {
         bret = GetAclInformation(pDacl, &acl_size, sizeof(acl_size), AclSizeInformation);
         ok(bret, "GetAclInformation failed\n");
-        todo_wine
         ok(acl_size.AceCount == 0, "GetAclInformation returned unexpected entry count (%ld != 0).\n",
                                    acl_size.AceCount);
         LocalFree(pSD);
@@ -4988,7 +5090,10 @@ static void test_file_security_persistence(void)
     char temp_path[MAX_PATH], path[MAX_PATH], alias[MAX_PATH];
     SECURITY_DESCRIPTOR *initial_sd = NULL;
     DWORD world_size = sizeof(world_buffer);
-    DWORD error;
+    DWORD error, attributes, written;
+    ACL empty_acl;
+    HANDLE denied_file, maximum_file;
+    int length;
     BOOL owner_defaulted, ret;
     HANDLE file = INVALID_HANDLE_VALUE, alias_file = INVALID_HANDLE_VALUE, read_file = INVALID_HANDLE_VALUE;
     ACL *acl1 = (ACL *)acl1_buffer, *acl2 = (ACL *)acl2_buffer;
@@ -5001,9 +5106,11 @@ static void test_file_security_persistence(void)
         skip("GetTempFileNameA failed, error %lu\n", GetLastError());
         return;
     }
-    if (snprintf(alias, sizeof(alias), "%s.link", path) >= sizeof(alias))
+    length = snprintf(alias, sizeof(alias), "%s.link", path);
+    if (length < 0 || (unsigned int)length >= sizeof(alias))
     {
         skip("Temporary path is too long\n");
+        alias[0] = 0;
         goto done;
     }
     DeleteFileA(alias);
@@ -5044,6 +5151,18 @@ static void test_file_security_persistence(void)
     if (status) goto done;
     check_file_dacl(file, acl1, FALSE, __LINE__);
 
+    maximum_file = CreateFileA(path, MAXIMUM_ALLOWED, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               NULL, OPEN_EXISTING, 0, NULL);
+    ok(maximum_file != INVALID_HANDLE_VALUE, "Maximum-access open failed, error %lu\n", GetLastError());
+    if (maximum_file != INVALID_HANDLE_VALUE)
+    {
+        test_granted_access(maximum_file, FILE_ALL_ACCESS, 0, __LINE__);
+        ret = WriteFile(maximum_file, "x", 1, &written, NULL);
+        ok(ret, "WriteFile on maximum-access handle failed, error %lu\n", GetLastError());
+        ok(written == 1, "Wrote %lu bytes\n", written);
+        CloseHandle(maximum_file);
+    }
+
     ret = CreateHardLinkA(alias, path, NULL);
     ok(ret, "CreateHardLinkA failed, error %lu\n", GetLastError());
     if (!ret) goto done;
@@ -5065,7 +5184,7 @@ static void test_file_security_persistence(void)
     ok(ret, "InitializeAcl failed, error %lu\n", GetLastError());
     ret = AddAccessAllowedAceEx(acl2, ACL_REVISION, 0, FILE_ALL_ACCESS, owner);
     ok(ret, "AddAccessAllowedAceEx failed, error %lu\n", GetLastError());
-    ret = AddAccessAllowedAceEx(acl2, ACL_REVISION, 0, FILE_GENERIC_READ | SYNCHRONIZE, world);
+    ret = AddAccessAllowedAceEx(acl2, ACL_REVISION, 0, FILE_GENERIC_READ | FILE_WRITE_ATTRIBUTES, world);
     ok(ret, "AddAccessAllowedAceEx failed, error %lu\n", GetLastError());
     InitializeSecurityDescriptor(&sd2, SECURITY_DESCRIPTOR_REVISION);
     SetSecurityDescriptorDacl(&sd2, TRUE, acl2, FALSE);
@@ -5097,6 +5216,39 @@ static void test_file_security_persistence(void)
     ok(!error, "SetSecurityInfo protected DACL returned %lu\n", error);
     check_file_dacl(alias_file, acl2, TRUE, __LINE__);
 
+    InitializeAcl(&empty_acl, sizeof(empty_acl), ACL_REVISION);
+    error = SetSecurityInfo(file, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION |
+                            PROTECTED_DACL_SECURITY_INFORMATION, NULL, NULL, &empty_acl, NULL);
+    ok(!error, "SetSecurityInfo empty DACL returned %lu\n", error);
+    if (!error)
+    {
+        check_file_dacl(file, &empty_acl, TRUE, __LINE__);
+        check_file_dacl(alias_file, &empty_acl, TRUE, __LINE__);
+        denied_file = CreateFileA(path, FILE_READ_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE |
+                                  FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+        ok(denied_file == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED,
+           "Read open returned %p, error %lu\n", denied_file, GetLastError());
+        if (denied_file != INVALID_HANDLE_VALUE) CloseHandle(denied_file);
+        denied_file = CreateFileA(path, FILE_WRITE_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE |
+                                  FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+        ok(denied_file == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED,
+           "Write open returned %p, error %lu\n", denied_file, GetLastError());
+        if (denied_file != INVALID_HANDLE_VALUE) CloseHandle(denied_file);
+    }
+
+    InitializeAcl(acl1, sizeof(acl1_buffer), ACL_REVISION);
+    AddAccessAllowedAceEx(acl1, ACL_REVISION, 0, FILE_GENERIC_READ, owner);
+    attributes = GetFileAttributesA(path);
+    error = SetSecurityInfo(file, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION |
+                            PROTECTED_DACL_SECURITY_INFORMATION, NULL, NULL, acl1, NULL);
+    ok(!error, "SetSecurityInfo read-only DACL returned %lu\n", error);
+    if (!error) check_file_dacl(file, acl1, TRUE, __LINE__);
+    ok((GetFileAttributesA(path) & FILE_ATTRIBUTE_READONLY) == (attributes & FILE_ATTRIBUTE_READONLY),
+       "Changing the DACL changed the read-only attribute\n");
+    error = SetSecurityInfo(file, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION |
+                            PROTECTED_DACL_SECURITY_INFORMATION, NULL, NULL, acl2, NULL);
+    ok(!error, "Restoring the DACL returned %lu\n", error);
+
 done:
     free(initial_sd);
     if (read_file != INVALID_HANDLE_VALUE) CloseHandle(read_file);
@@ -5104,6 +5256,204 @@ done:
     if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
     DeleteFileA(alias);
     DeleteFileA(path);
+}
+
+static void test_file_creation_access(void)
+{
+    static const DWORD masks[] = {FILE_ALL_ACCESS, FILE_ALL_ACCESS & ~FILE_ADD_FILE,
+        FILE_ALL_ACCESS & ~FILE_ADD_SUBDIRECTORY, FILE_ALL_ACCESS & ~(FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY)};
+    char temp[MAX_PATH], path[MAX_PATH], child[MAX_PATH], acl_buffer[256];
+    SECURITY_DESCRIPTOR *initial_sd = NULL, sd;
+    ACL *acl = (ACL *)acl_buffer;
+    HANDLE parent = INVALID_HANDLE_VALUE, file, token = NULL;
+    TOKEN_PRIVILEGES privilege, previous_privilege = {0};
+    DWORD world_buffer[SECURITY_MAX_SID_SIZE / sizeof(DWORD)], size, revision, error;
+    PSID world = world_buffer, actual_owner, actual_group;
+    SECURITY_DESCRIPTOR_CONTROL control;
+    UNICODE_STRING name = RTL_CONSTANT_STRING(L"child");
+    OBJECT_ATTRIBUTES attr;
+    IO_STATUS_BLOCK io;
+    PSID owner;
+    BOOL defaulted, ret, privilege_changed = FALSE;
+    NTSTATUS status, expected;
+    unsigned int i, directory;
+    int length;
+
+    GetTempPathA(ARRAY_SIZE(temp), temp);
+    if (!GetTempFileNameA(temp, "sca", 0, path))
+    {
+        skip("GetTempFileNameA failed, error %lu\n", GetLastError());
+        return;
+    }
+    DeleteFileA(path);
+    ret = CreateDirectoryA(path, NULL);
+    ok(ret, "CreateDirectoryA failed, error %lu\n", GetLastError());
+    if (!ret) return;
+    length = snprintf(child, sizeof(child), "%s\\child", path);
+    if (length < 0 || (unsigned int)length >= sizeof(child))
+    {
+        skip("Temporary path is too long\n");
+        RemoveDirectoryA(path);
+        return;
+    }
+    parent = CreateFileA(path, READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES,
+                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                         NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    ok(parent != INVALID_HANDLE_VALUE, "Directory open failed, error %lu\n", GetLastError());
+    if (parent == INVALID_HANDLE_VALUE) goto done;
+    initial_sd = test_get_security_descriptor(parent, __LINE__);
+    if (!initial_sd) goto done;
+    ret = GetSecurityDescriptorOwner(initial_sd, &owner, &defaulted);
+    ok(ret && owner, "GetSecurityDescriptorOwner failed, error %lu\n", GetLastError());
+    if (!ret || !owner) goto done;
+    InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION);
+    InitializeAcl(acl, sizeof(acl_buffer), ACL_REVISION);
+    SetSecurityDescriptorDacl(&sd, TRUE, acl, FALSE);
+    InitializeObjectAttributes(&attr, &name, OBJ_CASE_INSENSITIVE, parent, NULL);
+
+    for (i = 0; i < ARRAY_SIZE(masks); i++)
+    {
+        InitializeAcl(acl, sizeof(acl_buffer), ACL_REVISION);
+        AddAccessAllowedAceEx(acl, ACL_REVISION, 0, masks[i], owner);
+        status = NtSetSecurityObject(parent, DACL_SECURITY_INFORMATION, &sd);
+        if (status == STATUS_NOT_SUPPORTED || status == STATUS_NOT_IMPLEMENTED)
+        {
+            win_skip("Filesystem security descriptor storage is unavailable, status %#lx\n", status);
+            goto done;
+        }
+        ok(!status, "Setting parent DACL returned %#lx\n", status);
+        if (status) goto done;
+        for (directory = 0; directory < 2; directory++)
+        {
+            expected = masks[i] & (directory ? FILE_ADD_SUBDIRECTORY : FILE_ADD_FILE)
+                       ? STATUS_SUCCESS : STATUS_ACCESS_DENIED;
+            file = NULL;
+            status = NtCreateFile(&file, FILE_ALL_ACCESS, &attr, &io, NULL, 0,
+                                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_CREATE,
+                                  directory ? FILE_DIRECTORY_FILE : FILE_NON_DIRECTORY_FILE, NULL, 0);
+            ok(status == expected, "Mask %#lx, directory %u returned %#lx, expected %#lx\n",
+               masks[i], directory, status, expected);
+            if (file) CloseHandle(file);
+            if (expected == STATUS_ACCESS_DENIED)
+                ok(GetFileAttributesA(child) == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_FILE_NOT_FOUND,
+                   "Rejected creation left a child, error %lu\n", GetLastError());
+            if (directory) RemoveDirectoryA(child);
+            else DeleteFileA(child);
+        }
+    }
+
+    status = NtSetSecurityObject(parent, DACL_SECURITY_INFORMATION, initial_sd);
+    ok(!status, "Restoring parent DACL returned %#lx\n", status);
+    if (status) goto done;
+    file = NULL;
+    status = NtCreateFile(&file, FILE_ALL_ACCESS, &attr, &io, NULL, 0,
+                          FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_CREATE,
+                          FILE_NON_DIRECTORY_FILE, NULL, 0);
+    ok(!status, "Creating existing-file control returned %#lx\n", status);
+    if (file) CloseHandle(file);
+    if (status) goto done;
+    status = NtSetSecurityObject(parent, DACL_SECURITY_INFORMATION, &sd);
+    ok(!status, "Disabling child creation returned %#lx\n", status);
+    if (status) goto done;
+    file = NULL;
+    status = NtCreateFile(&file, FILE_ALL_ACCESS, &attr, &io, NULL, 0,
+                          FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_OPEN_IF,
+                          FILE_NON_DIRECTORY_FILE, NULL, 0);
+    ok(!status, "Opening existing child without create permission returned %#lx\n", status);
+    if (!status) ok(io.Information == FILE_OPENED, "Got creation information %Iu\n", io.Information);
+    if (file) CloseHandle(file);
+
+    status = NtSetSecurityObject(parent, DACL_SECURITY_INFORMATION, initial_sd);
+    ok(!status, "Restoring parent DACL returned %#lx\n", status);
+    if (status) goto done;
+    ret = DeleteFileA(child);
+    ok(ret, "Deleting existing child failed, error %lu\n", GetLastError());
+    if (!ret) goto done;
+
+    size = sizeof(world_buffer);
+    ret = CreateWellKnownSid(WinWorldSid, NULL, world, &size);
+    ok(ret, "Creating world SID failed, error %lu\n", GetLastError());
+    if (!ret) goto done;
+    ret = OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_ADJUST_PRIVILEGES, &token);
+    ok(ret, "Opening process token failed, error %lu\n", GetLastError());
+    if (!ret) goto done;
+    ret = LookupPrivilegeValueA(NULL, "SeRestorePrivilege", &privilege.Privileges[0].Luid);
+    ok(ret, "Looking up restore privilege failed, error %lu\n", GetLastError());
+    if (!ret) goto done;
+    privilege.PrivilegeCount = 1;
+    privilege.Privileges[0].Attributes = 0;
+    ret = AdjustTokenPrivileges(token, FALSE, &privilege, sizeof(previous_privilege), &previous_privilege, &size);
+    ok(ret, "Disabling restore privilege failed, error %lu\n", GetLastError());
+    if (!ret) goto done;
+    /* PreviousState omits a privilege that was already disabled. */
+    if (!previous_privilege.PrivilegeCount) previous_privilege = privilege;
+    privilege_changed = TRUE;
+
+    InitializeAcl(acl, sizeof(acl_buffer), ACL_REVISION);
+    AddAccessAllowedAceEx(acl, ACL_REVISION, 0, FILE_ALL_ACCESS, owner);
+    SetSecurityDescriptorGroup(&sd, world, TRUE);
+    attr.SecurityDescriptor = &sd;
+    for (i = 0; i < 3; i++)
+    {
+        if (i == 2)
+        {
+            privilege.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+            SetLastError(0);
+            ret = AdjustTokenPrivileges(token, FALSE, &privilege, 0, NULL, NULL);
+            error = GetLastError();
+            ok(ret, "Enabling restore privilege failed, error %lu\n", error);
+            if (!ret) break;
+            if (error == ERROR_NOT_ALL_ASSIGNED)
+            {
+                win_skip("Restore privilege is unavailable\n");
+                break;
+            }
+        }
+        SetSecurityDescriptorOwner(&sd, i ? world : owner, TRUE);
+        expected = i == 1 ? STATUS_INVALID_OWNER : STATUS_SUCCESS;
+        for (directory = 0; directory < 2; directory++)
+        {
+            SECURITY_DESCRIPTOR *created_sd;
+
+            file = NULL;
+            status = NtCreateFile(&file, FILE_ALL_ACCESS, &attr, &io, NULL, 0,
+                                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_CREATE,
+                                  directory ? FILE_DIRECTORY_FILE : FILE_NON_DIRECTORY_FILE, NULL, 0);
+            ok(status == expected, "Owner case %u, directory %u returned %#lx, expected %#lx\n",
+               i, directory, status, expected);
+            if (!status && file && (created_sd = test_get_security_descriptor(file, __LINE__)))
+            {
+                ret = GetSecurityDescriptorOwner(created_sd, &actual_owner, &defaulted);
+                ok(ret && actual_owner && EqualSid(actual_owner, i ? world : owner), "Unexpected created owner\n");
+                ret = GetSecurityDescriptorGroup(created_sd, &actual_group, &defaulted);
+                ok(ret && actual_group && EqualSid(actual_group, world), "Unexpected created group\n");
+                ret = GetSecurityDescriptorControl(created_sd, &control, &revision);
+                ok(ret, "Getting created descriptor control failed, error %lu\n", GetLastError());
+                if (ret) ok(!(control & (SE_OWNER_DEFAULTED | SE_GROUP_DEFAULTED)), "Unexpected control %#x\n", control);
+                free(created_sd);
+            }
+            if (file) CloseHandle(file);
+            if (expected == STATUS_INVALID_OWNER)
+                ok(GetFileAttributesA(child) == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_FILE_NOT_FOUND,
+                   "Rejected owner left a child, error %lu\n", GetLastError());
+            if (directory) RemoveDirectoryA(child);
+            else DeleteFileA(child);
+        }
+    }
+
+done:
+    if (privilege_changed)
+    {
+        ret = AdjustTokenPrivileges(token, FALSE, &previous_privilege, 0, NULL, NULL);
+        ok(ret, "Restoring privileges failed, error %lu\n", GetLastError());
+    }
+    if (token) CloseHandle(token);
+    if (initial_sd) NtSetSecurityObject(parent, DACL_SECURITY_INFORMATION, initial_sd);
+    free(initial_sd);
+    if (parent != INVALID_HANDLE_VALUE) CloseHandle(parent);
+    DeleteFileA(child);
+    RemoveDirectoryA(child);
+    RemoveDirectoryA(path);
 }
 
 static void test_GetSidSubAuthority(void)
@@ -9022,6 +9372,7 @@ START_TEST(security)
     test_CreateWellKnownSid();
     test_FileSecurity();
     test_AccessCheck();
+    test_AccessCheck_owner();
     test_token_attr();
     test_GetTokenInformation();
     test_LookupAccountSid();
@@ -9041,6 +9392,7 @@ START_TEST(security)
     test_EqualDomainSid();
     test_GetSecurityInfo();
     test_file_security_persistence();
+    test_file_creation_access();
     test_GetSidSubAuthority();
     test_CheckTokenMembership();
     test_EqualSid();

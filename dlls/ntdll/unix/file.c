@@ -1429,24 +1429,22 @@ static int fd_set_dos_attrib( int fd, UINT attr, BOOL force_set )
 
 
 /* set the stat info and file attributes for a file (by file descriptor) */
-static NTSTATUS fd_set_file_info( int fd, UINT attr, BOOL force_set_xattr )
+static NTSTATUS fd_set_file_info( HANDLE handle, int fd, UINT attr, BOOL force_set_xattr )
 {
     struct stat st;
+    NTSTATUS status;
 
+    if (!attr) return STATUS_SUCCESS;
     if (fstat( fd, &st ) == -1) return errno_to_status( errno );
-    if (attr & FILE_ATTRIBUTE_READONLY)
+    SERVER_START_REQ( set_fd_readonly )
     {
-        if (S_ISDIR( st.st_mode))
-            WARN("FILE_ATTRIBUTE_READONLY ignored for directory.\n");
-        else
-            st.st_mode &= ~0222; /* clear write permission bits */
+        req->handle = wine_server_obj_handle( handle );
+        req->readonly = !!(attr & FILE_ATTRIBUTE_READONLY);
+        req->mask = start_umask;
+        status = wine_server_call( req );
     }
-    else
-    {
-        /* add write permission only where we already have read permission */
-        st.st_mode |= (0600 | ((st.st_mode & 044) >> 1)) & (~start_umask);
-    }
-    if (fchmod( fd, st.st_mode ) == -1) return errno_to_status( errno );
+    SERVER_END_REQ;
+    if (status) return status;
 
     /* if the file has multiple names, we can't be sure that it is safe to not
        set the extended attribute, since any of the names could start with a dot */
@@ -4286,9 +4284,9 @@ NTSTATUS ntdll_unmount_device( int fd, char *mount_point )
  *
  * Helper for NtCreateFile that takes a Unix path.
  */
-NTSTATUS open_unix_file( HANDLE *handle, const char *unix_name, ACCESS_MASK access,
-                         OBJECT_ATTRIBUTES *attr, ULONG attributes, ULONG sharing, ULONG disposition,
-                         ULONG options, void *ea_buffer, ULONG ea_length )
+static NTSTATUS open_unix_file_info( HANDLE *handle, const char *unix_name, ACCESS_MASK access,
+                                     OBJECT_ATTRIBUTES *attr, ULONG attributes, ULONG sharing, ULONG disposition,
+                                     ULONG options, void *ea_buffer, ULONG ea_length, BOOL *created )
 {
     struct object_attributes *objattr;
     unsigned int status;
@@ -4307,10 +4305,19 @@ NTSTATUS open_unix_file( HANDLE *handle, const char *unix_name, ACCESS_MASK acce
         wine_server_add_data( req, unix_name, strlen(unix_name) );
         status = wine_server_call( req );
         *handle = wine_server_ptr_handle( reply->handle );
+        if (created) *created = reply->created;
     }
     SERVER_END_REQ;
     free( objattr );
     return status;
+}
+
+NTSTATUS open_unix_file( HANDLE *handle, const char *unix_name, ACCESS_MASK access,
+                         OBJECT_ATTRIBUTES *attr, ULONG attributes, ULONG sharing, ULONG disposition,
+                         ULONG options, void *ea_buffer, ULONG ea_length )
+{
+    return open_unix_file_info( handle, unix_name, access, attr, attributes, sharing, disposition,
+                                options, ea_buffer, ea_length, NULL );
 }
 
 
@@ -4360,16 +4367,13 @@ NTSTATUS WINAPI NtCreateFile( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBU
     }
 
     if (status == STATUS_NO_SUCH_FILE && disposition != FILE_OPEN && disposition != FILE_OVERWRITE)
-    {
-        created = TRUE;
         status = STATUS_SUCCESS;
-    }
 
     if (status == STATUS_SUCCESS)
     {
         name_hidden = is_hidden_file( unix_name );
-        status = open_unix_file( handle, unix_name, access, &new_attr, attributes,
-                                 sharing, disposition, options, ea_buffer, ea_length );
+        status = open_unix_file_info( handle, unix_name, access, &new_attr, attributes,
+                                      sharing, disposition, options, ea_buffer, ea_length, &created );
     }
     else WARN( "%s not found (%x)\n", debugstr_us(attr->ObjectName), status );
 
@@ -4719,7 +4723,8 @@ NTSTATUS WINAPI NtQueryInformationFile( HANDLE handle, IO_STATUS_BLOCK *io,
     if (len < info_sizes[class])
         return io->Status = STATUS_INFO_LENGTH_MISMATCH;
 
-    if ((status = server_get_unix_fd( handle, 0, &fd, &needs_close, NULL, &options )))
+    if ((status = server_get_unix_fd( handle, class == FileAllInformation ? FILE_READ_ATTRIBUTES : 0,
+                                     &fd, &needs_close, NULL, &options )))
     {
         if (status != STATUS_BAD_DEVICE_TYPE) return io->Status = status;
         return server_get_file_info( handle, io, ptr, len, class );
@@ -4884,9 +4889,12 @@ NTSTATUS WINAPI NtSetInformationFile( HANDLE handle, IO_STATUS_BLOCK *io,
 {
     int fd, needs_close = 0;
     unsigned int status = STATUS_SUCCESS;
-    unsigned int access = (class == FileValidDataLengthInformation) ? FILE_WRITE_DATA : 0;
+    unsigned int access = 0;
 
     TRACE( "(%p,%p,%p,0x%08x,0x%08x)\n", handle, io, ptr, len, class );
+
+    if (class == FileBasicInformation) access = FILE_WRITE_ATTRIBUTES;
+    else if (class == FileValidDataLengthInformation) access = FILE_WRITE_DATA;
 
     if (class != FileCompletionInformation &&
         (status = server_get_unix_fd( handle, access, &fd, &needs_close, NULL, NULL )))
@@ -4913,7 +4921,7 @@ NTSTATUS WINAPI NtSetInformationFile( HANDLE handle, IO_STATUS_BLOCK *io,
                 status = set_file_times( fd, &mtime, &atime );
 
             if (status == STATUS_SUCCESS)
-                status = fd_set_file_info( fd, info->FileAttributes,
+                status = fd_set_file_info( handle, fd, info->FileAttributes,
                                            unix_name && is_hidden_file( unix_name ));
 
             free( unix_name );

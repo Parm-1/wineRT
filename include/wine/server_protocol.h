@@ -1911,7 +1911,7 @@ struct create_file_reply
 {
     struct reply_header __header;
     obj_handle_t handle;
-    char __pad_12[4];
+    int          created;
 };
 
 
@@ -1971,6 +1971,8 @@ struct get_handle_fd_request
 {
     struct request_header __header;
     obj_handle_t handle;
+    unsigned int access;
+    char __pad_20[4];
 };
 struct get_handle_fd_reply
 {
@@ -6315,6 +6317,19 @@ struct get_token_package_reply
 #define TOKEN_PACKAGE_INFO_PATH     1
 
 
+struct set_fd_readonly_request
+{
+    struct request_header __header;
+    obj_handle_t handle;
+    int readonly;
+    unsigned int mask;
+};
+struct set_fd_readonly_reply
+{
+    struct reply_header __header;
+};
+
+
 enum request
 {
     REQ_new_process,
@@ -6628,6 +6643,7 @@ enum request
     REQ_register_process_pidfd,
     REQ_create_package_token,
     REQ_get_token_package,
+    REQ_set_fd_readonly,
     REQ_NB_REQUESTS
 };
 
@@ -6946,6 +6962,7 @@ union generic_request
     struct register_process_pidfd_request register_process_pidfd_request;
     struct create_package_token_request create_package_token_request;
     struct get_token_package_request get_token_package_request;
+    struct set_fd_readonly_request set_fd_readonly_request;
 };
 union generic_reply
 {
@@ -7262,8 +7279,9 @@ union generic_reply
     struct register_process_pidfd_reply register_process_pidfd_reply;
     struct create_package_token_reply create_package_token_reply;
     struct get_token_package_reply get_token_package_reply;
+    struct set_fd_readonly_reply set_fd_readonly_reply;
 };
 
-#define SERVER_PROTOCOL_VERSION 981
+#define SERVER_PROTOCOL_VERSION 982
 
 #endif /* __WINE_WINE_SERVER_PROTOCOL_H */

@@ -1655,6 +1655,7 @@ enum event_op { PULSE_EVENT, SET_EVENT, RESET_EVENT };
     VARARG(filename,string);    /* file name */
 @REPLY
     obj_handle_t handle;        /* handle to the file */
+    int          created;       /* whether this operation created the file */
 @END
 
 
@@ -1695,6 +1696,7 @@ enum event_op { PULSE_EVENT, SET_EVENT, RESET_EVENT };
 /* Get a Unix fd to access a file */
 @REQ(get_handle_fd)
     obj_handle_t handle;        /* handle to the file */
+    unsigned int access;       /* required handle access */
 @REPLY
     int          type;          /* file type (see below) */
     int          cacheable;     /* can fd be cached in the client? */
@@ -4394,3 +4396,10 @@ enum inproc_sync_type
 
 #define TOKEN_PACKAGE_INFO_IDENTITY 0
 #define TOKEN_PACKAGE_INFO_PATH     1
+
+/* Update the DOS read-only mode without discarding stored file security. */
+@REQ(set_fd_readonly)
+    obj_handle_t handle;       /* file handle with FILE_WRITE_ATTRIBUTES */
+    int readonly;              /* requested read-only state */
+    unsigned int mask;         /* caller's Unix creation mask */
+@END
