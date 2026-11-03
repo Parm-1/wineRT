@@ -1115,6 +1115,7 @@ SOURCES = \
 	windowscontracts.idl \
 	windowsx.h \
 	wine/afd.h \
+	wine/appmodel.h \
 	wine/asm.h \
 	wine/atsvc.idl \
 	wine/condrv.h \

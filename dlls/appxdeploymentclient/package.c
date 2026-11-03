@@ -18,6 +18,7 @@
  */
 
 #include "private.h"
+#include "shlwapi.h"
 #include "wine/debug.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(appx);
@@ -103,6 +104,7 @@ static HRESULT WINAPI package_manager_AddPackageAsync( IPackageManager *iface, I
     IIterable_Uri *dependencies, DeploymentOptions options, IAsyncOperationWithProgress_DeploymentResult_DeploymentProgress **operation )
 {
     FIXME( "iface %p, uri %p, dependencies %p, options %d, operation %p stub!\n", iface, uri, dependencies, options, operation );
+    if (options & DeploymentOptions_DevelopmentMode) return E_INVALIDARG;
     return E_NOTIMPL;
 }
 
@@ -116,8 +118,15 @@ static HRESULT WINAPI package_manager_UpdatePackageAsync( IPackageManager *iface
 static HRESULT WINAPI package_manager_RemovePackageAsync( IPackageManager *iface, HSTRING name,
     IAsyncOperationWithProgress_DeploymentResult_DeploymentProgress **operation )
 {
-    FIXME( "iface %p, name %s, operation %p stub!\n", iface, debugstr_hstring(name), operation );
-    return E_NOTIMPL;
+    const WCHAR *buffer;
+    UINT32 length;
+
+    TRACE( "iface %p, name %s, operation %p.\n", iface, debugstr_hstring(name), operation );
+    if (!operation) return E_POINTER;
+    *operation = NULL;
+    buffer = WindowsGetStringRawBuffer( name, &length );
+    if (!length || wcslen( buffer ) != length) return E_INVALIDARG;
+    return deployment_operation_create( buffer, TRUE, operation );
 }
 
 static HRESULT WINAPI package_manager_StagePackageAsync( IPackageManager *iface, IUriRuntimeClass *uri, IIterable_Uri *dependencies,
@@ -130,8 +139,36 @@ static HRESULT WINAPI package_manager_StagePackageAsync( IPackageManager *iface,
 static HRESULT WINAPI package_manager_RegisterPackageAsync( IPackageManager *iface, IUriRuntimeClass *uri, IIterable_Uri *dependencies,
     DeploymentOptions options, IAsyncOperationWithProgress_DeploymentResult_DeploymentProgress **operation )
 {
-    FIXME( "iface %p, uri %p, dependencies %p, options %d, operation %p stub!\n", iface, uri, dependencies, options, operation );
-    return E_NOTIMPL;
+    const WCHAR *buffer;
+    HSTRING absolute;
+    WCHAR *path;
+    UINT32 length;
+    HRESULT hr;
+
+    TRACE( "iface %p, uri %p, dependencies %p, options %d, operation %p.\n", iface, uri, dependencies, options, operation );
+    if (!operation) return E_POINTER;
+    *operation = NULL;
+    if (!uri) return E_INVALIDARG;
+    if (dependencies || options != DeploymentOptions_DevelopmentMode)
+    {
+        FIXME( "Dependencies and deployment options %#x are not supported.\n", options );
+        return E_NOTIMPL;
+    }
+    if (FAILED(hr = IUriRuntimeClass_get_AbsoluteUri( uri, &absolute ))) return hr;
+    buffer = WindowsGetStringRawBuffer( absolute, &length );
+    if (wcslen( buffer ) != length) hr = E_INVALIDARG;
+    else hr = PathCreateFromUrlAlloc( buffer, &path, 0 );
+    WindowsDeleteString( absolute );
+    if (FAILED(hr)) return hr;
+    if (GetFileAttributesW( path ) == INVALID_FILE_ATTRIBUTES &&
+        (GetLastError() == ERROR_FILE_NOT_FOUND || GetLastError() == ERROR_PATH_NOT_FOUND))
+    {
+        CoTaskMemFree( path );
+        return E_INVALIDARG;
+    }
+    hr = deployment_operation_create( path, FALSE, operation );
+    CoTaskMemFree( path );
+    return hr;
 }
 
 static HRESULT WINAPI package_manager_FindPackages( IPackageManager *iface, IIterable_Package **packages )

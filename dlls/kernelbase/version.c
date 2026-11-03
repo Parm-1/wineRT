@@ -32,6 +32,7 @@
 #include "windef.h"
 #include "winbase.h"
 #include "winver.h"
+#include "winreg.h"
 #include "winuser.h"
 #include "winnls.h"
 #include "winternl.h"
@@ -39,6 +40,7 @@
 #include "appmodel.h"
 
 #include "kernelbase.h"
+#include "wine/appmodel.h"
 #include "wine/debug.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(ver);
@@ -1648,12 +1650,32 @@ LONG WINAPI DECLSPEC_HOTPATCH GetPackagesByPackageFamily(const WCHAR *family_nam
  */
 LONG WINAPI GetPackagePathByFullName(const WCHAR *name, UINT32 *len, WCHAR *path)
 {
-    if (!len || !name)
+    struct wine_package_data *data;
+    const WCHAR *value;
+    UINT32 required, capacity;
+    HKEY key;
+    LONG status;
+
+    if (!len || !name || (!path && *len))
         return ERROR_INVALID_PARAMETER;
 
-    FIXME( "(%s %p %p): stub\n", debugstr_w(name), len, path );
+    TRACE( "name %s, len %p, path %p.\n", debugstr_w(name), len, path );
+    if ((status = RegOpenKeyExW( HKEY_CURRENT_USER, WINE_PACKAGE_REGISTRY_KEY, 0, KEY_QUERY_VALUE, &key )))
+        return status == ERROR_FILE_NOT_FOUND ? ERROR_NOT_FOUND : status;
+    status = wine_package_read( key, name, &data );
+    RegCloseKey( key );
+    if (!status)
+    {
+        value = wine_package_string( data, data->path );
+        required = wcslen( value ) + 1;
+        capacity = *len;
+        *len = required;
+        if (capacity < required) status = ERROR_INSUFFICIENT_BUFFER;
+        else memcpy( path, value, required * sizeof(WCHAR) );
+    }
+    HeapFree( GetProcessHeap(), 0, data );
 
-    return APPMODEL_ERROR_NO_PACKAGE;
+    return status == ERROR_FILE_NOT_FOUND ? ERROR_NOT_FOUND : status;
 }
 
 static const struct

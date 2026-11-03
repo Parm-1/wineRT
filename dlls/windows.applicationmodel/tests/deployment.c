@@ -1,0 +1,589 @@
+/*
+ * Copyright 2026 Parminder Sandhal
+ *
+ * This library is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * This library is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with this library; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+ */
+
+#define COBJMACROS
+#include "roapi.h"
+#include "winstring.h"
+#define WIDL_using_Windows_Foundation
+#define WIDL_using_Windows_Foundation_Collections
+#define WIDL_using_Windows_ApplicationModel
+#define WIDL_using_Windows_Management_Deployment
+#define WIDL_using_Windows_Storage
+#define WIDL_using_Windows_System
+#include "windows.management.deployment.h"
+#include "wine/test.h"
+
+typedef IAsyncOperationWithProgress_DeploymentResult_DeploymentProgress deployment_async;
+
+static BOOL load_resource( const WCHAR *name, const WCHAR *type, const WCHAR *path )
+{
+    HMODULE module = GetModuleHandleW( NULL );
+    HRSRC resource = FindResourceW( module, name, type );
+    DWORD size, written;
+    const void *data;
+    HANDLE file;
+    BOOL ret;
+
+    ok( resource != NULL, "Resource %s is missing.\n", wine_dbgstr_w(name) );
+    if (!resource) return FALSE;
+    data = LockResource( LoadResource( module, resource ) );
+    size = SizeofResource( module, resource );
+    file = CreateFileW( path, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL );
+    ok( file != INVALID_HANDLE_VALUE, "Failed to create %s, error %lu.\n", wine_dbgstr_w(path), GetLastError() );
+    if (file == INVALID_HANDLE_VALUE) return FALSE;
+    ret = WriteFile( file, data, size, &written, NULL ) && written == size;
+    ok( ret, "Failed to write %s, error %lu.\n", wine_dbgstr_w(path), GetLastError() );
+    CloseHandle( file );
+    return ret;
+}
+
+static void remove_test_directory( const WCHAR *directory )
+{
+    WIN32_FIND_DATAW data;
+    WCHAR path[MAX_PATH];
+    DWORD attributes, error;
+    HANDLE search;
+
+    /* Only called for the directory created by this test. Do not follow junctions. */
+    attributes = GetFileAttributesW( directory );
+    if (attributes == INVALID_FILE_ATTRIBUTES)
+    {
+        error = GetLastError();
+        ok( error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND, "Failed to inspect test directory, error %lu.\n", error );
+        return;
+    }
+    if (attributes & FILE_ATTRIBUTE_REPARSE_POINT)
+    {
+        ok( RemoveDirectoryW( directory ), "Failed to remove test junction, error %lu.\n", GetLastError() );
+        return;
+    }
+    if (wcslen( directory ) + 3 >= ARRAY_SIZE(path))
+    {
+        ok( 0, "Test directory path is too long.\n" );
+        return;
+    }
+    swprintf( path, ARRAY_SIZE(path), L"%s\\*", directory );
+    search = FindFirstFileW( path, &data );
+    if (search != INVALID_HANDLE_VALUE)
+    {
+        do
+        {
+            if (!wcscmp( data.cFileName, L"." ) || !wcscmp( data.cFileName, L".." )) continue;
+            if (wcslen( directory ) + wcslen( data.cFileName ) + 2 >= ARRAY_SIZE(path))
+            {
+                ok( 0, "Test entry path is too long.\n" );
+                continue;
+            }
+            swprintf( path, ARRAY_SIZE(path), L"%s\\%s", directory, data.cFileName );
+            trace( "Removing test entry %s, attributes %#lx.\n", wine_dbgstr_w(path), data.dwFileAttributes );
+            if (data.dwFileAttributes & FILE_ATTRIBUTE_READONLY)
+                ok( SetFileAttributesW( path, FILE_ATTRIBUTE_NORMAL ), "Failed to clear read-only attribute, error %lu.\n", GetLastError() );
+            if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && !(data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
+                remove_test_directory( path );
+            else if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+                ok( RemoveDirectoryW( path ), "Failed to remove test junction %s, error %lu.\n", wine_dbgstr_w(path), GetLastError() );
+            else
+                ok( DeleteFileW( path ), "Failed to remove test file %s, error %lu.\n", wine_dbgstr_w(path), GetLastError() );
+        } while (FindNextFileW( search, &data ));
+        FindClose( search );
+    }
+    ok( RemoveDirectoryW( directory ), "Failed to remove test directory %s, error %lu.\n", wine_dbgstr_w(directory), GetLastError() );
+}
+
+static HRESULT await_deployment( deployment_async *operation )
+{
+    IDeploymentResult *result = NULL;
+    AsyncStatus status = Started;
+    HRESULT hr, error = E_FAIL, extended;
+    IAsyncInfo *info;
+    DWORD start;
+
+    hr = IAsyncOperationWithProgress_DeploymentResult_DeploymentProgress_QueryInterface( operation, &IID_IAsyncInfo, (void **)&info );
+    ok( hr == S_OK, "Got hr %#lx.\n", hr );
+    if (FAILED(hr)) return hr;
+    hr = IAsyncOperationWithProgress_DeploymentResult_DeploymentProgress_GetResults( operation, &result );
+    ok( hr == S_OK && result, "Got early hr %#lx, result %p.\n", hr, result );
+    if (result) IDeploymentResult_Release( result );
+    result = NULL;
+    start = GetTickCount();
+    do
+    {
+        hr = IAsyncInfo_get_Status( info, &status );
+        if (FAILED(hr) || status != Started) break;
+        Sleep( 10 );
+    } while (GetTickCount() - start < 30000);
+    ok( hr == S_OK && status != Started, "Got hr %#lx, status %u.\n", hr, status );
+    if (FAILED(hr) || status == Started)
+    {
+        IAsyncInfo_Cancel( info );
+        IAsyncInfo_Release( info );
+        return E_FAIL;
+    }
+    hr = IAsyncInfo_get_ErrorCode( info, &error );
+    ok( hr == S_OK, "Got hr %#lx.\n", hr );
+    hr = IAsyncOperationWithProgress_DeploymentResult_DeploymentProgress_GetResults( operation, &result );
+    ok( hr == S_OK && result, "Got hr %#lx, result %p.\n", hr, result );
+    if (result)
+    {
+        hr = IDeploymentResult_get_ExtendedErrorCode( result, &extended );
+        ok( hr == S_OK, "Got hr %#lx.\n", hr );
+        ok( extended == error, "Got extended error %#lx, operation error %#lx.\n", extended, error );
+        IDeploymentResult_Release( result );
+    }
+    hr = IAsyncInfo_Close( info );
+    ok( hr == S_OK, "Got hr %#lx.\n", hr );
+    IAsyncInfo_Release( info );
+    return error;
+}
+
+typedef IAsyncOperationWithProgressCompletedHandler_DeploymentResult_DeploymentProgress deployment_completed;
+typedef IAsyncOperationProgressHandler_DeploymentResult_DeploymentProgress deployment_progress;
+
+struct deployment_handler
+{
+    deployment_completed completed;
+    deployment_progress progress;
+    LONG ref, queries, calls;
+    HANDLE event;
+    BOOL close, replace;
+    HRESULT callback_result;
+};
+
+static HRESULT handler_query( struct deployment_handler *handler, REFIID iid, void **out )
+{
+    InterlockedIncrement( &handler->queries );
+    *out = NULL;
+    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
+        IsEqualGUID( iid, &IID_IAsyncOperationWithProgressCompletedHandler_DeploymentResult_DeploymentProgress ))
+        *out = &handler->completed;
+    else if (IsEqualGUID( iid, &IID_IAsyncOperationProgressHandler_DeploymentResult_DeploymentProgress ))
+        *out = &handler->progress;
+    else return E_NOINTERFACE;
+    InterlockedIncrement( &handler->ref );
+    return S_OK;
+}
+
+static ULONG handler_release( struct deployment_handler *handler )
+{
+    ULONG ref = InterlockedDecrement( &handler->ref );
+    if (!ref)
+    {
+        CloseHandle( handler->event );
+        free( handler );
+    }
+    return ref;
+}
+
+static HRESULT WINAPI completed_QueryInterface( deployment_completed *iface, REFIID iid, void **out )
+{
+    return handler_query( CONTAINING_RECORD(iface, struct deployment_handler, completed), iid, out );
+}
+
+static ULONG WINAPI completed_AddRef( deployment_completed *iface )
+{
+    return InterlockedIncrement( &CONTAINING_RECORD(iface, struct deployment_handler, completed)->ref );
+}
+
+static ULONG WINAPI completed_Release( deployment_completed *iface )
+{
+    return handler_release( CONTAINING_RECORD(iface, struct deployment_handler, completed) );
+}
+
+static HRESULT WINAPI progress_QueryInterface( deployment_progress *iface, REFIID iid, void **out )
+{
+    return handler_query( CONTAINING_RECORD(iface, struct deployment_handler, progress), iid, out );
+}
+
+static ULONG WINAPI progress_AddRef( deployment_progress *iface )
+{
+    return InterlockedIncrement( &CONTAINING_RECORD(iface, struct deployment_handler, progress)->ref );
+}
+
+static ULONG WINAPI progress_Release( deployment_progress *iface )
+{
+    return handler_release( CONTAINING_RECORD(iface, struct deployment_handler, progress) );
+}
+
+static HRESULT WINAPI progress_Invoke( deployment_progress *iface, deployment_async *operation, DeploymentProgress value )
+{
+    ok( 0, "Unexpected progress notification after terminal error.\n" );
+    return S_OK;
+}
+
+static HRESULT WINAPI completed_Invoke( deployment_completed *iface, deployment_async *operation, AsyncStatus status )
+{
+    struct deployment_handler *handler = CONTAINING_RECORD(iface, struct deployment_handler, completed);
+    deployment_completed *stored = NULL;
+    IDeploymentResult *result = NULL;
+    IAsyncInfo *info;
+    HRESULT hr, error;
+
+    ok( status == Error, "Unexpected status %u.\n", status );
+    hr = IAsyncOperationWithProgress_DeploymentResult_DeploymentProgress_get_Completed( operation, &stored );
+    ok( hr == S_OK && stored == iface, "Got hr %#lx, handler %p, expected %p.\n", hr, stored, iface );
+    if (stored) IAsyncOperationWithProgressCompletedHandler_DeploymentResult_DeploymentProgress_Release( stored );
+    hr = IAsyncOperationWithProgress_DeploymentResult_DeploymentProgress_GetResults( operation, &result );
+    ok( hr == S_OK && result, "Got hr %#lx, result %p.\n", hr, result );
+    if (result)
+    {
+        hr = IDeploymentResult_get_ExtendedErrorCode( result, &error );
+        ok( hr == S_OK && error == HRESULT_FROM_WIN32(ERROR_INSTALL_PACKAGE_NOT_FOUND), "Got hr %#lx, error %#lx.\n", hr, error );
+        IDeploymentResult_Release( result );
+    }
+    hr = IAsyncOperationWithProgress_DeploymentResult_DeploymentProgress_put_Completed( operation, iface );
+    ok( hr == E_ILLEGAL_DELEGATE_ASSIGNMENT, "Got hr %#lx.\n", hr );
+    if (handler->replace)
+    {
+        hr = IAsyncOperationWithProgress_DeploymentResult_DeploymentProgress_put_Progress( operation, &handler->progress );
+        ok( hr == S_OK, "Got hr %#lx.\n", hr );
+    }
+    if (handler->close)
+    {
+        hr = IAsyncOperationWithProgress_DeploymentResult_DeploymentProgress_QueryInterface( operation, &IID_IAsyncInfo, (void **)&info );
+        ok( hr == S_OK, "Got hr %#lx.\n", hr );
+        if (SUCCEEDED(hr))
+        {
+            hr = IAsyncInfo_Close( info );
+            ok( hr == S_OK, "Got hr %#lx.\n", hr );
+            IAsyncInfo_Release( info );
+        }
+    }
+    InterlockedIncrement( &handler->calls );
+    SetEvent( handler->event );
+    return handler->callback_result;
+}
+
+static const struct IAsyncOperationWithProgressCompletedHandler_DeploymentResult_DeploymentProgressVtbl completed_vtbl =
+{
+    completed_QueryInterface, completed_AddRef, completed_Release, completed_Invoke,
+};
+static const struct IAsyncOperationProgressHandler_DeploymentResult_DeploymentProgressVtbl progress_vtbl =
+{
+    progress_QueryInterface, progress_AddRef, progress_Release, progress_Invoke,
+};
+
+static struct deployment_handler *create_handler(void)
+{
+    struct deployment_handler *handler = calloc( 1, sizeof(*handler) );
+    if (!handler) return NULL;
+    handler->completed.lpVtbl = &completed_vtbl;
+    handler->progress.lpVtbl = &progress_vtbl;
+    handler->ref = 1;
+    handler->event = CreateEventW( NULL, TRUE, FALSE, NULL );
+    if (!handler->event) { free( handler ); return NULL; }
+    return handler;
+}
+
+static void check_handler_refs( struct deployment_handler *handler, LONG expected )
+{
+    DWORD start = GetTickCount();
+    LONG ref;
+    while ((ref = InterlockedCompareExchange( &handler->ref, 0, 0 )) > expected && GetTickCount() - start < 5000) Sleep( 1 );
+    ok( ref == expected, "Expected %ld references, got %ld.\n", expected, ref );
+}
+
+static void test_deployment_async( IPackageManager *manager )
+{
+    static const WCHAR full_name[] = L"WineTest.Async_1.0.0.0_neutral__1dd93kt3jvn14";
+    LONG (WINAPI *get_path)( const WCHAR *, UINT32 *, WCHAR * );
+    struct deployment_handler *progress, *completed;
+    deployment_progress *stored;
+    deployment_async *operation;
+    IAsyncInfo *info;
+    AsyncStatus status;
+    UINT32 length = 0, id, closed_id;
+    DWORD start, wait;
+    HSTRING name;
+    HRESULT hr, error;
+    LONG queries;
+    unsigned int i;
+
+    get_path = (void *)GetProcAddress( GetModuleHandleW(L"kernel32.dll"), "GetPackagePathByFullName" );
+    if (!get_path || get_path( full_name, &length, NULL ) != ERROR_NOT_FOUND)
+    {
+        win_skip( "The async test package identity is not confirmed absent.\n" );
+        return;
+    }
+    WindowsCreateString( full_name, ARRAY_SIZE(full_name) - 1, &name );
+    for (i = 0; i < 6; ++i)
+    {
+        winetest_push_context( "async case %u", i );
+        progress = create_handler(); completed = create_handler();
+        operation = NULL; info = NULL;
+        ok( progress && completed, "Failed to create delegates.\n" );
+        if (!progress || !completed) goto cleanup;
+        hr = IPackageManager_RemovePackageAsync( manager, name, &operation );
+        ok( hr == S_OK && operation, "Got hr %#lx, operation %p.\n", hr, operation );
+        if (FAILED(hr) || !operation) goto cleanup;
+        hr = IAsyncOperationWithProgress_DeploymentResult_DeploymentProgress_QueryInterface( operation, &IID_IAsyncInfo, (void **)&info );
+        ok( hr == S_OK, "Got hr %#lx.\n", hr );
+        if (FAILED(hr)) goto cleanup;
+        start = GetTickCount();
+        do
+        {
+            status = Started;
+            hr = IAsyncInfo_get_Status( info, &status );
+            if (FAILED(hr) || status != Started) break;
+            Sleep( 1 );
+        } while (GetTickCount() - start < 15000);
+        ok( hr == S_OK && status == Error, "Got hr %#lx, status %u.\n", hr, status );
+        if (FAILED(hr) || status != Error) goto cleanup;
+        hr = IAsyncInfo_get_Id( info, &id );
+        ok( hr == S_OK && id, "Got hr %#lx, id %u.\n", hr, id );
+        if (i < 4)
+        {
+            hr = IAsyncOperationWithProgress_DeploymentResult_DeploymentProgress_put_Progress( operation, &progress->progress );
+            ok( hr == S_OK, "Got hr %#lx.\n", hr );
+            check_handler_refs( progress, 2 );
+        }
+        if (!i)
+        {
+            hr = IAsyncInfo_Close( info );
+            ok( hr == S_OK, "Got hr %#lx.\n", hr );
+            check_handler_refs( progress, 2 ); /* Close alone does not release this late handler. */
+            queries = progress->queries;
+            hr = IAsyncOperationWithProgress_DeploymentResult_DeploymentProgress_put_Progress( operation, &progress->progress );
+            ok( hr == E_ILLEGAL_METHOD_CALL && progress->queries == queries, "Got hr %#lx, queries %ld/%ld.\n", hr, progress->queries, queries );
+            queries = completed->queries;
+            hr = IAsyncOperationWithProgress_DeploymentResult_DeploymentProgress_put_Completed( operation, &completed->completed );
+            ok( hr == E_ILLEGAL_METHOD_CALL && completed->queries == queries, "Got hr %#lx, queries %ld/%ld.\n", hr, completed->queries, queries );
+        }
+        else if (i == 4)
+        {
+            hr = IAsyncOperationWithProgress_DeploymentResult_DeploymentProgress_put_Completed( operation, NULL );
+            ok( hr == S_OK, "Got hr %#lx.\n", hr );
+            queries = completed->queries;
+            hr = IAsyncOperationWithProgress_DeploymentResult_DeploymentProgress_put_Completed( operation, &completed->completed );
+            ok( hr == E_ILLEGAL_DELEGATE_ASSIGNMENT && !completed->calls && completed->queries == queries,
+                    "Got hr %#lx, calls %ld, queries %ld/%ld.\n", hr, completed->calls, completed->queries, queries );
+        }
+        else
+        {
+            completed->replace = i == 2;
+            completed->close = i == 3;
+            completed->callback_result = i == 5 ? E_ACCESSDENIED : S_OK;
+            hr = IAsyncOperationWithProgress_DeploymentResult_DeploymentProgress_put_Completed( operation, &completed->completed );
+            ok( hr == S_OK, "Got hr %#lx.\n", hr );
+            wait = WaitForSingleObject( completed->event, 5000 );
+            ok( wait == WAIT_OBJECT_0 && completed->calls == 1, "Wait %lu, calls %ld.\n", wait, completed->calls );
+            check_handler_refs( progress, 1 );
+            check_handler_refs( completed, i == 2 ? 2 : 1 );
+            stored = (void *)0xdeadbeef;
+            hr = IAsyncOperationWithProgress_DeploymentResult_DeploymentProgress_get_Progress( operation, &stored );
+            ok( hr == (i == 3 ? E_ILLEGAL_METHOD_CALL : S_OK), "Got hr %#lx.\n", hr );
+            ok( stored == (i == 2 ? &completed->progress : NULL), "Unexpected progress handler %p.\n", stored );
+            if (SUCCEEDED(hr) && stored && stored != (void *)0xdeadbeef)
+                IAsyncOperationProgressHandler_DeploymentResult_DeploymentProgress_Release( stored );
+        }
+        if (!i || i == 3)
+        {
+            closed_id = 0xdeadbeef;
+            hr = IAsyncInfo_get_Id( info, &closed_id );
+            ok( hr == E_ILLEGAL_METHOD_CALL && closed_id == id, "Got hr %#lx, id %u/%u.\n", hr, closed_id, id );
+            error = 0xdeadbeef;
+            hr = IAsyncInfo_get_ErrorCode( info, &error );
+            ok( hr == E_ILLEGAL_METHOD_CALL && error == E_ILLEGAL_METHOD_CALL, "Got hr %#lx, error %#lx.\n", hr, error );
+        }
+cleanup:
+        if (info) { IAsyncInfo_Close( info ); IAsyncInfo_Release( info ); }
+        if (operation) IAsyncOperationWithProgress_DeploymentResult_DeploymentProgress_Release( operation );
+        if (progress) { check_handler_refs( progress, 1 ); handler_release( progress ); }
+        if (completed) { check_handler_refs( completed, 1 ); handler_release( completed ); }
+        winetest_pop_context();
+    }
+    WindowsDeleteString( name );
+}
+
+static void test_package_registration( IPackageManager *manager )
+{
+    static const WCHAR full_name[] = L"WineTest.Metadata_1.2.3.4_neutral__1dd93kt3jvn14";
+    static const WCHAR *files[] = {L"application.exe", L"AppxManifest.xml", L"logo44.png", L"logo150.png"};
+    LONG (WINAPI *get_path)( const WCHAR *, UINT32 *, WCHAR * );
+    WCHAR temp[MAX_PATH], path[MAX_PATH], uri_path[MAX_PATH + 10];
+    IUriRuntimeClassFactory *factory = NULL;
+    deployment_async *operation = NULL;
+    IUriRuntimeClass *uri = NULL;
+    HSTRING full = NULL, str = NULL;
+    BOOL registered = FALSE, directory_created = FALSE;
+    UINT32 capacity, length;
+    unsigned int i;
+    HRESULT hr;
+    LONG ret;
+
+    get_path = (void *)GetProcAddress( GetModuleHandleW(L"kernel32.dll"), "GetPackagePathByFullName" );
+    if (!get_path)
+    {
+        win_skip( "GetPackagePathByFullName is not available.\n" );
+        return;
+    }
+    length = 0;
+    if (get_path( full_name, &length, NULL ) != ERROR_NOT_FOUND)
+    {
+        win_skip( "The registration test package is already present.\n" );
+        return;
+    }
+
+    GetTempPathW( ARRAY_SIZE(temp), temp );
+    GetTempFileNameW( temp, L"wdr", 0, path );
+    DeleteFileW( path );
+    if (!CreateDirectoryW( path, NULL ))
+    {
+        skip( "Failed to create the package directory, error %lu.\n", GetLastError() );
+        return;
+    }
+    directory_created = TRUE;
+    wcscpy( temp, path );
+    for (i = 0; i < ARRAY_SIZE(files); ++i)
+    {
+        const WCHAR *resource = files[i];
+        WCHAR resource_name[40];
+
+        swprintf( path, ARRAY_SIZE(path), L"%s\\%s", temp, files[i] );
+        if (i == 1) resource = L"metadata.xml";
+        else if (i > 1)
+        {
+            swprintf( resource_name, ARRAY_SIZE(resource_name), L"metadata_%s", files[i] );
+            resource = resource_name;
+        }
+        if (!load_resource( resource, i ? (const WCHAR *)RT_RCDATA : L"TESTDLL", path )) goto done;
+    }
+
+    WindowsCreateString( L"Windows.Foundation.Uri", 22, &str );
+    hr = RoGetActivationFactory( str, &IID_IUriRuntimeClassFactory, (void **)&factory );
+    WindowsDeleteString( str ); str = NULL;
+    ok( hr == S_OK, "Got hr %#lx.\n", hr );
+    if (FAILED(hr)) goto done;
+    swprintf( uri_path, ARRAY_SIZE(uri_path), L"file:///%s\\AppxManifest.xml", temp );
+    WindowsCreateString( uri_path, wcslen( uri_path ), &str );
+    hr = IUriRuntimeClassFactory_CreateUri( factory, str, &uri );
+    WindowsDeleteString( str ); str = NULL;
+    ok( hr == S_OK, "Got hr %#lx.\n", hr );
+    if (FAILED(hr)) goto done;
+
+    hr = IPackageManager_RegisterPackageAsync( manager, uri, NULL, DeploymentOptions_DevelopmentMode, &operation );
+    ok( hr == S_OK && operation, "Got hr %#lx, operation %p.\n", hr, operation );
+    if (FAILED(hr) || !operation) goto done;
+    hr = await_deployment( operation );
+    IAsyncOperationWithProgress_DeploymentResult_DeploymentProgress_Release( operation ); operation = NULL;
+    if (hr == HRESULT_FROM_WIN32(ERROR_INSTALL_POLICY_FAILURE))
+    {
+        win_skip( "Development package registration is disabled.\n" );
+        goto done;
+    }
+    ok( hr == S_OK, "Registration returned %#lx.\n", hr );
+    if (FAILED(hr)) goto done;
+    registered = TRUE;
+
+    length = 0;
+    ret = get_path( full_name, &length, NULL );
+    ok( ret == ERROR_INSUFFICIENT_BUFFER, "Got ret %ld.\n", ret );
+    ok( length == wcslen( temp ) + 1, "Got length %u, expected %Iu.\n", length, wcslen(temp) + 1 );
+    if (length <= ARRAY_SIZE(path))
+    {
+        capacity = length;
+        path[0] = 0;
+        ret = get_path( full_name, &capacity, path );
+        ok( ret == ERROR_SUCCESS, "Got ret %ld.\n", ret );
+        ok( capacity == length, "Got capacity %u, expected %u.\n", capacity, length );
+        ok( !wcscmp( path, temp ), "Got path %s, expected %s.\n", wine_dbgstr_w(path), wine_dbgstr_w(temp) );
+    }
+
+    WindowsCreateString( full_name, ARRAY_SIZE(full_name) - 1, &full );
+    hr = IPackageManager_RemovePackageAsync( manager, full, &operation );
+    ok( hr == S_OK && operation, "Got hr %#lx, operation %p.\n", hr, operation );
+    if (SUCCEEDED(hr) && operation)
+    {
+        hr = await_deployment( operation );
+        ok( hr == S_OK, "Removal returned %#lx.\n", hr );
+        if (SUCCEEDED(hr)) registered = FALSE;
+        IAsyncOperationWithProgress_DeploymentResult_DeploymentProgress_Release( operation ); operation = NULL;
+    }
+    length = 0;
+    ret = get_path( full_name, &length, NULL );
+    ok( ret == ERROR_NOT_FOUND, "Got ret %ld.\n", ret );
+
+    IUriRuntimeClass_Release( uri ); uri = NULL;
+    swprintf( uri_path, ARRAY_SIZE(uri_path), L"file:///%s\\missing.xml", temp );
+    WindowsCreateString( uri_path, wcslen( uri_path ), &str );
+    hr = IUriRuntimeClassFactory_CreateUri( factory, str, &uri );
+    WindowsDeleteString( str ); str = NULL;
+    ok( hr == S_OK, "Got hr %#lx.\n", hr );
+    if (SUCCEEDED(hr))
+    {
+        operation = (void *)0xdeadbeef;
+        hr = IPackageManager_RegisterPackageAsync( manager, uri, NULL, DeploymentOptions_DevelopmentMode, &operation );
+        ok( hr == E_INVALIDARG, "Got hr %#lx.\n", hr );
+        ok( !operation, "Got operation %p.\n", operation );
+    }
+
+done:
+    if (registered)
+    {
+        if (!full) WindowsCreateString( full_name, ARRAY_SIZE(full_name) - 1, &full );
+        hr = IPackageManager_RemovePackageAsync( manager, full, &operation );
+        if (SUCCEEDED(hr) && operation)
+        {
+            hr = await_deployment( operation );
+            ok( hr == S_OK, "Cleanup removal returned %#lx.\n", hr );
+            if (SUCCEEDED(hr)) registered = FALSE;
+            IAsyncOperationWithProgress_DeploymentResult_DeploymentProgress_Release( operation ); operation = NULL;
+        }
+    }
+    if (operation && operation != (void *)0xdeadbeef)
+        IAsyncOperationWithProgress_DeploymentResult_DeploymentProgress_Release( operation );
+    if (uri) IUriRuntimeClass_Release( uri );
+    if (factory) IUriRuntimeClassFactory_Release( factory );
+    WindowsDeleteString( str );
+    WindowsDeleteString( full );
+    if (directory_created && !registered) remove_test_directory( temp );
+    else if (registered) trace( "Retaining registered package directory %s.\n", wine_dbgstr_w(temp) );
+}
+
+
+START_TEST(deployment)
+{
+    IPackageManager *manager;
+    IInspectable *instance;
+    HSTRING name;
+    HRESULT hr;
+
+    hr = RoInitialize( RO_INIT_MULTITHREADED );
+    ok( hr == S_OK, "Got hr %#lx.\n", hr );
+    WindowsCreateString( RuntimeClass_Windows_Management_Deployment_PackageManager,
+                        wcslen( RuntimeClass_Windows_Management_Deployment_PackageManager ), &name );
+    hr = RoActivateInstance( name, &instance );
+    WindowsDeleteString( name );
+    if (hr == REGDB_E_CLASSNOTREG) win_skip( "PackageManager is not registered.\n" );
+    else
+    {
+        ok( hr == S_OK, "Got hr %#lx.\n", hr );
+        if (SUCCEEDED(hr))
+        {
+            hr = IInspectable_QueryInterface( instance, &IID_IPackageManager, (void **)&manager );
+            ok( hr == S_OK, "Got hr %#lx.\n", hr );
+            if (SUCCEEDED(hr))
+            {
+                test_package_registration( manager );
+                test_deployment_async( manager );
+                IPackageManager_Release( manager );
+            }
+            IInspectable_Release( instance );
+        }
+    }
+    RoUninitialize();
+}
