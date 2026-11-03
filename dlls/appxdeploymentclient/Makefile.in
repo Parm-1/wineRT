@@ -1,7 +1,9 @@
 MODULE  = appxdeploymentclient.dll
-IMPORTS = combase
+IMPORTS = combase advapi32 bcrypt shlwapi xmllite uuid
 
 SOURCES = \
 	classes.idl \
+	deployment.c \
 	main.c \
+	manifest.c \
 	package.c

@@ -38,6 +38,12 @@
 
 extern IActivationFactory *package_manager_factory;
 
+struct wine_package_data;
+extern HRESULT package_manifest_read( const WCHAR *filename, WCHAR **full_name, struct wine_package_data **data,
+                                      HRESULT *extended_error );
+extern HRESULT deployment_operation_create( const WCHAR *path, BOOL remove,
+        IAsyncOperationWithProgress_DeploymentResult_DeploymentProgress **out );
+
 #define DEFINE_IINSPECTABLE_( pfx, iface_type, impl_type, impl_from, iface_mem, expr )             \
     static inline impl_type *impl_from( iface_type *iface )                                        \
     {                                                                                              \

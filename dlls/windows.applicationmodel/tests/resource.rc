@@ -20,3 +20,10 @@
 
 /* @makedep: appxmanifest.xml */
 appxmanifest.xml RCDATA appxmanifest.xml
+
+/* @makedep: metadata.xml */
+metadata.xml RCDATA metadata.xml
+/* @makedep: metadata_logo44.png */
+metadata_logo44.png RCDATA metadata_logo44.png
+/* @makedep: metadata_logo150.png */
+metadata_logo150.png RCDATA metadata_logo150.png

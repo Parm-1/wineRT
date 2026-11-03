@@ -6,5 +6,6 @@ application_EXTRADLLFLAGS = -mconsole
 SOURCES = \
 	application.c \
 	application.spec \
+	deployment.c \
 	model.c \
 	resource.rc

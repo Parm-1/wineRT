@@ -1,0 +1,187 @@
+/*
+ * Wine package registration data
+ *
+ * Copyright 2026 Parminder Sandhal
+ *
+ * This library is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * This library is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with this library; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+ */
+
+#ifndef __WINE_APPMODEL_H
+#define __WINE_APPMODEL_H
+
+#include "winreg.h"
+#include <appmodel.h>
+
+/* Each value is a complete, immutable snapshot. RegSetValueEx publishes it in
+ * one operation, so readers never see an incomplete registration. Offsets are
+ * bytes from the start of the record, not pointers or native Windows layouts. */
+#define WINE_PACKAGE_REGISTRY_KEY L"Software\\Wine\\AppModel\\Packages"
+#define WINE_PACKAGE_DATA_VERSION 1
+
+struct wine_package_application
+{
+    unsigned int id;
+    unsigned int executable;
+    unsigned int entry_point;
+};
+
+struct wine_package_data
+{
+    unsigned int format;
+    unsigned int size;
+    unsigned int architecture;
+    unsigned int application_count;
+    ULONGLONG version;
+    unsigned int name;
+    unsigned int publisher;
+    unsigned int publisher_id;
+    unsigned int resource_id;
+    unsigned int path;
+    struct wine_package_application applications[1];
+};
+
+static inline const WCHAR *wine_package_string( const struct wine_package_data *data, unsigned int offset )
+{
+    const WCHAR *str, *end;
+    SIZE_T start = offsetof(struct wine_package_data, applications);
+
+    if (data->size < start || data->format != WINE_PACKAGE_DATA_VERSION ||
+        data->application_count > (data->size - start) / sizeof(data->applications[0])) return NULL;
+    start += data->application_count * sizeof(data->applications[0]);
+    if (offset < start || offset >= data->size || offset % sizeof(WCHAR) || data->size % sizeof(WCHAR)) return NULL;
+    str = (const WCHAR *)((const BYTE *)data + offset);
+    end = (const WCHAR *)((const BYTE *)data + data->size);
+    while (str < end) if (!*str++) return (const WCHAR *)((const BYTE *)data + offset);
+    return NULL;
+}
+
+static inline BOOL wine_package_valid_name( const WCHAR *str, UINT min, UINT max )
+{
+    UINT len = wcslen( str );
+
+    if (len < min || len > max) return FALSE;
+    for (; *str; ++str)
+        if (!(*str >= 'a' && *str <= 'z') && !(*str >= 'A' && *str <= 'Z') &&
+            !(*str >= '0' && *str <= '9') && *str != '.' && *str != '-') return FALSE;
+    return TRUE;
+}
+
+static inline BOOL wine_package_valid_executable( const WCHAR *path )
+{
+    const WCHAR *start, *end;
+    UINT len = wcslen( path );
+
+    if (len < 5 || len > 256 || wcsicmp( path + len - 4, L".exe" ) ||
+        path[0] == '/' || path[0] == '\\' || wcspbrk( path, L"<>:\"|?*" )) return FALSE;
+    for (start = path; *start; start = *end ? end + 1 : end)
+    {
+        end = start + wcscspn( start, L"/\\" );
+        if (end == start || (end - start == 1 && *start == '.') ||
+            (end - start == 2 && start[0] == '.' && start[1] == '.')) return FALSE;
+    }
+    return TRUE;
+}
+
+static inline BOOL wine_package_valid_publisher_id( const WCHAR *id )
+{
+    static const WCHAR alphabet[] = L"0123456789abcdefghjkmnpqrstvwxyz";
+    UINT i;
+
+    if (wcslen( id ) != PACKAGE_PUBLISHERID_MAX_LENGTH) return FALSE;
+    for (i = 0; i < PACKAGE_PUBLISHERID_MAX_LENGTH; ++i)
+        if (!wcschr( alphabet, id[i] )) return FALSE;
+    return TRUE;
+}
+
+static inline BOOL wine_package_valid_path( const WCHAR *path )
+{
+    UINT len = wcslen( path );
+
+    if (len >= 3 && ((path[0] >= 'a' && path[0] <= 'z') || (path[0] >= 'A' && path[0] <= 'Z')) &&
+        path[1] == ':' && (path[2] == '/' || path[2] == '\\')) return TRUE;
+    return len >= 2 && (path[0] == '/' || path[0] == '\\') && (path[1] == '/' || path[1] == '\\');
+}
+
+static inline BOOL wine_package_validate( const struct wine_package_data *data, SIZE_T size )
+{
+    const WCHAR *name, *publisher, *publisher_id, *resource_id, *path;
+    const WCHAR *id, *executable, *entry_point;
+    unsigned int i;
+
+    if (size < offsetof(struct wine_package_data, applications) || data->size != size ||
+        !(name = wine_package_string( data, data->name )) ||
+        !(publisher = wine_package_string( data, data->publisher )) ||
+        !(publisher_id = wine_package_string( data, data->publisher_id )) ||
+        !(resource_id = wine_package_string( data, data->resource_id )) ||
+        !(path = wine_package_string( data, data->path ))) return FALSE;
+    if (!data->application_count ||
+        !wine_package_valid_name( name, PACKAGE_NAME_MIN_LENGTH, PACKAGE_NAME_MAX_LENGTH ) ||
+        wcslen( publisher ) < PACKAGE_PUBLISHER_MIN_LENGTH || wcslen( publisher ) > PACKAGE_PUBLISHER_MAX_LENGTH ||
+        !wine_package_valid_publisher_id( publisher_id ) ||
+        !wine_package_valid_name( resource_id, PACKAGE_RESOURCEID_MIN_LENGTH, PACKAGE_RESOURCEID_MAX_LENGTH ) ||
+        !wine_package_valid_path( path )) return FALSE;
+    switch (data->architecture)
+    {
+    case PROCESSOR_ARCHITECTURE_INTEL:
+    case PROCESSOR_ARCHITECTURE_AMD64:
+    case PROCESSOR_ARCHITECTURE_ARM:
+    case PROCESSOR_ARCHITECTURE_ARM64:
+    case PROCESSOR_ARCHITECTURE_NEUTRAL:
+        break;
+    default:
+        return FALSE;
+    }
+    for (i = 0; i < data->application_count; ++i)
+    {
+        id = wine_package_string( data, data->applications[i].id );
+        executable = wine_package_string( data, data->applications[i].executable );
+        entry_point = wine_package_string( data, data->applications[i].entry_point );
+        if (!id || !executable || !entry_point ||
+            !wine_package_valid_name( id, 1, PACKAGE_RELATIVE_APPLICATION_ID_MAX_LENGTH - 1 ) ||
+            !wine_package_valid_executable( executable ) ||
+            wcscmp( entry_point, L"Windows.FullTrustApplication" )) return FALSE;
+    }
+    return TRUE;
+}
+
+/* Returns a caller-owned process-heap allocation. The registry read copies one
+ * complete value; retries only accommodate a replacement with a larger value. */
+static inline LONG wine_package_read( HKEY key, const WCHAR *name, struct wine_package_data **out )
+{
+    struct wine_package_data *data = NULL, *buffer;
+    DWORD size = 0;
+    LONG status;
+
+    *out = NULL;
+    for (;;)
+    {
+        status = RegGetValueW( key, NULL, name, RRF_RT_REG_BINARY, NULL, data, &size );
+        if (status != ERROR_MORE_DATA && (status || data)) break;
+        buffer = data ? HeapReAlloc( GetProcessHeap(), 0, data, size ? size : 1 ) :
+                        HeapAlloc( GetProcessHeap(), 0, size ? size : 1 );
+        if (!buffer)
+        {
+            status = ERROR_OUTOFMEMORY;
+            break;
+        }
+        data = buffer;
+    }
+    if (!status && !wine_package_validate( data, size )) status = ERROR_INVALID_DATA;
+    if (status) HeapFree( GetProcessHeap(), 0, data );
+    else *out = data;
+    return status;
+}
+
+#endif
