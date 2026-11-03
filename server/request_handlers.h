@@ -316,6 +316,8 @@ DECL_HANDLER(d3dkmt_sync_wait);
 DECL_HANDLER(d3dkmt_sync_signal);
 DECL_HANDLER(alpc_create_port);
 DECL_HANDLER(register_process_pidfd);
+DECL_HANDLER(create_package_token);
+DECL_HANDLER(get_token_package);
 
 typedef void (*req_handler)( const void *req, void *reply );
 static const req_handler req_handlers[REQ_NB_REQUESTS] =
@@ -629,6 +631,8 @@ static const req_handler req_handlers[REQ_NB_REQUESTS] =
     (req_handler)req_d3dkmt_sync_signal,
     (req_handler)req_alpc_create_port,
     (req_handler)req_register_process_pidfd,
+    (req_handler)req_create_package_token,
+    (req_handler)req_get_token_package,
 };
 
 C_ASSERT( sizeof(abstime_t) == 8 );
@@ -696,6 +700,7 @@ C_ASSERT( offsetof(struct new_process_request, machine) == 36 );
 C_ASSERT( offsetof(struct new_process_request, info_size) == 40 );
 C_ASSERT( offsetof(struct new_process_request, handles_size) == 44 );
 C_ASSERT( offsetof(struct new_process_request, jobs_size) == 48 );
+C_ASSERT( offsetof(struct new_process_request, desktop_policy) == 52 );
 C_ASSERT( sizeof(struct new_process_request) == 56 );
 C_ASSERT( offsetof(struct new_process_reply, info) == 8 );
 C_ASSERT( offsetof(struct new_process_reply, pid) == 12 );
@@ -2401,3 +2406,17 @@ C_ASSERT( offsetof(struct alpc_create_port_reply, handle) == 8 );
 C_ASSERT( sizeof(struct alpc_create_port_reply) == 16 );
 C_ASSERT( offsetof(struct register_process_pidfd_request, fd) == 12 );
 C_ASSERT( sizeof(struct register_process_pidfd_request) == 16 );
+C_ASSERT( offsetof(struct create_package_token_request, token) == 12 );
+C_ASSERT( offsetof(struct create_package_token_request, access) == 16 );
+C_ASSERT( offsetof(struct create_package_token_request, full_name_size) == 20 );
+C_ASSERT( offsetof(struct create_package_token_request, app_id_size) == 24 );
+C_ASSERT( sizeof(struct create_package_token_request) == 32 );
+C_ASSERT( offsetof(struct create_package_token_reply, handle) == 8 );
+C_ASSERT( sizeof(struct create_package_token_reply) == 16 );
+C_ASSERT( offsetof(struct get_token_package_request, token) == 12 );
+C_ASSERT( offsetof(struct get_token_package_request, info_class) == 16 );
+C_ASSERT( sizeof(struct get_token_package_request) == 24 );
+C_ASSERT( offsetof(struct get_token_package_reply, full_name_size) == 8 );
+C_ASSERT( offsetof(struct get_token_package_reply, app_id_size) == 12 );
+C_ASSERT( offsetof(struct get_token_package_reply, path_size) == 16 );
+C_ASSERT( sizeof(struct get_token_package_reply) == 24 );

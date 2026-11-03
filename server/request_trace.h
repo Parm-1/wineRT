@@ -72,6 +72,7 @@ static void dump_new_process_request( const struct new_process_request *req )
     fprintf( stderr, ", info_size=%u", req->info_size );
     fprintf( stderr, ", handles_size=%u", req->handles_size );
     fprintf( stderr, ", jobs_size=%u", req->jobs_size );
+    fprintf( stderr, ", desktop_policy=%08x", req->desktop_policy );
     dump_varargs_object_attributes( ", objattr=", cur_size );
     dump_varargs_uints( ", handles=", min( cur_size, req->handles_size ));
     dump_varargs_uints( ", jobs=", min( cur_size, req->jobs_size ));
@@ -3550,6 +3551,34 @@ static void dump_register_process_pidfd_request( const struct register_process_p
     fprintf( stderr, " fd=%d", req->fd );
 }
 
+static void dump_create_package_token_request( const struct create_package_token_request *req )
+{
+    fprintf( stderr, " token=%04x", req->token );
+    fprintf( stderr, ", access=%08x", req->access );
+    fprintf( stderr, ", full_name_size=%u", req->full_name_size );
+    fprintf( stderr, ", app_id_size=%u", req->app_id_size );
+    dump_varargs_unicode_str( ", names=", cur_size );
+}
+
+static void dump_create_package_token_reply( const struct create_package_token_reply *req )
+{
+    fprintf( stderr, " handle=%04x", req->handle );
+}
+
+static void dump_get_token_package_request( const struct get_token_package_request *req )
+{
+    fprintf( stderr, " token=%04x", req->token );
+    fprintf( stderr, ", info_class=%08x", req->info_class );
+}
+
+static void dump_get_token_package_reply( const struct get_token_package_reply *req )
+{
+    fprintf( stderr, " full_name_size=%u", req->full_name_size );
+    fprintf( stderr, ", app_id_size=%u", req->app_id_size );
+    fprintf( stderr, ", path_size=%u", req->path_size );
+    dump_varargs_unicode_str( ", names=", cur_size );
+}
+
 typedef void (*dump_func)( const void *req );
 
 static const dump_func req_dumpers[REQ_NB_REQUESTS] =
@@ -3863,6 +3892,8 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_d3dkmt_sync_signal_request,
     (dump_func)dump_alpc_create_port_request,
     (dump_func)dump_register_process_pidfd_request,
+    (dump_func)dump_create_package_token_request,
+    (dump_func)dump_get_token_package_request,
 };
 
 static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
@@ -4176,6 +4207,8 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
     NULL,
     (dump_func)dump_alpc_create_port_reply,
     NULL,
+    (dump_func)dump_create_package_token_reply,
+    (dump_func)dump_get_token_package_reply,
 };
 
 static const char * const req_names[REQ_NB_REQUESTS] =
@@ -4489,6 +4522,8 @@ static const char * const req_names[REQ_NB_REQUESTS] =
     "d3dkmt_sync_signal",
     "alpc_create_port",
     "register_process_pidfd",
+    "create_package_token",
+    "get_token_package",
 };
 
 static const struct
@@ -4520,6 +4555,7 @@ static const struct
     { "DEVICE_NOT_READY",            STATUS_DEVICE_NOT_READY },
     { "DIRECTORY_NOT_EMPTY",         STATUS_DIRECTORY_NOT_EMPTY },
     { "DISK_FULL",                   STATUS_DISK_FULL },
+    { "EA_TOO_LARGE",                STATUS_EA_TOO_LARGE },
     { "ERROR_CLASS_ALREADY_EXISTS",  0xc0010000 | ERROR_CLASS_ALREADY_EXISTS },
     { "ERROR_CLASS_DOES_NOT_EXIST",  0xc0010000 | ERROR_CLASS_DOES_NOT_EXIST },
     { "ERROR_CLASS_HAS_WINDOWS",     0xc0010000 | ERROR_CLASS_HAS_WINDOWS },
@@ -4561,6 +4597,7 @@ static const struct
     { "INVALID_IMAGE_PROTECT",       STATUS_INVALID_IMAGE_PROTECT },
     { "INVALID_IMAGE_WIN_16",        STATUS_INVALID_IMAGE_WIN_16 },
     { "INVALID_IMAGE_WIN_64",        STATUS_INVALID_IMAGE_WIN_64 },
+    { "INVALID_INFO_CLASS",          STATUS_INVALID_INFO_CLASS },
     { "INVALID_LOCK_SEQUENCE",       STATUS_INVALID_LOCK_SEQUENCE },
     { "INVALID_OWNER",               STATUS_INVALID_OWNER },
     { "INVALID_PARAMETER",           STATUS_INVALID_PARAMETER },
@@ -4623,8 +4660,10 @@ static const struct
     { "PROCESS_IN_JOB",              STATUS_PROCESS_IN_JOB },
     { "PROCESS_IS_TERMINATING",      STATUS_PROCESS_IS_TERMINATING },
     { "PROCESS_NOT_IN_JOB",          STATUS_PROCESS_NOT_IN_JOB },
+    { "QUOTA_EXCEEDED",              STATUS_QUOTA_EXCEEDED },
     { "RANGE_NOT_LOCKED",            STATUS_RANGE_NOT_LOCKED },
     { "REPARSE_POINT_NOT_RESOLVED",  STATUS_REPARSE_POINT_NOT_RESOLVED },
+    { "REVISION_MISMATCH",           STATUS_REVISION_MISMATCH },
     { "SECTION_TOO_BIG",             STATUS_SECTION_TOO_BIG },
     { "SEMAPHORE_LIMIT_EXCEEDED",    STATUS_SEMAPHORE_LIMIT_EXCEEDED },
     { "SHARING_VIOLATION",           STATUS_SHARING_VIOLATION },

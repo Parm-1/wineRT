@@ -33,7 +33,8 @@ enum condition_status
 {
     CONDITION_SUCCESS,
     CONDITION_INVALID,
-    CONDITION_NO_MEMORY
+    CONDITION_NO_MEMORY,
+    CONDITION_UNSUPPORTED
 };
 
 enum condition_type
@@ -74,7 +75,8 @@ struct condition_context
 {
     void *data;
     /* Values are borrowed and must remain valid until evaluation returns.
-     * Return 1 for a present attribute, 0 for a missing one, -1 on error.
+     * Return 1 for a present attribute, 0 for a missing one, -1 on error,
+     * or -2 when this context does not implement the requested namespace.
      * Names and string values contain WCHARs, without a trailing NUL. */
     int (*lookup)( void *data, enum condition_scope scope, const WCHAR *name,
                    size_t length, struct condition_attribute *attribute );

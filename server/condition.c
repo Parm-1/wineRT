@@ -55,6 +55,7 @@ struct reader
     size_t strings_left;
     struct condition_value *values;
     size_t values_left;
+    enum condition_status error;
 };
 
 static unsigned int read_uint32( const unsigned char *data )
@@ -154,6 +155,11 @@ static int read_operand( struct reader *reader, unsigned int code,
         operand->source = code;
         present = context->lookup ? context->lookup( context->data, code, name,
                                                      size / sizeof(WCHAR), &operand->attribute ) : 0;
+        if (present == -2)
+        {
+            reader->error = CONDITION_UNSUPPORTED;
+            return 0;
+        }
         if (present < 0 || (operand->attribute.count && !operand->attribute.values)) return 0;
         operand->present = !!present;
         return 1;
@@ -389,6 +395,7 @@ enum condition_status evaluate_condition( const void *data, size_t size,
     reader.strings_left = size;
     reader.ptr = (const unsigned char *)data + 4;
     reader.end = (const unsigned char *)data + size;
+    reader.error = CONDITION_INVALID;
 
     while (reader.ptr < reader.end)
     {
@@ -403,7 +410,12 @@ enum condition_status evaluate_condition( const void *data, size_t size,
         if (code <= OP_INT64 || code == OP_STRING || code == OP_OCTETS || code == OP_COMPOSITE ||
             code == OP_SID || (code >= CONDITION_LOCAL && code <= CONDITION_DEVICE))
         {
-            if (depth == capacity || !read_operand( &reader, code, context, stack + depth )) goto done;
+            if (depth == capacity) goto done;
+            if (!read_operand( &reader, code, context, stack + depth ))
+            {
+                status = reader.error;
+                goto done;
+            }
             depth++;
             continue;
         }

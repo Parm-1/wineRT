@@ -76,6 +76,8 @@ extern const struct sid *token_get_owner( struct token *token );
 extern const struct sid *token_get_primary_group( struct token *token );
 extern unsigned int token_get_session_id( struct token *token );
 extern int token_sid_present( struct token *token, const struct sid *sid, int deny );
+extern int token_has_package( struct token *token );
+extern int token_filter_package( struct token *token, const struct security_descriptor *sd );
 
 static inline struct ace *ace_first( const struct acl *acl )
 {

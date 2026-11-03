@@ -42,6 +42,7 @@
 #include "kernelbase.h"
 #include "wine/appmodel.h"
 #include "wine/debug.h"
+#include "wine/server.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(ver);
 
@@ -1548,14 +1549,61 @@ BOOL WINAPI GetVersionExW( OSVERSIONINFOW *info )
     return TRUE;
 }
 
+static LONG copy_package_string( const WCHAR *value, UINT32 *length, WCHAR *buffer )
+{
+    UINT32 capacity = *length, required = wcslen( value ) + 1;
+
+    *length = required;
+    if (capacity < required) return ERROR_INSUFFICIENT_BUFFER;
+    memcpy( buffer, value, required * sizeof(WCHAR) );
+    return ERROR_SUCCESS;
+}
+
+static LONG get_token_full_name( HANDLE token, UINT32 *length, WCHAR *name )
+{
+    WCHAR full_name[PACKAGE_FULL_NAME_MAX_LENGTH + 1];
+    SIZE_T size = sizeof(full_name);
+    NTSTATUS status;
+
+    if (!length || (!name && *length)) return ERROR_INVALID_PARAMETER;
+    if ((status = RtlQueryPackageIdentity( token, full_name, &size, NULL, NULL, NULL )))
+        return status == STATUS_NOT_FOUND ? APPMODEL_ERROR_NO_PACKAGE : RtlNtStatusToDosError( status );
+    return copy_package_string( full_name, length, name );
+}
+
+static LONG package_family_from_full_name( const WCHAR *full_name, WCHAR *family )
+{
+    const WCHAR *first = wcschr( full_name, '_' ), *last = wcsrchr( full_name, '_' );
+    SIZE_T name_length, publisher_length;
+
+    if (!first || first == last) return ERROR_INVALID_DATA;
+    name_length = first - full_name;
+    publisher_length = wcslen( last );
+    if (name_length + publisher_length > PACKAGE_FAMILY_NAME_MAX_LENGTH) return ERROR_INVALID_DATA;
+    memcpy( family, full_name, name_length * sizeof(WCHAR) );
+    memcpy( family + name_length, last, (publisher_length + 1) * sizeof(WCHAR) );
+    return ERROR_SUCCESS;
+}
+
 /***********************************************************************
  *         GetCurrentApplicationUserModelId   (kernelbase.@)
  */
 LONG WINAPI /* DECLSPEC_HOTPATCH */ GetCurrentApplicationUserModelId( UINT32 *length, WCHAR *id )
 {
-    if (!length) return ERROR_INVALID_PARAMETER;
-    FIXME( "(%p %p): stub\n", length, id );
-    return APPMODEL_ERROR_NO_APPLICATION;
+    WCHAR full_name[PACKAGE_FULL_NAME_MAX_LENGTH + 1], app_id[PACKAGE_RELATIVE_APPLICATION_ID_MAX_LENGTH + 1];
+    WCHAR value[APPLICATION_USER_MODEL_ID_MAX_LENGTH + 1];
+    SIZE_T full_size = sizeof(full_name), app_size = sizeof(app_id);
+    NTSTATUS status;
+    LONG error;
+
+    if (!length || (!id && *length)) return ERROR_INVALID_PARAMETER;
+    status = RtlQueryPackageIdentity( (HANDLE)(LONG_PTR)-4, full_name, &full_size, app_id, &app_size, NULL );
+    if (status) return status == STATUS_NOT_FOUND ? APPMODEL_ERROR_NO_APPLICATION : RtlNtStatusToDosError( status );
+    if (!*app_id) return APPMODEL_ERROR_NO_APPLICATION;
+    if ((error = package_family_from_full_name( full_name, value ))) return error;
+    wcscat( value, L"!" );
+    wcscat( value, app_id );
+    return copy_package_string( value, length, id );
 }
 
 /***********************************************************************
@@ -1563,9 +1611,7 @@ LONG WINAPI /* DECLSPEC_HOTPATCH */ GetCurrentApplicationUserModelId( UINT32 *le
  */
 LONG WINAPI /* DECLSPEC_HOTPATCH */ GetCurrentPackageFamilyName( UINT32 *length, WCHAR *name )
 {
-    if (!length) return ERROR_INVALID_PARAMETER;
-    FIXME( "(%p %p): stub\n", length, name );
-    return APPMODEL_ERROR_NO_PACKAGE;
+    return GetPackageFamilyName( GetCurrentProcess(), length, name );
 }
 
 
@@ -1574,9 +1620,7 @@ LONG WINAPI /* DECLSPEC_HOTPATCH */ GetCurrentPackageFamilyName( UINT32 *length,
  */
 LONG WINAPI /* DECLSPEC_HOTPATCH */ GetCurrentPackageFullName( UINT32 *length, WCHAR *name )
 {
-    if (!length) return ERROR_INVALID_PARAMETER;
-    FIXME( "(%p %p): stub\n", length, name );
-    return APPMODEL_ERROR_NO_PACKAGE;
+    return get_token_full_name( (HANDLE)(LONG_PTR)-4, length, name );
 }
 
 
@@ -1604,9 +1648,21 @@ LONG WINAPI GetCurrentPackageInfo( const UINT32 flags, UINT32 *buffer_size, BYTE
  */
 LONG WINAPI /* DECLSPEC_HOTPATCH */ GetCurrentPackagePath( UINT32 *length, WCHAR *path )
 {
-    if (!length) return ERROR_INVALID_PARAMETER;
-    FIXME( "(%p %p): stub\n", length, path );
-    return APPMODEL_ERROR_NO_PACKAGE;
+    NTSTATUS status;
+
+    if (!length || (!path && *length)) return ERROR_INVALID_PARAMETER;
+    SERVER_START_REQ( get_token_package )
+    {
+        req->token = wine_server_obj_handle( (HANDLE)(LONG_PTR)-4 );
+        req->info_class = TOKEN_PACKAGE_INFO_PATH;
+        wine_server_set_reply( req, path, min( *length, 32768 ) * sizeof(WCHAR) );
+        status = wine_server_call( req );
+        if (!status || status == STATUS_BUFFER_TOO_SMALL) *length = reply->path_size / sizeof(WCHAR);
+    }
+    SERVER_END_REQ;
+    if (status == STATUS_NOT_FOUND) return APPMODEL_ERROR_NO_PACKAGE;
+    if (status == STATUS_BUFFER_TOO_SMALL) return ERROR_INSUFFICIENT_BUFFER;
+    return RtlNtStatusToDosError( status );
 }
 
 
@@ -1615,8 +1671,15 @@ LONG WINAPI /* DECLSPEC_HOTPATCH */ GetCurrentPackagePath( UINT32 *length, WCHAR
  */
 LONG WINAPI /* DECLSPEC_HOTPATCH */ GetPackageFullName( HANDLE process, UINT32 *length, WCHAR *name )
 {
-    FIXME( "(%p %p %p): stub\n", process, length, name );
-    return APPMODEL_ERROR_NO_PACKAGE;
+    HANDLE token;
+    NTSTATUS status;
+    LONG error;
+
+    if (!length || (!name && *length)) return ERROR_INVALID_PARAMETER;
+    if ((status = NtOpenProcessToken( process, TOKEN_QUERY, &token ))) return RtlNtStatusToDosError( status );
+    error = get_token_full_name( token, length, name );
+    NtClose( token );
+    return error;
 }
 
 
@@ -1625,8 +1688,14 @@ LONG WINAPI /* DECLSPEC_HOTPATCH */ GetPackageFullName( HANDLE process, UINT32 *
  */
 LONG WINAPI /* DECLSPEC_HOTPATCH */ GetPackageFamilyName( HANDLE process, UINT32 *length, WCHAR *name )
 {
-    FIXME( "(%p %p %p): stub\n", process, length, name );
-    return APPMODEL_ERROR_NO_PACKAGE;
+    WCHAR full_name[PACKAGE_FULL_NAME_MAX_LENGTH + 1], family[PACKAGE_FAMILY_NAME_MAX_LENGTH + 1];
+    UINT32 full_length = ARRAY_SIZE(full_name);
+    LONG error;
+
+    if (!length || (!name && *length)) return ERROR_INVALID_PARAMETER;
+    if ((error = GetPackageFullName( process, &full_length, full_name ))) return error;
+    if ((error = package_family_from_full_name( full_name, family ))) return error;
+    return copy_package_string( family, length, name );
 }
 
 /***********************************************************************

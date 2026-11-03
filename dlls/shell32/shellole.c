@@ -60,6 +60,7 @@ static const struct {
 	LPFNCREATEINSTANCE	lpfnCI;
 } InterfaceTable[] = {
 
+	{&CLSID_ApplicationActivationManager, ApplicationActivationManager_Constructor},
 	{&CLSID_ApplicationAssociationRegistration, ApplicationAssociationRegistration_Constructor},
 	{&CLSID_ApplicationDestinations, ApplicationDestinations_Constructor},
 	{&CLSID_ApplicationDocumentLists, ApplicationDocumentLists_Constructor},

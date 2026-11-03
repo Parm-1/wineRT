@@ -5656,6 +5656,42 @@ static void test_pointer_encoding(void)
     ok( v == expected, "got %p, expected %p.\n", v, expected );
 }
 
+static void test_RtlQueryPackageIdentity(void)
+{
+    NTSTATUS (WINAPI *query)(HANDLE, WCHAR *, SIZE_T *, WCHAR *, SIZE_T *, BOOLEAN *);
+    WCHAR full[1] = {0x1234}, app[1] = {0x2345};
+    SIZE_T full_size = sizeof(full), app_size = sizeof(app);
+    BOOLEAN packaged = 0xcc;
+    NTSTATUS status, expected;
+    HANDLE token;
+    unsigned int i;
+    BOOL ret;
+
+    query = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "RtlQueryPackageIdentity");
+    if (!query)
+    {
+        win_skip("RtlQueryPackageIdentity is not available.\n");
+        return;
+    }
+    ret = OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE, &token);
+    ok(ret, "OpenProcessToken failed, error %lu.\n", GetLastError());
+    if (!ret) return;
+    for (i = 0; i < 2; ++i)
+    {
+        HANDLE handle = i ? token : NULL;
+
+        expected = i ? STATUS_ACCESS_DENIED : STATUS_INVALID_HANDLE;
+        status = query(handle, NULL, NULL, NULL, NULL, NULL);
+        ok(status == expected, "Got %#lx for handle %p, expected %#lx.\n", status, handle, expected);
+        status = query(handle, full, &full_size, app, &app_size, &packaged);
+        ok(status == expected, "Got %#lx for handle %p, expected %#lx.\n", status, handle, expected);
+        ok(full_size == sizeof(full) && app_size == sizeof(app) &&
+           full[0] == 0x1234 && app[0] == 0x2345 && packaged == 0xcc,
+           "Query modified outputs on failure for handle %p.\n", handle);
+    }
+    CloseHandle(token);
+}
+
 START_TEST(rtl)
 {
     InitFunctionPtrs();
@@ -5729,4 +5765,5 @@ START_TEST(rtl)
     test_RtlCreateServiceSid();
     test_RtlDeriveCapabilitySidsFromName();
     test_pointer_encoding();
+    test_RtlQueryPackageIdentity();
 }

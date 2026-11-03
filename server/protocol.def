@@ -1144,6 +1144,7 @@ typedef volatile struct
     data_size_t  info_size;      /* size of startup info */
     data_size_t  handles_size;   /* length of explicit handles list */
     data_size_t  jobs_size;      /* length of jobs list */
+    unsigned int desktop_policy; /* desktop app inheritance policy */
     VARARG(objattr,object_attributes);   /* object attributes */
     VARARG(handles,uints,handles_size);  /* handles list */
     VARARG(jobs,uints,jobs_size);        /* jobs list */
@@ -1154,6 +1155,10 @@ typedef volatile struct
     process_id_t pid;            /* process id */
     obj_handle_t handle;         /* process handle (in the current process) */
 @END
+
+#define DESKTOP_APP_POLICY_ENABLE   0x01
+#define DESKTOP_APP_POLICY_DISABLE  0x02
+#define DESKTOP_APP_POLICY_OVERRIDE 0x04
 
 
 /* Retrieve information about a newly started process */
@@ -4361,3 +4366,31 @@ enum inproc_sync_type
 @REQ(register_process_pidfd)
     int                 fd;             /* client-created whole-process pidfd */
 @END
+
+
+/* Create a primary token with full-trust package metadata. Security attributes
+ * come from the source token; this does not create AppContainer privileges. */
+@REQ(create_package_token)
+    obj_handle_t        token;          /* source token, requires TOKEN_DUPLICATE */
+    unsigned int        access;         /* requested access to the new token */
+    data_size_t         full_name_size; /* bytes including terminator */
+    data_size_t         app_id_size;    /* bytes including terminator */
+    VARARG(names,unicode_str);          /* full name, relative app id, path; each terminated */
+@REPLY
+    obj_handle_t        handle;         /* new primary token */
+@END
+
+
+/* Query immutable package metadata through a token with TOKEN_QUERY access. */
+@REQ(get_token_package)
+    obj_handle_t        token;          /* token handle, including pseudo handles */
+    unsigned int        info_class;     /* TOKEN_PACKAGE_INFO_* */
+@REPLY
+    data_size_t         full_name_size; /* full-name bytes, including terminator */
+    data_size_t         app_id_size;    /* relative app-id bytes, including terminator */
+    data_size_t         path_size;      /* path bytes, including terminator */
+    VARARG(names,unicode_str);          /* selected names in the order above */
+@END
+
+#define TOKEN_PACKAGE_INFO_IDENTITY 0
+#define TOKEN_PACKAGE_INFO_PATH     1

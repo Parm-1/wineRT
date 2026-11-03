@@ -1,7 +1,15 @@
 HKCR
 {
+    NoRemove AppID
+    {
+        '{45BA127D-10A8-46EA-8AB7-56EA9078943C}' { val DllSurrogate = s '' }
+    }
     NoRemove CLSID
     {
+        '{45BA127D-10A8-46EA-8AB7-56EA9078943C}'
+        {
+            val AppID = s '{45BA127D-10A8-46EA-8AB7-56EA9078943C}'
+        }
         '{00021400-0000-0000-C000-000000000046}' { val LocalizedString = s '@%MODULE%,-20' }
         '{20D04FE0-3AEA-1069-A2D8-08002B30309D}' { val LocalizedString = s '@%MODULE%,-21' }
         '{21EC2020-3AEA-1069-A2DD-08002B30309D}' { val LocalizedString = s '@%MODULE%,-22' }

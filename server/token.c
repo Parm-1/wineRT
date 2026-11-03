@@ -32,12 +32,17 @@
 #include "ntstatus.h"
 #include "windef.h"
 #include "winternl.h"
+/* The autoconf version string conflicts with the Windows PACKAGE_VERSION type. */
+#undef PACKAGE_VERSION
+#include "appmodel.h"
 
 #include "handle.h"
 #include "thread.h"
 #include "process.h"
 #include "request.h"
 #include "security.h"
+#include "condition.h"
+#include "unicode.h"
 
 #define MAX_SUBAUTH_COUNT 1
 
@@ -99,6 +104,19 @@ struct type_descr token_type =
     },
 };
 
+/* Full-trust package identity is metadata, not an AppContainer security token.
+ * Duplicated tokens share this immutable snapshot, independently of processes
+ * and of later package registration changes. */
+struct token_package
+{
+    unsigned int refs;
+    data_size_t full_name_size;
+    data_size_t app_id_size;
+    data_size_t size;
+    data_size_t family_size;
+    WCHAR data[];
+};
+
 struct token
 {
     struct object  obj;             /* object header */
@@ -115,6 +133,7 @@ struct token
     int            impersonation_level; /* impersonation level this token is capable of if non-primary token */
     int            elevation;       /* elevation type */
     struct list    kernel_object;   /* list of kernel object pointers */
+    struct token_package *package;   /* owned immutable package identity */
 };
 
 struct privilege
@@ -457,6 +476,7 @@ static void token_destroy( struct object *obj )
     }
 
     free( token->default_dacl );
+    if (token->package && !--token->package->refs) free( token->package );
 }
 
 /* creates a new token.
@@ -496,6 +516,7 @@ static struct token *create_token( unsigned int primary, unsigned int session_id
             token->impersonation_level = impersonation_level;
         token->default_dacl = NULL;
         token->elevation = elevation;
+        token->package = NULL;
 
         /* copy user */
         token->user = memdup( user, sid_len( user ));
@@ -610,6 +631,8 @@ struct token *token_duplicate( struct token *src_token, unsigned primary,
                           src_token->primary_group, NULL, 0, NULL, 0, src_token->default_dacl,
                           modified_id, impersonation_level, src_token->elevation );
     if (!token) return token;
+
+    if ((token->package = src_token->package)) token->package->refs++;
 
     /* copy groups */
     LIST_FOR_EACH_ENTRY( group, &src_token->groups, struct group, entry )
@@ -743,6 +766,202 @@ int token_assign_label( struct token *token, const struct sid *label )
 struct token *get_token_obj( struct process *process, obj_handle_t handle, unsigned int access )
 {
     return (struct token *)get_handle_obj( process, handle, access, &token_ops );
+}
+
+static int package_string_valid( const WCHAR *str, data_size_t size, data_size_t max_len )
+{
+    data_size_t i, len = size / sizeof(*str);
+
+    if (size % sizeof(*str) || !len || len > max_len + 1 || str[len - 1]) return 0;
+    for (i = 0; i < len - 1; i++) if (!str[i]) return 0;
+    return 1;
+}
+
+static data_size_t package_family_name( const WCHAR *name, data_size_t size, WCHAR *family )
+{
+    data_size_t i, length = size / sizeof(WCHAR) - 1, first = length, last = length;
+
+    for (i = 0; i < length; i++)
+        if (name[i] == '_')
+        {
+            if (first == length) first = i;
+            last = i;
+        }
+    if (!first || first == length || first == last || last == length - 1 ||
+        first + length - last > PACKAGE_FAMILY_NAME_MAX_LENGTH) return 0;
+    memcpy( family, name, first * sizeof(WCHAR) );
+    memcpy( family + first, name + last, (length - last + 1) * sizeof(WCHAR) );
+    return (first + length - last + 1) * sizeof(WCHAR);
+}
+
+struct package_condition_context
+{
+    struct token *token;
+    struct condition_value values[3];
+};
+
+static int package_condition_lookup( void *data, enum condition_scope scope, const WCHAR *name,
+                                     size_t length, struct condition_attribute *attribute )
+{
+    static const WCHAR sysappid[] = {'W','I','N',':','/','/','S','Y','S','A','P','P','I','D'};
+    struct package_condition_context *context = data;
+
+    if (scope != CONDITION_LOCAL || length != ARRAY_SIZE(sysappid) ||
+        memicmp_strW( name, sysappid, sizeof(sysappid) )) return -2;
+    attribute->values = context->values;
+    attribute->count = ARRAY_SIZE(context->values);
+    attribute->case_sensitive = 0;
+    return 1;
+}
+
+static int package_condition_compare( void *data, const WCHAR *left, const WCHAR *right, size_t length )
+{
+    return memicmp_strW( left, right, length * sizeof(WCHAR) );
+}
+
+static enum condition_result package_condition_member( void *data, int device, const void *sid, size_t size )
+{
+    struct package_condition_context *context = data;
+
+    if (device) return CONDITION_UNKNOWN;
+    return token_sid_present( context->token, sid, FALSE ) ? CONDITION_TRUE : CONDITION_FALSE;
+}
+
+int token_has_package( struct token *token )
+{
+    return !!token->package;
+}
+
+/* Apply the image's association to a new process token. Ordinary token
+ * duplication retains the immutable package snapshot and does not call this. */
+int token_filter_package( struct token *token, const struct security_descriptor *sd )
+{
+    const struct token_package *package = token->package;
+    struct package_condition_context data = { .token = token };
+    struct condition_context context = { &data, package_condition_lookup,
+                                        package_condition_member, package_condition_compare };
+    const struct acl *dacl;
+    const struct ace *ace;
+    enum condition_result result;
+    enum condition_status status;
+    unsigned int i, offset;
+    int present;
+
+    if (!package) return 1;
+    data.values[0].type = data.values[1].type = data.values[2].type = CONDITION_STRING;
+    data.values[0].u.bytes.data = package->data;
+    data.values[0].u.bytes.size = package->full_name_size - sizeof(WCHAR);
+    data.values[1].u.bytes.data = (const char *)package->data + package->full_name_size;
+    data.values[1].u.bytes.size = package->app_id_size - sizeof(WCHAR);
+    data.values[2].u.bytes.data = (const char *)package->data + package->size;
+    data.values[2].u.bytes.size = package->family_size - sizeof(WCHAR);
+    if (sd && (dacl = sd_get_dacl( sd, &present )) && present)
+    {
+        for (i = 0, ace = ace_first( dacl ); i < dacl->count; i++, ace = ace_next( ace ))
+        {
+            const struct sid *sid = (const struct sid *)(ace + 1);
+
+            if (ace->type != ACCESS_ALLOWED_CALLBACK_ACE_TYPE || (ace->flags & INHERIT_ONLY_ACE)) continue;
+            if (ace->size < sizeof(*ace) || !sid_valid_size( sid, ace->size - sizeof(*ace) )) continue;
+            offset = sizeof(*ace) + sid_len( sid );
+            status = evaluate_condition( (const char *)ace + offset, ace->size - offset, &context, &result );
+            if (status == CONDITION_NO_MEMORY)
+            {
+                set_error( STATUS_NO_MEMORY );
+                return 0;
+            }
+            if (status == CONDITION_UNSUPPORTED)
+            {
+                set_error( STATUS_NOT_IMPLEMENTED );
+                return 0;
+            }
+            if (status == CONDITION_SUCCESS && result == CONDITION_TRUE) return 1;
+        }
+    }
+    if (!--token->package->refs) free( token->package );
+    token->package = NULL;
+    allocate_luid( &token->modified_id );
+    return 1;
+}
+
+DECL_HANDLER(create_package_token)
+{
+    const WCHAR *names = get_req_data();
+    data_size_t size = get_req_data_size(), path_size;
+    WCHAR family[PACKAGE_FAMILY_NAME_MAX_LENGTH + 1];
+    data_size_t family_size;
+    struct token *source, *token;
+    struct token_package *package;
+
+    if (!(source = get_token_obj( current->process, req->token, TOKEN_DUPLICATE ))) return;
+    if (req->full_name_size > size || req->app_id_size > size - req->full_name_size)
+        goto invalid;
+    path_size = size - req->full_name_size - req->app_id_size;
+    if (req->full_name_size < 2 * sizeof(WCHAR) || path_size < 2 * sizeof(WCHAR) ||
+        !package_string_valid( names, req->full_name_size, PACKAGE_FULL_NAME_MAX_LENGTH ) ||
+        !package_string_valid( names + req->full_name_size / sizeof(WCHAR),
+                               req->app_id_size, PACKAGE_RELATIVE_APPLICATION_ID_MAX_LENGTH ) ||
+        !package_string_valid( names + (req->full_name_size + req->app_id_size) / sizeof(WCHAR),
+                               path_size, 32767 )) goto invalid;
+    if (!(family_size = package_family_name( names, req->full_name_size, family ))) goto invalid;
+    if (!(package = mem_alloc( sizeof(*package) + size + family_size ))) goto done;
+    package->refs = 1;
+    package->full_name_size = req->full_name_size;
+    package->app_id_size = req->app_id_size;
+    package->size = size;
+    package->family_size = family_size;
+    memcpy( package->data, names, size );
+    memcpy( (char *)package->data + size, family, family_size );
+    if ((token = token_duplicate( source, 1, -1, NULL, NULL, 0, NULL, 0 )))
+    {
+        if (token->package && !--token->package->refs) free( token->package );
+        token->package = package;
+        allocate_luid( &token->modified_id );
+        reply->handle = alloc_handle( current->process, token, req->access, 0 );
+        release_object( token );
+    }
+    else free( package );
+done:
+    release_object( source );
+    return;
+invalid:
+    set_error( STATUS_INVALID_PARAMETER );
+    goto done;
+}
+
+DECL_HANDLER(get_token_package)
+{
+    struct token *token;
+    const struct token_package *package;
+    const void *data;
+    data_size_t size;
+
+    if (!(token = get_token_obj( current->process, req->token, TOKEN_QUERY ))) return;
+    if (!(package = token->package))
+        set_error( STATUS_NOT_FOUND );
+    else
+    {
+        switch (req->info_class)
+        {
+        case TOKEN_PACKAGE_INFO_IDENTITY:
+            reply->full_name_size = package->full_name_size;
+            reply->app_id_size = package->app_id_size;
+            data = package->data;
+            size = package->full_name_size + package->app_id_size;
+            break;
+        case TOKEN_PACKAGE_INFO_PATH:
+            size = reply->path_size = package->size - package->full_name_size - package->app_id_size;
+            data = (const char *)package->data + package->full_name_size + package->app_id_size;
+            break;
+        default:
+            set_error( STATUS_INVALID_INFO_CLASS );
+            release_object( token );
+            return;
+        }
+        if (size > get_reply_max_size()) set_error( STATUS_BUFFER_TOO_SMALL );
+        else set_reply_data( data, size );
+    }
+    release_object( token );
 }
 
 struct token *token_create_admin( unsigned primary, int impersonation_level, int elevation, unsigned int session_id )
@@ -1256,7 +1475,7 @@ DECL_HANDLER(open_token)
     }
     else
     {
-        struct process *process = get_process_from_handle( req->handle, 0 );
+        struct process *process = get_process_from_handle( req->handle, PROCESS_QUERY_LIMITED_INFORMATION );
         if (process)
         {
             if (process->token)
