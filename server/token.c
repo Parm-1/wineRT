@@ -212,7 +212,7 @@ static int acl_is_valid( const struct acl *acl, data_size_t size )
 
     for (i = 0, ace = ace_first( acl ); i < acl->count; i++, ace = ace_next( ace ))
     {
-        if (size < sizeof(*ace) || size < ace->size) return FALSE;
+        if (size < sizeof(*ace) || ace->size < sizeof(*ace) || size < ace->size) return FALSE;
         size -= ace->size;
         switch (ace->type)
         {
@@ -243,8 +243,8 @@ static unsigned int get_sid_count( const struct sid *sid, data_size_t size )
 }
 
 /* checks whether all members of a security descriptor fit inside the size
- * of memory specified */
-int sd_is_valid( const struct security_descriptor *sd, data_size_t size )
+ * of memory specified, returning the corresponding request status */
+unsigned int sd_get_validation_status( const struct security_descriptor *sd, data_size_t size )
 {
     size_t offset = sizeof(struct security_descriptor);
     const struct sid *group;
@@ -253,33 +253,39 @@ int sd_is_valid( const struct security_descriptor *sd, data_size_t size )
     const struct acl *dacl;
     int dummy;
 
-    if (size < offset)
-        return FALSE;
+    if (size < offset) return STATUS_ACCESS_VIOLATION;
 
-    if (sd->owner_len >= offsetof(struct sid, sub_auth[255]) || offset + sd->owner_len > size) return FALSE;
+    if (sd->owner_len >= offsetof(struct sid, sub_auth[255])) return STATUS_ACCESS_VIOLATION;
+    if (sd->owner_len > size - offset) return STATUS_ACCESS_VIOLATION;
     owner = sd_get_owner( sd );
     offset += sd->owner_len;
-    if (owner && !sid_valid_size( owner, sd->owner_len )) return FALSE;
+    if (owner && !sid_valid_size( owner, sd->owner_len )) return STATUS_ACCESS_VIOLATION;
 
-    if (sd->group_len >= offsetof(struct sid, sub_auth[255]) || offset + sd->group_len > size) return FALSE;
+    if (sd->group_len >= offsetof(struct sid, sub_auth[255])) return STATUS_ACCESS_VIOLATION;
+    if (sd->group_len > size - offset) return STATUS_ACCESS_VIOLATION;
     group = sd_get_group( sd );
     offset += sd->group_len;
-    if (group && !sid_valid_size( group, sd->group_len )) return FALSE;
+    if (group && !sid_valid_size( group, sd->group_len )) return STATUS_ACCESS_VIOLATION;
 
-    if ((sd->sacl_len >= MAX_ACL_LEN) || (offset + sd->sacl_len > size))
-        return FALSE;
+    if (sd->sacl_len >= MAX_ACL_LEN) return STATUS_INVALID_ACL;
+    if (sd->sacl_len > size - offset) return STATUS_ACCESS_VIOLATION;
     sacl = sd_get_sacl( sd, &dummy );
-    if (sacl && !acl_is_valid( sacl, sd->sacl_len ))
-        return FALSE;
+    if (sacl && !acl_is_valid( sacl, sd->sacl_len )) return STATUS_INVALID_ACL;
     offset += sd->sacl_len;
 
-    if ((sd->dacl_len >= MAX_ACL_LEN) || (offset + sd->dacl_len > size))
-        return FALSE;
+    if (sd->dacl_len >= MAX_ACL_LEN) return STATUS_INVALID_ACL;
+    if (sd->dacl_len > size - offset) return STATUS_ACCESS_VIOLATION;
     dacl = sd_get_dacl( sd, &dummy );
-    if (dacl && !acl_is_valid( dacl, sd->dacl_len ))
-        return FALSE;
+    if (dacl && !acl_is_valid( dacl, sd->dacl_len )) return STATUS_INVALID_ACL;
 
-    return TRUE;
+    return STATUS_SUCCESS;
+}
+
+/* checks whether all members of a security descriptor fit inside the size
+ * of memory specified */
+int sd_is_valid( const struct security_descriptor *sd, data_size_t size )
+{
+    return sd_get_validation_status( sd, size ) == STATUS_SUCCESS;
 }
 
 /* extract security labels from SACL */

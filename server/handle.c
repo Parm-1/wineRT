@@ -718,10 +718,11 @@ DECL_HANDLER(set_security_object)
     const struct security_descriptor *sd = get_req_data();
     struct object *obj;
     unsigned int access = 0;
+    unsigned int status;
 
-    if (!sd_is_valid( sd, sd_size ))
+    if ((status = sd_get_validation_status( sd, sd_size )))
     {
-        set_error( STATUS_ACCESS_VIOLATION );
+        set_error( status );
         return;
     }
 

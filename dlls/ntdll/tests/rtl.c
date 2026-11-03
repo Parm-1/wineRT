@@ -3723,6 +3723,51 @@ static void test_RtlCreateHeap(void)
     ok(ret, "Unexpected return value.\n");
 }
 
+static void test_RtlValidAcl(void)
+{
+    static const unsigned int sizes[] = {0, 1, 4, 7, 8};
+    struct
+    {
+        ACL acl;
+        ACE_HEADER header;
+        ACCESS_MASK mask;
+    } buffer;
+    SECURITY_DESCRIPTOR descriptor;
+    NTSTATUS status;
+    BOOLEAN valid;
+    HANDLE event;
+    unsigned int i;
+    BOOL ret;
+
+    for (i = 0; i < ARRAY_SIZE(sizes); ++i)
+    {
+        memset(&buffer, 0, sizeof(buffer));
+        buffer.acl.AclRevision = ACL_REVISION;
+        buffer.acl.AclSize = sizeof(buffer);
+        buffer.acl.AceCount = 1;
+        buffer.header.AceType = ACCESS_ALLOWED_ACE_TYPE;
+        buffer.header.AceSize = sizes[i];
+        buffer.mask = EVENT_ALL_ACCESS;
+
+        ret = InitializeSecurityDescriptor(&descriptor, SECURITY_DESCRIPTOR_REVISION);
+        ok(ret, "InitializeSecurityDescriptor failed, error %lu.\n", GetLastError());
+        ret = SetSecurityDescriptorDacl(&descriptor, TRUE, &buffer.acl, FALSE);
+        ok(ret, "SetSecurityDescriptorDacl failed, error %lu.\n", GetLastError());
+        if (!ret) continue;
+
+        event = CreateEventW(NULL, TRUE, FALSE, NULL);
+        ok(!!event, "CreateEventW failed, error %lu.\n", GetLastError());
+        if (!event) continue;
+
+        valid = RtlValidAcl(&buffer.acl);
+        todo_wine
+        ok(!valid, "RtlValidAcl accepted ACE size %u.\n", sizes[i]);
+        status = NtSetSecurityObject(event, DACL_SECURITY_INFORMATION, &descriptor);
+        ok(status == STATUS_INVALID_ACL, "ACE size %u returned %#lx.\n", sizes[i], status);
+        CloseHandle(event);
+    }
+}
+
 static void test_RtlFirstFreeAce(void)
 {
     PACL acl;
@@ -5606,6 +5651,7 @@ START_TEST(rtl)
     test_DbgPrint();
     test_RtlDestroyHeap();
     test_RtlCreateHeap();
+    test_RtlValidAcl();
     test_RtlFirstFreeAce();
     test_RtlInitializeSid();
     test_RtlCopySid();

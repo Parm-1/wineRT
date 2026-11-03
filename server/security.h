@@ -137,6 +137,7 @@ static inline int thread_single_check_privilege( struct thread *thread, struct l
 /* security descriptor helper functions */
 
 extern int sd_is_valid( const struct security_descriptor *sd, data_size_t size );
+extern unsigned int sd_get_validation_status( const struct security_descriptor *sd, data_size_t size );
 extern struct acl *extract_security_labels( const struct acl *sacl );
 extern struct acl *replace_security_labels( const struct acl *old_sacl, const struct acl *new_sacl );
 
