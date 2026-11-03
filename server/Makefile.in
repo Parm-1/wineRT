@@ -20,6 +20,7 @@ SOURCES = \
 	file.c \
 	handle.c \
 	hook.c \
+	inherit.c \
 	inproc_sync.c \
 	mach.c \
 	mailslot.c \
