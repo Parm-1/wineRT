@@ -5091,6 +5091,8 @@ static void test_file_security_persistence(void)
     SECURITY_DESCRIPTOR *initial_sd = NULL;
     DWORD world_size = sizeof(world_buffer);
     DWORD error, attributes, written;
+    DWORD query_buffer[128], needed, revision;
+    SECURITY_DESCRIPTOR_CONTROL control;
     ACL empty_acl;
     HANDLE denied_file, maximum_file;
     int length;
@@ -5215,6 +5217,15 @@ static void test_file_security_persistence(void)
                             NULL, NULL, acl2, NULL);
     ok(!error, "SetSecurityInfo protected DACL returned %lu\n", error);
     check_file_dacl(alias_file, acl2, TRUE, __LINE__);
+
+    status = NtQuerySecurityObject(file, LABEL_SECURITY_INFORMATION, query_buffer, sizeof(query_buffer), &needed);
+    ok(!status, "NtQuerySecurityObject label query returned %#lx\n", status);
+    if (!status)
+    {
+        ret = GetSecurityDescriptorControl(query_buffer, &control, &revision);
+        ok(ret, "GetSecurityDescriptorControl failed, error %lu\n", GetLastError());
+        ok(!(control & (SE_DACL_PRESENT | SE_DACL_PROTECTED)), "Unrequested DACL control %#x\n", control);
+    }
 
     InitializeAcl(&empty_acl, sizeof(empty_acl), ACL_REVISION);
     error = SetSecurityInfo(file, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION |
