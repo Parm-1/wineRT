@@ -50,6 +50,21 @@
 
 static const WCHAR file_name[] = {'F','i','l','e'};
 
+#define XATTR_SECURITY_DESCRIPTOR XATTR_USER_PREFIX "WINESECURITY"
+#define FILE_SD_MODE_MASK (S_IRWXU | S_IRWXG | S_IRWXO)
+
+static const unsigned char file_sd_xattr_magic[8] =
+{
+    'W', 'I', 'N', 'E', 'S', 'D', 1,
+#ifdef WORDS_BIGENDIAN
+    2
+#else
+    1
+#endif
+};
+
+#define FILE_SD_XATTR_HEADER_SIZE (sizeof(file_sd_xattr_magic) + 3 * sizeof(unsigned int))
+
 struct type_descr file_type =
 {
     { file_name, sizeof(file_name) },   /* name */
@@ -353,35 +368,214 @@ struct security_descriptor *mode_to_sd( mode_t mode, const struct sid *user, con
     return sd;
 }
 
+static int is_missing_file_sd_xattr( int err )
+{
+#ifdef ENODATA
+    if (err == ENODATA) return 1;
+#endif
+#ifdef ENOATTR
+    if (err == ENOATTR) return 1;
+#endif
+#ifdef ENOTSUP
+    if (err == ENOTSUP) return 1;
+#endif
+#ifdef EOPNOTSUPP
+    if (err == EOPNOTSUPP) return 1;
+#endif
+    return err == ENOSYS;
+}
+
+static void file_set_xattr_error(void)
+{
+    switch (errno)
+    {
+#ifdef E2BIG
+    case E2BIG:      set_error( STATUS_EA_TOO_LARGE ); break;
+#endif
+#ifdef EDQUOT
+    case EDQUOT:     set_error( STATUS_QUOTA_EXCEEDED ); break;
+#endif
+#ifdef EOPNOTSUPP
+    case EOPNOTSUPP: set_error( STATUS_NOT_SUPPORTED ); break;
+#endif
+#if defined(ENOTSUP) && (!defined(EOPNOTSUPP) || ENOTSUP != EOPNOTSUPP)
+    case ENOTSUP:    set_error( STATUS_NOT_SUPPORTED ); break;
+#endif
+    case ENOSYS:     set_error( STATUS_NOT_IMPLEMENTED ); break;
+    default:         file_set_error(); break;
+    }
+}
+
+static size_t security_descriptor_size( const struct security_descriptor *sd )
+{
+    return sizeof(*sd) + sd->owner_len + sd->group_len + sd->sacl_len + sd->dacl_len;
+}
+
+/* Return 1 for a descriptor, 0 when the filesystem has none, and -1 on error. */
+static int read_file_sd_xattr( int unix_fd, mode_t mode, uid_t uid,
+                               struct security_descriptor **ret )
+{
+    const size_t header_size = FILE_SD_XATTR_HEADER_SIZE;
+    unsigned int stored_mode, uid_low, uid_high;
+    unsigned long long stored_uid;
+    unsigned int status;
+    unsigned char *buffer;
+    ssize_t size, read_size;
+    size_t sd_size;
+    unsigned int attempt;
+
+    *ret = NULL;
+    for (attempt = 0; attempt < 3; attempt++)
+    {
+        if ((size = get_fd_xattr( unix_fd, XATTR_SECURITY_DESCRIPTOR, NULL, 0 )) < 0)
+        {
+            if (is_missing_file_sd_xattr( errno )) return 0;
+            file_set_error();
+            return -1;
+        }
+        if ((size_t)size < header_size + sizeof(struct security_descriptor))
+        {
+            set_error( STATUS_INVALID_SECURITY_DESCR );
+            return -1;
+        }
+        if (!(buffer = mem_alloc( size ))) return -1;
+
+        if ((read_size = get_fd_xattr( unix_fd, XATTR_SECURITY_DESCRIPTOR, buffer, size )) < 0)
+        {
+            int err = errno;
+            free( buffer );
+            if (err == ERANGE) continue;
+            if (is_missing_file_sd_xattr( err )) return 0;
+            errno = err;
+            file_set_error();
+            return -1;
+        }
+        if ((size_t)read_size < header_size + sizeof(struct security_descriptor))
+        {
+            free( buffer );
+            set_error( STATUS_INVALID_SECURITY_DESCR );
+            return -1;
+        }
+        if (memcmp( buffer, file_sd_xattr_magic, sizeof(file_sd_xattr_magic) ))
+        {
+            free( buffer );
+            set_error( STATUS_REVISION_MISMATCH );
+            return -1;
+        }
+
+        memcpy( &stored_mode, buffer + sizeof(file_sd_xattr_magic), sizeof(stored_mode) );
+        memcpy( &uid_low, buffer + sizeof(file_sd_xattr_magic) + sizeof(stored_mode), sizeof(uid_low) );
+        memcpy( &uid_high, buffer + sizeof(file_sd_xattr_magic) + sizeof(stored_mode) + sizeof(uid_low),
+                sizeof(uid_high) );
+        stored_uid = uid_low | ((unsigned long long)uid_high << 32);
+        if (stored_mode & ~FILE_SD_MODE_MASK)
+        {
+            free( buffer );
+            set_error( STATUS_INVALID_SECURITY_DESCR );
+            return -1;
+        }
+        if (stored_mode != ((unsigned int)mode & FILE_SD_MODE_MASK) ||
+            stored_uid != (unsigned long long)uid)
+        {
+            free( buffer );
+            return 0;
+        }
+
+        size = read_size - header_size;
+        memmove( buffer, buffer + header_size, size );
+        *ret = (struct security_descriptor *)buffer;
+        if ((status = sd_get_validation_status( *ret, size )))
+        {
+            free( buffer );
+            *ret = NULL;
+            set_error( status );
+            return -1;
+        }
+        sd_size = security_descriptor_size( *ret );
+        if (sd_size != (size_t)size)
+        {
+            free( buffer );
+            *ret = NULL;
+            set_error( STATUS_INVALID_SECURITY_DESCR );
+            return -1;
+        }
+        return 1;
+    }
+    set_error( STATUS_FILE_LOCK_CONFLICT );
+    return -1;
+}
+
+static unsigned char *pack_file_sd_xattr( const struct security_descriptor *sd, mode_t mode,
+                                          uid_t uid, size_t *size )
+{
+    const size_t header_size = FILE_SD_XATTR_HEADER_SIZE;
+    unsigned int stored_mode = mode & FILE_SD_MODE_MASK;
+    unsigned int uid_low = (unsigned long long)uid;
+    unsigned int uid_high = (unsigned long long)uid >> 32;
+    unsigned char *buffer;
+
+    *size = header_size + security_descriptor_size( sd );
+    if (!(buffer = mem_alloc( *size ))) return NULL;
+    memcpy( buffer, file_sd_xattr_magic, sizeof(file_sd_xattr_magic) );
+    memcpy( buffer + sizeof(file_sd_xattr_magic), &stored_mode, sizeof(stored_mode) );
+    memcpy( buffer + sizeof(file_sd_xattr_magic) + sizeof(stored_mode), &uid_low, sizeof(uid_low) );
+    memcpy( buffer + sizeof(file_sd_xattr_magic) + sizeof(stored_mode) + sizeof(uid_low), &uid_high,
+            sizeof(uid_high) );
+    memcpy( buffer + header_size, sd, *size - header_size );
+    return buffer;
+}
+
+struct security_descriptor *get_file_security_descriptor( struct object *obj, int unix_fd,
+                                                          mode_t *cached_mode, uid_t *cached_uid )
+{
+    struct stat st, new_st;
+    struct security_descriptor *sd;
+    unsigned int attempt;
+    int ret = 0;
+
+    if (unix_fd == -1) return obj->sd;
+    for (attempt = 0; attempt < 3; attempt++)
+    {
+        if (fstat( unix_fd, &st ) == -1)
+        {
+            file_set_error();
+            return obj->sd;
+        }
+
+        ret = read_file_sd_xattr( unix_fd, st.st_mode, st.st_uid, &sd );
+        if (ret < 0) return obj->sd;
+        if (fstat( unix_fd, &new_st ) == -1)
+        {
+            free( sd );
+            file_set_error();
+            return obj->sd;
+        }
+        if (((st.st_mode ^ new_st.st_mode) & FILE_SD_MODE_MASK) || st.st_uid != new_st.st_uid)
+        {
+            free( sd );
+            continue;
+        }
+        if (!ret)
+            sd = mode_to_sd( new_st.st_mode, security_unix_uid_to_sid( new_st.st_uid ),
+                             token_get_primary_group( current->process->token ));
+        if (!sd) return obj->sd;
+
+        *cached_mode = new_st.st_mode;
+        *cached_uid = new_st.st_uid;
+        free( obj->sd );
+        obj->sd = sd;
+        return sd;
+    }
+    set_error( STATUS_FILE_LOCK_CONFLICT );
+    return obj->sd;
+}
+
 static struct security_descriptor *file_get_sd( struct object *obj )
 {
     struct file *file = (struct file *)obj;
-    struct stat st;
-    int unix_fd;
-    struct security_descriptor *sd;
 
     assert( obj->ops == &file_ops );
-
-    unix_fd = get_file_unix_fd( file );
-
-    if (unix_fd == -1 || fstat( unix_fd, &st ) == -1)
-        return obj->sd;
-
-    /* mode and uid the same? if so, no need to re-generate security descriptor */
-    if (obj->sd && (st.st_mode & (S_IRWXU|S_IRWXO)) == (file->mode & (S_IRWXU|S_IRWXO)) &&
-        (st.st_uid == file->uid))
-        return obj->sd;
-
-    sd = mode_to_sd( st.st_mode,
-                     security_unix_uid_to_sid( st.st_uid ),
-                     token_get_primary_group( current->process->token ));
-    if (!sd) return obj->sd;
-
-    file->mode = st.st_mode;
-    file->uid = st.st_uid;
-    free( obj->sd );
-    obj->sd = sd;
-    return sd;
+    return get_file_security_descriptor( obj, get_file_unix_fd( file ), &file->mode, &file->uid );
 }
 
 static mode_t file_access_to_mode( unsigned int access )
@@ -463,54 +657,111 @@ mode_t sd_to_mode( const struct security_descriptor *sd, const struct sid *owner
     return new_mode;
 }
 
-static int file_set_sd( struct object *obj, const struct security_descriptor *sd,
-                        unsigned int set_info )
+int set_file_security_descriptor( struct object *obj, int unix_fd,
+                                  const struct security_descriptor *sd, unsigned int set_info,
+                                  mode_t *cached_mode, uid_t *cached_uid )
 {
-    struct file *file = (struct file *)obj;
+    struct security_descriptor *new_sd;
+    unsigned char *xattr;
     const struct sid *owner;
     struct stat st;
     mode_t mode;
-    int unix_fd;
+    size_t xattr_size;
+    int chmod_done = 0;
 
-    assert( obj->ops == &file_ops );
-
-    unix_fd = get_file_unix_fd( file );
-
-    if (unix_fd == -1 || fstat( unix_fd, &st ) == -1) return 1;
+    set_info &= OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION |
+                SACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION;
+    if (!set_info) return 1;
+    if (unix_fd == -1)
+    {
+        set_error( STATUS_INVALID_HANDLE );
+        return 0;
+    }
+    get_file_security_descriptor( obj, unix_fd, cached_mode, cached_uid );
+    if (get_error()) return 0;
+    if (fstat( unix_fd, &st ) == -1)
+    {
+        file_set_error();
+        return 0;
+    }
+    if (!(new_sd = merge_security_descriptor( obj->sd, sd, set_info, current->process->token ))) return 0;
+    mode = st.st_mode;
 
     if (set_info & OWNER_SECURITY_INFORMATION)
     {
-        owner = sd_get_owner( sd );
+        owner = sd_get_owner( new_sd );
         if (!owner)
         {
+            free( new_sd );
             set_error( STATUS_INVALID_SECURITY_DESCR );
             return 0;
         }
-        if (!obj->sd || !equal_sid( owner, sd_get_owner( obj->sd ) ))
-        {
-            /* FIXME: get Unix uid and call fchown */
-        }
     }
-    else if (obj->sd)
-        owner = sd_get_owner( obj->sd );
+    else if (new_sd->owner_len)
+        owner = sd_get_owner( new_sd );
     else
         owner = token_get_owner( current->process->token );
-
-    /* group and sacl not supported */
 
     if (set_info & DACL_SECURITY_INFORMATION)
     {
         /* keep the bits that we don't map to access rights in the ACL */
         mode = st.st_mode & (S_ISUID|S_ISGID|S_ISVTX);
-        mode |= sd_to_mode( sd, owner );
+        mode |= sd_to_mode( new_sd, owner );
+    }
 
-        if (((st.st_mode ^ mode) & (S_IRWXU|S_IRWXG|S_IRWXO)) && fchmod( unix_fd, mode ) == -1)
+    if (!(xattr = pack_file_sd_xattr( new_sd, mode, st.st_uid, &xattr_size )))
+    {
+        free( new_sd );
+        return 0;
+    }
+
+    if (set_info & DACL_SECURITY_INFORMATION)
+    {
+        if (((st.st_mode ^ mode) & FILE_SD_MODE_MASK) && fchmod( unix_fd, mode ) == -1)
+        {
+            free( xattr );
+            free( new_sd );
+            file_set_error();
+            return 0;
+        }
+        chmod_done = ((st.st_mode ^ mode) & FILE_SD_MODE_MASK) != 0;
+    }
+
+    if (set_fd_xattr( unix_fd, XATTR_SECURITY_DESCRIPTOR, xattr, xattr_size ) < 0)
+    {
+        int err = errno;
+
+        free( xattr );
+        free( new_sd );
+        if (chmod_done && fchmod( unix_fd, st.st_mode ) == -1)
         {
             file_set_error();
             return 0;
         }
+        errno = err;
+        file_set_xattr_error();
+        return 0;
+    }
+
+    free( xattr );
+    free( obj->sd );
+    obj->sd = new_sd;
+    if (fstat( unix_fd, &st ) == 0)
+    {
+        *cached_mode = st.st_mode;
+        *cached_uid = st.st_uid;
     }
     return 1;
+}
+
+static int file_set_sd( struct object *obj, const struct security_descriptor *sd,
+                        unsigned int set_info )
+{
+    struct file *file = (struct file *)obj;
+
+    assert( obj->ops == &file_ops );
+    return set_file_security_descriptor( obj, get_file_unix_fd( file ), sd, set_info,
+                                         &file->mode, &file->uid );
 }
 
 static struct object *file_lookup_name( struct object *obj, struct unicode_str *name,

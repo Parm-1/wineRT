@@ -2408,16 +2408,9 @@ static void unmount_device( dev_t dev )
     release_object( device );
 }
 
-#ifndef XATTR_USER_PREFIX
-# define XATTR_USER_PREFIX "user."
-#endif
-#ifndef XATTR_USER_PREFIX_LEN
-# define XATTR_USER_PREFIX_LEN (sizeof(XATTR_USER_PREFIX) - 1)
-#endif
-
 #define XATTR_REPARSE XATTR_USER_PREFIX "WINEREPARSE"
 
-static int xattr_fset( int filedes, const char *name, const void *value, size_t size )
+int set_fd_xattr( int filedes, const char *name, const void *value, size_t size )
 {
 #ifdef HAVE_SYS_XATTR_H
 # ifdef XATTR_ADDITIONAL_OPTIONS
@@ -2434,7 +2427,7 @@ static int xattr_fset( int filedes, const char *name, const void *value, size_t 
 #endif
 }
 
-static int xattr_fget( int filedes, const char *name, void *value, size_t size )
+ssize_t get_fd_xattr( int filedes, const char *name, void *value, size_t size )
 {
 #ifdef HAVE_SYS_XATTR_H
 # ifdef XATTR_ADDITIONAL_OPTIONS
@@ -2451,7 +2444,7 @@ static int xattr_fget( int filedes, const char *name, void *value, size_t size )
 #endif
 }
 
-static int xattr_fremove( int filedes, const char *name )
+int remove_fd_xattr( int filedes, const char *name )
 {
 #ifdef HAVE_SYS_XATTR_H
 # ifdef XATTR_ADDITIONAL_OPTIONS
@@ -2491,7 +2484,7 @@ static void set_reparse_point( struct fd *fd, struct async *async )
         return;
     }
 
-    if (xattr_fset( fd->unix_fd, XATTR_REPARSE, get_req_data(), get_req_data_size() ) < 0)
+    if (set_fd_xattr( fd->unix_fd, XATTR_REPARSE, get_req_data(), get_req_data_size() ) < 0)
     {
         file_set_error();
         return;
@@ -2548,7 +2541,7 @@ static void get_reparse_point( struct fd *fd, struct async *async )
         return;
     }
 
-    ret = xattr_fget( fd->unix_fd, XATTR_REPARSE, buffer, sizeof(buffer) );
+    ret = get_fd_xattr( fd->unix_fd, XATTR_REPARSE, buffer, sizeof(buffer) );
     if (ret >= 0)
     {
         if (ret > get_reply_max_size())
@@ -2613,7 +2606,7 @@ static void delete_reparse_point( struct fd *fd, struct async *async )
     free( fd->unix_name );
     fd->closed->unix_name = fd->unix_name = base_name;
 
-    xattr_fremove( fd->unix_fd, XATTR_REPARSE );
+    remove_fd_xattr( fd->unix_fd, XATTR_REPARSE );
 }
 
 /* default get_file_info() routine */

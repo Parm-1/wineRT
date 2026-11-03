@@ -31,6 +31,13 @@ struct async_queue;
 struct completion;
 struct reserve;
 
+#ifndef XATTR_USER_PREFIX
+# define XATTR_USER_PREFIX "user."
+#endif
+#ifndef XATTR_USER_PREFIX_LEN
+# define XATTR_USER_PREFIX_LEN (sizeof(XATTR_USER_PREFIX) - 1)
+#endif
+
 /* server-side representation of I/O status block */
 struct iosb
 {
@@ -99,6 +106,9 @@ extern unsigned int get_fd_options( struct fd *fd );
 extern unsigned int get_fd_comp_flags( struct fd *fd );
 extern int is_fd_overlapped( struct fd *fd );
 extern int get_unix_fd( struct fd *fd );
+extern int set_fd_xattr( int unix_fd, const char *name, const void *value, size_t size );
+extern ssize_t get_fd_xattr( int unix_fd, const char *name, void *value, size_t size );
+extern int remove_fd_xattr( int unix_fd, const char *name );
 extern client_ptr_t get_fd_map_address( struct fd *fd );
 extern void set_fd_map_address( struct fd *fd, client_ptr_t addr, mem_size_t size );
 extern int is_same_file_fd( struct fd *fd1, struct fd *fd2 );
@@ -165,6 +175,11 @@ extern int get_file_unix_fd( struct file *file );
 extern struct file *create_file_for_fd( int fd, unsigned int access, unsigned int sharing );
 extern struct file *create_file_for_fd_obj( struct fd *fd, unsigned int access, unsigned int sharing );
 extern void file_set_error(void);
+extern struct security_descriptor *get_file_security_descriptor( struct object *obj, int unix_fd,
+                                                                 mode_t *mode, uid_t *uid );
+extern int set_file_security_descriptor( struct object *obj, int unix_fd,
+                                         const struct security_descriptor *sd, unsigned int set_info,
+                                         mode_t *cached_mode, uid_t *cached_uid );
 extern struct security_descriptor *mode_to_sd( mode_t mode, const struct sid *user, const struct sid *group );
 extern mode_t sd_to_mode( const struct security_descriptor *sd, const struct sid *owner );
 extern int is_file_executable( const char *name );
