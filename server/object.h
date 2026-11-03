@@ -186,6 +186,9 @@ extern struct object *find_object( const struct namespace *namespace, struct uni
 extern struct object *find_object_index( const struct namespace *namespace, unsigned int index );
 extern struct fd *get_obj_fd( struct object *obj );
 extern struct object *get_obj_sync( struct object *obj );
+extern struct security_descriptor *merge_security_descriptor( const struct security_descriptor *old_sd,
+                                                              const struct security_descriptor *sd,
+                                                              unsigned int set_info, struct token *token );
 extern int default_set_sd( struct object *obj, const struct security_descriptor *sd, unsigned int set_info );
 extern int set_sd_defaults_from_token( struct object *obj, const struct security_descriptor *sd,
                                        unsigned int set_info, struct token *token );

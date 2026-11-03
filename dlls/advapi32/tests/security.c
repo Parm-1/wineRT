@@ -4937,6 +4937,175 @@ static void test_GetSecurityInfo(void)
     }
 }
 
+static void check_file_dacl(HANDLE file, const ACL *expected, BOOL protected, int line)
+{
+    ACL_SIZE_INFORMATION size_info;
+    SECURITY_DESCRIPTOR_CONTROL control;
+    SECURITY_DESCRIPTOR *sd;
+    BOOL present, defaulted;
+    DWORD revision;
+    ACL *dacl;
+    BOOL ret;
+
+    sd = test_get_security_descriptor(file, line);
+    ret = GetSecurityDescriptorDacl(sd, &present, &dacl, &defaulted);
+    ok_(__FILE__, line)(ret, "GetSecurityDescriptorDacl failed, error %lu\n", GetLastError());
+    ok_(__FILE__, line)(present, "DACL is not present\n");
+    ok_(__FILE__, line)(dacl != NULL, "DACL is NULL\n");
+    if (dacl)
+    {
+        ret = GetAclInformation((ACL *)expected, &size_info, sizeof(size_info), AclSizeInformation);
+        ok_(__FILE__, line)(ret, "GetAclInformation failed, error %lu\n", GetLastError());
+        if (ret)
+        {
+            ok_(__FILE__, line)(dacl->AclSize == size_info.AclBytesInUse,
+                                "DACL size %u, expected %lu bytes in use\n",
+                                dacl->AclSize, size_info.AclBytesInUse);
+            ok_(__FILE__, line)(dacl->AclRevision == expected->AclRevision,
+                                "DACL revision %u, expected %u\n",
+                                dacl->AclRevision, expected->AclRevision);
+            ok_(__FILE__, line)(dacl->AceCount == expected->AceCount,
+                                "DACL ACE count %u, expected %u\n", dacl->AceCount, expected->AceCount);
+            if (dacl->AclSize == size_info.AclBytesInUse)
+                ok_(__FILE__, line)(!memcmp((const char *)dacl + sizeof(*dacl),
+                                            (const char *)expected + sizeof(*expected),
+                                            size_info.AclBytesInUse - sizeof(*expected)),
+                                    "DACL ACE bytes differ\n");
+        }
+    }
+    ret = GetSecurityDescriptorControl(sd, &control, &revision);
+    ok_(__FILE__, line)(ret, "GetSecurityDescriptorControl failed, error %lu\n", GetLastError());
+    ok_(__FILE__, line)(!!(control & SE_DACL_PROTECTED) == protected,
+                        "SE_DACL_PROTECTED is %u, expected %u\n",
+                        !!(control & SE_DACL_PROTECTED), protected);
+    free(sd);
+}
+
+static void test_file_security_persistence(void)
+{
+    char acl1_buffer[256], acl2_buffer[256], world_buffer[SECURITY_MAX_SID_SIZE];
+    SECURITY_DESCRIPTOR sd1, sd2, owner_sd, control_sd;
+    char temp_path[MAX_PATH], path[MAX_PATH], alias[MAX_PATH];
+    SECURITY_DESCRIPTOR *initial_sd = NULL;
+    DWORD world_size = sizeof(world_buffer);
+    DWORD error;
+    BOOL owner_defaulted, ret;
+    HANDLE file = INVALID_HANDLE_VALUE, alias_file = INVALID_HANDLE_VALUE, read_file = INVALID_HANDLE_VALUE;
+    ACL *acl1 = (ACL *)acl1_buffer, *acl2 = (ACL *)acl2_buffer;
+    PSID owner, world = world_buffer;
+    NTSTATUS status;
+
+    GetTempPathA(ARRAY_SIZE(temp_path), temp_path);
+    if (!GetTempFileNameA(temp_path, "sdp", 0, path))
+    {
+        skip("GetTempFileNameA failed, error %lu\n", GetLastError());
+        return;
+    }
+    if (snprintf(alias, sizeof(alias), "%s.link", path) >= sizeof(alias))
+    {
+        skip("Temporary path is too long\n");
+        goto done;
+    }
+    DeleteFileA(alias);
+
+    file = CreateFileA(path, READ_CONTROL | WRITE_DAC | WRITE_OWNER, FILE_SHARE_READ | FILE_SHARE_WRITE |
+                       FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+    if (file == INVALID_HANDLE_VALUE)
+    {
+        skip("CreateFileA failed, error %lu\n", GetLastError());
+        goto done;
+    }
+
+    initial_sd = test_get_security_descriptor(file, __LINE__);
+    ret = GetSecurityDescriptorOwner(initial_sd, &owner, &owner_defaulted);
+    ok(ret, "GetSecurityDescriptorOwner failed, error %lu\n", GetLastError());
+    ok(owner != NULL, "Owner is NULL\n");
+    ret = CreateWellKnownSid(WinWorldSid, NULL, world, &world_size);
+    ok(ret, "CreateWellKnownSid failed, error %lu\n", GetLastError());
+    if (!ret || !owner) goto done;
+
+    memset(acl1_buffer, 0, sizeof(acl1_buffer));
+    ret = InitializeAcl(acl1, sizeof(acl1_buffer), ACL_REVISION);
+    ok(ret, "InitializeAcl failed, error %lu\n", GetLastError());
+    ret = AddAccessAllowedAceEx(acl1, ACL_REVISION, 0, FILE_ALL_ACCESS, owner);
+    ok(ret, "AddAccessAllowedAceEx failed, error %lu\n", GetLastError());
+    ret = AddAccessAllowedAceEx(acl1, ACL_REVISION, 0, FILE_GENERIC_READ | READ_CONTROL, world);
+    ok(ret, "AddAccessAllowedAceEx failed, error %lu\n", GetLastError());
+    InitializeSecurityDescriptor(&sd1, SECURITY_DESCRIPTOR_REVISION);
+    SetSecurityDescriptorDacl(&sd1, TRUE, acl1, FALSE);
+
+    status = NtSetSecurityObject(file, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, &sd1);
+    if (status == STATUS_NOT_SUPPORTED || status == STATUS_NOT_IMPLEMENTED)
+    {
+        win_skip("Filesystem security descriptor storage is unavailable, status %#lx\n", status);
+        goto done;
+    }
+    ok(!status, "NtSetSecurityObject returned %#lx\n", status);
+    if (status) goto done;
+    check_file_dacl(file, acl1, FALSE, __LINE__);
+
+    ret = CreateHardLinkA(alias, path, NULL);
+    ok(ret, "CreateHardLinkA failed, error %lu\n", GetLastError());
+    if (!ret) goto done;
+    alias_file = CreateFileA(alias, READ_CONTROL | WRITE_DAC | WRITE_OWNER,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                             NULL, OPEN_EXISTING, 0, NULL);
+    ok(alias_file != INVALID_HANDLE_VALUE, "CreateFileA alias failed, error %lu\n", GetLastError());
+    if (alias_file == INVALID_HANDLE_VALUE) goto done;
+    check_file_dacl(alias_file, acl1, FALSE, __LINE__);
+
+    InitializeSecurityDescriptor(&owner_sd, SECURITY_DESCRIPTOR_REVISION);
+    SetSecurityDescriptorOwner(&owner_sd, owner, FALSE);
+    status = NtSetSecurityObject(file, OWNER_SECURITY_INFORMATION, &owner_sd);
+    ok(!status, "NtSetSecurityObject owner update returned %#lx\n", status);
+    check_file_dacl(alias_file, acl1, FALSE, __LINE__);
+
+    memset(acl2_buffer, 0, sizeof(acl2_buffer));
+    ret = InitializeAcl(acl2, sizeof(acl2_buffer), ACL_REVISION);
+    ok(ret, "InitializeAcl failed, error %lu\n", GetLastError());
+    ret = AddAccessAllowedAceEx(acl2, ACL_REVISION, 0, FILE_ALL_ACCESS, owner);
+    ok(ret, "AddAccessAllowedAceEx failed, error %lu\n", GetLastError());
+    ret = AddAccessAllowedAceEx(acl2, ACL_REVISION, 0, FILE_GENERIC_READ | SYNCHRONIZE, world);
+    ok(ret, "AddAccessAllowedAceEx failed, error %lu\n", GetLastError());
+    InitializeSecurityDescriptor(&sd2, SECURITY_DESCRIPTOR_REVISION);
+    SetSecurityDescriptorDacl(&sd2, TRUE, acl2, FALSE);
+
+    status = NtSetSecurityObject(alias_file, DACL_SECURITY_INFORMATION, &sd2);
+    ok(!status, "NtSetSecurityObject alias update returned %#lx\n", status);
+    check_file_dacl(file, acl2, FALSE, __LINE__);
+
+    CloseHandle(file);
+    file = CreateFileA(path, READ_CONTROL | WRITE_DAC | WRITE_OWNER,
+                       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                       NULL, OPEN_EXISTING, 0, NULL);
+    ok(file != INVALID_HANDLE_VALUE, "CreateFileA reopen failed, error %lu\n", GetLastError());
+    if (file == INVALID_HANDLE_VALUE) goto done;
+    check_file_dacl(file, acl2, FALSE, __LINE__);
+
+    InitializeSecurityDescriptor(&control_sd, SECURITY_DESCRIPTOR_REVISION);
+    read_file = CreateFileA(path, READ_CONTROL, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                            NULL, OPEN_EXISTING, 0, NULL);
+    ok(read_file != INVALID_HANDLE_VALUE, "CreateFileA READ_CONTROL failed, error %lu\n", GetLastError());
+    if (read_file == INVALID_HANDLE_VALUE) goto done;
+    status = NtSetSecurityObject(read_file, PROTECTED_DACL_SECURITY_INFORMATION, &control_sd);
+    ok(!status, "NtSetSecurityObject protection-only update returned %#lx\n", status);
+    check_file_dacl(alias_file, acl2, FALSE, __LINE__);
+
+    error = SetSecurityInfo(file, SE_FILE_OBJECT,
+                            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                            NULL, NULL, acl2, NULL);
+    ok(!error, "SetSecurityInfo protected DACL returned %lu\n", error);
+    check_file_dacl(alias_file, acl2, TRUE, __LINE__);
+
+done:
+    free(initial_sd);
+    if (read_file != INVALID_HANDLE_VALUE) CloseHandle(read_file);
+    if (alias_file != INVALID_HANDLE_VALUE) CloseHandle(alias_file);
+    if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+    DeleteFileA(alias);
+    DeleteFileA(path);
+}
+
 static void test_GetSidSubAuthority(void)
 {
     PSID psid = NULL;
@@ -8871,6 +9040,7 @@ START_TEST(security)
     test_GetWindowsAccountDomainSid();
     test_EqualDomainSid();
     test_GetSecurityInfo();
+    test_file_security_persistence();
     test_GetSidSubAuthority();
     test_CheckTokenMembership();
     test_EqualSid();

@@ -652,29 +652,52 @@ struct object *get_obj_sync( struct object *obj )
 
 /* functions for unimplemented/default object operations */
 
-int set_sd_defaults_from_token( struct object *obj, const struct security_descriptor *sd,
-                                unsigned int set_info, struct token *token )
+static data_size_t acl_size_used( const struct acl *acl )
+{
+    const struct ace *ace;
+    data_size_t size = sizeof(*acl);
+    unsigned int i;
+
+    for (i = 0, ace = ace_first( acl ); i < acl->count; i++, ace = ace_next( ace )) size += ace->size;
+    return size;
+}
+
+struct security_descriptor *merge_security_descriptor( const struct security_descriptor *old_sd,
+                                                       const struct security_descriptor *sd,
+                                                       unsigned int set_info, struct token *token )
 {
     struct security_descriptor new_sd, *new_sd_ptr;
+    const unsigned int owner_control = SE_OWNER_DEFAULTED;
+    const unsigned int group_control = SE_GROUP_DEFAULTED;
+    const unsigned int sacl_control = SE_SACL_PRESENT | SE_SACL_DEFAULTED | SE_SACL_AUTO_INHERIT_REQ |
+                                      SE_SACL_AUTO_INHERITED | SE_SACL_PROTECTED | SE_RM_CONTROL_VALID;
+    const unsigned int dacl_control = SE_DACL_PRESENT | SE_DACL_DEFAULTED | SE_DACL_AUTO_INHERIT_REQ |
+                                      SE_DACL_AUTO_INHERITED | SE_DACL_PROTECTED;
     int present;
     const struct sid *owner = NULL, *group = NULL;
     const struct acl *sacl, *dacl;
     struct acl *replaced_sacl = NULL;
     char *ptr;
 
-    if (!set_info) return 1;
-
-    new_sd.control = sd->control & ~SE_SELF_RELATIVE;
-
+    memset( &new_sd, 0, sizeof(new_sd) );
+    new_sd.control = ((old_sd ? old_sd->control : sd->control) & ~SE_SELF_RELATIVE);
+    if (set_info & OWNER_SECURITY_INFORMATION)
+        new_sd.control = (new_sd.control & ~owner_control) | (sd->control & owner_control);
+    if (set_info & GROUP_SECURITY_INFORMATION)
+        new_sd.control = (new_sd.control & ~group_control) | (sd->control & group_control);
+    if (set_info & SACL_SECURITY_INFORMATION)
+        new_sd.control = (new_sd.control & ~sacl_control) | (sd->control & sacl_control);
+    if (set_info & DACL_SECURITY_INFORMATION)
+        new_sd.control = (new_sd.control & ~dacl_control) | (sd->control & dacl_control);
     if (set_info & OWNER_SECURITY_INFORMATION && sd->owner_len)
     {
         owner = sd_get_owner( sd );
         new_sd.owner_len = sd->owner_len;
     }
-    else if (obj->sd && obj->sd->owner_len)
+    else if (old_sd && old_sd->owner_len)
     {
-        owner = sd_get_owner( obj->sd );
-        new_sd.owner_len = obj->sd->owner_len;
+        owner = sd_get_owner( old_sd );
+        new_sd.owner_len = old_sd->owner_len;
     }
     else if (token)
     {
@@ -688,10 +711,10 @@ int set_sd_defaults_from_token( struct object *obj, const struct security_descri
         group = sd_get_group( sd );
         new_sd.group_len = sd->group_len;
     }
-    else if (obj->sd && obj->sd->group_len)
+    else if (old_sd && old_sd->group_len)
     {
-        group = sd_get_group( obj->sd );
-        new_sd.group_len = obj->sd->group_len;
+        group = sd_get_group( old_sd );
+        new_sd.group_len = old_sd->group_len;
     }
     else if (token)
     {
@@ -709,24 +732,25 @@ int set_sd_defaults_from_token( struct object *obj, const struct security_descri
     else if (set_info & LABEL_SECURITY_INFORMATION && present)
     {
         const struct acl *old_sacl = NULL;
-        if (obj->sd && obj->sd->control & SE_SACL_PRESENT) old_sacl = sd_get_sacl( obj->sd, &present );
-        if (!(replaced_sacl = replace_security_labels( old_sacl, sacl ))) return 0;
+        if (old_sd && old_sd->control & SE_SACL_PRESENT) old_sacl = sd_get_sacl( old_sd, &present );
+        if (!(replaced_sacl = replace_security_labels( old_sacl, sacl ))) return NULL;
         new_sd.control |= SE_SACL_PRESENT;
         new_sd.sacl_len = replaced_sacl->size;
         sacl = replaced_sacl;
     }
     else
     {
-        if (obj->sd) sacl = sd_get_sacl( obj->sd, &present );
+        if (old_sd) sacl = sd_get_sacl( old_sd, &present );
 
-        if (obj->sd && present)
+        if (old_sd && present)
         {
             new_sd.control |= SE_SACL_PRESENT;
-            new_sd.sacl_len = obj->sd->sacl_len;
+            new_sd.sacl_len = old_sd->sacl_len;
         }
         else
             new_sd.sacl_len = 0;
     }
+    if (sacl) new_sd.sacl_len = acl_size_used( sacl );
 
     dacl = sd_get_dacl( sd, &present );
     if (set_info & DACL_SECURITY_INFORMATION && present)
@@ -736,12 +760,12 @@ int set_sd_defaults_from_token( struct object *obj, const struct security_descri
     }
     else
     {
-        if (obj->sd) dacl = sd_get_dacl( obj->sd, &present );
+        if (old_sd) dacl = sd_get_dacl( old_sd, &present );
 
-        if (obj->sd && present)
+        if (old_sd && present)
         {
             new_sd.control |= SE_DACL_PRESENT;
-            new_sd.dacl_len = obj->sd->dacl_len;
+            new_sd.dacl_len = old_sd->dacl_len;
         }
         else if (token)
         {
@@ -751,25 +775,47 @@ int set_sd_defaults_from_token( struct object *obj, const struct security_descri
         }
         else new_sd.dacl_len = 0;
     }
+    if (dacl) new_sd.dacl_len = acl_size_used( dacl );
 
     ptr = mem_alloc( sizeof(new_sd) + new_sd.owner_len + new_sd.group_len +
                      new_sd.sacl_len + new_sd.dacl_len );
     if (!ptr)
     {
         free( replaced_sacl );
-        return 0;
+        return NULL;
     }
     new_sd_ptr = (struct security_descriptor*)ptr;
 
     ptr = mem_append( ptr, &new_sd, sizeof(new_sd) );
     ptr = mem_append( ptr, owner, new_sd.owner_len );
     ptr = mem_append( ptr, group, new_sd.group_len );
-    ptr = mem_append( ptr, sacl, new_sd.sacl_len );
-    mem_append( ptr, dacl, new_sd.dacl_len );
+    if (new_sd.sacl_len)
+    {
+        struct acl *new_sacl = (struct acl *)ptr;
+        ptr = mem_append( ptr, sacl, new_sd.sacl_len );
+        new_sacl->size = new_sd.sacl_len;
+    }
+    if (new_sd.dacl_len)
+    {
+        struct acl *new_dacl = (struct acl *)ptr;
+        mem_append( ptr, dacl, new_sd.dacl_len );
+        new_dacl->size = new_sd.dacl_len;
+    }
 
     free( replaced_sacl );
+    return new_sd_ptr;
+}
+
+int set_sd_defaults_from_token( struct object *obj, const struct security_descriptor *sd,
+                                unsigned int set_info, struct token *token )
+{
+    struct security_descriptor *new_sd;
+
+    if (!set_info) return 1;
+    if (!(new_sd = merge_security_descriptor( obj->sd, sd, set_info, token ))) return 0;
+
     free( obj->sd );
-    obj->sd = new_sd_ptr;
+    obj->sd = new_sd;
     return 1;
 }
 

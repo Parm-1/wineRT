@@ -2985,6 +2985,15 @@ DWORD WINAPI SetSecurityInfo(HANDLE handle, SE_OBJECT_TYPE ObjectType,
     if (!InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION))
         return ERROR_INVALID_SECURITY_DESCR;
 
+    if (SecurityInfo & PROTECTED_DACL_SECURITY_INFORMATION)
+        SetSecurityDescriptorControl(&sd, SE_DACL_PROTECTED, SE_DACL_PROTECTED);
+    else if (SecurityInfo & UNPROTECTED_DACL_SECURITY_INFORMATION)
+        SetSecurityDescriptorControl(&sd, SE_DACL_PROTECTED, 0);
+    if (SecurityInfo & PROTECTED_SACL_SECURITY_INFORMATION)
+        SetSecurityDescriptorControl(&sd, SE_SACL_PROTECTED, SE_SACL_PROTECTED);
+    else if (SecurityInfo & UNPROTECTED_SACL_SECURITY_INFORMATION)
+        SetSecurityDescriptorControl(&sd, SE_SACL_PROTECTED, 0);
+
     if (SecurityInfo & OWNER_SECURITY_INFORMATION)
         SetSecurityDescriptorOwner(&sd, psidOwner, FALSE);
     if (SecurityInfo & GROUP_SECURITY_INFORMATION)
@@ -2998,7 +3007,7 @@ DWORD WINAPI SetSecurityInfo(HANDLE handle, SE_OBJECT_TYPE ObjectType,
             OBJECT_NAME_INFORMATION *name_info;
             DWORD size, rev;
 
-            status = NtQuerySecurityObject(handle, SecurityInfo, NULL, 0, &size);
+            status = NtQuerySecurityObject(handle, DACL_SECURITY_INFORMATION, NULL, 0, &size);
             if (status != STATUS_BUFFER_TOO_SMALL)
                 return RtlNtStatusToDosError(status);
 
@@ -3006,7 +3015,7 @@ DWORD WINAPI SetSecurityInfo(HANDLE handle, SE_OBJECT_TYPE ObjectType,
             if (!psd)
                 return ERROR_NOT_ENOUGH_MEMORY;
 
-            status = NtQuerySecurityObject(handle, SecurityInfo, psd, size, &size);
+            status = NtQuerySecurityObject(handle, DACL_SECURITY_INFORMATION, psd, size, &size);
             if (status)
             {
                 free(psd);
@@ -3017,7 +3026,11 @@ DWORD WINAPI SetSecurityInfo(HANDLE handle, SE_OBJECT_TYPE ObjectType,
             free(psd);
             if (status)
                 return RtlNtStatusToDosError(status);
-            /* TODO: copy some control flags to new sd */
+            if (SecurityInfo & PROTECTED_DACL_SECURITY_INFORMATION)
+                control |= SE_DACL_PROTECTED;
+            else if (SecurityInfo & UNPROTECTED_DACL_SECURITY_INFORMATION)
+                control &= ~SE_DACL_PROTECTED;
+            SetSecurityDescriptorControl(&sd, SE_DACL_PROTECTED, control & SE_DACL_PROTECTED);
 
             /* inherit parent directory DACL */
             if (!(control & SE_DACL_PROTECTED))
