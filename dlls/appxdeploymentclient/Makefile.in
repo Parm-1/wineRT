@@ -6,4 +6,5 @@ SOURCES = \
 	deployment.c \
 	main.c \
 	manifest.c \
+	metadata.c \
 	package.c

@@ -409,6 +409,233 @@ cleanup:
     WindowsDeleteString( name );
 }
 
+static void check_package_id( IPackageId *id )
+{
+    HSTRING str = NULL;
+    PackageVersion version = {0};
+    ProcessorArchitecture architecture = ProcessorArchitecture_Unknown;
+    HRESULT hr;
+
+#define CHECK_STRING(method, expected) \
+    hr = IPackageId_get_##method( id, &str ); \
+    ok( hr == S_OK, #method " returned %#lx.\n", hr ); \
+    ok( !wcscmp( WindowsGetStringRawBuffer( str, NULL ), expected ), #method " returned %s.\n", debugstr_hstring( str ) ); \
+    WindowsDeleteString( str ); str = NULL
+    CHECK_STRING( Name, L"WineTest.Metadata" );
+    CHECK_STRING( Publisher, L"CN=Wine, O=The Wine Project, C=US" );
+    CHECK_STRING( ResourceId, L"" );
+    CHECK_STRING( PublisherId, L"1dd93kt3jvn14" );
+    CHECK_STRING( FullName, L"WineTest.Metadata_1.2.3.4_neutral__1dd93kt3jvn14" );
+    CHECK_STRING( FamilyName, L"WineTest.Metadata_1dd93kt3jvn14" );
+#undef CHECK_STRING
+    hr = IPackageId_get_Version( id, &version );
+    ok( hr == S_OK, "Got hr %#lx.\n", hr );
+    ok( version.Major == 1 && version.Minor == 2 && version.Build == 3 && version.Revision == 4,
+        "Got version %u.%u.%u.%u.\n", version.Major, version.Minor, version.Build, version.Revision );
+    hr = IPackageId_get_Architecture( id, &architecture );
+    ok( hr == S_OK && architecture == ProcessorArchitecture_Neutral, "Got hr %#lx, architecture %u.\n", hr, architecture );
+}
+
+static void test_package_metadata( IPackageManager *manager )
+{
+    static const WCHAR full_name[] = L"WineTest.Metadata_1.2.3.4_neutral__1dd93kt3jvn14";
+    static const WCHAR *files[] = {L"application.exe", L"AppxManifest.xml", L"logo44.png", L"logo150.png"};
+    LONG (WINAPI *get_path)( const WCHAR *, UINT32 *, WCHAR * );
+    WCHAR temp[MAX_PATH], path[MAX_PATH], uri_path[MAX_PATH + 10];
+    HSTRING name = NULL, publisher = NULL, full = NULL, str = NULL;
+    IIterable_Package *packages = NULL;
+    IIterator_Package *iterator = NULL;
+    IPackage *package = NULL, *fresh = NULL, *items[2] = {0};
+    IStorageFolder *folder = NULL;
+    IStorageItem *item = NULL;
+    IPackageId *id = NULL, *id2 = NULL;
+    IUriRuntimeClass *uri = NULL;
+    IUriRuntimeClassFactory *factory;
+    deployment_async *operation = NULL;
+    boolean has_current;
+    BOOL registered = FALSE, directory_created = FALSE;
+    UINT32 length, count;
+    unsigned int i;
+    HRESULT hr;
+    LONG ret;
+
+    WindowsCreateString( L"WineTest.Metadata", 17, &name );
+    WindowsCreateString( L"CN=Wine, O=The Wine Project, C=US", 33, &publisher );
+    WindowsCreateString( full_name, ARRAY_SIZE(full_name) - 1, &full );
+    hr = IPackageManager_FindPackagesByUserSecurityIdNamePublisher( manager, NULL, name, publisher, &packages );
+    ok( hr == S_OK, "Got hr %#lx.\n", hr );
+    if (FAILED(hr)) goto done;
+    hr = IIterable_Package_First( packages, &iterator );
+    ok( hr == S_OK, "Got hr %#lx.\n", hr );
+    if (FAILED(hr)) goto done;
+    hr = IIterator_Package_get_HasCurrent( iterator, &has_current );
+    ok( hr == S_OK, "Got hr %#lx.\n", hr );
+    IIterator_Package_Release( iterator ); iterator = NULL;
+    IIterable_Package_Release( packages ); packages = NULL;
+    if (FAILED(hr) || has_current)
+    {
+        win_skip( "The test package is already registered.\n" );
+        goto done;
+    }
+    GetTempPathW( ARRAY_SIZE(temp), temp );
+    GetTempFileNameW( temp, L"wmd", 0, path );
+    DeleteFileW( path );
+    if (!CreateDirectoryW( path, NULL )) goto done;
+    directory_created = TRUE;
+    wcscpy( temp, path );
+    swprintf( path, ARRAY_SIZE(path), L"%s\\application.exe", temp );
+    if (!load_resource( L"application.exe", L"TESTDLL", path )) goto cleanup;
+    swprintf( path, ARRAY_SIZE(path), L"%s\\AppxManifest.xml", temp );
+    if (!load_resource( L"metadata.xml", (const WCHAR *)RT_RCDATA, path )) goto cleanup;
+    for (i = 2; i < ARRAY_SIZE(files); ++i)
+    {
+        WCHAR resource[40];
+        swprintf( resource, ARRAY_SIZE(resource), L"metadata_%s", files[i] );
+        swprintf( path, ARRAY_SIZE(path), L"%s\\%s", temp, files[i] );
+        if (!load_resource( resource, (const WCHAR *)RT_RCDATA, path )) goto cleanup;
+    }
+    WindowsCreateString( L"Windows.Foundation.Uri", 22, &str );
+    hr = RoGetActivationFactory( str, &IID_IUriRuntimeClassFactory, (void **)&factory );
+    WindowsDeleteString( str ); str = NULL;
+    ok( hr == S_OK, "Got hr %#lx.\n", hr );
+    if (FAILED(hr)) goto cleanup;
+    swprintf( uri_path, ARRAY_SIZE(uri_path), L"file:///%s\\AppxManifest.xml", temp );
+    WindowsCreateString( uri_path, wcslen( uri_path ), &str );
+    hr = IUriRuntimeClassFactory_CreateUri( factory, str, &uri );
+    IUriRuntimeClassFactory_Release( factory );
+    WindowsDeleteString( str ); str = NULL;
+    ok( hr == S_OK, "Got hr %#lx.\n", hr );
+    if (FAILED(hr)) goto cleanup;
+    hr = IPackageManager_RegisterPackageAsync( manager, uri, NULL, DeploymentOptions_DevelopmentMode, &operation );
+    ok( hr == S_OK && operation, "Got hr %#lx, operation %p.\n", hr, operation );
+    if (FAILED(hr) || !operation) goto cleanup;
+    hr = await_deployment( operation );
+    IAsyncOperationWithProgress_DeploymentResult_DeploymentProgress_Release( operation ); operation = NULL;
+    if (hr == HRESULT_FROM_WIN32( ERROR_INSTALL_POLICY_FAILURE ))
+    {
+        win_skip( "Development package registration is disabled.\n" );
+        goto cleanup;
+    }
+    ok( hr == S_OK, "Registration returned %#lx.\n", hr );
+    if (FAILED(hr)) goto cleanup;
+    registered = TRUE;
+    hr = IPackageManager_FindPackageByUserSecurityIdPackageFullName( manager, NULL, full, &package );
+    ok( hr == S_OK && package, "Got hr %#lx, package %p.\n", hr, package );
+    if (FAILED(hr) || !package) goto cleanup;
+    hr = IPackage_get_Id( package, &id );
+    ok( hr == S_OK && id, "Got hr %#lx, id %p.\n", hr, id );
+    if (FAILED(hr) || !id) goto cleanup;
+    hr = IPackage_get_Id( package, &id2 );
+    ok( hr == S_OK && id == id2, "Got hr %#lx, ids %p, %p.\n", hr, id, id2 );
+    if (id2) IPackageId_Release( id2 );
+    check_package_id( id );
+    hr = IPackage_get_InstalledLocation( package, &folder );
+    ok( hr == S_OK && folder, "Got hr %#lx, folder %p.\n", hr, folder );
+    if (folder)
+    {
+        hr = IStorageFolder_QueryInterface( folder, &IID_IStorageItem, (void **)&item );
+        ok( hr == S_OK, "Got hr %#lx.\n", hr );
+        IStorageFolder_Release( folder ); folder = NULL;
+    }
+    hr = IPackageManager_FindPackagesByUserSecurityIdNamePublisher( manager, NULL, name, publisher, &packages );
+    ok( hr == S_OK && packages, "Got hr %#lx, packages %p.\n", hr, packages );
+    if (packages)
+    {
+        hr = IIterable_Package_First( packages, &iterator );
+        ok( hr == S_OK, "Got hr %#lx.\n", hr );
+        if (iterator)
+        {
+            count = 0;
+            hr = IIterator_Package_GetMany( iterator, ARRAY_SIZE(items), items, &count );
+            ok( hr == S_OK && count == 1, "Got hr %#lx, count %u.\n", hr, count );
+            for (i = 0; i < min(count, ARRAY_SIZE(items)); ++i)
+            {
+                ok( items[i] != NULL, "Got NULL item %u.\n", i );
+                if (items[i]) IPackage_Release( items[i] );
+            }
+            hr = IIterator_Package_get_HasCurrent( iterator, &has_current );
+            ok( hr == S_OK && !has_current, "Got hr %#lx, has_current %u.\n", hr, has_current );
+            IIterator_Package_Release( iterator ); iterator = NULL;
+        }
+    }
+    get_path = (void *)GetProcAddress( GetModuleHandleW( L"kernel32.dll" ), "GetPackagePathByFullName" );
+    if (get_path)
+    {
+        length = ARRAY_SIZE(path);
+        ret = get_path( full_name, &length, path );
+        ok( !ret && !wcscmp( path, temp ), "Got ret %ld, path %s.\n", ret, wine_dbgstr_w(path) );
+    }
+    hr = IPackageManager_RemovePackageAsync( manager, full, &operation );
+    ok( hr == S_OK && operation, "Got hr %#lx, operation %p.\n", hr, operation );
+    if (FAILED(hr) || !operation) goto cleanup;
+    hr = await_deployment( operation );
+    IAsyncOperationWithProgress_DeploymentResult_DeploymentProgress_Release( operation ); operation = NULL;
+    ok( hr == S_OK, "Removal returned %#lx.\n", hr );
+    if (FAILED(hr)) goto cleanup;
+    registered = FALSE;
+    if (packages)
+    {
+        hr = IIterable_Package_First( packages, &iterator );
+        ok( hr == S_OK, "Got hr %#lx.\n", hr );
+        if (iterator)
+        {
+            hr = IIterator_Package_get_HasCurrent( iterator, &has_current );
+            ok( hr == S_OK && has_current, "Got hr %#lx, has_current %u.\n", hr, has_current );
+            IIterator_Package_Release( iterator ); iterator = NULL;
+        }
+        IIterable_Package_Release( packages ); packages = NULL;
+    }
+    IPackage_Release( package ); package = NULL;
+    check_package_id( id );
+    if (item)
+    {
+        hr = IStorageItem_get_Path( item, &str );
+        ok( hr == S_OK, "Got hr %#lx.\n", hr );
+        ok( !wcscmp( WindowsGetStringRawBuffer( str, NULL ), temp ), "Got path %s.\n", debugstr_hstring(str) );
+        WindowsDeleteString( str ); str = NULL;
+    }
+    hr = IPackageManager_FindPackageByUserSecurityIdPackageFullName( manager, NULL, full, &fresh );
+    ok( hr == S_OK && !fresh, "Got hr %#lx, package %p.\n", hr, fresh );
+    if (get_path)
+    {
+        length = ARRAY_SIZE(path);
+        ret = get_path( full_name, &length, path );
+        ok( ret == ERROR_NOT_FOUND, "Got ret %ld.\n", ret );
+    }
+    hr = IPackageManager_RemovePackageAsync( manager, full, &operation );
+    ok( hr == S_OK && operation, "Got hr %#lx, operation %p.\n", hr, operation );
+    if (SUCCEEDED(hr) && operation)
+    {
+        hr = await_deployment( operation );
+        ok( hr == HRESULT_FROM_WIN32( ERROR_INSTALL_PACKAGE_NOT_FOUND ), "Got hr %#lx.\n", hr );
+        IAsyncOperationWithProgress_DeploymentResult_DeploymentProgress_Release( operation ); operation = NULL;
+    }
+cleanup:
+    if (registered)
+    {
+        hr = IPackageManager_RemovePackageAsync( manager, full, &operation );
+        if (SUCCEEDED(hr) && operation)
+        {
+            hr = await_deployment( operation );
+            ok( hr == S_OK, "Cleanup removal returned %#lx.\n", hr );
+            if (SUCCEEDED(hr)) registered = FALSE;
+            IAsyncOperationWithProgress_DeploymentResult_DeploymentProgress_Release( operation ); operation = NULL;
+        }
+    }
+done:
+    if (operation) IAsyncOperationWithProgress_DeploymentResult_DeploymentProgress_Release( operation );
+    if (iterator) IIterator_Package_Release( iterator );
+    if (packages) IIterable_Package_Release( packages );
+    if (fresh) IPackage_Release( fresh );
+    if (item) IStorageItem_Release( item );
+    if (id) IPackageId_Release( id );
+    if (package) IPackage_Release( package );
+    if (uri) IUriRuntimeClass_Release( uri );
+    WindowsDeleteString( name ); WindowsDeleteString( publisher ); WindowsDeleteString( full );
+    if (directory_created && !registered) remove_test_directory( temp );
+    else if (registered) trace( "Retaining registered package directory %s.\n", wine_dbgstr_w(temp) );
+}
+
 static void test_package_registration( IPackageManager *manager )
 {
     static const WCHAR full_name[] = L"WineTest.Metadata_1.2.3.4_neutral__1dd93kt3jvn14";
@@ -579,6 +806,7 @@ START_TEST(deployment)
             if (SUCCEEDED(hr))
             {
                 test_package_registration( manager );
+                test_package_metadata( manager );
                 test_deployment_async( manager );
                 IPackageManager_Release( manager );
             }
