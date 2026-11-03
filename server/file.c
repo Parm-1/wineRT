@@ -745,20 +745,34 @@ static struct acl *create_explicit_file_dacl( const struct acl *creator, const s
     return result;
 }
 
+static void copy_file_acl( struct acl *dest, const struct acl *source, data_size_t size )
+{
+    struct ace *ace;
+    unsigned int i;
+
+    memcpy( dest, source, size );
+    dest->size = size;
+    for (i = 0, ace = ace_first( dest ); i < dest->count; i++, ace = ace_next( ace ))
+        if (!(ace->flags & INHERIT_ONLY_ACE)) ace->mask = map_access( ace->mask, &file_type.mapping );
+}
+
 int prepare_file_creation_security( int parent_fd, int directory, unsigned int access,
                                     const struct security_descriptor *creator,
                                     struct file_creation_security *security )
 {
     static const struct security_descriptor empty;
     struct token *token = thread_get_impersonation_token( current );
-    struct security_descriptor *parent = NULL, *sd = NULL, *selection = NULL;
-    const struct acl *parent_acl, *creator_acl, *dacl;
+    struct security_descriptor *parent = NULL, *sd = NULL;
+    const struct acl *parent_acl, *creator_acl, *dacl, *sacl;
     const struct sid *owner, *group;
-    struct acl *inherited = NULL, *explicit_acl = NULL;
-    unsigned int ret, status, granted, control;
+    struct acl *inherited = NULL, *explicit_acl = NULL, *inherited_sacl = NULL;
+    const struct ace *ace;
+    char *ptr;
+    unsigned int ret, status, granted, control, i;
+    data_size_t sacl_size, dacl_size;
     mode_t mode;
     uid_t uid;
-    int present, explicit_dacl;
+    int present, explicit_dacl, explicit_sacl;
 
     memset( security, 0, sizeof(*security) );
     if (!creator) creator = &empty;
@@ -776,9 +790,9 @@ int prepare_file_creation_security( int parent_fd, int directory, unsigned int a
         set_error( STATUS_PRIVILEGE_NOT_HELD );
         goto done;
     }
-    /* SACL assignment and requested automatic inheritance need their own rules. */
-    if ((creator->control & SE_SACL_PRESENT) || (parent->control & SE_SACL_PRESENT) ||
-        (creator->control & (SE_DACL_AUTO_INHERIT_REQ | SE_SACL_AUTO_INHERIT_REQ)))
+    /* Conversion to automatic inheritance needs rules beyond legacy SACL selection. */
+    if ((creator->control & (SE_DACL_AUTO_INHERIT_REQ | SE_SACL_AUTO_INHERITED)) ||
+        (parent->control & SE_SACL_AUTO_INHERITED))
     {
         set_error( STATUS_NOT_IMPLEMENTED );
         goto done;
@@ -824,30 +838,58 @@ int prepare_file_creation_security( int parent_fd, int directory, unsigned int a
         dacl = inherited && inherited->count ? inherited : explicit_dacl ? creator_acl : token_get_default_dacl( token );
         control = (control & ~SE_DACL_DEFAULTED) | SE_DACL_AUTO_INHERITED;
     }
-    if (!(selection = mem_alloc( sizeof(*selection) + (dacl ? dacl->size : 0) ))) goto done;
-    memset( selection, 0, sizeof(*selection) );
-    selection->control = control | SE_DACL_PRESENT;
-    if (dacl)
+    parent_acl = sd_get_sacl( parent, &present );
+    if (!present) parent_acl = NULL;
+    sacl = sd_get_sacl( creator, &explicit_sacl );
+    if (!explicit_sacl) sacl = NULL;
+    if (!(control & SE_SACL_PROTECTED) && (!explicit_sacl || (control & SE_SACL_DEFAULTED)))
     {
-        struct ace *ace;
-        unsigned int i;
-
-        selection->dacl_len = dacl->size;
-        memcpy( selection + 1, dacl, dacl->size );
-        for (i = 0, ace = ace_first( (struct acl *)(selection + 1) ); i < dacl->count; i++, ace = ace_next( ace ))
-            if (!(ace->flags & INHERIT_ONLY_ACE)) ace->mask = map_access( ace->mask, &file_type.mapping );
+        status = inherit_sacl( parent_acl, parent->sacl_len, directory, owner, group,
+                               &file_type.mapping, &inherited_sacl );
+        if (status)
+        {
+            set_error( status );
+            goto done;
+        }
+        if (inherited_sacl && inherited_sacl->count) sacl = inherited_sacl;
     }
-    if (!(sd = merge_security_descriptor( creator, selection, OWNER_SECURITY_INFORMATION |
-                                          GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, token ))) goto done;
+    if (sacl)
+        for (i = 0, ace = ace_first( sacl ); i < sacl->count; i++, ace = ace_next( ace ))
+            if (ace->type != SYSTEM_AUDIT_ACE_TYPE)
+            {
+                set_error( STATUS_NOT_IMPLEMENTED );
+                goto done;
+            }
+
+    control &= ~(SE_SELF_RELATIVE | SE_SACL_PRESENT | SE_SACL_DEFAULTED | SE_SACL_AUTO_INHERIT_REQ);
+    if (sacl) control |= SE_SACL_PRESENT;
+    sacl_size = sacl && sacl->count ? acl_size_used( sacl ) : 0;
+    dacl_size = dacl ? acl_size_used( dacl ) : 0;
+    if (!(sd = mem_alloc( sizeof(*sd) + sid_len( owner ) + sid_len( group ) +
+                          sacl_size + dacl_size ))) goto done;
+    memset( sd, 0, sizeof(*sd) );
+    sd->control = control | SE_DACL_PRESENT;
+    sd->owner_len = sid_len( owner );
+    sd->group_len = sid_len( group );
+    sd->sacl_len = sacl_size;
+    sd->dacl_len = dacl_size;
+    ptr = (char *)(sd + 1);
+    memcpy( ptr, owner, sd->owner_len );
+    ptr += sd->owner_len;
+    memcpy( ptr, group, sd->group_len );
+    ptr += sd->group_len;
+    if (sd->sacl_len) copy_file_acl( (struct acl *)ptr, sacl, sd->sacl_len );
+    ptr += sd->sacl_len;
+    if (sd->dacl_len) copy_file_acl( (struct acl *)ptr, dacl, sd->dacl_len );
     if (!(security->xattr = pack_file_sd_xattr( sd, 0, 0, &security->xattr_size ))) goto done;
     security->sd = sd;
     sd = NULL;
     security->access = (access & MAXIMUM_ALLOWED) ? (access & ~MAXIMUM_ALLOWED) | FILE_ALL_ACCESS : access;
 done:
     free( sd );
-    free( selection );
     free( inherited );
     free( explicit_acl );
+    free( inherited_sacl );
     free( parent );
     return security->sd != NULL;
 }

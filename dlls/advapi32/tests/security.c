@@ -5475,6 +5475,137 @@ done:
     RemoveDirectoryA(path);
 }
 
+static void test_file_creation_sacl(void)
+{
+    DWORD parent_buffer[64], audit_buffer[64], dacl_buffer[64], query_buffer[128], size, revision;
+    ACL *parent_acl = (ACL *)parent_buffer, *audit = (ACL *)audit_buffer, *dacl = (ACL *)dacl_buffer, *result;
+    SECURITY_DESCRIPTOR sd;
+    SECURITY_DESCRIPTOR_CONTROL control;
+    SYSTEM_AUDIT_ACE *ace;
+    TOKEN_USER *user = NULL;
+    HANDLE token = NULL, parent = INVALID_HANDLE_VALUE, file;
+    char temp[MAX_PATH], path[MAX_PATH] = "", child[MAX_PATH];
+    UNICODE_STRING name = RTL_CONSTANT_STRING(L"child");
+    OBJECT_ATTRIBUTES attr;
+    IO_STATUS_BLOCK io;
+    BOOLEAN enabled, previous;
+    BOOL ret, present, defaulted, created, parent_created = FALSE;
+    NTSTATUS status;
+    unsigned int i, directory;
+    int length;
+
+    if (!pRtlAdjustPrivilege) return;
+    status = pRtlAdjustPrivilege(SE_SECURITY_PRIVILEGE, TRUE, FALSE, &previous);
+    if (status)
+    {
+        win_skip("Security privilege is unavailable, status %#lx\n", status);
+        return;
+    }
+    ret = OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token);
+    ok(ret, "Opening process token failed, error %lu\n", GetLastError());
+    if (!ret) goto done;
+    user = get_alloc_token_user(token);
+    if (!user) goto done;
+    GetTempPathA(ARRAY_SIZE(temp), temp);
+    if (!GetTempFileNameA(temp, "sac", 0, path)) goto done;
+    DeleteFileA(path);
+    ret = CreateDirectoryA(path, NULL);
+    ok(ret, "Creating directory failed, error %lu\n", GetLastError());
+    if (!ret) goto done;
+    parent_created = TRUE;
+    length = snprintf(child, sizeof(child), "%s\\child", path);
+    if (length < 0 || (unsigned int)length >= sizeof(child)) goto done;
+    parent = CreateFileA(path, FILE_ALL_ACCESS | ACCESS_SYSTEM_SECURITY, FILE_SHARE_READ |
+                         FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    ok(parent != INVALID_HANDLE_VALUE, "Opening directory failed, error %lu\n", GetLastError());
+    if (parent == INVALID_HANDLE_VALUE) goto done;
+    ret = InitializeAcl(parent_acl, sizeof(parent_buffer), ACL_REVISION) &&
+          AddAuditAccessAceEx(parent_acl, ACL_REVISION, OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE,
+                               FILE_READ_DATA, user->User.Sid, TRUE, TRUE) &&
+          InitializeAcl(dacl, sizeof(dacl_buffer), ACL_REVISION) &&
+          AddAccessAllowedAceEx(dacl, ACL_REVISION, 0, FILE_ALL_ACCESS, user->User.Sid);
+    ok(ret, "Preparing ACLs failed, error %lu\n", GetLastError());
+    if (!ret) goto done;
+    InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION);
+    SetSecurityDescriptorSacl(&sd, TRUE, parent_acl, FALSE);
+    SetSecurityDescriptorControl(&sd, SE_SACL_PROTECTED, SE_SACL_PROTECTED);
+    status = NtSetSecurityObject(parent, SACL_SECURITY_INFORMATION, &sd);
+    ok(!status, "Setting parent SACL returned %#lx\n", status);
+    if (status) goto done;
+    InitializeObjectAttributes(&attr, &name, OBJ_CASE_INSENSITIVE, parent, &sd);
+
+    /* Inherit, explicit null, explicit empty, and explicit audit. */
+    for (i = 0; i < 4; i++)
+    {
+        InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION);
+        InitializeAcl(audit, sizeof(audit_buffer), ACL_REVISION);
+        if (i == 3) AddAuditAccessAceEx(audit, ACL_REVISION, 0, FILE_WRITE_DATA, user->User.Sid, TRUE, TRUE);
+        SetSecurityDescriptorDacl(&sd, TRUE, dacl, FALSE);
+        SetSecurityDescriptorSacl(&sd, i != 0, i < 2 ? NULL : audit, FALSE);
+        for (directory = 0; directory < 2; directory++)
+        {
+            winetest_push_context("SACL case %u, directory %u", i, directory);
+            file = NULL;
+            status = NtCreateFile(&file, FILE_ALL_ACCESS | ACCESS_SYSTEM_SECURITY, &attr, &io, NULL, 0,
+                                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_CREATE,
+                                  directory ? FILE_DIRECTORY_FILE : FILE_NON_DIRECTORY_FILE, NULL, 0);
+            ok(!status, "SACL case %u, directory %u returned %#lx\n", i, directory, status);
+            created = !status && file;
+            if (created)
+            {
+                ok(io.Information == FILE_CREATED, "Unexpected creation information %Iu\n", io.Information);
+                status = NtQuerySecurityObject(file, SACL_SECURITY_INFORMATION, query_buffer, sizeof(query_buffer), &size);
+                ok(!status, "Querying SACL returned %#lx\n", status);
+                if (!status)
+                {
+                    ret = GetSecurityDescriptorControl(query_buffer, &control, &revision);
+                    ok(ret, "Getting descriptor control failed, error %lu\n", GetLastError());
+                    ok(control == (SE_SELF_RELATIVE | (i == 1 ? 0 : SE_SACL_PRESENT)), "Unexpected SACL control %#x\n", control);
+                    ret = GetSecurityDescriptorSacl(query_buffer, &present, &result, &defaulted);
+                    ok(ret && present == (i != 1), "Unexpected SACL presence\n");
+                    if (!present) goto close_child;
+                    ok(!defaulted, "SACL is defaulted\n");
+                    if (i == 2) ok(!result, "Expected no SACL body, got %p\n", result);
+                    else if (result)
+                    {
+                        ok(result->AceCount == 1, "Got %u audit entries\n", result->AceCount);
+                        ok(result->AclSize == sizeof(ACL) + FIELD_OFFSET(SYSTEM_AUDIT_ACE, SidStart) +
+                           GetLengthSid(user->User.Sid), "Unexpected audit ACL size %u\n", result->AclSize);
+                        ret = GetAce(result, 0, (void **)&ace);
+                        ok(ret, "Getting audit entry failed, error %lu\n", GetLastError());
+                        if (ret)
+                        {
+                            ok(ace->Header.AceType == SYSTEM_AUDIT_ACE_TYPE, "Unexpected ACE type %u\n", ace->Header.AceType);
+                            ok(ace->Header.AceFlags == (SUCCESSFUL_ACCESS_ACE_FLAG | FAILED_ACCESS_ACE_FLAG |
+                               (!i && directory ? OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE : 0)),
+                               "Unexpected audit flags %#x\n", ace->Header.AceFlags);
+                            ok(ace->Mask == (i ? FILE_WRITE_DATA : FILE_READ_DATA), "Unexpected audit mask %#lx\n", ace->Mask);
+                            ok(EqualSid(&ace->SidStart, user->User.Sid), "Unexpected audit SID\n");
+                        }
+                    }
+                    else ok(0, "Audit SACL is missing\n");
+                }
+            }
+close_child:
+            if (file) CloseHandle(file);
+            ret = directory ? RemoveDirectoryA(child) : DeleteFileA(child);
+            if (created) ok(ret, "Removing child failed, error %lu\n", GetLastError());
+            winetest_pop_context();
+        }
+    }
+done:
+    if (parent != INVALID_HANDLE_VALUE) CloseHandle(parent);
+    if (parent_created)
+    {
+        ret = RemoveDirectoryA(path);
+        ok(ret, "Removing parent failed, error %lu\n", GetLastError());
+    }
+    free(user);
+    if (token) CloseHandle(token);
+    status = pRtlAdjustPrivilege(SE_SECURITY_PRIVILEGE, previous, FALSE, &enabled);
+    ok(!status, "Restoring security privilege returned %#lx\n", status);
+}
+
 static void test_GetSidSubAuthority(void)
 {
     PSID psid = NULL;
@@ -9412,6 +9543,7 @@ START_TEST(security)
     test_GetSecurityInfo();
     test_file_security_persistence();
     test_file_creation_access();
+    test_file_creation_sacl();
     test_GetSidSubAuthority();
     test_CheckTokenMembership();
     test_EqualSid();
