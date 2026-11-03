@@ -86,6 +86,7 @@ static const struct sid interactive_sid = { SID_REVISION, 1, SECURITY_NT_AUTHORI
 static const struct sid anonymous_logon_sid = { SID_REVISION, 1, SECURITY_NT_AUTHORITY, { SECURITY_ANONYMOUS_LOGON_RID } };
 static const struct sid authenticated_user_sid = { SID_REVISION, 1, SECURITY_NT_AUTHORITY, { SECURITY_AUTHENTICATED_USER_RID } };
 static const struct sid high_label_sid = { SID_REVISION, 1, SECURITY_MANDATORY_LABEL_AUTHORITY, { SECURITY_MANDATORY_HIGH_RID } };
+static const struct sid owner_rights_sid = { SID_REVISION, 1, SECURITY_CREATOR_SID_AUTHORITY, { SECURITY_CREATOR_OWNER_RIGHTS_RID } };
 
 static struct luid prev_luid_value = { 1000, 0 };
 
@@ -1129,13 +1130,25 @@ int token_sid_present( struct token *token, const struct sid *sid, int deny )
     return FALSE;
 }
 
+int token_is_valid_owner( struct token *token, const struct sid *sid )
+{
+    struct group *group;
+
+    if (equal_sid( token->user, sid )) return TRUE;
+
+    LIST_FOR_EACH_ENTRY( group, &token->groups, struct group, entry )
+        if ((group->attrs & SE_GROUP_OWNER) && equal_sid( &group->sid, sid )) return TRUE;
+
+    return FALSE;
+}
+
 /* Checks access to a security descriptor. 'sd' must have been validated by
  * caller. It returns STATUS_SUCCESS if call succeeded or an error indicating
  * the reason. 'status' parameter will indicate if access is granted or denied.
  *
  * If both returned value and 'status' are STATUS_SUCCESS then access is granted.
  */
-static unsigned int token_access_check( struct token *token,
+unsigned int token_access_check( struct token *token,
                                  const struct security_descriptor *sd,
                                  unsigned int desired_access,
                                  struct luid_attr *privs,
@@ -1148,7 +1161,7 @@ static unsigned int token_access_check( struct token *token,
     unsigned int denied_access = 0;
     ULONG i;
     const struct acl *dacl;
-    int dacl_present;
+    int dacl_present, is_owner;
     const struct ace *ace;
     const struct sid *owner;
 
@@ -1223,14 +1236,18 @@ static unsigned int token_access_check( struct token *token,
     /* NOTE: SeTakeOwnershipPrivilege is not checked for here - it is instead
      * checked when a "set owner" call is made, overriding the access rights
      * determined here. */
-    if (token_sid_present( token, owner, FALSE ))
+    is_owner = token_sid_present( token, owner, FALSE );
+    if (is_owner)
     {
-        current_access |= (STANDARD_RIGHTS_REQUIRED | SYNCHRONIZE);
-        if (desired_access == current_access)
+        /* An effective OWNER RIGHTS ACE replaces the owner's implicit rights. */
+        for (i = 0, ace = ace_first( dacl ); i < dacl->count; i++, ace = ace_next( ace ))
         {
-            *granted_access = current_access;
-            return *status = STATUS_SUCCESS;
+            if (ace->flags & INHERIT_ONLY_ACE) continue;
+            if (ace->type != ACCESS_ALLOWED_ACE_TYPE && ace->type != ACCESS_DENIED_ACE_TYPE) continue;
+            if (equal_sid( (const struct sid *)(ace + 1), &owner_rights_sid )) break;
         }
+        if (i == dacl->count) current_access |= READ_CONTROL | WRITE_DAC;
+        if (!(desired_access & ~current_access)) goto done;
     }
 
     /* 4: Grant rights according to the DACL */
@@ -1243,44 +1260,31 @@ static unsigned int token_access_check( struct token *token,
         switch (ace->type)
         {
         case ACCESS_DENIED_ACE_TYPE:
-            if (token_sid_present( token, sid, TRUE ))
+            if (equal_sid( sid, &owner_rights_sid ) ? is_owner : token_sid_present( token, sid, TRUE ))
             {
                 unsigned int access = map_access( ace->mask, mapping );
-                if (desired_access & MAXIMUM_ALLOWED)
-                    denied_access |= access;
-                else
-                {
-                    denied_access |= (access & ~current_access);
-                    if (desired_access & access) goto done;
-                }
+                denied_access |= access & ~current_access;
+                if (!(desired_access & MAXIMUM_ALLOWED) && (desired_access & denied_access)) goto done;
             }
             break;
         case ACCESS_ALLOWED_ACE_TYPE:
-            if (token_sid_present( token, sid, FALSE ))
+            if (equal_sid( sid, &owner_rights_sid ) ? is_owner : token_sid_present( token, sid, FALSE ))
             {
                 unsigned int access = map_access( ace->mask, mapping );
-                if (desired_access & MAXIMUM_ALLOWED)
-                    current_access |= access;
-                else
-                    current_access |= (access & ~denied_access);
+                current_access |= access & ~denied_access;
             }
             break;
         }
 
         /* don't bother carrying on checking if we've already got all of
             * rights we need */
-        if (desired_access == *granted_access)
+        if (!(desired_access & ~current_access))
             break;
     }
 
 done:
-    if (desired_access & MAXIMUM_ALLOWED)
-        *granted_access = current_access & ~denied_access;
-    else
-        if ((current_access & desired_access) == desired_access)
-            *granted_access = current_access & desired_access;
-        else
-            *granted_access = 0;
+    if (!(desired_access & ~(current_access | MAXIMUM_ALLOWED)))
+        *granted_access = (desired_access & MAXIMUM_ALLOWED) ? current_access : desired_access;
 
     *status = *granted_access ? STATUS_SUCCESS : STATUS_ACCESS_DENIED;
     return STATUS_SUCCESS;

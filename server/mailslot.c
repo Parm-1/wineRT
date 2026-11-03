@@ -78,7 +78,8 @@ static unsigned int mailslot_map_access( struct object *obj, unsigned int access
 static WCHAR *mailslot_get_full_name( struct object *obj, data_size_t max, data_size_t *len );
 static int mailslot_link_name( struct object *obj, struct object_name *name, struct object *parent );
 static struct object *mailslot_open_file( struct object *obj, unsigned int access,
-                                          unsigned int sharing, unsigned int options );
+                                          unsigned int sharing, unsigned int options,
+                                          struct file_open_access *granted );
 static void mailslot_destroy( struct object * );
 
 static const struct object_ops mailslot_ops =
@@ -172,7 +173,8 @@ static bool mailslot_device_init( struct object *obj, const void *init_data );
 static struct object *mailslot_device_lookup_name( struct object *obj, struct unicode_str *name,
                                                    unsigned int attr, struct object *root );
 static struct object *mailslot_device_open_file( struct object *obj, unsigned int access,
-                                                 unsigned int sharing, unsigned int options );
+                                                 unsigned int sharing, unsigned int options,
+                                                 struct file_open_access *granted );
 static void mailslot_device_destroy( struct object *obj );
 
 static const struct object_ops mailslot_device_ops =
@@ -404,7 +406,8 @@ static int mailslot_link_name( struct object *obj, struct object_name *name, str
 }
 
 static struct object *mailslot_open_file( struct object *obj, unsigned int access,
-                                          unsigned int sharing, unsigned int options )
+                                          unsigned int sharing, unsigned int options,
+                                          struct file_open_access *granted )
 {
     struct mailslot *mailslot = (struct mailslot *)obj;
     struct mail_writer *writer;
@@ -476,7 +479,8 @@ static struct object *mailslot_device_lookup_name( struct object *obj, struct un
 }
 
 static struct object *mailslot_device_open_file( struct object *obj, unsigned int access,
-                                                 unsigned int sharing, unsigned int options )
+                                                 unsigned int sharing, unsigned int options,
+                                                 struct file_open_access *granted )
 {
     struct mailslot_device_file *file;
 

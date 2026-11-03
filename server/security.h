@@ -71,11 +71,16 @@ extern struct token *token_duplicate( struct token *src_token, unsigned primary,
 extern int token_check_privileges( struct token *token, int all_required,
                                    const struct luid_attr *reqprivs,
                                    unsigned int count, struct luid_attr *usedprivs );
+extern unsigned int token_access_check( struct token *token, const struct security_descriptor *sd,
+                                        unsigned int desired_access, struct luid_attr *privs,
+                                        unsigned int *priv_count, const struct generic_map *mapping,
+                                        unsigned int *granted_access, unsigned int *status );
 extern const struct acl *token_get_default_dacl( struct token *token );
 extern const struct sid *token_get_owner( struct token *token );
 extern const struct sid *token_get_primary_group( struct token *token );
 extern unsigned int token_get_session_id( struct token *token );
 extern int token_sid_present( struct token *token, const struct sid *sid, int deny );
+extern int token_is_valid_owner( struct token *token, const struct sid *sid );
 extern int token_has_package( struct token *token );
 extern int token_filter_package( struct token *token, const struct security_descriptor *sd );
 

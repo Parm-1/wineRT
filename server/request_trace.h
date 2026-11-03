@@ -641,6 +641,7 @@ static void dump_create_file_request( const struct create_file_request *req )
 static void dump_create_file_reply( const struct create_file_reply *req )
 {
     fprintf( stderr, " handle=%04x", req->handle );
+    fprintf( stderr, ", created=%d", req->created );
 }
 
 static void dump_open_file_object_request( const struct open_file_object_request *req )
@@ -686,6 +687,7 @@ static void dump_get_handle_unix_name_reply( const struct get_handle_unix_name_r
 static void dump_get_handle_fd_request( const struct get_handle_fd_request *req )
 {
     fprintf( stderr, " handle=%04x", req->handle );
+    fprintf( stderr, ", access=%08x", req->access );
 }
 
 static void dump_get_handle_fd_reply( const struct get_handle_fd_reply *req )
@@ -3579,6 +3581,13 @@ static void dump_get_token_package_reply( const struct get_token_package_reply *
     dump_varargs_unicode_str( ", names=", cur_size );
 }
 
+static void dump_set_fd_readonly_request( const struct set_fd_readonly_request *req )
+{
+    fprintf( stderr, " handle=%04x", req->handle );
+    fprintf( stderr, ", readonly=%d", req->readonly );
+    fprintf( stderr, ", mask=%08x", req->mask );
+}
+
 typedef void (*dump_func)( const void *req );
 
 static const dump_func req_dumpers[REQ_NB_REQUESTS] =
@@ -3894,6 +3903,7 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_register_process_pidfd_request,
     (dump_func)dump_create_package_token_request,
     (dump_func)dump_get_token_package_request,
+    (dump_func)dump_set_fd_readonly_request,
 };
 
 static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
@@ -4209,6 +4219,7 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
     NULL,
     (dump_func)dump_create_package_token_reply,
     (dump_func)dump_get_token_package_reply,
+    NULL,
 };
 
 static const char * const req_names[REQ_NB_REQUESTS] =
@@ -4524,6 +4535,7 @@ static const char * const req_names[REQ_NB_REQUESTS] =
     "register_process_pidfd",
     "create_package_token",
     "get_token_package",
+    "set_fd_readonly",
 };
 
 static const struct
@@ -4606,6 +4618,7 @@ static const struct
     { "INVALID_PIPE_STATE",          STATUS_INVALID_PIPE_STATE },
     { "INVALID_READ_MODE",           STATUS_INVALID_READ_MODE },
     { "INVALID_SECURITY_DESCR",      STATUS_INVALID_SECURITY_DESCR },
+    { "INVALID_SID",                 STATUS_INVALID_SID },
     { "INVALID_STATE_TRANSITION",    STATUS_INVALID_STATE_TRANSITION },
     { "INVALID_USER_BUFFER",         STATUS_INVALID_USER_BUFFER },
     { "IO_REPARSE_DATA_INVALID",     STATUS_IO_REPARSE_DATA_INVALID },

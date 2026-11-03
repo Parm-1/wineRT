@@ -6020,6 +6020,65 @@ static void test_query_ea(void)
 #undef EA_BUFFER_SIZE
 }
 
+static void test_file_overwrite_access(void)
+{
+    OBJECT_BASIC_INFORMATION basic;
+    FILE_STANDARD_INFORMATION standard;
+    WCHAR path[MAX_PATH], temp[MAX_PATH];
+    OBJECT_ATTRIBUTES attr;
+    UNICODE_STRING name;
+    IO_STATUS_BLOCK io;
+    HANDLE file, other = NULL;
+    NTSTATUS status;
+    DWORD written;
+    BOOL ret;
+
+    GetTempPathW(ARRAY_SIZE(temp), temp);
+    if (!GetTempFileNameW(temp, L"owa", 0, path))
+    {
+        skip("GetTempFileNameW failed, error %lu\n", GetLastError());
+        return;
+    }
+    file = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                       NULL, OPEN_EXISTING, 0, NULL);
+    ok(file != INVALID_HANDLE_VALUE, "CreateFileW failed, error %lu\n", GetLastError());
+    if (file == INVALID_HANDLE_VALUE) goto done;
+    ret = WriteFile(file, "data", 4, &written, NULL);
+    ok(ret, "WriteFile failed, error %lu\n", GetLastError());
+    ok(written == 4, "Wrote %lu bytes\n", written);
+    CloseHandle(file);
+
+    ret = pRtlDosPathNameToNtPathName_U(path, &name, NULL, NULL);
+    ok(ret, "Failed to convert temporary path\n");
+    if (!ret) goto done;
+    InitializeObjectAttributes(&attr, &name, OBJ_CASE_INSENSITIVE, NULL, NULL);
+    status = pNtCreateFile(&file, FILE_READ_DATA | READ_CONTROL, &attr, &io, NULL, 0,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           FILE_OVERWRITE, FILE_NON_DIRECTORY_FILE, NULL, 0);
+    ok(!status, "NtCreateFile returned %#lx\n", status);
+    if (!status)
+    {
+        status = NtQueryObject(file, ObjectBasicInformation, &basic, sizeof(basic), NULL);
+        ok(!status, "NtQueryObject returned %#lx\n", status);
+        if (!status)
+            ok(basic.GrantedAccess == (FILE_READ_DATA | READ_CONTROL), "Granted access %#lx\n", basic.GrantedAccess);
+        status = pNtQueryInformationFile(file, &io, &standard, sizeof(standard), FileStandardInformation);
+        ok(!status, "NtQueryInformationFile returned %#lx\n", status);
+        if (!status)
+            ok(!standard.EndOfFile.QuadPart, "File length is %s\n", wine_dbgstr_longlong(standard.EndOfFile.QuadPart));
+
+        /* The returned read handle keeps read sharing after truncation. */
+        status = pNtCreateFile(&other, FILE_READ_DATA, &attr, &io, NULL, 0, FILE_SHARE_READ,
+                               FILE_OPEN, FILE_NON_DIRECTORY_FILE, NULL, 0);
+        ok(!status, "Read-sharing open returned %#lx\n", status);
+        if (!status) CloseHandle(other);
+        CloseHandle(file);
+    }
+    pRtlFreeUnicodeString(&name);
+done:
+    DeleteFileW(path);
+}
+
 static void test_file_readonly_access(void)
 {
     static const DWORD default_sharing = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
@@ -7653,6 +7712,7 @@ START_TEST(file)
     test_file_stat_information();
     test_dotfile_file_attributes();
     test_file_mode();
+    test_file_overwrite_access();
     test_file_readonly_access();
     test_query_volume_information_file();
     test_query_attribute_information_file();

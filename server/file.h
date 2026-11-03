@@ -90,11 +90,29 @@ struct fd_ops
 
 /* file descriptor functions */
 
+struct file_creation_security
+{
+    struct security_descriptor *sd;
+    void *xattr;
+    size_t xattr_size;
+    unsigned int access;
+};
+
 extern struct fd *alloc_pseudo_fd( const struct fd_ops *fd_user_ops, struct object *user,
                                    unsigned int options );
 extern struct fd *open_fd( struct fd *root, const char *name, struct unicode_str nt_name,
                            mode_t *mode, unsigned int access, unsigned int sharing,
-                           unsigned int disposition, unsigned int options );
+                           unsigned int disposition, unsigned int options,
+                           const struct security_descriptor *creator,
+                           struct security_descriptor **sd, struct file_open_access *granted );
+extern void finish_file_creation( struct file_open_access *granted, int published );
+extern int check_file_access( int unix_fd, int parent_fd, unsigned int *access,
+                              struct security_descriptor **sd );
+extern int prepare_file_creation_security( int parent_fd, int directory, unsigned int access,
+                                           const struct security_descriptor *creator,
+                                           struct file_creation_security *security );
+extern int store_file_creation_security( int unix_fd, struct file_creation_security *security,
+                                         mode_t mode, uid_t uid );
 extern struct fd *create_anonymous_fd( const struct fd_ops *fd_user_ops,
                                        int unix_fd, struct object *user, unsigned int options );
 extern struct fd *dup_fd_object( struct fd *orig, unsigned int access, unsigned int sharing,
@@ -102,6 +120,7 @@ extern struct fd *dup_fd_object( struct fd *orig, unsigned int access, unsigned 
 extern struct fd *get_fd_object_for_mapping( struct fd *fd, unsigned int access, unsigned int sharing );
 extern void *get_fd_user( struct fd *fd );
 extern void set_fd_user( struct fd *fd, const struct fd_ops *ops, struct object *user );
+extern void restrict_fd_access( struct fd *fd, unsigned int access );
 extern unsigned int get_fd_options( struct fd *fd );
 extern unsigned int get_fd_comp_flags( struct fd *fd );
 extern int is_fd_overlapped( struct fd *fd );
