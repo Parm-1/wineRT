@@ -225,10 +225,9 @@ static int acl_is_valid( const struct acl *acl, data_size_t size )
     ULONG i;
     const struct ace *ace;
 
-    if (size < sizeof(*acl)) return FALSE;
+    if (size < sizeof(*acl) || acl->size < sizeof(*acl) || acl->size > size) return FALSE;
 
-    size = min(size, MAX_ACL_LEN);
-    size -= sizeof(*acl);
+    size = acl->size - sizeof(*acl);
 
     for (i = 0, ace = ace_first( acl ); i < acl->count; i++, ace = ace_next( ace ))
     {
