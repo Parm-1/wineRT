@@ -1139,7 +1139,7 @@ BOOL WINAPI MakeAbsoluteSD ( PSECURITY_DESCRIPTOR rel_descr, PSECURITY_DESCRIPTO
 BOOL WINAPI MakeSelfRelativeSD( PSECURITY_DESCRIPTOR abs_descr, PSECURITY_DESCRIPTOR rel_descr,
                                 LPDWORD len )
 {
-    return set_ntstatus( RtlMakeSelfRelativeSD( abs_descr, rel_descr, len ));
+    return set_ntstatus( RtlAbsoluteToSelfRelativeSD( abs_descr, rel_descr, len ));
 }
 
 /******************************************************************************
