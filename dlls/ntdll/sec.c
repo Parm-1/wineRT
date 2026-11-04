@@ -3,6 +3,7 @@
  *
  *	Copyright 1996-1998 Marcus Meissner
  * 	Copyright 2003 CodeWeavers Inc. (Ulrich Czekalla)
+ *      Copyright 2026 Parminder Sandhal
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -34,6 +35,7 @@
 #include "symcrypt.h"
 #include "wine/exception.h"
 #include "wine/debug.h"
+#include "wine/rbtree.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(ntdll);
 
@@ -1852,17 +1854,434 @@ NTSTATUS WINAPI RtlQueryInformationAcl(
     return status;
 }
 
-NTSTATUS WINAPI RtlConvertToAutoInheritSecurityObject(
-        PSECURITY_DESCRIPTOR pdesc,
-        PSECURITY_DESCRIPTOR cdesc,
-        PSECURITY_DESCRIPTOR* ndesc,
-        GUID* objtype,
-        BOOL isdir,
-        PGENERIC_MAPPING genmap )
+struct security_ace
 {
-    FIXME("%p %p %p %p %d %p - stub\n", pdesc, cdesc, ndesc, objtype, isdir, genmap);
+    ACE_HEADER header;
+    ACCESS_MASK mask;
+};
 
-    return STATUS_NOT_IMPLEMENTED;
+struct inherited_security_ace
+{
+    struct rb_entry entry, effective_entry;
+    struct security_ace *ace;
+};
+
+struct security_acl_builder
+{
+    struct rb_tree tree, effective_tree;
+    struct inherited_security_ace *entries;
+    struct security_ace *scratch;
+    ACL *acl;
+    SIZE_T capacity, used;
+};
+
+static const struct security_ace *next_security_ace( const struct security_ace *ace )
+{
+    return (const struct security_ace *)((const BYTE *)ace + ace->header.AceSize);
+}
+
+static NTSTATUS validate_conversion_acl( const ACL *acl )
+{
+    const ACE_HEADER *ace;
+    const SID *sid;
+    SIZE_T remaining;
+    unsigned int i;
+
+    if (!acl) return STATUS_SUCCESS;
+    if (acl->AclSize < sizeof(*acl) || acl->AclRevision < MIN_ACL_REVISION ||
+        acl->AclRevision > MAX_ACL_REVISION) return STATUS_INVALID_ACL;
+    remaining = acl->AclSize - sizeof(*acl);
+    for (i = 0, ace = (const ACE_HEADER *)(acl + 1); i < acl->AceCount; i++)
+    {
+        if (remaining < sizeof(*ace) || ace->AceSize < sizeof(*ace) ||
+            ace->AceSize > remaining || ace->AceSize % sizeof(DWORD)) return STATUS_INVALID_ACL;
+        switch (ace->AceType)
+        {
+        case ACCESS_ALLOWED_ACE_TYPE:
+        case ACCESS_DENIED_ACE_TYPE:
+        case SYSTEM_AUDIT_ACE_TYPE:
+        case ACCESS_ALLOWED_CALLBACK_ACE_TYPE:
+            if (ace->AceSize < sizeof(struct security_ace) + offsetof(SID, SubAuthority))
+                return STATUS_INVALID_ACL;
+            sid = (const SID *)((const struct security_ace *)ace + 1);
+            if (sid->Revision != SID_REVISION || sid->SubAuthorityCount > SID_MAX_SUB_AUTHORITIES ||
+                RtlLengthSid( (SID *)sid ) > ace->AceSize - sizeof(struct security_ace)) return STATUS_INVALID_ACL;
+            break;
+        }
+        remaining -= ace->AceSize;
+        ace = (const ACE_HEADER *)((const BYTE *)ace + ace->AceSize);
+    }
+    return STATUS_SUCCESS;
+}
+
+static int compare_inherited_security_ace( const void *key, const struct rb_entry *entry )
+{
+    const struct security_ace *a = key;
+    const struct security_ace *b = RB_ENTRY_VALUE( entry, const struct inherited_security_ace, entry )->ace;
+
+    if (a->header.AceSize != b->header.AceSize) return a->header.AceSize < b->header.AceSize ? -1 : 1;
+    return memcmp( a, b, a->header.AceSize );
+}
+
+static int compare_effective_security_ace( const void *key, const struct rb_entry *entry )
+{
+    const struct security_ace *a = key;
+    const struct security_ace *b = RB_ENTRY_VALUE( entry, const struct inherited_security_ace, effective_entry )->ace;
+    unsigned int inheritance = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE | NO_PROPAGATE_INHERIT_ACE | INHERIT_ONLY_ACE;
+
+    if (a->header.AceSize != b->header.AceSize) return a->header.AceSize < b->header.AceSize ? -1 : 1;
+    if (a->header.AceType != b->header.AceType) return a->header.AceType < b->header.AceType ? -1 : 1;
+    if ((a->header.AceFlags & ~inheritance) != (b->header.AceFlags & ~inheritance))
+        return (a->header.AceFlags & ~inheritance) < (b->header.AceFlags & ~inheritance) ? -1 : 1;
+    return memcmp( &a->mask, &b->mask, a->header.AceSize - offsetof(struct security_ace, mask) );
+}
+
+static NTSTATUS append_inherited_security_ace( struct security_acl_builder *builder,
+                                              const struct security_ace *source, BYTE flags,
+                                              ACCESS_MASK mask, const SID *sid )
+{
+    const SID *original = (const SID *)(source + 1);
+    SIZE_T original_size = RtlLengthSid( (SID *)original ), sid_size = RtlLengthSid( (SID *)sid );
+    SIZE_T tail_size = source->header.AceSize - sizeof(*source) - original_size;
+    SIZE_T size = sizeof(*source) + sid_size + tail_size;
+    struct inherited_security_ace *entry;
+    struct security_ace *ace = builder->scratch;
+
+    if (size > MAXWORD) return STATUS_INVALID_ACL;
+    *ace = *source;
+    ace->header.AceSize = size;
+    ace->header.AceFlags = flags;
+    ace->mask = mask;
+    memcpy( ace + 1, sid, sid_size );
+    memcpy( (BYTE *)(ace + 1) + sid_size, (const BYTE *)(source + 1) + original_size, tail_size );
+    if (!(flags & INHERIT_ONLY_ACE) && rb_get( &builder->effective_tree, ace ))
+    {
+        if (!(flags & (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE))) return STATUS_SUCCESS;
+        ace->header.AceFlags |= INHERIT_ONLY_ACE;
+    }
+    if (rb_get( &builder->tree, ace )) return STATUS_SUCCESS;
+    if (size > builder->capacity - builder->used) return STATUS_INVALID_ACL;
+    entry = &builder->entries[builder->acl->AceCount];
+    entry->ace = (struct security_ace *)((BYTE *)builder->acl + builder->used);
+    memcpy( entry->ace, ace, size );
+    rb_put( &builder->tree, entry->ace, &entry->entry );
+    if (!(ace->header.AceFlags & INHERIT_ONLY_ACE))
+        rb_put( &builder->effective_tree, entry->ace, &entry->effective_entry );
+    builder->used += size;
+    builder->acl->AceCount++;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS inherit_security_acl( const ACL *parent, BOOL is_dir, const SID *owner, const SID *group,
+                                     GENERIC_MAPPING *mapping, ACL **result )
+{
+    static const SID_IDENTIFIER_AUTHORITY creator = { SECURITY_CREATOR_SID_AUTHORITY };
+    struct security_acl_builder builder;
+    const struct security_ace *ace;
+    const SID *sid, *mapped_sid;
+    SIZE_T entries_size, entry_count = 0, scratch_size = sizeof(*ace) + SECURITY_MAX_SID_SIZE;
+    SIZE_T capacity = sizeof(ACL), size;
+    ACCESS_MASK mask;
+    NTSTATUS status = STATUS_SUCCESS;
+    unsigned int i;
+    BYTE flags;
+    void *workspace;
+
+    *result = NULL;
+    if (!parent) return STATUS_SUCCESS;
+    for (i = 0, ace = (const struct security_ace *)(parent + 1); i < parent->AceCount; i++, ace = next_security_ace( ace ))
+    {
+        flags = ace->header.AceFlags;
+        if (!(flags & (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE))) continue;
+        if (!is_dir && !(flags & OBJECT_INHERIT_ACE)) continue;
+        if (is_dir && !(flags & CONTAINER_INHERIT_ACE) && (flags & NO_PROPAGATE_INHERIT_ACE)) continue;
+        if (ace->header.AceType > SYSTEM_AUDIT_ACE_TYPE) return STATUS_NOT_IMPLEMENTED;
+        size = ace->header.AceSize - RtlLengthSid( (SID *)(ace + 1) ) + SECURITY_MAX_SID_SIZE;
+        scratch_size = max( scratch_size, size );
+        capacity += 2 * size;
+        entry_count += 2;
+    }
+    if (!entry_count) return STATUS_SUCCESS;
+    capacity = min( capacity, MAXWORD );
+    scratch_size = (scratch_size + sizeof(DWORD) - 1) & ~(sizeof(DWORD) - 1);
+    entries_size = entry_count * sizeof(*builder.entries);
+    if (!(workspace = RtlAllocateHeap( GetProcessHeap(), 0, entries_size + scratch_size + capacity )))
+        return STATUS_NO_MEMORY;
+    builder.entries = workspace;
+    builder.scratch = (struct security_ace *)((BYTE *)workspace + entries_size);
+    builder.acl = (ACL *)((BYTE *)builder.scratch + scratch_size);
+    builder.capacity = capacity;
+    builder.used = sizeof(ACL);
+    memset( builder.acl, 0, sizeof(*builder.acl) );
+    builder.acl->AclRevision = parent->AclRevision;
+    rb_init( &builder.tree, compare_inherited_security_ace );
+    rb_init( &builder.effective_tree, compare_effective_security_ace );
+
+    for (i = 0, ace = (const struct security_ace *)(parent + 1); i < parent->AceCount; i++, ace = next_security_ace( ace ))
+    {
+        flags = ace->header.AceFlags;
+        if (!(flags & (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE))) continue;
+        if (!is_dir && !(flags & OBJECT_INHERIT_ACE)) continue;
+        if (is_dir && !(flags & CONTAINER_INHERIT_ACE) && (flags & NO_PROPAGATE_INHERIT_ACE)) continue;
+        sid = mapped_sid = (const SID *)(ace + 1);
+        flags |= INHERITED_ACE;
+        if (is_dir && !(flags & CONTAINER_INHERIT_ACE))
+        {
+            status = append_inherited_security_ace( &builder, ace, flags | INHERIT_ONLY_ACE, ace->mask, sid );
+            if (status) break;
+            continue;
+        }
+        flags &= ~INHERIT_ONLY_ACE;
+        if (!is_dir || (flags & NO_PROPAGATE_INHERIT_ACE))
+            flags &= ~(OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE | NO_PROPAGATE_INHERIT_ACE);
+        if (sid->SubAuthorityCount == 1 && !memcmp( &sid->IdentifierAuthority, &creator, sizeof(creator) ))
+        {
+            switch (sid->SubAuthority[0])
+            {
+            case SECURITY_CREATOR_OWNER_RID: mapped_sid = owner; break;
+            case SECURITY_CREATOR_GROUP_RID: mapped_sid = group; break;
+            case SECURITY_CREATOR_OWNER_SERVER_RID:
+            case SECURITY_CREATOR_GROUP_SERVER_RID: status = STATUS_NOT_IMPLEMENTED; break;
+            }
+            if (status) break;
+            if (!mapped_sid) { status = STATUS_INVALID_SID; break; }
+        }
+        mask = ace->mask;
+        RtlMapGenericMask( &mask, mapping );
+        if ((flags & (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE)) && (mask != ace->mask || mapped_sid != sid))
+        {
+            status = append_inherited_security_ace( &builder, ace,
+                    flags & ~(OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE), mask, mapped_sid );
+            if (status) break;
+            status = append_inherited_security_ace( &builder, ace, flags | INHERIT_ONLY_ACE, ace->mask, sid );
+        }
+        else status = append_inherited_security_ace( &builder, ace, flags, mask, mapped_sid );
+        if (status) break;
+    }
+    if (!status)
+    {
+        builder.acl->AclSize = builder.used;
+        if ((*result = RtlAllocateHeap( GetProcessHeap(), 0, builder.used ))) memcpy( *result, builder.acl, builder.used );
+        else status = STATUS_NO_MEMORY;
+    }
+    RtlFreeHeap( GetProcessHeap(), 0, workspace );
+    return status;
+}
+
+struct conversion_ace
+{
+    const struct security_ace *ace;
+    ACCESS_MASK mask;
+    unsigned int index, group;
+};
+
+struct conversion_group
+{
+    const struct security_ace *ace;
+    ACCESS_MASK available, inherited;
+    BOOL matched;
+};
+
+/* Masks are accumulated separately: one ACE can be equivalent to several
+ * entries. The index never determines the order of the returned ACL. */
+static int compare_conversion_key( const struct security_ace *a, const struct security_ace *b )
+{
+    BYTE a_flags = a->header.AceFlags & ~INHERITED_ACE, b_flags = b->header.AceFlags & ~INHERITED_ACE;
+
+    if (a->header.AceType != b->header.AceType) return a->header.AceType < b->header.AceType ? -1 : 1;
+    if (a_flags != b_flags) return a_flags < b_flags ? -1 : 1;
+    if (a->header.AceSize != b->header.AceSize) return a->header.AceSize < b->header.AceSize ? -1 : 1;
+    return memcmp( a + 1, b + 1, a->header.AceSize - sizeof(*a) );
+}
+
+static int __cdecl compare_conversion_ace( const void *a, const void *b )
+{
+    return compare_conversion_key( ((const struct conversion_ace *)a)->ace, ((const struct conversion_ace *)b)->ace );
+}
+
+static int __cdecl compare_conversion_group( const void *key, const void *entry )
+{
+    return compare_conversion_key( key, ((const struct conversion_group *)entry)->ace );
+}
+
+static int __cdecl compare_conversion_index( const void *a, const void *b )
+{
+    unsigned int left = ((const struct conversion_ace *)a)->index, right = ((const struct conversion_ace *)b)->index;
+    return left < right ? -1 : left > right;
+}
+
+static NTSTATUS convert_security_acl( const ACL *parent, const ACL *current, BOOL is_dir,
+                                     const SID *owner, const SID *group, GENERIC_MAPPING *mapping,
+                                     ACL **result, BOOL *protect )
+{
+    struct conversion_ace *entries = NULL;
+    struct conversion_group *groups = NULL, *matched;
+    const struct security_ace *ace;
+    struct security_ace *out;
+    ACL *inherited = NULL, *converted;
+    unsigned int i, group_count = 0, types_after = 0;
+    SIZE_T size;
+    ACCESS_MASK residual;
+    BOOL found;
+    NTSTATUS status = STATUS_SUCCESS;
+
+    *result = NULL;
+    *protect = FALSE;
+    if (!current || !current->AceCount || !parent || !parent->AceCount) goto protected;
+    for (i = 0, ace = (const struct security_ace *)(current + 1); i < current->AceCount; i++, ace = next_security_ace( ace ))
+    {
+        if (ace->header.AceType == ACCESS_ALLOWED_CALLBACK_ACE_TYPE) goto protected;
+        if (ace->header.AceType > SYSTEM_AUDIT_ACE_TYPE) return STATUS_NOT_IMPLEMENTED;
+    }
+    for (i = 0, ace = (const struct security_ace *)(parent + 1); i < parent->AceCount; i++, ace = next_security_ace( ace ))
+        if ((ace->header.AceFlags & (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE)) &&
+            ace->header.AceType == ACCESS_ALLOWED_CALLBACK_ACE_TYPE) goto protected;
+    if ((status = inherit_security_acl( parent, is_dir, owner, group, mapping, &inherited ))) goto done;
+    if (!inherited || !inherited->AceCount) goto protected;
+    if (!(entries = RtlAllocateHeap( GetProcessHeap(), 0, current->AceCount * sizeof(*entries) )) ||
+        !(groups = RtlAllocateHeap( GetProcessHeap(), HEAP_ZERO_MEMORY, current->AceCount * sizeof(*groups) )))
+    {
+        status = STATUS_NO_MEMORY;
+        goto done;
+    }
+    for (i = 0, ace = (const struct security_ace *)(current + 1); i < current->AceCount; i++, ace = next_security_ace( ace ))
+    {
+        entries[i].ace = ace;
+        entries[i].mask = ace->mask;
+        entries[i].index = i;
+        if (!(ace->header.AceFlags & INHERIT_ONLY_ACE)) RtlMapGenericMask( &entries[i].mask, mapping );
+    }
+    qsort( entries, current->AceCount, sizeof(*entries), compare_conversion_ace );
+    for (i = 0; i < current->AceCount; i++)
+    {
+        if (!group_count || compare_conversion_key( groups[group_count - 1].ace, entries[i].ace ))
+            groups[group_count++].ace = entries[i].ace;
+        entries[i].group = group_count - 1;
+        groups[group_count - 1].available |= entries[i].mask;
+    }
+    for (i = 0, ace = (const struct security_ace *)(inherited + 1); i < inherited->AceCount; i++, ace = next_security_ace( ace ))
+    {
+        matched = bsearch( ace, groups, group_count, sizeof(*groups), compare_conversion_group );
+        if (!ace->mask || !matched || (ace->mask & ~matched->available)) goto protected;
+        matched->inherited |= ace->mask;
+        matched->matched = TRUE;
+    }
+    qsort( entries, current->AceCount, sizeof(*entries), compare_conversion_index );
+    /* Inherited entries follow the parent order. Extracting them must not move
+     * an allow past an explicit deny, or vice versa. */
+    for (i = current->AceCount; i; i--)
+    {
+        const struct conversion_ace *entry = &entries[i - 1];
+        unsigned int type = entry->ace->header.AceType;
+
+        matched = &groups[entry->group];
+        found = matched->matched && (!entry->mask || (entry->mask & matched->inherited));
+        if (found && (types_after & ~(1u << type))) goto protected;
+        if (!found || (entry->mask & ~matched->inherited)) types_after |= 1u << type;
+    }
+    size = inherited->AclSize;
+    for (i = 0; i < current->AceCount; i++)
+    {
+        matched = &groups[entries[i].group];
+        if ((entries[i].mask & ~matched->inherited) || (!entries[i].mask && !matched->matched))
+            size += entries[i].ace->header.AceSize;
+    }
+    if (size > MAXWORD) { status = STATUS_INVALID_ACL; goto done; }
+    if (!(converted = RtlAllocateHeap( GetProcessHeap(), 0, size ))) { status = STATUS_NO_MEMORY; goto done; }
+    memset( converted, 0, sizeof(*converted) );
+    converted->AclRevision = max( current->AclRevision, inherited->AclRevision );
+    converted->AclSize = size;
+    out = (struct security_ace *)(converted + 1);
+    for (i = 0; i < current->AceCount; i++)
+    {
+        matched = &groups[entries[i].group];
+        residual = entries[i].mask & ~matched->inherited;
+        if (!residual && (entries[i].mask || matched->matched)) continue;
+        memcpy( out, entries[i].ace, entries[i].ace->header.AceSize );
+        out->header.AceFlags &= ~INHERITED_ACE;
+        out->mask = residual;
+        out = (struct security_ace *)next_security_ace( out );
+        converted->AceCount++;
+    }
+    memcpy( out, inherited + 1, inherited->AclSize - sizeof(*inherited) );
+    converted->AceCount += inherited->AceCount;
+    *result = converted;
+    goto done;
+protected:
+    *protect = TRUE;
+done:
+    RtlFreeHeap( GetProcessHeap(), 0, groups );
+    RtlFreeHeap( GetProcessHeap(), 0, entries );
+    RtlFreeHeap( GetProcessHeap(), 0, inherited );
+    return status;
+}
+
+NTSTATUS WINAPI RtlConvertToAutoInheritSecurityObject( PSECURITY_DESCRIPTOR parent,
+        PSECURITY_DESCRIPTOR current, PSECURITY_DESCRIPTOR *result, GUID *type,
+        BOOL is_dir, PGENERIC_MAPPING mapping )
+{
+    SECURITY_DESCRIPTOR absolute;
+    ACL *parent_dacl = NULL, *parent_sacl = NULL, *dacl = NULL, *sacl = NULL;
+    SECURITY_DESCRIPTOR *input = current;
+    SECURITY_DESCRIPTOR_RELATIVE *relative = NULL;
+    BOOLEAN present, defaulted;
+    BOOL protect;
+    ULONG size = 0;
+    NTSTATUS status;
+
+    TRACE( "%p %p %p %p %d %p\n", parent, current, result, type, is_dir, mapping );
+    if (!result) return STATUS_INVALID_PARAMETER;
+    *result = NULL;
+    if (!current || !mapping) return STATUS_INVALID_PARAMETER;
+    if (input->Revision != SECURITY_DESCRIPTOR_REVISION ||
+        (parent && ((SECURITY_DESCRIPTOR *)parent)->Revision != SECURITY_DESCRIPTOR_REVISION))
+        return STATUS_UNKNOWN_REVISION;
+    RtlCreateSecurityDescriptor( &absolute, SECURITY_DESCRIPTOR_REVISION );
+    absolute.Sbz1 = input->Sbz1;
+    absolute.Control = input->Control & ~(SE_SELF_RELATIVE | SE_DACL_AUTO_INHERIT_REQ | SE_SACL_AUTO_INHERIT_REQ |
+                                         SE_DACL_DEFAULTED | SE_SACL_DEFAULTED);
+    RtlGetOwnerSecurityDescriptor( current, &absolute.Owner, &defaulted );
+    RtlGetGroupSecurityDescriptor( current, &absolute.Group, &defaulted );
+    if (!absolute.Owner) return STATUS_INVALID_SECURITY_DESCR;
+    if ((absolute.Owner && !RtlValidSid( absolute.Owner )) || (absolute.Group && !RtlValidSid( absolute.Group )))
+        return STATUS_INVALID_SID;
+    RtlGetDaclSecurityDescriptor( current, &present, &absolute.Dacl, &defaulted );
+    RtlGetSaclSecurityDescriptor( current, &present, &absolute.Sacl, &defaulted );
+    if (parent)
+    {
+        RtlGetDaclSecurityDescriptor( parent, &present, &parent_dacl, &defaulted );
+        RtlGetSaclSecurityDescriptor( parent, &present, &parent_sacl, &defaulted );
+    }
+    if ((status = validate_conversion_acl( absolute.Dacl )) || (status = validate_conversion_acl( absolute.Sacl )) ||
+        (status = validate_conversion_acl( parent_dacl )) || (status = validate_conversion_acl( parent_sacl ))) return status;
+    if (parent && !(absolute.Control & (SE_DACL_AUTO_INHERITED | SE_DACL_PROTECTED)))
+    {
+        status = convert_security_acl( parent_dacl, absolute.Dacl, is_dir, absolute.Owner, absolute.Group, mapping, &dacl, &protect );
+        if (status) goto done;
+        if (protect) absolute.Control |= SE_DACL_PROTECTED;
+        if (dacl) absolute.Dacl = dacl;
+    }
+    if (parent && (parent_sacl || absolute.Sacl) &&
+        !(absolute.Control & (SE_SACL_AUTO_INHERITED | SE_SACL_PROTECTED)))
+    {
+        status = convert_security_acl( parent_sacl, absolute.Sacl, is_dir, absolute.Owner, absolute.Group, mapping, &sacl, &protect );
+        if (status) goto done;
+        if (protect) absolute.Control |= SE_SACL_PROTECTED;
+        if (sacl) absolute.Sacl = sacl;
+    }
+    absolute.Control |= SE_DACL_AUTO_INHERITED | SE_SACL_AUTO_INHERITED;
+    if ((status = RtlMakeSelfRelativeSD( &absolute, NULL, &size )) != STATUS_BUFFER_TOO_SMALL) goto done;
+    if (!(relative = RtlAllocateHeap( GetProcessHeap(), 0, size ))) { status = STATUS_NO_MEMORY; goto done; }
+    if (!(status = RtlMakeSelfRelativeSD( &absolute, relative, &size )))
+    {
+        *result = relative;
+        relative = NULL;
+    }
+done:
+    RtlFreeHeap( GetProcessHeap(), 0, relative );
+    RtlFreeHeap( GetProcessHeap(), 0, dacl );
+    RtlFreeHeap( GetProcessHeap(), 0, sacl );
+    return status;
 }
 
 /******************************************************************************
