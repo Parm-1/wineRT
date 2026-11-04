@@ -974,6 +974,11 @@ int set_file_security_descriptor( struct object *obj, int unix_fd,
         return 0;
     }
     if (!(new_sd = merge_security_descriptor( obj->sd, sd, set_info, current->process->token ))) return 0;
+    if (set_info & DACL_SECURITY_INFORMATION)
+    {
+        new_sd->control &= ~SE_DACL_AUTO_INHERIT_REQ;
+        if (!(sd->control & SE_DACL_AUTO_INHERIT_REQ)) new_sd->control &= ~SE_DACL_AUTO_INHERITED;
+    }
     if (set_info & SACL_SECURITY_INFORMATION)
     {
         const struct acl *sacl;
