@@ -6090,6 +6090,135 @@ done:
     DeleteFileA(path);
 }
 
+static void test_SetSecurityInfo_propagation(void)
+{
+    static const char *suffixes[] = {"\\file", "\\dir", "\\dir\\nested", "\\protected"};
+    DWORD world_buffer[SECURITY_MAX_SID_SIZE / sizeof(DWORD)], tag_buffer[SECURITY_MAX_SID_SIZE / sizeof(DWORD)];
+    DWORD initial_buffer[64] = {0}, changed_buffer[64] = {0}, size, revision, error;
+    ACL *initial = (ACL *)initial_buffer, *changed = (ACL *)changed_buffer, *acl;
+    SECURITY_DESCRIPTOR sd, *result;
+    SECURITY_DESCRIPTOR_CONTROL control;
+    SECURITY_ATTRIBUTES sa = {sizeof(sa), &sd, FALSE};
+    HANDLE parent = INVALID_HANDLE_VALUE, blocker = INVALID_HANDLE_VALUE, children[4];
+    char temp[MAX_PATH], path[MAX_PATH], names[4][MAX_PATH];
+    BOOL created[4] = {FALSE}, root_created = FALSE, ret, present, defaulted;
+    NTSTATUS status;
+    unsigned int i, pass, phase;
+    ACL empty;
+
+    for (i = 0; i < ARRAY_SIZE(children); i++) children[i] = INVALID_HANDLE_VALUE;
+    size = sizeof(world_buffer);
+    if (!CreateWellKnownSid(WinWorldSid, NULL, world_buffer, &size)) return;
+    size = sizeof(tag_buffer);
+    if (!CreateWellKnownSid(WinLocalServiceSid, NULL, tag_buffer, &size)) return;
+    InitializeAcl(initial, sizeof(initial_buffer), ACL_REVISION);
+    AddAccessAllowedAceEx(initial, ACL_REVISION, OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE, FILE_ALL_ACCESS, world_buffer);
+    InitializeAcl(changed, sizeof(changed_buffer), ACL_REVISION);
+    AddAccessAllowedAceEx(changed, ACL_REVISION, OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE, FILE_ALL_ACCESS, world_buffer);
+    AddAccessAllowedAceEx(changed, ACL_REVISION, OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE, FILE_READ_ATTRIBUTES, tag_buffer);
+    InitializeAcl(&empty, sizeof(empty), ACL_REVISION);
+    InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION);
+    SetSecurityDescriptorDacl(&sd, TRUE, initial, FALSE);
+    sd.Control |= SE_DACL_PROTECTED;
+    GetTempPathA(ARRAY_SIZE(temp), temp);
+    if (!GetTempFileNameA(temp, "spr", 0, path)) return;
+    DeleteFileA(path);
+    for (i = 0; i < ARRAY_SIZE(children); i++)
+    {
+        int length = snprintf(names[i], sizeof(names[i]), "%s%s", path, suffixes[i]);
+        if (length < 0 || (unsigned int)length >= sizeof(names[i])) return;
+    }
+    root_created = CreateDirectoryA(path, &sa);
+    ok(root_created, "Creating parent failed, error %lu\n", GetLastError());
+    if (!root_created) return;
+    parent = CreateFileA(path, READ_CONTROL | WRITE_DAC, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                         NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    ok(parent != INVALID_HANDLE_VALUE, "Opening parent failed, error %lu\n", GetLastError());
+    if (parent == INVALID_HANDLE_VALUE) goto done;
+    status = NtSetSecurityObject(parent, DACL_SECURITY_INFORMATION, &sd);
+    if (status == STATUS_NOT_SUPPORTED || status == STATUS_NOT_IMPLEMENTED)
+    {
+        win_skip("Filesystem security storage unavailable, status %#lx\n", status);
+        goto done;
+    }
+    ok(!status, "Setting parent security returned %#lx\n", status);
+    if (status) goto done;
+    for (i = 0; i < ARRAY_SIZE(children); i++)
+    {
+        if (i == 1)
+        {
+            created[i] = CreateDirectoryA(names[i], NULL);
+            ok(created[i], "Creating directory failed, error %lu\n", GetLastError());
+            if (!created[i]) break;
+        }
+        children[i] = CreateFileA(names[i], READ_CONTROL | WRITE_DAC, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                 i == 3 ? &sa : NULL, i == 1 ? OPEN_EXISTING : CREATE_NEW,
+                                 FILE_FLAG_BACKUP_SEMANTICS, NULL);
+        if (children[i] != INVALID_HANDLE_VALUE) created[i] = TRUE;
+        ok(children[i] != INVALID_HANDLE_VALUE, "Creating child %u failed, error %lu\n", i, GetLastError());
+        if (children[i] == INVALID_HANDLE_VALUE) break;
+    }
+    if (i < ARRAY_SIZE(children)) goto done;
+    blocker = CreateFileA(path, DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                          NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    ok(blocker != INVALID_HANDLE_VALUE, "Opening delete handle failed, error %lu\n", GetLastError());
+    if (blocker == INVALID_HANDLE_VALUE) goto done;
+    error = SetSecurityInfo(parent, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, changed, NULL);
+    ok(!error, "Setting blocked parent returned %lu\n", error);
+    for (i = 0; i < 3; i++)
+    {
+        if (!(result = test_get_security_descriptor(children[i], __LINE__))) continue;
+        ret = GetSecurityDescriptorDacl(result, &present, &acl, &defaulted);
+        ok(ret && present && acl && acl->AceCount == 1, "Sharing-blocked child %u changed\n", i);
+        free(result);
+    }
+    status = NtSetSecurityObject(parent, DACL_SECURITY_INFORMATION, &sd);
+    ok(!status, "Restoring the initial parent returned %#lx\n", status);
+    CloseHandle(blocker);
+    blocker = INVALID_HANDLE_VALUE;
+    for (pass = 0; pass < 2; pass++)
+    {
+        for (phase = 0; phase < 3; phase++)
+        {
+            error = SetSecurityInfo(parent, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL,
+                                    phase == 1 ? (pass ? &empty : NULL) : changed, NULL);
+            ok(!error, "Pass %u phase %u returned %lu\n", pass, phase, error);
+            for (i = 0; i < ARRAY_SIZE(children); i++)
+            {
+                if (!(result = test_get_security_descriptor(children[i], __LINE__))) continue;
+                ret = GetSecurityDescriptorDacl(result, &present, &acl, &defaulted);
+                ok(ret && present && acl, "Missing child %u DACL\n", i);
+                if (ret && acl) ok(acl->AceCount == (i == 3 ? 1 : phase == 1 ? 0 : 2),
+                                   "Pass %u phase %u child %u has %u ACEs\n", pass, phase, i, acl->AceCount);
+                ret = GetSecurityDescriptorControl(result, &control, &revision);
+                ok(ret && (control & (SE_DACL_PROTECTED | SE_DACL_AUTO_INHERITED)) ==
+                   (i == 3 ? SE_DACL_PROTECTED : SE_DACL_AUTO_INHERITED),
+                   "Pass %u phase %u child %u control %#x\n", pass, phase, i, control);
+                free(result);
+            }
+        }
+    }
+done:
+    if (blocker != INVALID_HANDLE_VALUE) CloseHandle(blocker);
+    if (parent != INVALID_HANDLE_VALUE)
+    {
+        status = NtSetSecurityObject(parent, DACL_SECURITY_INFORMATION, &sd);
+        ok(!status, "Restoring parent for cleanup returned %#lx\n", status);
+        CloseHandle(parent);
+    }
+    for (i = ARRAY_SIZE(children); i-- > 0;)
+    {
+        if (children[i] != INVALID_HANDLE_VALUE)
+        {
+            status = NtSetSecurityObject(children[i], DACL_SECURITY_INFORMATION, &sd);
+            ok(!status, "Restoring child %u returned %#lx\n", i, status);
+            CloseHandle(children[i]);
+        }
+        if (created[i]) ok(i == 1 ? RemoveDirectoryA(names[i]) : DeleteFileA(names[i]), "Removing child %u failed\n", i);
+    }
+    if (root_created) ok(RemoveDirectoryA(path), "Removing parent failed, error %lu\n", GetLastError());
+}
+
 static void test_file_creation_access(void)
 {
     static const DWORD masks[] = {FILE_ALL_ACCESS, FILE_ALL_ACCESS & ~FILE_ADD_FILE,
@@ -10542,6 +10671,7 @@ START_TEST(security)
     test_GetSecurityInfo();
     test_GetSecurityInfo_sacl_access();
     test_GetSecurityInfo_inheritance();
+    test_SetSecurityInfo_propagation();
     test_file_security_persistence();
     test_file_creation_access();
     test_file_creation_sacl();

@@ -3145,62 +3145,263 @@ BOOL WINAPI FileEncryptionStatusA(LPCSTR lpFileName, LPDWORD lpStatus)
     return TRUE;
 }
 
-static NTSTATUS combine_dacls(ACL *parent, ACL *child, ACL **result)
+static const SECURITY_DESCRIPTOR_CONTROL file_dacl_control = SE_DACL_PRESENT | SE_DACL_DEFAULTED |
+        SE_DACL_AUTO_INHERIT_REQ | SE_DACL_AUTO_INHERITED | SE_DACL_PROTECTED;
+
+static void get_absolute_file_dacl( PSECURITY_DESCRIPTOR sd, SECURITY_DESCRIPTOR *absolute )
 {
+    BOOLEAN present, defaulted;
+
+    RtlCreateSecurityDescriptor( absolute, SECURITY_DESCRIPTOR_REVISION );
+    absolute->Control = ((SECURITY_DESCRIPTOR *)sd)->Control & file_dacl_control;
+    RtlGetOwnerSecurityDescriptor( sd, &absolute->Owner, &defaulted );
+    RtlGetGroupSecurityDescriptor( sd, &absolute->Group, &defaulted );
+    RtlGetDaclSecurityDescriptor( sd, &present, &absolute->Dacl, &defaulted );
+}
+
+static BOOL skip_file_security_error( NTSTATUS status )
+{
+    return status == STATUS_ACCESS_DENIED || status == STATUS_SHARING_VIOLATION ||
+           status == STATUS_OBJECT_NAME_NOT_FOUND || status == STATUS_OBJECT_PATH_NOT_FOUND ||
+           status == STATUS_DELETE_PENDING;
+}
+
+static NTSTATUS open_security_directory( HANDLE file, HANDLE *directory )
+{
+    UNICODE_STRING name = RTL_CONSTANT_STRING(L"");
+    OBJECT_ATTRIBUTES attr;
+    IO_STATUS_BLOCK io;
+
+    *directory = NULL;
+    InitializeObjectAttributes( &attr, &name, OBJ_CASE_INSENSITIVE, file, NULL );
+    return NtOpenFile( directory, FILE_LIST_DIRECTORY | SYNCHRONIZE, &attr, &io,
+                       FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_DIRECTORY_FILE | FILE_OPEN_FOR_BACKUP_INTENT |
+                       FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT );
+}
+
+static NTSTATUS inherit_file_dacl( PSECURITY_DESCRIPTOR old_parent, PSECURITY_DESCRIPTOR new_parent,
+                                  PSECURITY_DESCRIPTOR current, BOOL directory, PSECURITY_DESCRIPTOR *result )
+{
+    GENERIC_MAPPING mapping = { FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_GENERIC_EXECUTE, FILE_ALL_ACCESS };
+    PSECURITY_DESCRIPTOR converted = NULL;
+    SECURITY_DESCRIPTOR absolute;
+    ACL *parent_acl;
+    BOOLEAN present, defaulted;
     NTSTATUS status;
-    ACL *combined;
-    int i;
 
-    /* initialize a combined DACL containing both inherited and new ACEs */
-    combined = calloc(1, child->AclSize + parent->AclSize);
-    if (!combined)
-        return STATUS_NO_MEMORY;
-
-    status = RtlCreateAcl(combined, parent->AclSize+child->AclSize, ACL_REVISION);
-    if (status != STATUS_SUCCESS)
+    get_absolute_file_dacl( current, &absolute );
+    RtlGetDaclSecurityDescriptor( old_parent, &present, &parent_acl, &defaulted );
+    if (!(absolute.Control & SE_DACL_AUTO_INHERITED) && absolute.Dacl &&
+        !has_inherited_ace( absolute.Dacl ) && has_inheritable_ace( parent_acl, directory ))
     {
-        free(combined);
-        return status;
+        status = RtlConvertToAutoInheritSecurityObject( old_parent, current, &converted, NULL, directory, &mapping );
+        if (status) return status;
+        get_absolute_file_dacl( converted, &absolute );
     }
+    status = RtlNewSecurityObjectEx( new_parent, &absolute, result, NULL, directory,
+                                    SEF_DACL_AUTO_INHERIT | SEF_AVOID_OWNER_CHECK | SEF_AVOID_PRIVILEGE_CHECK,
+                                    NULL, &mapping );
+    if (converted) RtlDeleteSecurityObject( &converted );
+    return status;
+}
 
-    /* copy the new ACEs */
-    for (i=0; i<child->AceCount; i++)
+struct security_directory
+{
+    struct security_directory *parent;
+    HANDLE handle;
+    PSECURITY_DESCRIPTOR old_sd, new_sd;
+};
+
+static struct security_directory *close_security_directory( struct security_directory *directory )
+{
+    struct security_directory *parent = directory->parent;
+
+    NtClose( directory->handle );
+    LocalFree( directory->old_sd );
+    RtlDeleteSecurityObject( &directory->new_sd );
+    free( directory );
+    return parent;
+}
+
+static NTSTATUS propagate_file_dacl( HANDLE directory, PSECURITY_DESCRIPTOR old_sd, PSECURITY_DESCRIPTOR new_sd )
+{
+    struct security_directory root = { NULL, directory, old_sd, new_sd }, *current = &root, *next;
+    const ULONG size = sizeof(FILE_DIRECTORY_INFORMATION) + MAXWORD;
+    PSECURITY_DESCRIPTOR old_child, new_child;
+    FILE_DIRECTORY_INFORMATION *entry;
+    FILE_STANDARD_INFORMATION standard;
+    SECURITY_DESCRIPTOR assignment;
+    OBJECT_ATTRIBUTES attr;
+    UNICODE_STRING name;
+    IO_STATUS_BLOCK io;
+    HANDLE child, subdir;
+    BOOL retry_open;
+    NTSTATUS status;
+
+    if (!(entry = malloc( size ))) return STATUS_NO_MEMORY;
+    for (;;)
     {
-        ACE_HEADER *ace;
-
-        if (!GetAce(child, i, (void*)&ace))
-            continue;
-        if (!AddAce(combined, ACL_REVISION, MAXDWORD, ace, ace->AceSize))
-            WARN("error adding new ACE\n");
-    }
-
-    /* copy the inherited ACEs */
-    for (i=0; i<parent->AceCount; i++)
-    {
-        ACE_HEADER *ace;
-
-        if (!GetAce(parent, i, (void*)&ace))
-            continue;
-        if (!(ace->AceFlags & (OBJECT_INHERIT_ACE|CONTAINER_INHERIT_ACE)))
-            continue;
-        if ((ace->AceFlags & (OBJECT_INHERIT_ACE|CONTAINER_INHERIT_ACE)) !=
-                (OBJECT_INHERIT_ACE|CONTAINER_INHERIT_ACE))
+        /* The directory handle keeps the enumeration position while descending.
+         * One shared buffer bounds memory independently of directory depth. */
+        status = NtQueryDirectoryFile( current->handle, NULL, NULL, NULL, &io, entry, size,
+                                       FileDirectoryInformation, TRUE, NULL, FALSE );
+        if (status == STATUS_NO_MORE_FILES)
         {
-            FIXME("unsupported flags: %x\n", ace->AceFlags);
+            status = STATUS_SUCCESS;
+            if (current == &root) break;
+            current = close_security_directory( current );
             continue;
         }
-
-        if (ace->AceFlags & NO_PROPAGATE_INHERIT_ACE)
-            ace->AceFlags &= ~(OBJECT_INHERIT_ACE|CONTAINER_INHERIT_ACE|NO_PROPAGATE_INHERIT_ACE);
-        ace->AceFlags &= ~INHERIT_ONLY_ACE;
-        ace->AceFlags |= INHERITED_ACE;
-
-        if (!AddAce(combined, ACL_REVISION, MAXDWORD, ace, ace->AceSize))
-            WARN("error adding inherited ACE\n");
+        if (status) break;
+        if (io.Information < FIELD_OFFSET(FILE_DIRECTORY_INFORMATION, FileName) ||
+            !entry->FileNameLength || entry->FileNameLength > MAXWORD || (entry->FileNameLength & 1) ||
+            entry->FileNameLength > io.Information - FIELD_OFFSET(FILE_DIRECTORY_INFORMATION, FileName))
+        {
+            status = STATUS_INFO_LENGTH_MISMATCH;
+            break;
+        }
+        if (entry->FileNameLength == sizeof(WCHAR) && entry->FileName[0] == '.') continue;
+        if (entry->FileNameLength == 2 * sizeof(WCHAR) && entry->FileName[0] == '.' && entry->FileName[1] == '.') continue;
+        /* Do not cross a reparse boundary without a supported propagation policy. */
+        if (entry->FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) { status = STATUS_NOT_SUPPORTED; break; }
+        name.Buffer = entry->FileName;
+        name.Length = name.MaximumLength = entry->FileNameLength;
+        InitializeObjectAttributes( &attr, &name, OBJ_CASE_INSENSITIVE, current->handle, NULL );
+        status = NtOpenFile( &child, READ_CONTROL | WRITE_DAC, &attr, &io, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                             FILE_OPEN_FOR_BACKUP_INTENT | FILE_OPEN_REPARSE_POINT );
+        if (skip_file_security_error( status )) continue;
+        if (status) break;
+        old_child = new_child = NULL;
+        subdir = NULL;
+        next = NULL;
+        retry_open = FALSE;
+        status = query_security_descriptor( child, OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION |
+                                            DACL_SECURITY_INFORMATION, &old_child );
+        if (status) goto child_done;
+        get_absolute_file_dacl( old_child, &assignment );
+        if ((assignment.Control & SE_DACL_PROTECTED) || !assignment.Dacl) goto child_done;
+        status = NtQueryInformationFile( child, &io, &standard, sizeof(standard), FileStandardInformation );
+        if (status) goto child_done;
+        status = inherit_file_dacl( current->old_sd, current->new_sd, old_child, standard.Directory, &new_child );
+        if (status) goto child_done;
+        if (standard.Directory)
+        {
+            /* Acquire traversal access before replacing this directory's DACL. */
+            status = open_security_directory( child, &subdir );
+            retry_open = status == STATUS_ACCESS_DENIED;
+            if (status)
+            {
+                subdir = NULL;
+                if (!skip_file_security_error( status )) goto child_done;
+                status = STATUS_SUCCESS;
+            }
+            if (subdir && !(next = malloc( sizeof(*next) ))) { status = STATUS_NO_MEMORY; goto child_done; }
+        }
+        get_absolute_file_dacl( new_child, &assignment );
+        assignment.Control |= SE_DACL_AUTO_INHERIT_REQ;
+        status = NtSetSecurityObject( child, DACL_SECURITY_INFORMATION, &assignment );
+        if (!status && retry_open)
+        {
+            /* The new permissions can also grant previously unavailable access. */
+            status = open_security_directory( child, &subdir );
+            if (status)
+            {
+                subdir = NULL;
+                if (!skip_file_security_error( status )) goto child_done;
+                status = STATUS_SUCCESS;
+            }
+            if (subdir && !(next = malloc( sizeof(*next) ))) { status = STATUS_NO_MEMORY; goto child_done; }
+        }
+        if (!status && next)
+        {
+            next->parent = current;
+            next->handle = subdir;
+            next->old_sd = old_child;
+            next->new_sd = new_child;
+            current = next;
+            next = NULL;
+            subdir = NULL;
+            old_child = new_child = NULL;
+        }
+child_done:
+        NtClose( child );
+        if (subdir) NtClose( subdir );
+        LocalFree( old_child );
+        if (new_child) RtlDeleteSecurityObject( &new_child );
+        free( next );
+        if (status && !skip_file_security_error( status )) break;
     }
+    while (current != &root) current = close_security_directory( current );
+    free( entry );
+    return status;
+}
 
-    *result = combined;
-    return STATUS_SUCCESS;
+static NTSTATUS set_file_security_info( HANDLE file, SECURITY_INFORMATION info, SECURITY_DESCRIPTOR *sd )
+{
+    GENERIC_MAPPING mapping = { FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_GENERIC_EXECUTE, FILE_ALL_ACCESS };
+    PSECURITY_DESCRIPTOR old_sd = NULL, parent = NULL, updated = NULL;
+    SECURITY_DESCRIPTOR creator, assignment = *sd;
+    FILE_STANDARD_INFORMATION standard;
+    HANDLE directory = NULL;
+    IO_STATUS_BLOCK io;
+    BOOLEAN present, defaulted;
+    BOOL retry_open = FALSE;
+    NTSTATUS status;
+
+    status = query_security_descriptor( file, OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION |
+                                        DACL_SECURITY_INFORMATION, &old_sd );
+    if (status) return status;
+    status = NtQueryInformationFile( file, &io, &standard, sizeof(standard), FileStandardInformation );
+    if (status) goto done;
+    get_absolute_file_dacl( old_sd, &creator );
+    creator.Control &= SE_DACL_PROTECTED;
+    if (info & PROTECTED_DACL_SECURITY_INFORMATION) creator.Control |= SE_DACL_PROTECTED;
+    else if (info & UNPROTECTED_DACL_SECURITY_INFORMATION) creator.Control &= ~SE_DACL_PROTECTED;
+    if (!sd->Dacl) creator.Control |= SE_DACL_PROTECTED;
+    creator.Control |= SE_DACL_PRESENT;
+    creator.Dacl = sd->Dacl;
+    if (info & OWNER_SECURITY_INFORMATION) creator.Owner = sd->Owner;
+    if (info & GROUP_SECURITY_INFORMATION) creator.Group = sd->Group;
+    if (!(creator.Control & SE_DACL_PROTECTED))
+    {
+        status = get_parent_security_descriptor( file, DACL_SECURITY_INFORMATION, &parent );
+        if (status == STATUS_NO_MEMORY) goto done;
+    }
+    status = RtlNewSecurityObjectEx( parent, &creator, &updated, NULL, standard.Directory,
+                                    SEF_DACL_AUTO_INHERIT | SEF_AVOID_OWNER_CHECK | SEF_AVOID_PRIVILEGE_CHECK,
+                                    NULL, &mapping );
+    if (status) goto done;
+    if (standard.Directory)
+    {
+        /* A sharing conflict suppresses traversal, not the supplied-handle update. */
+        status = open_security_directory( file, &directory );
+        retry_open = status == STATUS_ACCESS_DENIED;
+        if (status)
+        {
+            directory = NULL;
+            if (!skip_file_security_error( status )) goto done;
+        }
+    }
+    assignment.Control = (assignment.Control & ~file_dacl_control) |
+                         (((SECURITY_DESCRIPTOR *)updated)->Control & file_dacl_control) | SE_DACL_AUTO_INHERIT_REQ;
+    RtlGetDaclSecurityDescriptor( updated, &present, &assignment.Dacl, &defaulted );
+    status = NtSetSecurityObject( file, info, &assignment );
+    if (!status && retry_open)
+    {
+        status = open_security_directory( file, &directory );
+        if (status)
+        {
+            directory = NULL;
+            if (skip_file_security_error( status )) status = STATUS_SUCCESS;
+        }
+    }
+    if (!status && directory) status = propagate_file_dacl( directory, old_sd, updated );
+done:
+    if (directory) NtClose( directory );
+    LocalFree( old_sd );
+    LocalFree( parent );
+    if (updated) RtlDeleteSecurityObject( &updated );
+    return status;
 }
 
 /******************************************************************************
@@ -3211,7 +3412,6 @@ DWORD WINAPI SetSecurityInfo(HANDLE handle, SE_OBJECT_TYPE ObjectType,
                       PSID psidGroup, PACL pDacl, PACL pSacl)
 {
     SECURITY_DESCRIPTOR sd;
-    PACL dacl = pDacl;
     NTSTATUS status;
 
     if (!handle)
@@ -3235,102 +3435,7 @@ DWORD WINAPI SetSecurityInfo(HANDLE handle, SE_OBJECT_TYPE ObjectType,
         SetSecurityDescriptorGroup(&sd, psidGroup, FALSE);
     if (SecurityInfo & DACL_SECURITY_INFORMATION)
     {
-        if (ObjectType == SE_FILE_OBJECT && pDacl)
-        {
-            SECURITY_DESCRIPTOR_CONTROL control;
-            PSECURITY_DESCRIPTOR psd;
-            OBJECT_NAME_INFORMATION *name_info;
-            DWORD size, rev;
-
-            status = NtQuerySecurityObject(handle, DACL_SECURITY_INFORMATION, NULL, 0, &size);
-            if (status != STATUS_BUFFER_TOO_SMALL)
-                return RtlNtStatusToDosError(status);
-
-            psd = malloc(size);
-            if (!psd)
-                return ERROR_NOT_ENOUGH_MEMORY;
-
-            status = NtQuerySecurityObject(handle, DACL_SECURITY_INFORMATION, psd, size, &size);
-            if (status)
-            {
-                free(psd);
-                return RtlNtStatusToDosError(status);
-            }
-
-            status = RtlGetControlSecurityDescriptor(psd, &control, &rev);
-            free(psd);
-            if (status)
-                return RtlNtStatusToDosError(status);
-            if (SecurityInfo & PROTECTED_DACL_SECURITY_INFORMATION)
-                control |= SE_DACL_PROTECTED;
-            else if (SecurityInfo & UNPROTECTED_DACL_SECURITY_INFORMATION)
-                control &= ~SE_DACL_PROTECTED;
-            SetSecurityDescriptorControl(&sd, SE_DACL_PROTECTED, control & SE_DACL_PROTECTED);
-
-            /* inherit parent directory DACL */
-            if (!(control & SE_DACL_PROTECTED))
-            {
-                status = NtQueryObject(handle, ObjectNameInformation, NULL, 0, &size);
-                if (status != STATUS_INFO_LENGTH_MISMATCH)
-                    return RtlNtStatusToDosError(status);
-
-                name_info = malloc(size);
-                if (!name_info)
-                    return ERROR_NOT_ENOUGH_MEMORY;
-
-                status = NtQueryObject(handle, ObjectNameInformation, name_info, size, NULL);
-                if (status)
-                {
-                    free(name_info);
-                    return RtlNtStatusToDosError(status);
-                }
-
-                if (name_info->Name.Length && name_info->Name.Buffer[(name_info->Name.Length / 2) - 1] == '\\')
-                    name_info->Name.Length -= 2;
-                while (name_info->Name.Length && name_info->Name.Buffer[(name_info->Name.Length / 2) - 1] != '\\')
-                    name_info->Name.Length -= 2;
-
-                if (name_info->Name.Length)
-                {
-                    OBJECT_ATTRIBUTES attr;
-                    IO_STATUS_BLOCK io;
-                    HANDLE parent;
-                    PSECURITY_DESCRIPTOR parent_sd;
-                    ACL *parent_dacl;
-                    DWORD err = ERROR_ACCESS_DENIED;
-
-                    name_info->Name.Buffer[name_info->Name.Length/2] = 0;
-
-                    attr.Length = sizeof(attr);
-                    attr.RootDirectory = 0;
-                    attr.Attributes = 0;
-                    attr.ObjectName = &name_info->Name;
-                    attr.SecurityDescriptor = NULL;
-                    status = NtOpenFile(&parent, READ_CONTROL|SYNCHRONIZE, &attr, &io,
-                            FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
-                            FILE_OPEN_FOR_BACKUP_INTENT);
-                    free(name_info);
-                    if (!status)
-                    {
-                        err = GetSecurityInfo(parent, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
-                                NULL, NULL, &parent_dacl, NULL, &parent_sd);
-                        CloseHandle(parent);
-                    }
-
-                    if (!err)
-                    {
-                        status = combine_dacls(parent_dacl, pDacl, &dacl);
-                        LocalFree(parent_sd);
-                        if (status != STATUS_SUCCESS)
-                            return RtlNtStatusToDosError(status);
-                    }
-                }
-                else
-                    free(name_info);
-            }
-        }
-
-        SetSecurityDescriptorDacl(&sd, TRUE, dacl, FALSE);
+        SetSecurityDescriptorDacl(&sd, TRUE, pDacl, FALSE);
     }
     if (SecurityInfo & SACL_SECURITY_INFORMATION)
         SetSecurityDescriptorSacl(&sd, TRUE, pSacl, FALSE);
@@ -3338,6 +3443,12 @@ DWORD WINAPI SetSecurityInfo(HANDLE handle, SE_OBJECT_TYPE ObjectType,
     switch (ObjectType)
     {
     case SE_FILE_OBJECT:
+        if (SecurityInfo & DACL_SECURITY_INFORMATION)
+            status = set_file_security_info( handle, SecurityInfo, &sd );
+        else
+            status = NtSetSecurityObject( handle, SecurityInfo, &sd );
+        break;
+
     case SE_KERNEL_OBJECT:
     case SE_WMIGUID_OBJECT:
     case SE_REGISTRY_KEY:
@@ -3350,8 +3461,6 @@ DWORD WINAPI SetSecurityInfo(HANDLE handle, SE_OBJECT_TYPE ObjectType,
         break;
 
     }
-    if (dacl != pDacl)
-        free(dacl);
     return RtlNtStatusToDosError(status);
 }
 
