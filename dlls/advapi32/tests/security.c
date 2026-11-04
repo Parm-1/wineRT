@@ -3005,7 +3005,7 @@ static void test_security_descriptor(void)
 
     size = 0;
     ret = MakeSelfRelativeSD(sd_rel, NULL, &size);
-    todo_wine ok(!ret && GetLastError() == ERROR_BAD_DESCRIPTOR_FORMAT, "got %lu\n", GetLastError());
+    ok(!ret && GetLastError() == ERROR_BAD_DESCRIPTOR_FORMAT, "got %lu\n", GetLastError());
 
     /* convert to absolute form */
     size = size_dacl = size_sacl = size_owner = size_group = 0;
