@@ -4707,6 +4707,18 @@ static void test_CreatePrivateObjectSecurityEx(void)
 {
     static const struct
     {
+        BYTE first, second, last;
+        BOOL automatic;
+        unsigned int count;
+    } duplicates[] =
+    {
+        {3, 3, 3, FALSE, 2},
+        {3, 3, 19, TRUE, 1},
+        {3, 2, 19, TRUE, 1},
+        {2, 3, 27, TRUE, 2}
+    };
+    static const struct
+    {
         DWORD flags;
         WORD control;
         unsigned int dacl_kind, sacl_kind; /* absent, null, explicit */
@@ -4866,6 +4878,42 @@ static void test_CreatePrivateObjectSecurityEx(void)
             CloseHandle(no_query);
         }
         CloseHandle(token);
+    }
+    InitializeSecurityDescriptor(&creator, SECURITY_DESCRIPTOR_REVISION);
+    SetSecurityDescriptorOwner(&creator, expected_owner, FALSE);
+    SetSecurityDescriptorGroup(&creator, world, FALSE);
+    InitializeAcl((ACL *)parent_sacl, sizeof(parent_sacl), ACL_REVISION);
+    AddAuditAccessAceEx((ACL *)parent_sacl, ACL_REVISION, OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE,
+                       FILE_READ_DATA, world, TRUE, TRUE);
+    AddAuditAccessAceEx((ACL *)parent_sacl, ACL_REVISION, OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE,
+                       FILE_READ_DATA, world, TRUE, TRUE);
+    for (i = 0; i < ARRAY_SIZE(duplicates); i++)
+    {
+        DWORD flags = SEF_AVOID_OWNER_CHECK | SEF_AVOID_PRIVILEGE_CHECK;
+
+        winetest_push_context("duplicate case %u", i);
+        InitializeAcl((ACL *)parent_dacl, sizeof(parent_dacl), ACL_REVISION);
+        AddAccessAllowedAceEx((ACL *)parent_dacl, ACL_REVISION, duplicates[i].first, FILE_READ_DATA, world);
+        AddAccessAllowedAceEx((ACL *)parent_dacl, ACL_REVISION, duplicates[i].second, FILE_READ_DATA, world);
+        if (duplicates[i].automatic) flags |= SEF_DACL_AUTO_INHERIT | SEF_SACL_AUTO_INHERIT;
+        result = NULL;
+        ret = CreatePrivateObjectSecurityEx(&parent, &creator, &result, NULL, TRUE, flags, NULL, &mapping);
+        ok(ret, "Creating descriptor failed, error %lu\n", GetLastError());
+        if (ret)
+        {
+            ret = GetSecurityDescriptorDacl(result, &present, &acl, &defaulted);
+            ok(ret && present && acl && acl->AceCount == duplicates[i].count, "Unexpected DACL ACE count\n");
+            if (ret && acl && acl->AceCount)
+            {
+                ret = GetAce(acl, acl->AceCount - 1, (void **)&ace);
+                ok(ret && ace->Header.AceFlags == duplicates[i].last, "Unexpected last ACE flags\n");
+            }
+            ret = GetSecurityDescriptorSacl(result, &present, &acl, &defaulted);
+            ok(ret && present && acl && acl->AceCount == (duplicates[i].automatic ? 1 : 2),
+               "Unexpected audit ACE count\n");
+            ok(DestroyPrivateObjectSecurity(&result), "Destroy failed, error %lu\n", GetLastError());
+        }
+        winetest_pop_context();
     }
 }
 
