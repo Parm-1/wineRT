@@ -144,6 +144,7 @@ static inline int thread_single_check_privilege( struct thread *thread, struct l
 /* security descriptor helper functions */
 
 extern data_size_t acl_size_used( const struct acl *acl );
+extern unsigned int normalize_file_dacl( struct acl *acl );
 extern int sd_is_valid( const struct security_descriptor *sd, data_size_t size );
 extern unsigned int sd_get_validation_status( const struct security_descriptor *sd, data_size_t size );
 extern unsigned int inherit_dacl( const struct acl *parent, size_t size, int container,

@@ -94,7 +94,9 @@ static unsigned int append_entry( struct acl_builder *builder, const struct ace 
 {
     const struct sid *old_sid = (const struct sid *)(source + 1);
     struct inherited_entry *entry;
+    struct rb_entry *found;
     struct ace *ace = builder->scratch;
+    unsigned int inheritance = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE;
     size_t old_size = sid_len( old_sid ), new_size = sid_len( sid );
     size_t tail_size = source->size - sizeof(*source) - old_size;
     size_t size = sizeof(*ace) + new_size + tail_size;
@@ -107,7 +109,8 @@ static unsigned int append_entry( struct acl_builder *builder, const struct ace 
     memcpy( ace + 1, sid, new_size );
     memcpy( (char *)(ace + 1) + new_size, (const char *)(source + 1) + old_size, tail_size );
 
-    if (!builder->deduplicate)
+    if (!builder->deduplicate || ace->type == ACCESS_ALLOWED_CALLBACK_ACE_TYPE ||
+        ace->type == ACCESS_DENIED_CALLBACK_ACE_TYPE)
     {
         if (size > builder->capacity - builder->used) return STATUS_INVALID_ACL;
         memcpy( (char *)builder->acl + builder->used, ace, size );
@@ -118,13 +121,14 @@ static unsigned int append_entry( struct acl_builder *builder, const struct ace 
 
     /* An already-effective entry can make this copy inherit-only, but must
      * not discard permissions that still need to reach the next generation. */
-    if (!(ace->flags & INHERIT_ONLY_ACE) && rb_get( &builder->effective_tree, ace ))
+    if (rb_get( &builder->tree, ace )) return STATUS_SUCCESS;
+    if (!(ace->flags & INHERIT_ONLY_ACE) && (found = rb_get( &builder->effective_tree, ace )))
     {
-        if (!(ace->flags & (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE))) return STATUS_SUCCESS;
+        entry = RB_ENTRY_VALUE( found, struct inherited_entry, effective_entry );
+        if ((entry->ace->flags & ace->flags & inheritance) == (ace->flags & inheritance)) return STATUS_SUCCESS;
         ace->flags |= INHERIT_ONLY_ACE;
     }
-    /* Preserve encounter order. The tree is only an index for exact duplicates,
-     * including opaque callback data; it never orders allow and deny entries. */
+    /* Preserve encounter order; the tree never orders allow and deny entries. */
     if (rb_get( &builder->tree, ace )) return STATUS_SUCCESS;
     if (size > builder->capacity - builder->used) return STATUS_INVALID_ACL;
     entry = &builder->entries[builder->acl->count];
@@ -135,6 +139,43 @@ static unsigned int append_entry( struct acl_builder *builder, const struct ace 
         rb_put( &builder->effective_tree, entry->ace, &entry->effective_entry );
     builder->used += size;
     builder->acl->count++;
+    return STATUS_SUCCESS;
+}
+
+/* Automatic file updates remove identical ordinary ACEs without coalescing
+ * callback entries or changing the order of the remaining entries. */
+unsigned int normalize_file_dacl( struct acl *acl )
+{
+    struct inherited_entry *entries;
+    struct rb_tree tree;
+    struct ace *source, *target, *next;
+    unsigned int i, count = 0, size, removed;
+    int ordinary;
+
+    if (acl->count < 2) return STATUS_SUCCESS;
+    if (!(entries = malloc( acl->count * sizeof(*entries) ))) return STATUS_NO_MEMORY;
+    rb_init( &tree, compare_entry );
+    source = target = ace_first( acl );
+    for (i = 0; i < acl->count; i++, source = next)
+    {
+        next = ace_next( source );
+        size = source->size;
+        ordinary = source->type == ACCESS_ALLOWED_ACE_TYPE || source->type == ACCESS_DENIED_ACE_TYPE;
+        if (ordinary && rb_get( &tree, source )) continue;
+        memmove( target, source, size );
+        if (ordinary)
+        {
+            entries[count].ace = target;
+            rb_put( &tree, target, &entries[count].entry );
+        }
+        target = ace_next( target );
+        count++;
+    }
+    removed = (char *)source - (char *)target;
+    memmove( target, source, (char *)acl + acl->size - (char *)source );
+    acl->size -= removed;
+    acl->count = count;
+    free( entries );
     return STATUS_SUCCESS;
 }
 

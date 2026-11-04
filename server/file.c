@@ -976,8 +976,24 @@ int set_file_security_descriptor( struct object *obj, int unix_fd,
     if (!(new_sd = merge_security_descriptor( obj->sd, sd, set_info, current->process->token ))) return 0;
     if (set_info & DACL_SECURITY_INFORMATION)
     {
+        struct acl *dacl;
+        unsigned int size, status;
+        int present;
+
         new_sd->control &= ~SE_DACL_AUTO_INHERIT_REQ;
         if (!(sd->control & SE_DACL_AUTO_INHERIT_REQ)) new_sd->control &= ~SE_DACL_AUTO_INHERITED;
+        dacl = (struct acl *)sd_get_dacl( new_sd, &present );
+        if (dacl && (new_sd->control & SE_DACL_AUTO_INHERITED))
+        {
+            size = dacl->size;
+            if ((status = normalize_file_dacl( dacl )))
+            {
+                free( new_sd );
+                set_error( status );
+                return 0;
+            }
+            new_sd->dacl_len -= size - dacl->size;
+        }
     }
     if (set_info & SACL_SECURITY_INFORMATION)
     {
