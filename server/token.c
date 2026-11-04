@@ -1183,18 +1183,7 @@ unsigned int token_access_check( struct token *token,
         return STATUS_INVALID_SECURITY_DESCR;
     }
 
-    /* 1: Grant desired access if the object is unprotected */
-    if (!dacl_present || !dacl)
-    {
-        if (priv_count) *priv_count = 0;
-        if (desired_access & MAXIMUM_ALLOWED)
-            *granted_access = mapping->all;
-        else
-            *granted_access = desired_access;
-        return *status = STATUS_SUCCESS;
-    }
-
-    /* 2: Check if caller wants access to system security part. Note: access
+    /* 1: Check if caller wants access to system security part. Note: access
      * is only granted if specifically asked for */
     if (desired_access & ACCESS_SYSTEM_SECURITY)
     {
@@ -1231,6 +1220,16 @@ unsigned int token_access_check( struct token *token,
         }
     }
     else if (priv_count) *priv_count = 0;
+
+    /* 2: An unprotected DACL grants ordinary rights, not privileges. */
+    if (!dacl_present || !dacl)
+    {
+        if (desired_access & MAXIMUM_ALLOWED)
+            *granted_access = mapping->all | current_access;
+        else
+            *granted_access = desired_access;
+        return *status = STATUS_SUCCESS;
+    }
 
     /* 3: Check whether the token is the owner */
     /* NOTE: SeTakeOwnershipPrivilege is not checked for here - it is instead

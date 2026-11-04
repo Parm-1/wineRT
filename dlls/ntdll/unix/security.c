@@ -890,7 +890,7 @@ NTSTATUS WINAPI NtAccessCheck( PSECURITY_DESCRIPTOR descr, HANDLE token, ACCESS_
     data_size_t len;
     OBJECT_ATTRIBUTES attr;
     unsigned int status;
-    ULONG priv_len;
+    ULONG priv_len, needed;
 
     TRACE( "(%p, %p, %08x, %p, %p, %p, %p, %p)\n",
            descr, token, access, mapping, privs, retlen, access_granted, access_status );
@@ -911,20 +911,33 @@ NTSTATUS WINAPI NtAccessCheck( PSECURITY_DESCRIPTOR descr, HANDLE token, ACCESS_
         req->mapping.exec = mapping->GenericExecute;
         req->mapping.all = mapping->GenericAll;
         wine_server_add_data( req, objattr + 1, objattr->sd_len );
-        wine_server_set_reply( req, privs->Privilege, priv_len - offsetof( PRIVILEGE_SET, Privilege ) );
+        wine_server_set_reply( req, privs->Privilege,
+                               priv_len >= sizeof(*privs) ? priv_len - offsetof( PRIVILEGE_SET, Privilege ) : 0 );
 
         status = wine_server_call( req );
 
         if (status == STATUS_SUCCESS)
         {
-            *retlen = max( offsetof( PRIVILEGE_SET, Privilege ) + reply->privileges_len, sizeof(PRIVILEGE_SET) );
-            if (priv_len >= *retlen)
+            needed = max( offsetof( PRIVILEGE_SET, Privilege ) + reply->privileges_len, sizeof(*privs) );
+            if (reply->access_status == STATUS_PRIVILEGE_NOT_HELD)
             {
-                privs->PrivilegeCount = reply->privileges_len / sizeof(LUID_AND_ATTRIBUTES);
+                /* Privilege denial precedes privilege-buffer validation. */
+                if (priv_len >= sizeof(*privs)) privs->PrivilegeCount = 0;
                 *access_status = reply->access_status;
                 *access_granted = reply->access_granted;
             }
-            else status = STATUS_BUFFER_TOO_SMALL;
+            else if (priv_len < needed)
+            {
+                *retlen = needed;
+                status = STATUS_BUFFER_TOO_SMALL;
+            }
+            else
+            {
+                privs->PrivilegeCount = reply->privileges_len / sizeof(LUID_AND_ATTRIBUTES);
+                privs->Control = 0;
+                *access_status = reply->access_status;
+                *access_granted = reply->access_granted;
+            }
         }
     }
     SERVER_END_REQ;

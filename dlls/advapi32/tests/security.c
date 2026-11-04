@@ -1541,7 +1541,6 @@ static void test_AccessCheck(void)
                       PrivSet, &PrivSetLen, &Access, &AccessStatus);
     err = GetLastError();
     ok(ret, "AccessCheck failed with error %ld\n", GetLastError());
-    todo_wine
     ok(PrivSetLen == sizeof(PRIVILEGE_SET) + 1, "PrivSetLen returns %ld\n", PrivSetLen);
     ok(AccessStatus && (Access == KEY_READ),
         "AccessCheck failed to grant access with error %ld\n", GetLastError());
@@ -1820,6 +1819,108 @@ static void test_AccessCheck_owner(void)
 
 done:
     free(acl);
+    free(user);
+    CloseHandle(token);
+}
+
+static void test_AccessCheck_null_dacl_privilege(void)
+{
+    static const DWORD access[] = {ACCESS_SYSTEM_SECURITY, MAXIMUM_ALLOWED | ACCESS_SYSTEM_SECURITY};
+    GENERIC_MAPPING mapping = {FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_GENERIC_EXECUTE, FILE_ALL_ACCESS};
+    struct { PRIVILEGE_SET set; LUID_AND_ATTRIBUTES extra; } privileges;
+    PRIVILEGE_SET untouched;
+    SECURITY_DESCRIPTOR sd;
+    TOKEN_PRIVILEGES setting;
+    HANDLE process, token;
+    TOKEN_USER *user;
+    DWORD size, granted, error, expected;
+    unsigned int enabled, present, i;
+    BOOL ret, status;
+
+    ret = OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE, &process);
+    ok(ret, "OpenProcessToken failed, error %lu\n", GetLastError());
+    if (!ret) return;
+    ret = DuplicateTokenEx(process, TOKEN_QUERY | TOKEN_ADJUST_PRIVILEGES, NULL,
+                           SecurityImpersonation, TokenImpersonation, &token);
+    ok(ret, "DuplicateTokenEx failed, error %lu\n", GetLastError());
+    CloseHandle(process);
+    if (!ret) return;
+    user = get_alloc_token_user(token);
+    if (!user) goto done;
+    ret = LookupPrivilegeValueW(NULL, L"SeSecurityPrivilege", &setting.Privileges[0].Luid);
+    ok(ret, "LookupPrivilegeValue failed, error %lu\n", GetLastError());
+    if (!ret) goto done;
+    setting.PrivilegeCount = 1;
+    InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION);
+    SetSecurityDescriptorOwner(&sd, user->User.Sid, FALSE);
+    SetSecurityDescriptorGroup(&sd, user->User.Sid, FALSE);
+
+    for (enabled = 0; enabled < 2; enabled++)
+    {
+        setting.Privileges[0].Attributes = enabled ? SE_PRIVILEGE_ENABLED : 0;
+        SetLastError(0);
+        ret = AdjustTokenPrivileges(token, FALSE, &setting, 0, NULL, NULL);
+        error = GetLastError();
+        ok(ret, "AdjustTokenPrivileges failed, error %lu\n", error);
+        if (!ret) break;
+        if (enabled && error == ERROR_NOT_ALL_ASSIGNED)
+        {
+            win_skip("SeSecurityPrivilege is unavailable\n");
+            break;
+        }
+        ok(!error || error == ERROR_NOT_ALL_ASSIGNED, "Unexpected adjustment error %lu\n", error);
+        for (present = 0; present < 2; present++)
+        {
+            SetSecurityDescriptorDacl(&sd, present, NULL, FALSE);
+            for (i = 0; i < ARRAY_SIZE(access); i++)
+            {
+                winetest_push_context("enabled %u, present %u, access %#lx", enabled, present, access[i]);
+                memset(&privileges, 0xcc, sizeof(privileges));
+                size = sizeof(privileges);
+                granted = 0xdeadbeef;
+                status = 0xdeadbeef;
+                SetLastError(0xdeadbeef);
+                ret = AccessCheck(&sd, token, access[i], &mapping, &privileges.set, &size, &granted, &status);
+                error = GetLastError();
+                expected = enabled ? ACCESS_SYSTEM_SECURITY | (i ? FILE_ALL_ACCESS : 0) : 0;
+                ok(ret, "AccessCheck failed, error %lu\n", error);
+                ok(status == !!enabled, "Access status %d, expected %u\n", status, enabled);
+                ok(granted == expected, "Granted %#lx, expected %#lx\n", granted, expected);
+                if (!enabled) ok(error == ERROR_PRIVILEGE_NOT_HELD, "Unexpected denial error %lu\n", error);
+                ok(size == sizeof(privileges), "Changed sufficient buffer length to %lu\n", size);
+                ok(privileges.set.PrivilegeCount == enabled, "Unexpected privilege count %lu\n", privileges.set.PrivilegeCount);
+                ok(privileges.set.Control == (enabled ? 0 : 0xcccccccc), "Unexpected control %#lx\n", privileges.set.Control);
+                if (enabled)
+                {
+                    ok(privileges.set.Privilege[0].Luid.LowPart == setting.Privileges[0].Luid.LowPart &&
+                       privileges.set.Privilege[0].Luid.HighPart == setting.Privileges[0].Luid.HighPart,
+                       "Unexpected used privilege\n");
+                    ok(privileges.set.Privilege[0].Attributes == SE_PRIVILEGE_USED_FOR_ACCESS,
+                       "Unexpected privilege attributes %#lx\n", privileges.set.Privilege[0].Attributes);
+                }
+                winetest_pop_context();
+            }
+        }
+        for (i = 0; i < 2; i++)
+        {
+            winetest_push_context("enabled %u, short buffer %u", enabled, i);
+            memset(&privileges, 0xcc, sizeof(privileges));
+            untouched = privileges.set;
+            size = i ? sizeof(PRIVILEGE_SET) - 1 : 0;
+            granted = 0xdeadbeef;
+            status = 0xdeadbeef;
+            ret = AccessCheck(&sd, token, ACCESS_SYSTEM_SECURITY, &mapping, &privileges.set, &size, &granted, &status);
+            error = GetLastError();
+            ok(ret == !enabled, "Unexpected return %d, error %lu\n", ret, error);
+            ok(error == (enabled ? ERROR_INSUFFICIENT_BUFFER : ERROR_PRIVILEGE_NOT_HELD), "Unexpected error %lu\n", error);
+            ok(size == (enabled ? sizeof(PRIVILEGE_SET) : i ? sizeof(PRIVILEGE_SET) - 1 : 0), "Unexpected length %lu\n", size);
+            ok(granted == (enabled ? 0xdeadbeef : 0), "Unexpected granted access %#lx\n", granted);
+            ok(status == (enabled ? (BOOL)0xdeadbeef : FALSE), "Unexpected access status %#x\n", status);
+            ok(!memcmp(&privileges.set, &untouched, sizeof(untouched)), "Changed undersized privilege buffer\n");
+            winetest_pop_context();
+        }
+    }
+done:
     free(user);
     CloseHandle(token);
 }
@@ -9870,6 +9971,7 @@ START_TEST(security)
     test_FileSecurity();
     test_AccessCheck();
     test_AccessCheck_owner();
+    test_AccessCheck_null_dacl_privilege();
     test_token_attr();
     test_GetTokenInformation();
     test_LookupAccountSid();
