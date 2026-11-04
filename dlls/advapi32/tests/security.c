@@ -4703,6 +4703,172 @@ static void test_SetSecurityDescriptorControl (PSECURITY_DESCRIPTOR sec)
     }
 }
 
+static void test_CreatePrivateObjectSecurityEx(void)
+{
+    static const struct
+    {
+        DWORD flags;
+        WORD control;
+        unsigned int dacl_kind, sacl_kind; /* absent, null, explicit */
+        WORD expected_control;
+        int dacl_count, sacl_count; /* -2: absent, -1: null */
+        DWORD last_mask;
+        BYTE last_flags;
+        DWORD error;
+    } tests[] =
+    {
+        {0x18, 0, 2, 2, 0x8014, 1, 1, FILE_WRITE_DATA, 0, 0},
+        {0x1b, 0, 2, 2, 0x8c14, 2, 2, FILE_GENERIC_READ, INHERITED_ACE, 0},
+        {0x19, 0, 1, 2, 0, 0, 0, 0, 0, ERROR_INVALID_ACL},
+        {0x1a, 0, 1, 2, 0x8814, -1, 2, 0, 0, 0},
+        {0x18, 0, 2, 1, 0x8004, 1, -2, FILE_WRITE_DATA, 0, 0},
+        {0x1b, 0, 2, 1, 0x8c14, 2, 1, FILE_GENERIC_READ, INHERITED_ACE, 0},
+        {0x1b, SE_SACL_PROTECTED, 2, 1, 0xac14, 2, 0, FILE_GENERIC_READ, INHERITED_ACE, 0},
+        {0x1b, SE_DACL_PROTECTED, 1, 2, 0x9c14, -1, 2, 0, 0, 0},
+        {0x1b, SE_DACL_DEFAULTED | SE_SACL_DEFAULTED | SE_DACL_PROTECTED | SE_SACL_PROTECTED,
+         2, 2, 0x8c14, 1, 1, FILE_GENERIC_READ, INHERITED_ACE, 0},
+        {0x18, 0, 0, 0, 0x8014, 1, 1, FILE_GENERIC_READ, 0, 0},
+        {0x1b, 0, 0, 0, 0x8c14, 1, 1, FILE_GENERIC_READ, INHERITED_ACE, 0},
+    };
+    DWORD world_buffer[SECURITY_MAX_SID_SIZE / sizeof(DWORD)], owner_buffer[SECURITY_MAX_SID_SIZE / sizeof(DWORD)];
+    DWORD parent_dacl[32] = {0}, parent_sacl[32] = {0}, creator_dacl[32] = {0}, creator_sacl[32] = {0};
+    DWORD saved_dacl[32], saved_sacl[32], size, revision, error;
+    GENERIC_MAPPING mapping = {FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_GENERIC_EXECUTE, FILE_ALL_ACCESS};
+    SECURITY_DESCRIPTOR parent, creator, saved_creator;
+    SECURITY_DESCRIPTOR_CONTROL control;
+    PSECURITY_DESCRIPTOR result;
+    PSID world = world_buffer, expected_owner = owner_buffer, owner, group;
+    ACCESS_ALLOWED_ACE *ace;
+    HANDLE token, no_query = NULL;
+    BOOL ret, present, defaulted;
+    ACL *acl;
+    unsigned int i;
+
+    size = sizeof(world_buffer);
+    ret = CreateWellKnownSid(WinWorldSid, NULL, world, &size);
+    ok(ret, "Creating world SID failed, error %lu\n", GetLastError());
+    if (!ret) return;
+    size = sizeof(owner_buffer);
+    ret = CreateWellKnownSid(WinLocalServiceSid, NULL, expected_owner, &size);
+    ok(ret, "Creating owner SID failed, error %lu\n", GetLastError());
+    if (!ret) return;
+    InitializeSecurityDescriptor(&parent, SECURITY_DESCRIPTOR_REVISION);
+    SetSecurityDescriptorOwner(&parent, world, FALSE);
+    SetSecurityDescriptorGroup(&parent, world, FALSE);
+    InitializeAcl((ACL *)parent_dacl, sizeof(parent_dacl), ACL_REVISION);
+    AddAccessAllowedAceEx((ACL *)parent_dacl, ACL_REVISION, OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE,
+                         GENERIC_READ, world);
+    InitializeAcl((ACL *)parent_sacl, sizeof(parent_sacl), ACL_REVISION);
+    AddAuditAccessAceEx((ACL *)parent_sacl, ACL_REVISION, OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE,
+                       FILE_WRITE_DATA, world, TRUE, TRUE);
+    SetSecurityDescriptorDacl(&parent, TRUE, (ACL *)parent_dacl, FALSE);
+    SetSecurityDescriptorSacl(&parent, TRUE, (ACL *)parent_sacl, FALSE);
+    InitializeAcl((ACL *)creator_dacl, sizeof(creator_dacl), ACL_REVISION);
+    AddAccessAllowedAce((ACL *)creator_dacl, ACL_REVISION, FILE_WRITE_DATA, world);
+    InitializeAcl((ACL *)creator_sacl, sizeof(creator_sacl), ACL_REVISION);
+    AddAuditAccessAce((ACL *)creator_sacl, ACL_REVISION, FILE_READ_DATA, world, TRUE, TRUE);
+    memcpy(saved_dacl, creator_dacl, sizeof(saved_dacl));
+    memcpy(saved_sacl, creator_sacl, sizeof(saved_sacl));
+
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        winetest_push_context("case %u", i);
+        InitializeSecurityDescriptor(&creator, SECURITY_DESCRIPTOR_REVISION);
+        SetSecurityDescriptorOwner(&creator, expected_owner, FALSE);
+        SetSecurityDescriptorGroup(&creator, world, FALSE);
+        SetSecurityDescriptorDacl(&creator, tests[i].dacl_kind != 0,
+                tests[i].dacl_kind == 2 ? (ACL *)creator_dacl : NULL, !!(tests[i].control & SE_DACL_DEFAULTED));
+        SetSecurityDescriptorSacl(&creator, tests[i].sacl_kind != 0,
+                tests[i].sacl_kind == 2 ? (ACL *)creator_sacl : NULL, !!(tests[i].control & SE_SACL_DEFAULTED));
+        SetSecurityDescriptorControl(&creator, SE_DACL_PROTECTED | SE_SACL_PROTECTED,
+                                     tests[i].control & (SE_DACL_PROTECTED | SE_SACL_PROTECTED));
+        saved_creator = creator;
+        result = (void *)0xdeadbeef;
+        ret = CreatePrivateObjectSecurityEx(&parent, &creator, &result, NULL, FALSE, tests[i].flags, NULL, &mapping);
+        error = ret ? ERROR_SUCCESS : GetLastError();
+        ok(error == tests[i].error, "Got error %lu, expected %lu\n", error, tests[i].error);
+        ok(!memcmp(&creator, &saved_creator, sizeof(creator)) &&
+           !memcmp(creator_dacl, saved_dacl, sizeof(saved_dacl)) &&
+           !memcmp(creator_sacl, saved_sacl, sizeof(saved_sacl)), "Creator was modified\n");
+        if (!ret)
+        {
+            ok(!result, "Failed construction returned %p\n", result);
+            winetest_pop_context();
+            continue;
+        }
+        ok(result && result != (void *)0xdeadbeef, "Missing constructed descriptor\n");
+        if (!result || result == (void *)0xdeadbeef)
+        {
+            winetest_pop_context();
+            continue;
+        }
+        if (tests[i].error)
+        {
+            DestroyPrivateObjectSecurity(&result);
+            winetest_pop_context();
+            continue;
+        }
+        control = 0;
+        ret = GetSecurityDescriptorControl(result, &control, &revision);
+        ok(ret && control == tests[i].expected_control, "Got control %#x, expected %#x\n", control, tests[i].expected_control);
+        ret = GetSecurityDescriptorOwner(result, &owner, &defaulted);
+        ok(ret && owner && EqualSid(owner, expected_owner) && !defaulted, "Unexpected owner\n");
+        ret = GetSecurityDescriptorGroup(result, &group, &defaulted);
+        ok(ret && group && EqualSid(group, world) && !defaulted, "Unexpected group\n");
+        ret = GetSecurityDescriptorDacl(result, &present, &acl, &defaulted);
+        ok(ret && present && !defaulted, "Unexpected DACL presence/defaulting\n");
+        if (tests[i].dacl_count < 0) ok(!acl, "Expected null DACL\n");
+        else if (acl)
+        {
+            ok(acl->AceCount == tests[i].dacl_count, "Got %u DACL ACEs, expected %d\n", acl->AceCount, tests[i].dacl_count);
+            ret = GetAce(acl, tests[i].dacl_count - 1, (void **)&ace);
+            ok(ret, "Getting last DACL ACE failed\n");
+            if (ret) ok(ace->Mask == tests[i].last_mask && ace->Header.AceFlags == tests[i].last_flags,
+                        "Got last ACE mask %#lx flags %#x\n", ace->Mask, ace->Header.AceFlags);
+        }
+        else ok(0, "Missing DACL\n");
+        ret = GetSecurityDescriptorSacl(result, &present, &acl, &defaulted);
+        ok(ret && present == (tests[i].sacl_count != -2) && (!present || !defaulted), "Unexpected SACL presence/defaulting\n");
+        if (tests[i].sacl_count == -1) ok(!acl, "Expected null SACL\n");
+        else if (tests[i].sacl_count >= 0) ok(acl && acl->AceCount == tests[i].sacl_count, "Unexpected SACL ACE count\n");
+        ret = DestroyPrivateObjectSecurity(&result);
+        ok(ret, "Destroy failed, error %lu\n", GetLastError());
+        winetest_pop_context();
+    }
+    SetSecurityDescriptorOwner(&creator, NULL, FALSE);
+    result = (void *)0xdeadbeef;
+    ret = CreatePrivateObjectSecurityEx(&parent, &creator, &result, NULL, FALSE, 0x18, NULL, &mapping);
+    ok(!ret && GetLastError() == ERROR_NO_TOKEN && !result, "Unexpected missing-owner result %d %lu %p\n", ret, GetLastError(), result);
+    if (ret) DestroyPrivateObjectSecurity(&result);
+    SetSecurityDescriptorOwner(&creator, expected_owner, FALSE);
+    SetSecurityDescriptorGroup(&creator, NULL, FALSE);
+    result = (void *)0xdeadbeef;
+    ret = CreatePrivateObjectSecurityEx(&parent, &creator, &result, NULL, FALSE, 0x18, NULL, &mapping);
+    ok(!ret && GetLastError() == ERROR_INVALID_PRIMARY_GROUP && !result, "Unexpected missing-group result %d %lu %p\n", ret, GetLastError(), result);
+    if (ret) DestroyPrivateObjectSecurity(&result);
+    SetSecurityDescriptorGroup(&creator, world, FALSE);
+    result = (void *)0xdeadbeef;
+    ret = CreatePrivateObjectSecurityEx(&parent, &creator, &result, NULL, FALSE, 0x18, (HANDLE)0xdeadbeef, &mapping);
+    ok(!ret && GetLastError() == ERROR_INVALID_HANDLE && result == (void *)0xdeadbeef,
+       "Unexpected invalid-token result %d %lu %p\n", ret, GetLastError(), result);
+    if (ret) DestroyPrivateObjectSecurity(&result);
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token))
+    {
+        ret = DuplicateHandle(GetCurrentProcess(), token, GetCurrentProcess(), &no_query, 0, FALSE, 0);
+        ok(ret, "DuplicateHandle failed, error %lu\n", GetLastError());
+        if (ret)
+        {
+            result = (void *)0xdeadbeef;
+            ret = CreatePrivateObjectSecurityEx(&parent, &creator, &result, NULL, FALSE, 0x18, no_query, &mapping);
+            ok(!ret && GetLastError() == ERROR_ACCESS_DENIED && result == (void *)0xdeadbeef,
+               "Unexpected token-access result %d %lu %p\n", ret, GetLastError(), result);
+            if (ret) DestroyPrivateObjectSecurity(&result);
+            CloseHandle(no_query);
+        }
+        CloseHandle(token);
+    }
+}
+
 static void test_ConvertToAutoInheritPrivateObjectSecurity(void)
 {
     struct test_ace { DWORD mask; BYTE type, flags; BOOL other_sid; };
@@ -10299,6 +10465,7 @@ START_TEST(security)
     test_ConvertStringSecurityDescriptor();
     test_ConvertSecurityDescriptorToString();
     test_PrivateObjectSecurity();
+    test_CreatePrivateObjectSecurityEx();
     test_ConvertToAutoInheritPrivateObjectSecurity();
     test_InitializeAcl();
     test_GetWindowsAccountDomainSid();

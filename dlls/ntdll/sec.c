@@ -53,25 +53,6 @@ __ASM_GLOBAL_IMPORT(memset)
 
 #define SELF_RELATIVE_FIELD(sd,field) ((BYTE *)(sd) + ((SECURITY_DESCRIPTOR_RELATIVE *)(sd))->field)
 
-static const SID world_sid = { SID_REVISION, 1, { SECURITY_WORLD_SID_AUTHORITY} , { SECURITY_WORLD_RID } };
-static const DWORD world_access_acl_size = sizeof(ACL) + sizeof(ACCESS_ALLOWED_ACE) + sizeof(world_sid) - sizeof(DWORD);
-
-static void get_world_access_acl( PACL acl )
-{
-    PACCESS_ALLOWED_ACE ace = (PACCESS_ALLOWED_ACE)(acl + 1);
-
-    acl->AclRevision = ACL_REVISION;
-    acl->Sbz1 = 0;
-    acl->AclSize = world_access_acl_size;
-    acl->AceCount = 1;
-    acl->Sbz2 = 0;
-    ace->Header.AceType = ACCESS_ALLOWED_ACE_TYPE;
-    ace->Header.AceFlags = CONTAINER_INHERIT_ACE;
-    ace->Header.AceSize = sizeof(ACCESS_ALLOWED_ACE) + sizeof(world_sid) - sizeof(DWORD);
-    ace->Mask = 0xf3ffffff; /* Everything except reserved bits */
-    memcpy( &ace->SidStart, &world_sid, sizeof(world_sid) );
-}
-
 /* helper function to retrieve active length of an ACL */
 static size_t acl_bytesInUse(PACL pAcl)
 {
@@ -1116,54 +1097,6 @@ NTSTATUS WINAPI RtlNewSecurityObject(PSECURITY_DESCRIPTOR parent, PSECURITY_DESC
 }
 
 /******************************************************************************
- *  RtlNewSecurityObjectEx              [NTDLL.@]
- */
-NTSTATUS WINAPI RtlNewSecurityObjectEx(PSECURITY_DESCRIPTOR parent, PSECURITY_DESCRIPTOR creator,
-    PSECURITY_DESCRIPTOR *descr, GUID *type, BOOLEAN is_container, ULONG flags, HANDLE token, PGENERIC_MAPPING mapping )
-{
-    SECURITY_DESCRIPTOR_RELATIVE *relative;
-    DWORD needed, offset;
-    NTSTATUS status;
-    BYTE *buffer;
-
-    FIXME("%p, %p, %p, %p, %d, %#lx, %p %p - semi-stub\n", parent, creator, descr, type, is_container, flags, token, mapping);
-
-    needed = sizeof(SECURITY_DESCRIPTOR_RELATIVE);
-    needed += sizeof(world_sid);
-    needed += sizeof(world_sid);
-    needed += world_access_acl_size;
-    needed += world_access_acl_size;
-
-    if (!(buffer = RtlAllocateHeap( GetProcessHeap(), 0, needed ))) return STATUS_NO_MEMORY;
-    relative = (SECURITY_DESCRIPTOR_RELATIVE *)buffer;
-    if ((status = RtlCreateSecurityDescriptor( relative, SECURITY_DESCRIPTOR_REVISION )))
-    {
-        RtlFreeHeap( GetProcessHeap(), 0, buffer );
-        return status;
-    }
-    relative->Control |= SE_SELF_RELATIVE;
-    offset = sizeof(SECURITY_DESCRIPTOR_RELATIVE);
-
-    memcpy( buffer + offset, &world_sid, sizeof(world_sid) );
-    relative->Owner = offset;
-    offset += sizeof(world_sid);
-
-    memcpy( buffer + offset, &world_sid, sizeof(world_sid) );
-    relative->Group = offset;
-    offset += sizeof(world_sid);
-
-    get_world_access_acl( (ACL *)(buffer + offset) );
-    relative->Dacl = offset;
-    offset += world_access_acl_size;
-
-    get_world_access_acl( (ACL *)(buffer + offset) );
-    relative->Sacl = offset;
-
-    *descr = relative;
-    return STATUS_SUCCESS;
-}
-
-/******************************************************************************
  *  RtlNewSecurityObjectWithMultipleInheritance        [NTDLL.@]
  */
 NTSTATUS WINAPI RtlNewSecurityObjectWithMultipleInheritance(PSECURITY_DESCRIPTOR parent, PSECURITY_DESCRIPTOR creator,
@@ -1873,6 +1806,7 @@ struct security_acl_builder
     struct security_ace *scratch;
     ACL *acl;
     SIZE_T capacity, used;
+    BOOL deduplicate;
 };
 
 static const struct security_ace *next_security_ace( const struct security_ace *ace )
@@ -1954,26 +1888,49 @@ static NTSTATUS append_inherited_security_ace( struct security_acl_builder *buil
     ace->mask = mask;
     memcpy( ace + 1, sid, sid_size );
     memcpy( (BYTE *)(ace + 1) + sid_size, (const BYTE *)(source + 1) + original_size, tail_size );
-    if (!(flags & INHERIT_ONLY_ACE) && rb_get( &builder->effective_tree, ace ))
+    if (builder->deduplicate && !(flags & INHERIT_ONLY_ACE) && rb_get( &builder->effective_tree, ace ))
     {
         if (!(flags & (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE))) return STATUS_SUCCESS;
         ace->header.AceFlags |= INHERIT_ONLY_ACE;
     }
-    if (rb_get( &builder->tree, ace )) return STATUS_SUCCESS;
+    if (builder->deduplicate && rb_get( &builder->tree, ace )) return STATUS_SUCCESS;
     if (size > builder->capacity - builder->used) return STATUS_INVALID_ACL;
-    entry = &builder->entries[builder->acl->AceCount];
-    entry->ace = (struct security_ace *)((BYTE *)builder->acl + builder->used);
-    memcpy( entry->ace, ace, size );
-    rb_put( &builder->tree, entry->ace, &entry->entry );
-    if (!(ace->header.AceFlags & INHERIT_ONLY_ACE))
-        rb_put( &builder->effective_tree, entry->ace, &entry->effective_entry );
+    memcpy( (BYTE *)builder->acl + builder->used, ace, size );
+    if (builder->deduplicate)
+    {
+        entry = &builder->entries[builder->acl->AceCount];
+        entry->ace = (struct security_ace *)((BYTE *)builder->acl + builder->used);
+        rb_put( &builder->tree, entry->ace, &entry->entry );
+        if (!(ace->header.AceFlags & INHERIT_ONLY_ACE))
+            rb_put( &builder->effective_tree, entry->ace, &entry->effective_entry );
+    }
     builder->used += size;
     builder->acl->AceCount++;
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS inherit_security_acl( const ACL *parent, BOOL is_dir, const SID *owner, const SID *group,
-                                     GENERIC_MAPPING *mapping, ACL **result )
+static BOOL select_security_ace( const struct security_ace *ace, BOOL is_dir, BOOL inherited,
+                                 BOOL automatic, BOOL protect )
+{
+    BYTE flags = ace->header.AceFlags;
+
+    if (inherited)
+    {
+        if (!(flags & (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE))) return FALSE;
+        if (!is_dir && !(flags & OBJECT_INHERIT_ACE)) return FALSE;
+        if (is_dir && !(flags & CONTAINER_INHERIT_ACE) && (flags & NO_PROPAGATE_INHERIT_ACE)) return FALSE;
+    }
+    else if (automatic)
+    {
+        if (!protect && (flags & INHERITED_ACE)) return FALSE;
+        if (!is_dir && (flags & INHERIT_ONLY_ACE)) return FALSE;
+    }
+    return TRUE;
+}
+
+static NTSTATUS map_security_acl( const ACL *source, BOOL is_dir, BOOL inherited, BOOL automatic,
+                                 BOOL protect, const SID *owner, const SID *group,
+                                 GENERIC_MAPPING *mapping, ACL **result )
 {
     static const SID_IDENTIFIER_AUTHORITY creator = { SECURITY_CREATOR_SID_AUTHORITY };
     struct security_acl_builder builder;
@@ -1988,23 +1945,34 @@ static NTSTATUS inherit_security_acl( const ACL *parent, BOOL is_dir, const SID 
     void *workspace;
 
     *result = NULL;
-    if (!parent) return STATUS_SUCCESS;
-    for (i = 0, ace = (const struct security_ace *)(parent + 1); i < parent->AceCount; i++, ace = next_security_ace( ace ))
+    if (!source) return STATUS_SUCCESS;
+    for (i = 0, ace = (const struct security_ace *)(source + 1); i < source->AceCount; i++, ace = next_security_ace( ace ))
     {
-        flags = ace->header.AceFlags;
-        if (!(flags & (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE))) continue;
-        if (!is_dir && !(flags & OBJECT_INHERIT_ACE)) continue;
-        if (is_dir && !(flags & CONTAINER_INHERIT_ACE) && (flags & NO_PROPAGATE_INHERIT_ACE)) continue;
-        if (ace->header.AceType > SYSTEM_AUDIT_ACE_TYPE) return STATUS_NOT_IMPLEMENTED;
+        if (!select_security_ace( ace, is_dir, inherited, automatic, protect )) continue;
+        if (ace->header.AceType > SYSTEM_AUDIT_ACE_TYPE &&
+            ace->header.AceType != ACCESS_ALLOWED_CALLBACK_ACE_TYPE) return STATUS_NOT_IMPLEMENTED;
         size = ace->header.AceSize - RtlLengthSid( (SID *)(ace + 1) ) + SECURITY_MAX_SID_SIZE;
         scratch_size = max( scratch_size, size );
         capacity += 2 * size;
         entry_count += 2;
     }
-    if (!entry_count) return STATUS_SUCCESS;
+    if (!entry_count && inherited) return STATUS_SUCCESS;
+    if (!inherited && !automatic)
+    {
+        struct security_ace *copy;
+
+        size = acl_bytesInUse( (ACL *)source );
+        if (!(*result = RtlAllocateHeap( GetProcessHeap(), 0, size ))) return STATUS_NO_MEMORY;
+        memcpy( *result, source, size );
+        (*result)->AclSize = size;
+        for (i = 0, copy = (struct security_ace *)(*result + 1); i < (*result)->AceCount; i++,
+             copy = (struct security_ace *)next_security_ace( copy ))
+            if (!(copy->header.AceFlags & INHERIT_ONLY_ACE)) RtlMapGenericMask( &copy->mask, mapping );
+        return STATUS_SUCCESS;
+    }
     capacity = min( capacity, MAXWORD );
     scratch_size = (scratch_size + sizeof(DWORD) - 1) & ~(sizeof(DWORD) - 1);
-    entries_size = entry_count * sizeof(*builder.entries);
+    entries_size = inherited ? entry_count * sizeof(*builder.entries) : 0;
     if (!(workspace = RtlAllocateHeap( GetProcessHeap(), 0, entries_size + scratch_size + capacity )))
         return STATUS_NO_MEMORY;
     builder.entries = workspace;
@@ -2012,20 +1980,21 @@ static NTSTATUS inherit_security_acl( const ACL *parent, BOOL is_dir, const SID 
     builder.acl = (ACL *)((BYTE *)builder.scratch + scratch_size);
     builder.capacity = capacity;
     builder.used = sizeof(ACL);
+    builder.deduplicate = inherited;
     memset( builder.acl, 0, sizeof(*builder.acl) );
-    builder.acl->AclRevision = parent->AclRevision;
+    builder.acl->AclRevision = source->AclRevision;
     rb_init( &builder.tree, compare_inherited_security_ace );
     rb_init( &builder.effective_tree, compare_effective_security_ace );
 
-    for (i = 0, ace = (const struct security_ace *)(parent + 1); i < parent->AceCount; i++, ace = next_security_ace( ace ))
+    for (i = 0, ace = (const struct security_ace *)(source + 1); i < source->AceCount; i++, ace = next_security_ace( ace ))
     {
+        if (!select_security_ace( ace, is_dir, inherited, automatic, protect )) continue;
         flags = ace->header.AceFlags;
-        if (!(flags & (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE))) continue;
-        if (!is_dir && !(flags & OBJECT_INHERIT_ACE)) continue;
-        if (is_dir && !(flags & CONTAINER_INHERIT_ACE) && (flags & NO_PROPAGATE_INHERIT_ACE)) continue;
         sid = mapped_sid = (const SID *)(ace + 1);
-        flags |= INHERITED_ACE;
-        if (is_dir && !(flags & CONTAINER_INHERIT_ACE))
+        flags &= ~INHERITED_ACE;
+        if (inherited && automatic) flags |= INHERITED_ACE;
+        if ((inherited && is_dir && !(flags & CONTAINER_INHERIT_ACE)) ||
+            (!inherited && (flags & INHERIT_ONLY_ACE)))
         {
             status = append_inherited_security_ace( &builder, ace, flags | INHERIT_ONLY_ACE, ace->mask, sid );
             if (status) break;
@@ -2065,6 +2034,270 @@ static NTSTATUS inherit_security_acl( const ACL *parent, BOOL is_dir, const SID 
         else status = STATUS_NO_MEMORY;
     }
     RtlFreeHeap( GetProcessHeap(), 0, workspace );
+    return status;
+}
+
+static NTSTATUS inherit_security_acl( const ACL *parent, BOOL is_dir, const SID *owner, const SID *group,
+                                     GENERIC_MAPPING *mapping, ACL **result )
+{
+    return map_security_acl( parent, is_dir, TRUE, TRUE, FALSE, owner, group, mapping, result );
+}
+
+static NTSTATUS query_security_token( HANDLE token, TOKEN_INFORMATION_CLASS class, void **result )
+{
+    ULONG size = 0, needed;
+    NTSTATUS status;
+    void *buffer;
+
+    *result = NULL;
+    status = NtQueryInformationToken( token, class, NULL, 0, &size );
+    if (status != STATUS_BUFFER_TOO_SMALL) return status;
+    for (;;)
+    {
+        if (!(buffer = RtlAllocateHeap( GetProcessHeap(), 0, size ))) return STATUS_NO_MEMORY;
+        status = NtQueryInformationToken( token, class, buffer, size, &needed );
+        if (!status) { *result = buffer; return STATUS_SUCCESS; }
+        RtlFreeHeap( GetProcessHeap(), 0, buffer );
+        if (status != STATUS_BUFFER_TOO_SMALL || needed <= size) return status;
+        size = needed;
+    }
+}
+
+static NTSTATUS check_security_privilege( HANDLE token, ULONG privilege, BOOLEAN *enabled )
+{
+    PRIVILEGE_SET privileges = { 1, PRIVILEGE_SET_ALL_NECESSARY, {{ {privilege, 0}, 0 }} };
+
+    return NtPrivilegeCheck( token, &privileges, enabled );
+}
+
+static NTSTATUS check_security_owner( HANDLE token, const SID *user, const SID *owner )
+{
+    TOKEN_GROUPS *groups;
+    NTSTATUS status;
+    BOOLEAN restore;
+    unsigned int i;
+
+    if (RtlEqualSid( (SID *)user, (SID *)owner )) return STATUS_SUCCESS;
+    if ((status = check_security_privilege( token, SE_RESTORE_PRIVILEGE, &restore ))) return status;
+    if (restore) return STATUS_SUCCESS;
+    if ((status = query_security_token( token, TokenGroups, (void **)&groups ))) return status;
+    status = STATUS_INVALID_OWNER;
+    for (i = 0; i < groups->GroupCount; i++)
+    {
+        if ((groups->Groups[i].Attributes & (SE_GROUP_OWNER | SE_GROUP_USE_FOR_DENY_ONLY)) != SE_GROUP_OWNER)
+            continue;
+        if (RtlEqualSid( groups->Groups[i].Sid, (SID *)owner )) { status = STATUS_SUCCESS; break; }
+    }
+    RtlFreeHeap( GetProcessHeap(), 0, groups );
+    return status;
+}
+
+static NTSTATUS assign_security_acl( const ACL *parent, const ACL *creator, WORD creator_control,
+                                    WORD present_bit, BOOL automatic, BOOL is_dir,
+                                    const SID *owner, const SID *group, GENERIC_MAPPING *mapping,
+                                    ACL **result, WORD *control )
+{
+    BOOL is_dacl = present_bit == SE_DACL_PRESENT, present = creator_control & present_bit;
+    WORD protected_bit = is_dacl ? SE_DACL_PROTECTED : SE_SACL_PROTECTED;
+    BOOL protect = creator_control & protected_bit, defaulted = creator_control & (present_bit << 1);
+    ACL *inherited = NULL, *explicit = NULL, *combined;
+    NTSTATUS status;
+    SIZE_T size;
+
+    *result = NULL;
+    if (defaulted || (automatic ? !protect : !present))
+    {
+        status = map_security_acl( parent, is_dir, TRUE, automatic, FALSE, owner, group, mapping, &inherited );
+        if (status) return status;
+    }
+    /* A default ACL is a fallback even if its descriptor also protects it. */
+    if (defaulted && inherited)
+    {
+        *control &= ~protected_bit;
+        *control |= present_bit;
+        *result = inherited;
+        return STATUS_SUCCESS;
+    }
+    if (automatic && is_dacl && present && !creator && !protect)
+    {
+        status = STATUS_INVALID_ACL;
+        goto done;
+    }
+    if (present && creator)
+    {
+        status = map_security_acl( creator, is_dir, FALSE, automatic, protect, owner, group, mapping, &explicit );
+        if (status) goto done;
+        if (!is_dacl && automatic && !protect && creator->AceCount && !explicit->AceCount)
+        {
+            RtlFreeHeap( GetProcessHeap(), 0, explicit );
+            explicit = NULL;
+        }
+    }
+    else if (!is_dacl && automatic && protect)
+    {
+        if (!(explicit = RtlAllocateHeap( GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*explicit) )))
+        {
+            status = STATUS_NO_MEMORY;
+            goto done;
+        }
+        explicit->AclRevision = ACL_REVISION;
+        explicit->AclSize = sizeof(*explicit);
+    }
+    if (explicit && inherited)
+    {
+        size = explicit->AclSize + inherited->AclSize - sizeof(ACL);
+        if (size > MAXWORD) { status = STATUS_INVALID_ACL; goto done; }
+        if (!(combined = RtlAllocateHeap( GetProcessHeap(), 0, size ))) { status = STATUS_NO_MEMORY; goto done; }
+        memcpy( combined, explicit, explicit->AclSize );
+        memcpy( (BYTE *)combined + explicit->AclSize, inherited + 1, inherited->AclSize - sizeof(ACL) );
+        combined->AclRevision = max( explicit->AclRevision, inherited->AclRevision );
+        combined->AclSize = size;
+        combined->AceCount += inherited->AceCount;
+        *result = combined;
+    }
+    else if (explicit) { *result = explicit; explicit = NULL; }
+    else { *result = inherited; inherited = NULL; }
+    if (*result || (present && !creator && (is_dacl || protect))) *control |= present_bit;
+    status = STATUS_SUCCESS;
+done:
+    RtlFreeHeap( GetProcessHeap(), 0, explicit );
+    RtlFreeHeap( GetProcessHeap(), 0, inherited );
+    return status;
+}
+
+/******************************************************************************
+ *  RtlNewSecurityObjectEx              [NTDLL.@]
+ */
+NTSTATUS WINAPI RtlNewSecurityObjectEx( PSECURITY_DESCRIPTOR parent, PSECURITY_DESCRIPTOR creator,
+        PSECURITY_DESCRIPTOR *result, GUID *type, BOOLEAN is_dir, ULONG flags,
+        HANDLE token, PGENERIC_MAPPING mapping )
+{
+    struct { TOKEN_USER info; BYTE sid[SECURITY_MAX_SID_SIZE]; } token_user;
+    struct { TOKEN_OWNER info; BYTE sid[SECURITY_MAX_SID_SIZE]; } token_owner;
+    struct { TOKEN_PRIMARY_GROUP info; BYTE sid[SECURITY_MAX_SID_SIZE]; } token_group;
+    SECURITY_DESCRIPTOR absolute, *input = creator;
+    SECURITY_DESCRIPTOR_RELATIVE *relative = NULL;
+    TOKEN_DEFAULT_DACL *default_dacl = NULL;
+    ACL *parent_dacl = NULL, *parent_sacl = NULL, *creator_dacl = NULL, *creator_sacl = NULL;
+    BOOLEAN present, defaulted, enabled;
+    WORD creator_control = input ? input->Control : 0;
+    BOOL owner_from_token = FALSE;
+    ULONG size;
+    NTSTATUS status;
+
+    TRACE( "%p %p %p %p %u %#lx %p %p\n", parent, creator, result, type, is_dir, flags, token, mapping );
+    if (!result) return STATUS_INVALID_PARAMETER;
+    /* A supplied token is queried even when both security checks are bypassed.
+     * Failure here leaves the caller's output unchanged. */
+    if (token && (status = NtQueryInformationToken( token, TokenUser, &token_user, sizeof(token_user), &size )))
+        return status;
+    *result = NULL;
+    if (!mapping) return STATUS_INVALID_PARAMETER;
+    if ((input && input->Revision != SECURITY_DESCRIPTOR_REVISION) ||
+        (parent && ((SECURITY_DESCRIPTOR *)parent)->Revision != SECURITY_DESCRIPTOR_REVISION))
+        return STATUS_UNKNOWN_REVISION;
+    if (flags & ~(SEF_DACL_AUTO_INHERIT | SEF_SACL_AUTO_INHERIT | SEF_DEFAULT_DESCRIPTOR_FOR_OBJECT |
+                  SEF_AVOID_PRIVILEGE_CHECK | SEF_AVOID_OWNER_CHECK | SEF_DEFAULT_OWNER_FROM_PARENT |
+                  SEF_DEFAULT_GROUP_FROM_PARENT | SEF_AVOID_OWNER_RESTRICTION))
+    {
+        FIXME( "unsupported security inheritance flags %#lx\n", flags );
+        return STATUS_NOT_IMPLEMENTED;
+    }
+    RtlCreateSecurityDescriptor( &absolute, SECURITY_DESCRIPTOR_REVISION );
+    absolute.Control = creator_control & (SE_DACL_PROTECTED | SE_SACL_PROTECTED | SE_RM_CONTROL_VALID);
+    if (input && (creator_control & SE_RM_CONTROL_VALID)) absolute.Sbz1 = input->Sbz1;
+    if (creator)
+    {
+        RtlGetOwnerSecurityDescriptor( creator, &absolute.Owner, &defaulted );
+        RtlGetGroupSecurityDescriptor( creator, &absolute.Group, &defaulted );
+        RtlGetDaclSecurityDescriptor( creator, &present, &creator_dacl, &defaulted );
+        RtlGetSaclSecurityDescriptor( creator, &present, &creator_sacl, &defaulted );
+    }
+    if (!absolute.Owner)
+    {
+        if (flags & SEF_DEFAULT_OWNER_FROM_PARENT)
+        {
+            if (parent) RtlGetOwnerSecurityDescriptor( parent, &absolute.Owner, &defaulted );
+            if (!absolute.Owner) return STATUS_INVALID_OWNER;
+        }
+        else
+        {
+            if (!token) return STATUS_NO_TOKEN;
+            if ((status = NtQueryInformationToken( token, TokenOwner, &token_owner, sizeof(token_owner), &size )))
+                return status;
+            absolute.Owner = token_owner.info.Owner;
+            owner_from_token = TRUE;
+        }
+    }
+    if (!absolute.Group)
+    {
+        if (flags & SEF_DEFAULT_GROUP_FROM_PARENT)
+        {
+            if (parent) RtlGetGroupSecurityDescriptor( parent, &absolute.Group, &defaulted );
+            if (!absolute.Group) return STATUS_INVALID_PRIMARY_GROUP;
+        }
+        else
+        {
+            if (!token) return STATUS_INVALID_PRIMARY_GROUP;
+            if ((status = NtQueryInformationToken( token, TokenPrimaryGroup, &token_group, sizeof(token_group), &size )))
+                return status;
+            absolute.Group = token_group.info.PrimaryGroup;
+        }
+    }
+    if (!RtlValidSid( absolute.Owner ) || !RtlValidSid( absolute.Group )) return STATUS_INVALID_SID;
+    if (!(flags & SEF_AVOID_PRIVILEGE_CHECK) && (creator_control & (SE_SACL_PRESENT | SE_SACL_PROTECTED)))
+    {
+        if (!token) return STATUS_NO_TOKEN;
+        if ((status = check_security_privilege( token, SE_SECURITY_PRIVILEGE, &enabled ))) return status;
+        if (!enabled) return STATUS_PRIVILEGE_NOT_HELD;
+    }
+    if (!(flags & SEF_AVOID_OWNER_CHECK))
+    {
+        if (!token) return STATUS_NO_TOKEN;
+        if (!owner_from_token && (status = check_security_owner( token, token_user.info.User.Sid, absolute.Owner )))
+            return status;
+    }
+    if (parent)
+    {
+        RtlGetDaclSecurityDescriptor( parent, &present, &parent_dacl, &defaulted );
+        RtlGetSaclSecurityDescriptor( parent, &present, &parent_sacl, &defaulted );
+    }
+    if ((status = validate_conversion_acl( creator_dacl )) || (status = validate_conversion_acl( creator_sacl )) ||
+        (status = validate_conversion_acl( parent_dacl )) || (status = validate_conversion_acl( parent_sacl ))) return status;
+    status = assign_security_acl( parent_dacl, creator_dacl, creator_control, SE_DACL_PRESENT,
+            flags & SEF_DACL_AUTO_INHERIT, is_dir, absolute.Owner, absolute.Group, mapping, &absolute.Dacl, &absolute.Control );
+    if (status) goto done;
+    status = assign_security_acl( parent_sacl, creator_sacl, creator_control, SE_SACL_PRESENT,
+            flags & SEF_SACL_AUTO_INHERIT, is_dir, absolute.Owner, absolute.Group, mapping, &absolute.Sacl, &absolute.Control );
+    if (status) goto done;
+    if (!(absolute.Control & SE_DACL_PRESENT) && token)
+    {
+        if ((status = query_security_token( token, TokenDefaultDacl, (void **)&default_dacl ))) goto done;
+        if ((status = validate_conversion_acl( default_dacl->DefaultDacl ))) goto done;
+        status = map_security_acl( default_dacl->DefaultDacl, is_dir, FALSE, FALSE, FALSE,
+                absolute.Owner, absolute.Group, mapping, &absolute.Dacl );
+        if (status) goto done;
+        if (absolute.Dacl) absolute.Control |= SE_DACL_PRESENT;
+    }
+    if (flags & SEF_DACL_AUTO_INHERIT)
+    {
+        absolute.Control |= SE_DACL_AUTO_INHERITED;
+        if (!(absolute.Control & SE_DACL_PRESENT)) absolute.Control |= SE_DACL_PROTECTED;
+    }
+    if (flags & SEF_SACL_AUTO_INHERIT) absolute.Control |= SE_SACL_AUTO_INHERITED;
+    size = 0;
+    if ((status = RtlMakeSelfRelativeSD( &absolute, NULL, &size )) != STATUS_BUFFER_TOO_SMALL) goto done;
+    if (!(relative = RtlAllocateHeap( GetProcessHeap(), 0, size ))) { status = STATUS_NO_MEMORY; goto done; }
+    if (!(status = RtlMakeSelfRelativeSD( &absolute, relative, &size )))
+    {
+        *result = relative;
+        relative = NULL;
+    }
+done:
+    RtlFreeHeap( GetProcessHeap(), 0, relative );
+    RtlFreeHeap( GetProcessHeap(), 0, absolute.Dacl );
+    RtlFreeHeap( GetProcessHeap(), 0, absolute.Sacl );
+    RtlFreeHeap( GetProcessHeap(), 0, default_dacl );
     return status;
 }
 
