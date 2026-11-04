@@ -3178,11 +3178,19 @@ static void test_LdrEnumerateLoadedModules(void)
 
 static void test_RtlMakeSelfRelativeSD(void)
 {
+    SID owner = {SID_REVISION, 1, {SECURITY_NT_AUTHORITY}, {SECURITY_LOCAL_SERVICE_RID}};
+    SID group = {SID_REVISION, 1, {SECURITY_NT_AUTHORITY}, {SECURITY_NETWORK_SERVICE_RID}};
+    SID world = {SID_REVISION, 1, {SECURITY_WORLD_SID_AUTHORITY}, {SECURITY_WORLD_RID}};
+    DWORD dacl_buffer[32], sacl_buffer[32], relative_buffer[64], output[128], saved_output[128];
+    ACL *dacl = (ACL *)dacl_buffer, *sacl = (ACL *)sacl_buffer;
+    SECURITY_DESCRIPTOR_RELATIVE *gapped = (SECURITY_DESCRIPTOR_RELATIVE *)relative_buffer;
+    SECURITY_DESCRIPTOR_RELATIVE *result = (SECURITY_DESCRIPTOR_RELATIVE *)output;
     char buf[sizeof(SECURITY_DESCRIPTOR_RELATIVE) + 4];
     SECURITY_DESCRIPTOR_RELATIVE *sd_rel = (SECURITY_DESCRIPTOR_RELATIVE *)buf;
-    SECURITY_DESCRIPTOR sd;
+    SECURITY_DESCRIPTOR sd, saved_sd;
     NTSTATUS status;
-    DWORD len;
+    DWORD len, needed;
+    unsigned int i;
 
     memset( &sd, 0, sizeof(sd) );
     sd.Revision = SECURITY_DESCRIPTOR_REVISION;
@@ -3214,6 +3222,106 @@ static void test_RtlMakeSelfRelativeSD(void)
 
     status = RtlAbsoluteToSelfRelativeSD( &sd, sd_rel, &len );
     ok( status == STATUS_BAD_DESCRIPTOR_FORMAT, "got %08lx\n", status );
+
+    memset( dacl_buffer, 0x5c, sizeof(dacl_buffer) );
+    memset( sacl_buffer, 0x6d, sizeof(sacl_buffer) );
+    status = RtlCreateAcl( dacl, sizeof(dacl_buffer), ACL_REVISION );
+    ok( !status, "got %08lx\n", status );
+    status = RtlAddAccessAllowedAce( dacl, ACL_REVISION, FILE_READ_DATA, &world );
+    ok( !status, "got %08lx\n", status );
+    status = RtlCreateAcl( sacl, sizeof(sacl_buffer), ACL_REVISION );
+    ok( !status, "got %08lx\n", status );
+    status = RtlAddAuditAccessAceEx( sacl, ACL_REVISION, 0, FILE_WRITE_DATA, &world, TRUE, TRUE );
+    ok( !status, "got %08lx\n", status );
+    dacl->AclSize = sacl->AclSize = sizeof(ACL) + FIELD_OFFSET(ACCESS_ALLOWED_ACE, SidStart) + sizeof(world);
+    memset( &sd, 0, sizeof(sd) );
+    sd.Revision = SECURITY_DESCRIPTOR_REVISION;
+    sd.Owner = &owner;
+    sd.Group = &group;
+    sd.Dacl = dacl;
+    sd.Sacl = sacl;
+    memset( saved_output, 0xa5, sizeof(saved_output) );
+    for (i = 0; i < 4; i++)
+    {
+        winetest_push_context( "present ACLs %u", i );
+        sd.Control = (i & 1 ? SE_DACL_PRESENT : 0) | (i & 2 ? SE_SACL_PRESENT : 0);
+        saved_sd = sd;
+        needed = sizeof(*result) + sizeof(owner) + sizeof(group);
+        if (i & 1) needed += dacl->AclSize;
+        if (i & 2) needed += sacl->AclSize;
+        ok( RtlLengthSecurityDescriptor( &sd ) == needed + sizeof(sd) - sizeof(*result), "Unexpected absolute length\n" );
+        memcpy( output, saved_output, sizeof(output) );
+        len = needed - 1;
+        status = RtlMakeSelfRelativeSD( &sd, output, &len );
+        ok( status == STATUS_BUFFER_TOO_SMALL && len == needed, "got %08lx, size %lu\n", status, len );
+        ok( !memcmp( output, saved_output, sizeof(output) ), "Short buffer was modified\n" );
+        len = needed;
+        status = RtlMakeSelfRelativeSD( &sd, output, &len );
+        ok( !status && len == needed, "got %08lx, size %lu\n", status, len );
+        ok( !memcmp( (BYTE *)output + needed, (BYTE *)saved_output + needed, sizeof(output) - needed ),
+            "Wrote beyond the supplied length\n" );
+        ok( !memcmp( &sd, &saved_sd, sizeof(sd) ), "Input descriptor changed\n" );
+        if (!status)
+        {
+            ok( result->Control == (sd.Control | SE_SELF_RELATIVE), "got control %#x\n", result->Control );
+            ok( !!result->Dacl == !!(i & 1) && !!result->Sacl == !!(i & 2), "Inactive ACL offset retained\n" );
+            ok( !result->Dacl || result->Dacl + dacl->AclSize <= needed, "DACL exceeds result\n" );
+            ok( !result->Sacl || result->Sacl + sacl->AclSize <= needed, "SACL exceeds result\n" );
+            ok( RtlLengthSecurityDescriptor( output ) == needed, "Unexpected relative length\n" );
+        }
+        winetest_pop_context();
+    }
+
+    /* A relative descriptor may have gaps and components in a different order.
+     * Its compact length is not a length for a flat copy of its backing buffer. */
+    memset( relative_buffer, 0xcc, sizeof(relative_buffer) );
+    memset( gapped, 0, sizeof(*gapped) );
+    gapped->Revision = SECURITY_DESCRIPTOR_REVISION;
+    gapped->Control = SE_SELF_RELATIVE | SE_DACL_PRESENT | SE_SACL_PRESENT;
+    gapped->Owner = 64;
+    gapped->Group = 96;
+    gapped->Sacl = 128;
+    gapped->Dacl = 192;
+    memcpy( (BYTE *)gapped + gapped->Owner, &owner, sizeof(owner) );
+    memcpy( (BYTE *)gapped + gapped->Group, &group, sizeof(group) );
+    memcpy( (BYTE *)gapped + gapped->Sacl, sacl, sacl->AclSize );
+    memcpy( (BYTE *)gapped + gapped->Dacl, dacl, dacl->AclSize );
+    needed = sizeof(*result) + sizeof(owner) + sizeof(group) + sacl->AclSize + dacl->AclSize;
+    ok( RtlLengthSecurityDescriptor( gapped ) == needed, "Unexpected gapped descriptor length\n" );
+    len = needed;
+    memcpy( output, saved_output, sizeof(output) );
+    status = RtlMakeSelfRelativeSD( gapped, output, &len );
+    ok( !status && len == needed, "got %08lx, size %lu\n", status, len );
+    ok( result->Owner >= sizeof(*result) && result->Owner + sizeof(owner) <= needed, "Owner exceeds compact result\n" );
+    ok( result->Group >= sizeof(*result) && result->Group + sizeof(group) <= needed, "Group exceeds compact result\n" );
+    ok( result->Sacl >= sizeof(*result) && result->Sacl + sacl->AclSize <= needed, "SACL exceeds compact result\n" );
+    ok( result->Dacl >= sizeof(*result) && result->Dacl + dacl->AclSize <= needed, "DACL exceeds compact result\n" );
+    if (!status && result->Group + sizeof(group) <= needed)
+        ok( !memcmp( (BYTE *)result + result->Group, &group, sizeof(group) ), "Group was not copied\n" );
+    ok( !memcmp( (BYTE *)output + needed, (BYTE *)saved_output + needed, sizeof(output) - needed ), "Compact copy exceeded buffer\n" );
+
+    dacl->AclSize = 29;
+    sacl->AclSize = 31;
+    needed = sizeof(*result) + sizeof(owner) + sizeof(group) + 32 + 32;
+    ok( RtlLengthSecurityDescriptor( &sd ) == needed + sizeof(sd) - sizeof(*result), "ACL lengths were not aligned\n" );
+    memcpy( output, saved_output, sizeof(output) );
+    len = needed - 1;
+    status = RtlMakeSelfRelativeSD( &sd, output, &len );
+    ok( status == STATUS_BUFFER_TOO_SMALL && len == needed, "got %08lx, size %lu\n", status, len );
+    ok( !memcmp( output, saved_output, sizeof(output) ), "Short aligned buffer was modified\n" );
+    len = needed;
+    status = RtlMakeSelfRelativeSD( &sd, output, &len );
+    ok( !status && len == needed, "got %08lx, size %lu\n", status, len );
+    if (!status)
+    {
+        ok( !(result->Dacl % sizeof(DWORD)) && !(result->Sacl % sizeof(DWORD)), "ACL offsets are not aligned\n" );
+        ok( result->Dacl + 32 <= needed && result->Sacl + 32 <= needed, "Aligned ACL exceeds result\n" );
+        if (result->Dacl + 32 <= needed && result->Sacl + 32 <= needed)
+            ok( !memcmp( (BYTE *)result + result->Dacl, dacl, 32 ) && !memcmp( (BYTE *)result + result->Sacl, sacl, 32 ),
+                "Aligned ACL storage was not preserved\n" );
+        ok( RtlLengthSecurityDescriptor( result ) == needed, "Unexpected aligned result length\n" );
+    }
+    ok( !memcmp( (BYTE *)output + needed, (BYTE *)saved_output + needed, sizeof(output) - needed ), "Aligned copy exceeded buffer\n" );
 }
 
 static DWORD (CALLBACK *orig_entry)(HMODULE,DWORD,LPVOID);

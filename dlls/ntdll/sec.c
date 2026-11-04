@@ -543,38 +543,51 @@ BOOLEAN WINAPI RtlValidRelativeSecurityDescriptor(PSECURITY_DESCRIPTOR descripto
     return RtlValidSecurityDescriptor(descriptor) == STATUS_SUCCESS;
 }
 
+/* Return active components in serialization order: SACL, DACL, owner, group.
+ * The size query and copy must use the same DWORD-aligned storage lengths. */
+static ULONG get_security_descriptor_parts( const SECURITY_DESCRIPTOR *sd, const void *parts[4], ULONG sizes[4] )
+{
+    ULONG size = sizeof(SECURITY_DESCRIPTOR_RELATIVE);
+    unsigned int i;
+
+    if (sd->Control & SE_SELF_RELATIVE)
+    {
+        const SECURITY_DESCRIPTOR_RELATIVE *relative = (const SECURITY_DESCRIPTOR_RELATIVE *)sd;
+
+        parts[0] = (sd->Control & SE_SACL_PRESENT) && relative->Sacl ? SELF_RELATIVE_FIELD( sd, Sacl ) : NULL;
+        parts[1] = (sd->Control & SE_DACL_PRESENT) && relative->Dacl ? SELF_RELATIVE_FIELD( sd, Dacl ) : NULL;
+        parts[2] = relative->Owner ? SELF_RELATIVE_FIELD( sd, Owner ) : NULL;
+        parts[3] = relative->Group ? SELF_RELATIVE_FIELD( sd, Group ) : NULL;
+    }
+    else
+    {
+        parts[0] = sd->Control & SE_SACL_PRESENT ? sd->Sacl : NULL;
+        parts[1] = sd->Control & SE_DACL_PRESENT ? sd->Dacl : NULL;
+        parts[2] = sd->Owner;
+        parts[3] = sd->Group;
+    }
+    for (i = 0; i < 4; i++)
+    {
+        sizes[i] = !parts[i] ? 0 : i < 2 ? ((const ACL *)parts[i])->AclSize : RtlLengthSid( (SID *)parts[i] );
+        sizes[i] = (sizes[i] + sizeof(DWORD) - 1) & ~(sizeof(DWORD) - 1);
+        size += sizes[i];
+    }
+    return size;
+}
+
 /**************************************************************************
  *  RtlLengthSecurityDescriptor			[NTDLL.@]
  */
-ULONG WINAPI RtlLengthSecurityDescriptor(
-	PSECURITY_DESCRIPTOR pSecurityDescriptor)
+ULONG WINAPI RtlLengthSecurityDescriptor( PSECURITY_DESCRIPTOR descriptor )
 {
-	ULONG size;
+    const SECURITY_DESCRIPTOR *sd = descriptor;
+    const void *parts[4];
+    ULONG size, sizes[4];
 
-	if ( pSecurityDescriptor == NULL )
-		return 0;
-
-	if (((SECURITY_DESCRIPTOR *)pSecurityDescriptor)->Control & SE_SELF_RELATIVE)
-        {
-            SECURITY_DESCRIPTOR_RELATIVE *sd = pSecurityDescriptor;
-            size = sizeof(*sd);
-            if (sd->Owner) size += RtlLengthSid((PSID)SELF_RELATIVE_FIELD(sd,Owner));
-            if (sd->Group) size += RtlLengthSid((PSID)SELF_RELATIVE_FIELD(sd,Group));
-            if ((sd->Control & SE_SACL_PRESENT) && sd->Sacl)
-		size += ((PACL)SELF_RELATIVE_FIELD(sd,Sacl))->AclSize;
-            if ((sd->Control & SE_DACL_PRESENT) && sd->Dacl)
-		size += ((PACL)SELF_RELATIVE_FIELD(sd,Dacl))->AclSize;
-        }
-        else
-        {
-            SECURITY_DESCRIPTOR *sd = pSecurityDescriptor;
-            size = sizeof(*sd);
-            if (sd->Owner) size += RtlLengthSid( sd->Owner );
-            if (sd->Group) size += RtlLengthSid( sd->Group );
-            if ((sd->Control & SE_SACL_PRESENT) && sd->Sacl) size += sd->Sacl->AclSize;
-            if ((sd->Control & SE_DACL_PRESENT) && sd->Dacl) size += sd->Dacl->AclSize;
-        }
-	return size;
+    if (!sd) return 0;
+    size = get_security_descriptor_parts( sd, parts, sizes );
+    if (!(sd->Control & SE_SELF_RELATIVE)) size += sizeof(*sd) - sizeof(SECURITY_DESCRIPTOR_RELATIVE);
+    return size;
 }
 
 /******************************************************************************
@@ -824,84 +837,42 @@ NTSTATUS WINAPI RtlMakeSelfRelativeSD(
 	IN PSECURITY_DESCRIPTOR pSelfRelativeSecurityDescriptor,
 	IN OUT LPDWORD lpdwBufferLength)
 {
-    DWORD offsetRel;
-    ULONG length;
-    SECURITY_DESCRIPTOR* pAbs = pAbsoluteSecurityDescriptor;
-    SECURITY_DESCRIPTOR_RELATIVE *pRel = pSelfRelativeSecurityDescriptor;
+    SECURITY_DESCRIPTOR *source = pAbsoluteSecurityDescriptor;
+    SECURITY_DESCRIPTOR_RELATIVE *relative = pSelfRelativeSecurityDescriptor;
+    const void *parts[4];
+    ULONG size, sizes[4], offset = sizeof(*relative);
+    ULONG *offsets[4];
+    unsigned int i;
 
-    TRACE(" %p %p %p(%ld)\n", pAbs, pRel, lpdwBufferLength,
+    TRACE(" %p %p %p(%ld)\n", source, relative, lpdwBufferLength,
         lpdwBufferLength ? *lpdwBufferLength: -1);
 
-    if (!lpdwBufferLength || !pAbs)
+    if (!lpdwBufferLength || !source)
         return STATUS_INVALID_PARAMETER;
 
-    length = RtlLengthSecurityDescriptor(pAbs);
-    if (!(pAbs->Control & SE_SELF_RELATIVE)) length -= (sizeof(*pAbs) - sizeof(*pRel));
-    if (*lpdwBufferLength < length)
+    size = get_security_descriptor_parts( source, parts, sizes );
+    if (*lpdwBufferLength < size)
     {
-        *lpdwBufferLength = length;
+        *lpdwBufferLength = size;
         return STATUS_BUFFER_TOO_SMALL;
     }
 
-    if (!pRel)
+    if (!relative)
         return STATUS_INVALID_PARAMETER;
 
-    if (pAbs->Control & SE_SELF_RELATIVE)
+    relative->Revision = source->Revision;
+    relative->Sbz1 = source->Sbz1;
+    relative->Control = source->Control | SE_SELF_RELATIVE;
+    offsets[0] = &relative->Sacl;
+    offsets[1] = &relative->Dacl;
+    offsets[2] = &relative->Owner;
+    offsets[3] = &relative->Group;
+    for (i = 0; i < 4; i++)
     {
-        memcpy(pRel, pAbs, length);
-        return STATUS_SUCCESS;
-    }
-
-    pRel->Revision = pAbs->Revision;
-    pRel->Sbz1 = pAbs->Sbz1;
-    pRel->Control = pAbs->Control | SE_SELF_RELATIVE;
-
-    offsetRel = sizeof(SECURITY_DESCRIPTOR_RELATIVE);
-    if (pAbs->Owner)
-    {
-        pRel->Owner = offsetRel;
-        length = RtlLengthSid(pAbs->Owner);
-        memcpy((LPBYTE)pRel + offsetRel, pAbs->Owner, length);
-        offsetRel += length;
-    }
-    else
-    {
-        pRel->Owner = 0;
-    }
-
-    if (pAbs->Group)
-    {
-        pRel->Group = offsetRel;
-        length = RtlLengthSid(pAbs->Group);
-        memcpy((LPBYTE)pRel + offsetRel, pAbs->Group, length);
-        offsetRel += length;
-    }
-    else
-    {
-        pRel->Group = 0;
-    }
-
-    if (pAbs->Sacl)
-    {
-        pRel->Sacl = offsetRel;
-        length = pAbs->Sacl->AclSize;
-        memcpy((LPBYTE)pRel + offsetRel, pAbs->Sacl, length);
-        offsetRel += length;
-    }
-    else
-    {
-        pRel->Sacl = 0;
-    }
-
-    if (pAbs->Dacl)
-    {
-        pRel->Dacl = offsetRel;
-        length = pAbs->Dacl->AclSize;
-        memcpy((LPBYTE)pRel + offsetRel, pAbs->Dacl, length);
-    }
-    else
-    {
-        pRel->Dacl = 0;
+        *offsets[i] = sizes[i] ? offset : 0;
+        if (!sizes[i]) continue;
+        memcpy( (BYTE *)relative + offset, parts[i], sizes[i] );
+        offset += sizes[i];
     }
 
     return STATUS_SUCCESS;
