@@ -4604,6 +4604,164 @@ static void test_SetSecurityDescriptorControl (PSECURITY_DESCRIPTOR sec)
     }
 }
 
+static void test_ConvertToAutoInheritPrivateObjectSecurity(void)
+{
+    struct test_ace { DWORD mask; BYTE type, flags; BOOL other_sid; };
+    static const struct
+    {
+        DWORD parent[2];
+        unsigned int parent_count;
+        struct test_ace current[2], expected[2];
+        unsigned int current_count, expected_count;
+        BOOL protected;
+    } tests[] =
+    {
+        {{1}, 1, {{1, 0, 0, FALSE}}, {{1, 0, INHERITED_ACE, FALSE}}, 1, 1, FALSE},
+        {{3}, 1, {{1, 0, 0, FALSE}, {2, 0, 0, FALSE}}, {{3, 0, INHERITED_ACE, FALSE}}, 2, 1, FALSE},
+        {{1, 2}, 2, {{3, 0, 0, FALSE}},
+         {{1, 0, INHERITED_ACE, FALSE}, {2, 0, INHERITED_ACE, FALSE}}, 1, 2, FALSE},
+        {{1}, 1, {{3, 0, 0, FALSE}}, {{2, 0, 0, FALSE}, {1, 0, INHERITED_ACE, FALSE}}, 1, 2, FALSE},
+        {{3}, 1, {{1, 0, 0, FALSE}}, {{1, 0, 0, FALSE}}, 1, 1, TRUE},
+        {{1}, 1, {{1, 0, 0, FALSE}, {2, 1, 0, TRUE}}, {{1, 0, 0, FALSE}, {2, 1, 0, TRUE}}, 2, 2, TRUE},
+        {{1}, 1, {{2, 1, 0, TRUE}, {1, 0, 0, FALSE}},
+         {{2, 1, 0, TRUE}, {1, 0, INHERITED_ACE, FALSE}}, 2, 2, FALSE},
+        {{0}, 1, {{0, 0, 0, FALSE}}, {{0, 0, 0, FALSE}}, 1, 1, TRUE},
+    };
+    static const GUID object_type = {0x12345678, 0x1234, 0x5678, {1, 2, 3, 4, 5, 6, 7, 8}};
+    DWORD world_buffer[SECURITY_MAX_SID_SIZE / sizeof(DWORD)], other_buffer[SECURITY_MAX_SID_SIZE / sizeof(DWORD)];
+    DWORD parent_buffer[64], current_buffer[64], saved_parent[64], saved_current[64], size, revision;
+    ACL *parent_acl = (ACL *)parent_buffer, *current_acl = (ACL *)current_buffer, *acl;
+    GENERIC_MAPPING mapping = {FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_GENERIC_EXECUTE, FILE_ALL_ACCESS};
+    SECURITY_DESCRIPTOR parent, current, saved_parent_sd, saved_current_sd;
+    SECURITY_DESCRIPTOR_CONTROL control;
+    PSECURITY_DESCRIPTOR converted, second;
+    void *saved;
+    ACCESS_ALLOWED_ACE *ace;
+    PSID world = world_buffer, other = other_buffer, owner, group;
+    BOOL ret, present, defaulted;
+    unsigned int i, j;
+
+    size = sizeof(world_buffer);
+    ret = CreateWellKnownSid(WinWorldSid, NULL, world, &size);
+    ok(ret, "Creating world SID failed, error %lu\n", GetLastError());
+    if (!ret) return;
+    size = sizeof(other_buffer);
+    ret = CreateWellKnownSid(WinLocalServiceSid, NULL, other, &size);
+    ok(ret, "Creating owner SID failed, error %lu\n", GetLastError());
+    if (!ret) return;
+    InitializeSecurityDescriptor(&parent, SECURITY_DESCRIPTOR_REVISION);
+    InitializeSecurityDescriptor(&current, SECURITY_DESCRIPTOR_REVISION);
+    SetSecurityDescriptorOwner(&parent, world, FALSE);
+    SetSecurityDescriptorGroup(&parent, world, FALSE);
+    SetSecurityDescriptorOwner(&current, other, FALSE);
+    SetSecurityDescriptorGroup(&current, world, FALSE);
+    SetSecurityDescriptorDacl(&parent, TRUE, parent_acl, FALSE);
+    SetSecurityDescriptorDacl(&current, TRUE, current_acl, FALSE);
+
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        winetest_push_context("case %u", i);
+        memset(parent_buffer, 0, sizeof(parent_buffer));
+        memset(current_buffer, 0, sizeof(current_buffer));
+        InitializeAcl(parent_acl, sizeof(parent_buffer), ACL_REVISION);
+        InitializeAcl(current_acl, sizeof(current_buffer), ACL_REVISION);
+        for (j = 0; j < tests[i].parent_count; j++)
+            AddAccessAllowedAceEx(parent_acl, ACL_REVISION, OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE,
+                                 tests[i].parent[j], world);
+        for (j = 0; j < tests[i].current_count; j++)
+        {
+            const struct test_ace *entry = &tests[i].current[j];
+
+            if (entry->type == ACCESS_DENIED_ACE_TYPE)
+                AddAccessDeniedAceEx(current_acl, ACL_REVISION, entry->flags, entry->mask, entry->other_sid ? other : world);
+            else AddAccessAllowedAceEx(current_acl, ACL_REVISION, entry->flags, entry->mask, entry->other_sid ? other : world);
+        }
+        memcpy(saved_parent, parent_buffer, sizeof(parent_buffer));
+        memcpy(saved_current, current_buffer, sizeof(current_buffer));
+        saved_parent_sd = parent;
+        saved_current_sd = current;
+        converted = (void *)0xdeadbeef;
+        ret = ConvertToAutoInheritPrivateObjectSecurity(&parent, &current, &converted, NULL, FALSE, &mapping);
+        ok(ret, "Conversion failed, error %lu\n", GetLastError());
+        ok(!memcmp(saved_parent, parent_buffer, sizeof(parent_buffer)) &&
+           !memcmp(saved_current, current_buffer, sizeof(current_buffer)) &&
+           !memcmp(&saved_parent_sd, &parent, sizeof(parent)) && !memcmp(&saved_current_sd, &current, sizeof(current)),
+           "Conversion changed an input\n");
+        if (ret)
+        {
+            ret = GetSecurityDescriptorControl(converted, &control, &revision);
+            ok(ret, "Reading control failed, error %lu\n", GetLastError());
+            ok(control == (SE_SELF_RELATIVE | SE_DACL_PRESENT | SE_DACL_AUTO_INHERITED | SE_SACL_AUTO_INHERITED |
+               (tests[i].protected ? SE_DACL_PROTECTED : 0)), "Unexpected control %#x\n", control);
+            GetSecurityDescriptorOwner(converted, &owner, &defaulted);
+            GetSecurityDescriptorGroup(converted, &group, &defaulted);
+            ok(owner && EqualSid(owner, other), "Conversion changed the owner\n");
+            ok(group && EqualSid(group, world), "Conversion changed the group\n");
+            ret = GetSecurityDescriptorDacl(converted, &present, &acl, &defaulted);
+            ok(ret && present && acl && !defaulted, "Unexpected converted DACL\n");
+            if (ret && present && acl)
+            {
+                ok(acl->AceCount == tests[i].expected_count, "Got %u entries, expected %u\n", acl->AceCount, tests[i].expected_count);
+                for (j = 0; j < min(acl->AceCount, tests[i].expected_count); j++)
+                {
+                    const struct test_ace *expected = &tests[i].expected[j];
+
+                    ret = GetAce(acl, j, (void **)&ace);
+                    ok(ret, "Reading ACE %u failed, error %lu\n", j, GetLastError());
+                    if (!ret) continue;
+                    ok(ace->Header.AceType == expected->type && ace->Header.AceFlags == expected->flags &&
+                       ace->Mask == expected->mask && EqualSid(&ace->SidStart, expected->other_sid ? other : world),
+                       "Unexpected ACE %u, type %u, flags %#x, mask %#lx\n", j, ace->Header.AceType, ace->Header.AceFlags, ace->Mask);
+                }
+            }
+            if (!i)
+            {
+                second = NULL;
+                ret = ConvertToAutoInheritPrivateObjectSecurity(&parent, &current, &second, (GUID *)&object_type, FALSE, &mapping);
+                ok(ret && second && second != converted, "Expected an independent descriptor\n");
+                if (ret && second && second != converted)
+                {
+                    size = GetSecurityDescriptorLength(second);
+                    saved = malloc(size);
+                    if (saved) memcpy(saved, second, size);
+                    ret = DestroyPrivateObjectSecurity(&converted);
+                    ok(ret, "Destroying first descriptor failed, error %lu\n", GetLastError());
+                    converted = NULL;
+                    if (saved) ok(!memcmp(saved, second, size), "Destroying first descriptor changed the second\n");
+                    free(saved);
+                    ret = DestroyPrivateObjectSecurity(&second);
+                    ok(ret, "Destroying second descriptor failed, error %lu\n", GetLastError());
+                }
+            }
+            if (converted)
+            {
+                ret = DestroyPrivateObjectSecurity(&converted);
+                ok(ret, "Destroying descriptor failed, error %lu\n", GetLastError());
+            }
+        }
+        winetest_pop_context();
+    }
+
+    current.Control |= SE_DACL_DEFAULTED | SE_DACL_AUTO_INHERIT_REQ | SE_DACL_AUTO_INHERITED;
+    converted = NULL;
+    ret = ConvertToAutoInheritPrivateObjectSecurity(&parent, &current, &converted, NULL, FALSE, &mapping);
+    ok(ret, "Converting defaulted descriptor failed, error %lu\n", GetLastError());
+    if (ret)
+    {
+        GetSecurityDescriptorControl(converted, &control, &revision);
+        ok(control == (SE_SELF_RELATIVE | SE_DACL_PRESENT | SE_DACL_AUTO_INHERITED | SE_SACL_AUTO_INHERITED),
+           "Unexpected control %#x\n", control);
+        DestroyPrivateObjectSecurity(&converted);
+    }
+    SetSecurityDescriptorOwner(&current, NULL, FALSE);
+    converted = (void *)0xdeadbeef;
+    SetLastError(0xdeadbeef);
+    ret = ConvertToAutoInheritPrivateObjectSecurity(&parent, &current, &converted, NULL, FALSE, &mapping);
+    ok(!ret && GetLastError() == ERROR_INVALID_SECURITY_DESCR, "Got %d, error %lu\n", ret, GetLastError());
+    ok(!converted, "Expected a NULL output descriptor, got %p\n", converted);
+    if (ret) DestroyPrivateObjectSecurity(&converted);
+}
+
 static void test_PrivateObjectSecurity(void)
 {
     SECURITY_INFORMATION sec_info = OWNER_SECURITY_INFORMATION|GROUP_SECURITY_INFORMATION|DACL_SECURITY_INFORMATION|SACL_SECURITY_INFORMATION;
@@ -9621,6 +9779,7 @@ START_TEST(security)
     test_ConvertStringSecurityDescriptor();
     test_ConvertSecurityDescriptorToString();
     test_PrivateObjectSecurity();
+    test_ConvertToAutoInheritPrivateObjectSecurity();
     test_InitializeAcl();
     test_GetWindowsAccountDomainSid();
     test_EqualDomainSid();
