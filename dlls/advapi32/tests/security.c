@@ -6046,6 +6046,8 @@ static void test_file_creation_access(void)
 {
     static const DWORD masks[] = {FILE_ALL_ACCESS, FILE_ALL_ACCESS & ~FILE_ADD_FILE,
         FILE_ALL_ACCESS & ~FILE_ADD_SUBDIRECTORY, FILE_ALL_ACCESS & ~(FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY)};
+    static const SECURITY_DESCRIPTOR_CONTROL inheritance[] = {0, SE_DACL_AUTO_INHERIT_REQ,
+        SE_DACL_AUTO_INHERITED, SE_DACL_AUTO_INHERIT_REQ | SE_DACL_AUTO_INHERITED};
     char temp[MAX_PATH], path[MAX_PATH], child[MAX_PATH], acl_buffer[256];
     SECURITY_DESCRIPTOR *initial_sd = NULL, sd;
     ACL *acl = (ACL *)acl_buffer;
@@ -6261,6 +6263,25 @@ static void test_file_creation_access(void)
           AddAccessAllowedAceEx(acl, ACL_REVISION, OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE, FILE_ALL_ACCESS, world);
     ok(ret, "Preparing inherited DACL failed, error %lu\n", GetLastError());
     if (!ret) goto done;
+    for (i = 0; i < ARRAY_SIZE(inheritance); i++)
+    {
+        SECURITY_DESCRIPTOR *stored;
+
+        sd.Control = SE_DACL_PRESENT | SE_DACL_PROTECTED | inheritance[i];
+        status = NtSetSecurityObject(parent, DACL_SECURITY_INFORMATION, &sd);
+        ok(!status, "Setting inheritance control %#x returned %#lx\n", inheritance[i], status);
+        if (status) goto done;
+        if ((stored = test_get_security_descriptor(parent, __LINE__)))
+        {
+            ret = GetSecurityDescriptorControl(stored, &control, &revision);
+            ok(ret, "Getting stored control failed, error %lu\n", GetLastError());
+            ok(control == (SE_SELF_RELATIVE | SE_DACL_PRESENT | SE_DACL_PROTECTED |
+                           (i == 3 ? SE_DACL_AUTO_INHERITED : 0)), "Unexpected stored control %#x\n", control);
+            free(stored);
+        }
+        ok(sd.Control == (SE_DACL_PRESENT | SE_DACL_PROTECTED | inheritance[i]),
+           "Setter changed input control to %#x\n", sd.Control);
+    }
     for (i = 0; i < 2; i++)
     {
         SECURITY_DESCRIPTOR child_sd;
