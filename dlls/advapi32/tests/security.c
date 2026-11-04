@@ -5296,6 +5296,146 @@ static void test_GetSecurityInfo(void)
     }
 }
 
+static void test_file_sacl_query_view(HANDLE token, TOKEN_PRIVILEGES *privileges)
+{
+    DWORD dacl_buffer[64], parent_sacl_buffer[64], sacl_buffer[64], before[256], after[256], size, before_size;
+    ACL *dacl = (ACL *)dacl_buffer, *parent_sacl = (ACL *)parent_sacl_buffer, *sacl = (ACL *)sacl_buffer, *returned;
+    SECURITY_DESCRIPTOR parent_sd, child_sd;
+    SECURITY_ATTRIBUTES parent_sa = {sizeof(parent_sa), &parent_sd, FALSE};
+    SECURITY_ATTRIBUTES child_sa = {sizeof(child_sa), &child_sd, FALSE};
+    HANDLE parent = INVALID_HANDLE_VALUE, file = INVALID_HANDLE_VALUE;
+    WCHAR temporary[MAX_PATH], directory[MAX_PATH], path[MAX_PATH + 16];
+    PSECURITY_DESCRIPTOR result = NULL;
+    SECURITY_DESCRIPTOR_CONTROL control;
+    ACCESS_ALLOWED_ACE *ace;
+    BYTE world[SECURITY_MAX_SID_SIZE];
+    BOOL ret, present, defaulted, directory_created = FALSE;
+    DWORD error, revision;
+    NTSTATUS status;
+    PSID owner, group;
+
+    size = sizeof(world);
+    ret = CreateWellKnownSid(WinWorldSid, NULL, world, &size);
+    ok(ret, "CreateWellKnownSid failed, error %lu\n", GetLastError());
+    if (!ret) return;
+    size = GetTempPathW(ARRAY_SIZE(temporary), temporary);
+    if (!size || size >= ARRAY_SIZE(temporary) || !GetTempFileNameW(temporary, L"acl", 0, directory))
+    {
+        ok(0, "Failed to create a temporary path, error %lu\n", GetLastError());
+        return;
+    }
+    ret = DeleteFileW(directory);
+    ok(ret, "DeleteFile failed, error %lu\n", GetLastError());
+    if (!ret) return;
+    InitializeAcl(dacl, sizeof(dacl_buffer), ACL_REVISION);
+    AddAccessAllowedAceEx(dacl, ACL_REVISION, OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE, FILE_ALL_ACCESS, world);
+    InitializeAcl(parent_sacl, sizeof(parent_sacl_buffer), ACL_REVISION);
+    AddAuditAccessAceEx(parent_sacl, ACL_REVISION, OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE,
+                       FILE_READ_DATA, world, TRUE, TRUE);
+    InitializeSecurityDescriptor(&parent_sd, SECURITY_DESCRIPTOR_REVISION);
+    SetSecurityDescriptorDacl(&parent_sd, TRUE, dacl, FALSE);
+    SetSecurityDescriptorSacl(&parent_sd, TRUE, parent_sacl, FALSE);
+    SetSecurityDescriptorControl(&parent_sd, SE_DACL_PROTECTED | SE_SACL_PROTECTED,
+                                SE_DACL_PROTECTED | SE_SACL_PROTECTED);
+    directory_created = CreateDirectoryW(directory, &parent_sa);
+    ok(directory_created, "CreateDirectory failed, error %lu\n", GetLastError());
+    if (!directory_created) goto done;
+    parent = CreateFileW(directory, FILE_ALL_ACCESS | ACCESS_SYSTEM_SECURITY, 7, NULL, OPEN_EXISTING,
+                        FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    ok(parent != INVALID_HANDLE_VALUE, "Parent open failed, error %lu\n", GetLastError());
+    if (parent == INVALID_HANDLE_VALUE) goto done;
+    InitializeAcl(sacl, sizeof(sacl_buffer), ACL_REVISION);
+    AddAuditAccessAce(sacl, ACL_REVISION, FILE_READ_DATA, world, TRUE, TRUE);
+    InitializeSecurityDescriptor(&child_sd, SECURITY_DESCRIPTOR_REVISION);
+    SetSecurityDescriptorDacl(&child_sd, TRUE, NULL, FALSE);
+    SetSecurityDescriptorSacl(&child_sd, TRUE, sacl, FALSE);
+    lstrcpyW(path, directory);
+    lstrcatW(path, L"\\child");
+    file = CreateFileW(path, FILE_ALL_ACCESS | ACCESS_SYSTEM_SECURITY, 7, &child_sa, CREATE_NEW, 0, NULL);
+    ok(file != INVALID_HANDLE_VALUE, "Child creation failed, error %lu\n", GetLastError());
+    if (file == INVALID_HANDLE_VALUE) goto done;
+    status = NtQuerySecurityObject(file, 15, before, sizeof(before), &before_size);
+    ok(!status, "Raw query returned %#lx\n", status);
+    if (status) goto done;
+    ok(before_size <= sizeof(before), "Unexpected descriptor size %lu\n", before_size);
+    if (before_size > sizeof(before)) goto done;
+    error = GetSecurityInfo(file, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | SACL_SECURITY_INFORMATION,
+                            NULL, NULL, NULL, NULL, &result);
+    ok(!error, "GetSecurityInfo returned %lu\n", error);
+    if (error) goto done;
+    GetSecurityDescriptorControl(result, &control, &revision);
+    ok((control & SE_DACL_PROTECTED) && !(control & (SE_DACL_AUTO_INHERITED | SE_SACL_AUTO_INHERITED | SE_SACL_PROTECTED)),
+       "Unexpected derived control %#x\n", control);
+    GetSecurityDescriptorOwner(result, &owner, &defaulted);
+    GetSecurityDescriptorGroup(result, &group, &defaulted);
+    ok(owner && group, "Derived view lost owner/group\n");
+    GetSecurityDescriptorSacl(result, &present, &returned, &defaulted);
+    ok(present && returned && returned->AceCount == 1, "Unexpected SACL\n");
+    if (present && returned && returned->AceCount == 1 && GetAce(returned, 0, (void **)&ace))
+        ok(ace->Header.AceFlags & INHERITED_ACE, "Missing derived inherited flag\n");
+    LocalFree(result);
+    result = NULL;
+    status = NtQuerySecurityObject(file, 15, after, sizeof(after), &size);
+    ok(!status, "Raw query returned %#lx\n", status);
+    ok(!status && size <= sizeof(after) && size == before_size && !memcmp(before, after, size),
+       "Query changed stored security\n");
+
+    privileges->Privileges[0].Attributes = 0;
+    ret = AdjustTokenPrivileges(token, FALSE, privileges, 0, NULL, NULL);
+    ok(ret, "Privilege adjustment failed, error %lu\n", GetLastError());
+    error = GetSecurityInfo(file, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | SACL_SECURITY_INFORMATION,
+                            NULL, NULL, NULL, NULL, &result);
+    ok(!error, "Held-handle query returned %lu\n", error);
+    if (error) goto done;
+    GetSecurityDescriptorControl(result, &control, &revision);
+    ok(!(control & SE_DACL_PROTECTED), "Unreadable parent changed protection %#x\n", control);
+    GetSecurityDescriptorOwner(result, &owner, &defaulted);
+    GetSecurityDescriptorGroup(result, &group, &defaulted);
+    ok(!owner && !group, "Unreadable parent exposed unrequested owner/group\n");
+    LocalFree(result);
+    result = NULL;
+    privileges->Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+    ret = AdjustTokenPrivileges(token, FALSE, privileges, 0, NULL, NULL);
+    ok(ret, "Privilege restoration failed, error %lu\n", GetLastError());
+
+    InitializeAcl(dacl, sizeof(dacl_buffer), ACL_REVISION);
+    AddAccessAllowedAce(dacl, ACL_REVISION, FILE_ALL_ACCESS, world);
+    SetSecurityDescriptorDacl(&child_sd, TRUE, dacl, FALSE);
+    ret = SetSecurityDescriptorControl(&child_sd, SE_SACL_PROTECTED, SE_SACL_PROTECTED);
+    ok(ret, "Descriptor control update failed, error %lu\n", GetLastError());
+    if (!ret) goto done;
+    CloseHandle(file);
+    file = INVALID_HANDLE_VALUE;
+    ret = DeleteFileW(path);
+    ok(ret, "Child removal failed, error %lu\n", GetLastError());
+    if (!ret) goto done;
+    file = CreateFileW(path, FILE_ALL_ACCESS | ACCESS_SYSTEM_SECURITY, 7, &child_sa, CREATE_NEW, 0, NULL);
+    ok(file != INVALID_HANDLE_VALUE, "Protected child creation failed, error %lu\n", GetLastError());
+    if (file == INVALID_HANDLE_VALUE) goto done;
+    status = NtQuerySecurityObject(file, SACL_SECURITY_INFORMATION, after, sizeof(after), &size);
+    ok(!status, "Raw SACL query returned %#lx\n", status);
+    if (status) goto done;
+    GetSecurityDescriptorControl(after, &control, &revision);
+    ok(control & SE_SACL_PROTECTED, "Stored SACL is not protected, control %#x\n", control);
+    if (!(control & SE_SACL_PROTECTED)) goto done;
+    error = GetSecurityInfo(file, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | SACL_SECURITY_INFORMATION,
+                            NULL, NULL, NULL, NULL, &result);
+    ok(!error, "Protected SACL query returned %lu\n", error);
+    if (error) goto done;
+    GetSecurityDescriptorDacl(result, &present, &returned, &defaulted);
+    ok(present && returned && returned->AceCount == 1, "Unexpected DACL\n");
+    if (present && returned && returned->AceCount == 1 && GetAce(returned, 0, (void **)&ace))
+        ok(!(ace->Header.AceFlags & INHERITED_ACE), "Protected SACL did not suppress DACL conversion\n");
+done:
+    LocalFree(result);
+    privileges->Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+    ret = AdjustTokenPrivileges(token, FALSE, privileges, 0, NULL, NULL);
+    ok(ret, "Privilege restoration failed, error %lu\n", GetLastError());
+    if (file != INVALID_HANDLE_VALUE) { CloseHandle(file); ok(DeleteFileW(path), "Child cleanup failed\n"); }
+    if (parent != INVALID_HANDLE_VALUE) CloseHandle(parent);
+    if (directory_created) ok(RemoveDirectoryW(directory), "Directory cleanup failed, error %lu\n", GetLastError());
+}
+
 static void test_GetSecurityInfo_sacl_access(void)
 {
     HANDLE process = NULL, token = NULL, previous = NULL, file = INVALID_HANDLE_VALUE, event = NULL, handle;
@@ -5388,6 +5528,7 @@ static void test_GetSecurityInfo_sacl_access(void)
                                 NULL, NULL, NULL, NULL, &sd);
     ok(!error, "GetNamedSecurityInfo returned %lu\n", error);
     if (!error) LocalFree(sd);
+    test_file_sacl_query_view(token, &privileges);
 done:
     if (event) CloseHandle(event);
     if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
