@@ -623,7 +623,8 @@ struct security_descriptor *get_file_security_descriptor( struct object *obj, in
     return obj->sd;
 }
 
-static void copy_file_acl( struct acl *dest, const struct acl *source, data_size_t size, unsigned int clear_flags )
+static void copy_file_acl( struct acl *dest, const struct acl *source, data_size_t size,
+                           unsigned int set_flags, unsigned int clear_flags )
 {
     struct ace *ace;
     unsigned int i;
@@ -632,7 +633,7 @@ static void copy_file_acl( struct acl *dest, const struct acl *source, data_size
     dest->size = size;
     for (i = 0, ace = ace_first( dest ); i < dest->count; i++, ace = ace_next( ace ))
     {
-        ace->flags &= ~clear_flags;
+        ace->flags = (ace->flags & ~clear_flags) | set_flags;
         if (!(ace->flags & INHERIT_ONLY_ACE)) ace->mask = map_access( ace->mask, &file_type.mapping );
     }
 }
@@ -653,7 +654,7 @@ int prepare_file_creation_security( int parent_fd, int directory, unsigned int a
     data_size_t sacl_size, dacl_size;
     mode_t mode;
     uid_t uid;
-    int present, explicit_dacl, explicit_sacl;
+    int present, explicit_dacl, explicit_sacl, defaulted_sacl;
 
     memset( security, 0, sizeof(*security) );
     if (!creator) creator = &empty;
@@ -665,17 +666,10 @@ int prepare_file_creation_security( int parent_fd, int directory, unsigned int a
         set_error( ret ? ret : status );
         goto done;
     }
-    if (((access & ACCESS_SYSTEM_SECURITY) || (creator->control & SE_SACL_PRESENT)) &&
+    if (((access & ACCESS_SYSTEM_SECURITY) || (creator->control & (SE_SACL_PRESENT | SE_SACL_PROTECTED))) &&
         !thread_single_check_privilege( current, SeSecurityPrivilege ))
     {
         set_error( STATUS_PRIVILEGE_NOT_HELD );
-        goto done;
-    }
-    /* Conversion to automatic inheritance needs rules beyond legacy SACL selection. */
-    if ((creator->control & SE_SACL_AUTO_INHERITED) ||
-        (parent->control & SE_SACL_AUTO_INHERITED))
-    {
-        set_error( STATUS_NOT_IMPLEMENTED );
         goto done;
     }
     owner = sd_get_owner( creator );
@@ -695,7 +689,7 @@ int prepare_file_creation_security( int parent_fd, int directory, unsigned int a
     }
     parent_acl = sd_get_dacl( parent, &present );
     creator_acl = sd_get_dacl( creator, &explicit_dacl );
-    control = creator->control & ~(SE_OWNER_DEFAULTED | SE_GROUP_DEFAULTED);
+    control = creator->control & ~(SE_OWNER_DEFAULTED | SE_GROUP_DEFAULTED | SE_SACL_AUTO_INHERITED);
     if (!(control & SE_DACL_PROTECTED) && (!explicit_dacl || (control & SE_DACL_DEFAULTED)))
     {
         status = inherit_dacl( parent_acl, parent->dacl_len, directory, owner, group, &file_type.mapping, &inherited );
@@ -724,7 +718,12 @@ int prepare_file_creation_security( int parent_fd, int directory, unsigned int a
     if (!present) parent_acl = NULL;
     sacl = sd_get_sacl( creator, &explicit_sacl );
     if (!explicit_sacl) sacl = NULL;
-    if (!(control & SE_SACL_PROTECTED) && (!explicit_sacl || (control & SE_SACL_DEFAULTED)))
+    defaulted_sacl = explicit_sacl && (control & SE_SACL_DEFAULTED);
+    if (!explicit_sacl) control |= parent->control & SE_SACL_AUTO_INHERITED;
+    /* A defaulted SACL uses legacy selection even with an automatic parent.
+     * Protection suppresses inherited-only selection in the automatic model. */
+    if (defaulted_sacl || (!explicit_sacl &&
+        (!(control & SE_SACL_PROTECTED) || !(control & SE_SACL_AUTO_INHERITED))))
     {
         status = inherit_sacl( parent_acl, parent->sacl_len, directory, owner, group,
                                &file_type.mapping, &inherited_sacl );
@@ -733,7 +732,11 @@ int prepare_file_creation_security( int parent_fd, int directory, unsigned int a
             set_error( status );
             goto done;
         }
-        if (inherited_sacl && inherited_sacl->count) sacl = inherited_sacl;
+        if (inherited_sacl && inherited_sacl->count)
+        {
+            sacl = inherited_sacl;
+            if (defaulted_sacl) control &= ~SE_SACL_PROTECTED;
+        }
     }
     if (sacl)
         for (i = 0, ace = ace_first( sacl ); i < sacl->count; i++, ace = ace_next( ace ))
@@ -743,9 +746,10 @@ int prepare_file_creation_security( int parent_fd, int directory, unsigned int a
                 goto done;
             }
 
+    present = sacl || defaulted_sacl || (control & SE_SACL_PROTECTED);
     control &= ~(SE_SELF_RELATIVE | SE_DACL_AUTO_INHERIT_REQ | SE_SACL_PRESENT |
                  SE_SACL_DEFAULTED | SE_SACL_AUTO_INHERIT_REQ);
-    if (sacl) control |= SE_SACL_PRESENT;
+    if (present) control |= SE_SACL_PRESENT;
     sacl_size = sacl && sacl->count ? acl_size_used( sacl ) : 0;
     dacl_size = dacl ? acl_size_used( dacl ) : 0;
     if (!(sd = mem_alloc( sizeof(*sd) + sid_len( owner ) + sid_len( group ) +
@@ -761,10 +765,12 @@ int prepare_file_creation_security( int parent_fd, int directory, unsigned int a
     ptr += sd->owner_len;
     memcpy( ptr, group, sd->group_len );
     ptr += sd->group_len;
-    if (sd->sacl_len) copy_file_acl( (struct acl *)ptr, sacl, sd->sacl_len, 0 );
+    if (sd->sacl_len)
+        copy_file_acl( (struct acl *)ptr, sacl, sd->sacl_len,
+                       control & SE_SACL_AUTO_INHERITED ? INHERITED_ACE : 0, 0 );
     ptr += sd->sacl_len;
     if (sd->dacl_len)
-        copy_file_acl( (struct acl *)ptr, dacl, sd->dacl_len,
+        copy_file_acl( (struct acl *)ptr, dacl, sd->dacl_len, 0,
                        dacl == inherited && !(control & SE_DACL_AUTO_INHERITED) ? INHERITED_ACE : 0 );
     if (!(security->xattr = pack_file_sd_xattr( sd, 0, 0, &security->xattr_size ))) goto done;
     security->sd = sd;
@@ -968,6 +974,24 @@ int set_file_security_descriptor( struct object *obj, int unix_fd,
         return 0;
     }
     if (!(new_sd = merge_security_descriptor( obj->sd, sd, set_info, current->process->token ))) return 0;
+    if (set_info & SACL_SECURITY_INFORMATION)
+    {
+        const struct acl *sacl;
+        int present;
+
+        /* The request bit selects the supplied inheritance model; it is not stored. */
+        new_sd->control &= ~SE_SACL_AUTO_INHERIT_REQ;
+        if (!(sd->control & SE_SACL_AUTO_INHERIT_REQ)) new_sd->control &= ~SE_SACL_AUTO_INHERITED;
+        sacl = sd_get_sacl( new_sd, &present );
+        if (present && sacl && !sacl->count)
+        {
+            char *ptr = (char *)(new_sd + 1) + new_sd->owner_len + new_sd->group_len;
+
+            /* Empty file SACLs retain presence but have no stored ACL body. */
+            memmove( ptr, ptr + new_sd->sacl_len, new_sd->dacl_len );
+            new_sd->sacl_len = 0;
+        }
+    }
     if ((set_info & OWNER_SECURITY_INFORMATION) && !sd_get_owner( new_sd ))
     {
         free( new_sd );

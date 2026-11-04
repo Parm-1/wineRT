@@ -6168,6 +6168,24 @@ done:
 
 static void test_file_creation_sacl(void)
 {
+    static const struct
+    {
+        unsigned int kind;
+        SECURITY_DESCRIPTOR_CONTROL control, expected;
+        ACCESS_MASK mask;
+        BOOL automatic;
+    } tests[] =
+    {
+        {0, 0, SE_SACL_PRESENT, FILE_READ_DATA, FALSE},
+        {1, 0, 0, 0, FALSE},
+        {2, 0, SE_SACL_PRESENT, 0, FALSE},
+        {3, 0, SE_SACL_PRESENT, FILE_WRITE_DATA, FALSE},
+        {3, SE_SACL_AUTO_INHERITED, SE_SACL_PRESENT, FILE_WRITE_DATA, FALSE},
+        {0, SE_SACL_PROTECTED, SE_SACL_PRESENT | SE_SACL_PROTECTED, FILE_READ_DATA, FALSE},
+        {1, SE_SACL_PROTECTED, SE_SACL_PRESENT | SE_SACL_PROTECTED, 0, FALSE},
+        {3, SE_SACL_DEFAULTED | SE_SACL_PROTECTED, SE_SACL_PRESENT, FILE_READ_DATA, FALSE},
+        {0, 0, SE_SACL_PRESENT | SE_SACL_AUTO_INHERITED, FILE_READ_DATA, TRUE}
+    };
     DWORD parent_buffer[64], audit_buffer[64], dacl_buffer[64], query_buffer[128], size, revision;
     ACL *parent_acl = (ACL *)parent_buffer, *audit = (ACL *)audit_buffer, *dacl = (ACL *)dacl_buffer, *result;
     SECURITY_DESCRIPTOR sd;
@@ -6225,14 +6243,35 @@ static void test_file_creation_sacl(void)
     if (status) goto done;
     InitializeObjectAttributes(&attr, &name, OBJ_CASE_INSENSITIVE, parent, &sd);
 
-    /* Inherit, explicit null, explicit empty, and explicit audit. */
-    for (i = 0; i < 4; i++)
+    /* Kinds: inherit, explicit null, explicit empty, and explicit audit. */
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
     {
+        if (tests[i].automatic)
+        {
+            InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION);
+            SetSecurityDescriptorSacl(&sd, TRUE, parent_acl, FALSE);
+            SetSecurityDescriptorControl(&sd, SE_SACL_PROTECTED | SE_SACL_AUTO_INHERITED | SE_SACL_AUTO_INHERIT_REQ,
+                                          SE_SACL_PROTECTED | SE_SACL_AUTO_INHERITED | SE_SACL_AUTO_INHERIT_REQ);
+            status = NtSetSecurityObject(parent, SACL_SECURITY_INFORMATION, &sd);
+            ok(!status, "Setting automatic parent SACL returned %#lx\n", status);
+            if (status) goto done;
+            status = NtQuerySecurityObject(parent, SACL_SECURITY_INFORMATION, query_buffer, sizeof(query_buffer), &size);
+            ok(!status, "Querying automatic parent SACL returned %#lx\n", status);
+            if (status) goto done;
+            ret = GetSecurityDescriptorControl(query_buffer, &control, &revision);
+            ok(ret && control == (SE_SELF_RELATIVE | SE_SACL_PRESENT | SE_SACL_PROTECTED | SE_SACL_AUTO_INHERITED),
+               "Unexpected parent SACL control %#x\n", control);
+        }
         InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION);
         InitializeAcl(audit, sizeof(audit_buffer), ACL_REVISION);
-        if (i == 3) AddAuditAccessAceEx(audit, ACL_REVISION, 0, FILE_WRITE_DATA, user->User.Sid, TRUE, TRUE);
+        if (tests[i].kind == 3) AddAuditAccessAceEx(audit, ACL_REVISION, 0, FILE_WRITE_DATA, user->User.Sid, TRUE, TRUE);
         SetSecurityDescriptorDacl(&sd, TRUE, dacl, FALSE);
-        SetSecurityDescriptorSacl(&sd, i != 0, i < 2 ? NULL : audit, FALSE);
+        SetSecurityDescriptorSacl(&sd, tests[i].kind != 0, tests[i].kind < 2 ? NULL : audit,
+                                  !!(tests[i].control & SE_SACL_DEFAULTED));
+        ret = SetSecurityDescriptorControl(&sd, SE_SACL_PROTECTED | SE_SACL_AUTO_INHERITED,
+                                           tests[i].control & (SE_SACL_PROTECTED | SE_SACL_AUTO_INHERITED));
+        ok(ret, "Setting creator SACL control failed, error %lu\n", GetLastError());
+        if (!ret) goto done;
         for (directory = 0; directory < 2; directory++)
         {
             winetest_push_context("SACL case %u, directory %u", i, directory);
@@ -6251,12 +6290,12 @@ static void test_file_creation_sacl(void)
                 {
                     ret = GetSecurityDescriptorControl(query_buffer, &control, &revision);
                     ok(ret, "Getting descriptor control failed, error %lu\n", GetLastError());
-                    ok(control == (SE_SELF_RELATIVE | (i == 1 ? 0 : SE_SACL_PRESENT)), "Unexpected SACL control %#x\n", control);
+                    ok(control == (SE_SELF_RELATIVE | tests[i].expected), "Unexpected SACL control %#x\n", control);
                     ret = GetSecurityDescriptorSacl(query_buffer, &present, &result, &defaulted);
-                    ok(ret && present == (i != 1), "Unexpected SACL presence\n");
+                    ok(ret && present == !!(tests[i].expected & SE_SACL_PRESENT), "Unexpected SACL presence\n");
                     if (!present) goto close_child;
                     ok(!defaulted, "SACL is defaulted\n");
-                    if (i == 2) ok(!result, "Expected no SACL body, got %p\n", result);
+                    if (!tests[i].mask) ok(!result, "Expected no SACL body, got %p\n", result);
                     else if (result)
                     {
                         ok(result->AceCount == 1, "Got %u audit entries\n", result->AceCount);
@@ -6268,9 +6307,10 @@ static void test_file_creation_sacl(void)
                         {
                             ok(ace->Header.AceType == SYSTEM_AUDIT_ACE_TYPE, "Unexpected ACE type %u\n", ace->Header.AceType);
                             ok(ace->Header.AceFlags == (SUCCESSFUL_ACCESS_ACE_FLAG | FAILED_ACCESS_ACE_FLAG |
-                               (!i && directory ? OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE : 0)),
+                               (tests[i].mask == FILE_READ_DATA && directory ? OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE : 0) |
+                               (tests[i].automatic ? INHERITED_ACE : 0)),
                                "Unexpected audit flags %#x\n", ace->Header.AceFlags);
-                            ok(ace->Mask == (i ? FILE_WRITE_DATA : FILE_READ_DATA), "Unexpected audit mask %#lx\n", ace->Mask);
+                            ok(ace->Mask == tests[i].mask, "Unexpected audit mask %#lx\n", ace->Mask);
                             ok(EqualSid(&ace->SidStart, user->User.Sid), "Unexpected audit SID\n");
                         }
                     }
@@ -6283,6 +6323,36 @@ close_child:
             if (created) ok(ret, "Removing child failed, error %lu\n", GetLastError());
             winetest_pop_context();
         }
+    }
+
+    /* Protection is a privileged assignment even without an explicit SACL or
+     * ACCESS_SYSTEM_SECURITY in the initial handle request. */
+    InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION);
+    SetSecurityDescriptorSacl(&sd, TRUE, parent_acl, FALSE);
+    SetSecurityDescriptorControl(&sd, SE_SACL_PROTECTED, SE_SACL_PROTECTED);
+    status = NtSetSecurityObject(parent, SACL_SECURITY_INFORMATION, &sd);
+    ok(!status, "Restoring legacy parent SACL returned %#lx\n", status);
+    if (status) goto done;
+    InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION);
+    SetSecurityDescriptorDacl(&sd, TRUE, dacl, FALSE);
+    SetSecurityDescriptorControl(&sd, SE_SACL_PROTECTED, SE_SACL_PROTECTED);
+    status = pRtlAdjustPrivilege(SE_SECURITY_PRIVILEGE, FALSE, FALSE, &enabled);
+    ok(!status, "Disabling security privilege returned %#lx\n", status);
+    if (!status)
+    {
+        file = NULL;
+        status = NtCreateFile(&file, FILE_ALL_ACCESS, &attr, &io, NULL, 0,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                              FILE_CREATE, FILE_NON_DIRECTORY_FILE, NULL, 0);
+        ok(status == STATUS_PRIVILEGE_NOT_HELD, "Unprivileged protected SACL returned %#lx\n", status);
+        if (!status)
+        {
+            CloseHandle(file);
+            ret = DeleteFileA(child);
+            ok(ret, "Removing unexpected child failed, error %lu\n", GetLastError());
+        }
+        status = pRtlAdjustPrivilege(SE_SECURITY_PRIVILEGE, TRUE, FALSE, &enabled);
+        ok(!status && !enabled, "Restoring enabled privilege returned %#lx, previous %u\n", status, enabled);
     }
 done:
     if (parent != INVALID_HANDLE_VALUE) CloseHandle(parent);
