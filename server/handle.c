@@ -747,7 +747,7 @@ DECL_HANDLER(get_security_object)
 {
     const struct security_descriptor *sd;
     struct object *obj;
-    unsigned int access = READ_CONTROL;
+    unsigned int access = req->security_info ? READ_CONTROL : 0;
     struct security_descriptor req_sd;
     int present;
     const struct sid *owner, *group;

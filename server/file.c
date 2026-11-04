@@ -623,129 +623,7 @@ struct security_descriptor *get_file_security_descriptor( struct object *obj, in
     return obj->sd;
 }
 
-struct creation_ace
-{
-    const struct ace *ace;
-    unsigned int mask;
-    unsigned int index;
-    int inherited;
-};
-
-static int compare_creation_ace( const void *left, const void *right )
-{
-    const struct ace *a = ((const struct creation_ace *)left)->ace;
-    const struct ace *b = ((const struct creation_ace *)right)->ace;
-    unsigned int a_flags = a->flags & ~INHERITED_ACE, b_flags = b->flags & ~INHERITED_ACE;
-
-    if (a->type != b->type) return a->type < b->type ? -1 : 1;
-    if (a_flags != b_flags) return a_flags < b_flags ? -1 : 1;
-    if (((const struct creation_ace *)left)->mask != ((const struct creation_ace *)right)->mask)
-        return ((const struct creation_ace *)left)->mask < ((const struct creation_ace *)right)->mask ? -1 : 1;
-    if (a->size != b->size) return a->size < b->size ? -1 : 1;
-    return memcmp( a + 1, b + 1, a->size - sizeof(*a) );
-}
-
-/* Index creator entries without reordering the descriptor itself. Callback
- * conditions and propagation flags are part of the key, not just the SID. */
-static int compare_creation_index( const void *left, const void *right )
-{
-    unsigned int a = ((const struct creation_ace *)left)->index;
-    unsigned int b = ((const struct creation_ace *)right)->index;
-    return a < b ? -1 : a > b;
-}
-
-static struct acl *create_explicit_file_dacl( const struct acl *creator, const struct acl *inherited,
-                                              unsigned int *control )
-{
-    struct creation_ace *entries = NULL, key, *entry, *last;
-    struct acl *result;
-    const struct ace *ace;
-    struct ace *out;
-    unsigned int i, types_after = 0;
-    int convert = inherited && inherited->count && !(*control & SE_DACL_PROTECTED);
-
-    if (!creator->count) convert = 0;
-    if (convert)
-    {
-        if (!(entries = mem_alloc( creator->count * sizeof(*entries) ))) return NULL;
-        for (i = 0, ace = ace_first( creator ); i < creator->count; i++, ace = ace_next( ace ))
-        {
-            entries[i].ace = ace;
-            entries[i].mask = (ace->flags & INHERIT_ONLY_ACE) ? ace->mask : map_access( ace->mask, &file_type.mapping );
-            entries[i].index = i;
-            entries[i].inherited = 0;
-            if (ace->type != ACCESS_ALLOWED_ACE_TYPE && ace->type != ACCESS_DENIED_ACE_TYPE) convert = 0;
-        }
-        if (convert) qsort( entries, creator->count, sizeof(*entries), compare_creation_ace );
-    }
-    for (i = 0, ace = inherited ? ace_first( inherited ) : NULL; convert && i < inherited->count; i++, ace = ace_next( ace ))
-    {
-        if (ace->type != ACCESS_ALLOWED_ACE_TYPE && ace->type != ACCESS_DENIED_ACE_TYPE)
-        {
-            convert = 0;
-            break;
-        }
-        key.ace = ace;
-        key.mask = ace->mask;
-        entry = bsearch( &key, entries, creator->count, sizeof(*entries), compare_creation_ace );
-        if (!entry)
-        {
-            convert = 0;
-            break;
-        }
-        /* Prefer a later duplicate to avoid moving an inherited entry across
-         * an intervening explicit denial or grant. */
-        while (entry > entries && !compare_creation_ace( &key, entry - 1 )) entry--;
-        last = entry;
-        for (; entry < entries + creator->count && !compare_creation_ace( &key, entry ); entry++)
-            if (entry->index > last->index) last = entry;
-        if (last->inherited) convert = 0;
-        last->inherited = 1;
-    }
-    if (convert)
-    {
-        unsigned int next = 0;
-
-        qsort( entries, creator->count, sizeof(*entries), compare_creation_index );
-        for (i = 0, ace = ace_first( inherited ); i < inherited->count; i++, ace = ace_next( ace ))
-        {
-            while (next < creator->count && !entries[next].inherited) next++;
-            if (next == creator->count || entries[next++].ace->type != ace->type) convert = 0;
-        }
-        for (i = creator->count; i > 0; i--)
-        {
-            unsigned int type = entries[i - 1].ace->type;
-            if (entries[i - 1].inherited)
-            {
-                if (types_after & ~(1u << type)) convert = 0;
-            }
-            else types_after |= 1u << type;
-        }
-    }
-    if (!convert)
-    {
-        if (inherited && inherited->count) *control |= SE_DACL_PROTECTED;
-        result = memdup( creator, creator->size );
-    }
-    else if ((result = mem_alloc( creator->size )))
-    {
-        *result = *creator;
-        result->revision = max( result->revision, inherited->revision );
-        out = (struct ace *)(result + 1);
-        for (i = 0; i < creator->count; i++)
-            if (!entries[i].inherited)
-            {
-                memcpy( out, entries[i].ace, entries[i].ace->size );
-                out = ace_next( out );
-            }
-        memcpy( out, inherited + 1, inherited->size - sizeof(*inherited) );
-        result->size = (char *)out - (char *)result + inherited->size - sizeof(*inherited);
-    }
-    free( entries );
-    return result;
-}
-
-static void copy_file_acl( struct acl *dest, const struct acl *source, data_size_t size )
+static void copy_file_acl( struct acl *dest, const struct acl *source, data_size_t size, unsigned int clear_flags )
 {
     struct ace *ace;
     unsigned int i;
@@ -753,7 +631,10 @@ static void copy_file_acl( struct acl *dest, const struct acl *source, data_size
     memcpy( dest, source, size );
     dest->size = size;
     for (i = 0, ace = ace_first( dest ); i < dest->count; i++, ace = ace_next( ace ))
+    {
+        ace->flags &= ~clear_flags;
         if (!(ace->flags & INHERIT_ONLY_ACE)) ace->mask = map_access( ace->mask, &file_type.mapping );
+    }
 }
 
 int prepare_file_creation_security( int parent_fd, int directory, unsigned int access,
@@ -765,7 +646,7 @@ int prepare_file_creation_security( int parent_fd, int directory, unsigned int a
     struct security_descriptor *parent = NULL, *sd = NULL;
     const struct acl *parent_acl, *creator_acl, *dacl, *sacl;
     const struct sid *owner, *group;
-    struct acl *inherited = NULL, *explicit_acl = NULL, *inherited_sacl = NULL;
+    struct acl *inherited = NULL, *inherited_sacl = NULL;
     const struct ace *ace;
     char *ptr;
     unsigned int ret, status, granted, control, i;
@@ -815,7 +696,7 @@ int prepare_file_creation_security( int parent_fd, int directory, unsigned int a
     parent_acl = sd_get_dacl( parent, &present );
     creator_acl = sd_get_dacl( creator, &explicit_dacl );
     control = creator->control & ~(SE_OWNER_DEFAULTED | SE_GROUP_DEFAULTED);
-    if (!(control & SE_DACL_PROTECTED) && (!explicit_dacl || creator_acl || (control & SE_DACL_DEFAULTED)))
+    if (!(control & SE_DACL_PROTECTED) && (!explicit_dacl || (control & SE_DACL_DEFAULTED)))
     {
         status = inherit_dacl( parent_acl, parent->dacl_len, directory, owner, group, &file_type.mapping, &inherited );
         if (status)
@@ -826,12 +707,10 @@ int prepare_file_creation_security( int parent_fd, int directory, unsigned int a
     }
     if (explicit_dacl && !(control & SE_DACL_DEFAULTED))
     {
+        /* Explicit creator entries are stored as supplied. Legacy conversion
+         * and inferred protection belong to the Win32 query view. */
         dacl = creator_acl;
-        if (dacl)
-        {
-            if (!(explicit_acl = create_explicit_file_dacl( dacl, inherited, &control ))) goto done;
-            dacl = explicit_acl;
-        }
+        control &= ~SE_DACL_AUTO_INHERITED;
     }
     else
     {
@@ -882,9 +761,11 @@ int prepare_file_creation_security( int parent_fd, int directory, unsigned int a
     ptr += sd->owner_len;
     memcpy( ptr, group, sd->group_len );
     ptr += sd->group_len;
-    if (sd->sacl_len) copy_file_acl( (struct acl *)ptr, sacl, sd->sacl_len );
+    if (sd->sacl_len) copy_file_acl( (struct acl *)ptr, sacl, sd->sacl_len, 0 );
     ptr += sd->sacl_len;
-    if (sd->dacl_len) copy_file_acl( (struct acl *)ptr, dacl, sd->dacl_len );
+    if (sd->dacl_len)
+        copy_file_acl( (struct acl *)ptr, dacl, sd->dacl_len,
+                       dacl == inherited && !(control & SE_DACL_AUTO_INHERITED) ? INHERITED_ACE : 0 );
     if (!(security->xattr = pack_file_sd_xattr( sd, 0, 0, &security->xattr_size ))) goto done;
     security->sd = sd;
     sd = NULL;
@@ -892,7 +773,6 @@ int prepare_file_creation_security( int parent_fd, int directory, unsigned int a
 done:
     free( sd );
     free( inherited );
-    free( explicit_acl );
     free( inherited_sacl );
     free( parent );
     return security->sd != NULL;

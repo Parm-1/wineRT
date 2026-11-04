@@ -2,6 +2,7 @@
  * Copyright 1999, 2000 Juergen Schmied <juergen.schmied@debitel.net>
  * Copyright 2003 CodeWeavers Inc. (Ulrich Czekalla)
  * Copyright 2006 Robert Reif
+ * Copyright 2026 Parminder Sandhal
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -177,7 +178,7 @@ static inline DWORD get_security_file( LPCWSTR full_file_name, DWORD access, HAN
     attr.Attributes = OBJ_CASE_INSENSITIVE;
     attr.ObjectName = &file_nameW;
     attr.SecurityDescriptor = NULL;
-    status = NtCreateFile( file, access|SYNCHRONIZE, &attr, &io, NULL, FILE_FLAG_BACKUP_SEMANTICS,
+    status = NtCreateFile( file, access, &attr, &io, NULL, FILE_FLAG_BACKUP_SEMANTICS,
                            FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE, FILE_OPEN,
                            FILE_OPEN_FOR_BACKUP_INTENT, NULL, 0 );
     RtlFreeUnicodeString( &file_nameW );
@@ -1482,6 +1483,188 @@ BOOL WINAPI PrivilegedServiceAuditAlarmA( LPCSTR SubsystemName, LPCSTR ServiceNa
 #define HKEY_SPECIAL_ROOT_FIRST   HKEY_CLASSES_ROOT
 #define HKEY_SPECIAL_ROOT_LAST    HKEY_DYN_DATA
 
+static NTSTATUS query_security_descriptor( HANDLE handle, SECURITY_INFORMATION info,
+                                          PSECURITY_DESCRIPTOR *result )
+{
+    PSECURITY_DESCRIPTOR sd = NULL;
+    ULONG size = 0, capacity = 0;
+    NTSTATUS status;
+
+    *result = NULL;
+    status = NtQuerySecurityObject( handle, info, NULL, 0, &size );
+    while (status == STATUS_BUFFER_TOO_SMALL)
+    {
+        if (size <= capacity) { status = STATUS_INVALID_SECURITY_DESCR; break; }
+        LocalFree( sd );
+        if (!(sd = LocalAlloc( 0, size ))) return STATUS_NO_MEMORY;
+        capacity = size;
+        status = NtQuerySecurityObject( handle, info, sd, capacity, &size );
+    }
+    if (!status && !sd) status = STATUS_INVALID_SECURITY_DESCR;
+    if (status) LocalFree( sd );
+    else *result = sd;
+    return status;
+}
+
+static NTSTATUS get_parent_security_descriptor( HANDLE file, PSECURITY_DESCRIPTOR *result )
+{
+    OBJECT_NAME_INFORMATION *name;
+    OBJECT_ATTRIBUTES attr;
+    IO_STATUS_BLOCK io;
+    HANDLE parent;
+    ULONG size;
+    NTSTATUS status;
+
+    *result = NULL;
+    status = NtQueryObject( file, ObjectNameInformation, NULL, 0, &size );
+    if (status != STATUS_INFO_LENGTH_MISMATCH) return status;
+    if (!(name = malloc( size ))) return STATUS_NO_MEMORY;
+    if (!(status = NtQueryObject( file, ObjectNameInformation, name, size, NULL )))
+    {
+        if (name->Name.Length && name->Name.Buffer[name->Name.Length / sizeof(WCHAR) - 1] == '\\')
+            name->Name.Length -= sizeof(WCHAR);
+        while (name->Name.Length && name->Name.Buffer[name->Name.Length / sizeof(WCHAR) - 1] != '\\')
+            name->Name.Length -= sizeof(WCHAR);
+        if (!name->Name.Length) status = STATUS_OBJECT_PATH_NOT_FOUND;
+        else
+        {
+            InitializeObjectAttributes( &attr, &name->Name, OBJ_CASE_INSENSITIVE, NULL, NULL );
+            status = NtOpenFile( &parent, READ_CONTROL, &attr, &io,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                FILE_DIRECTORY_FILE | FILE_OPEN_FOR_BACKUP_INTENT );
+            if (!status)
+            {
+                status = query_security_descriptor( parent, DACL_SECURITY_INFORMATION, result );
+                NtClose( parent );
+            }
+        }
+    }
+    free( name );
+    return status;
+}
+
+static BOOL has_inheritable_ace( const ACL *acl, BOOL directory )
+{
+    const ACE_HEADER *ace;
+    unsigned int i;
+
+    if (!acl) return FALSE;
+    for (i = 0, ace = (const ACE_HEADER *)(acl + 1); i < acl->AceCount; i++,
+         ace = (const ACE_HEADER *)((const char *)ace + ace->AceSize))
+    {
+        if (directory)
+        {
+            if (ace->AceFlags & CONTAINER_INHERIT_ACE) return TRUE;
+            if ((ace->AceFlags & OBJECT_INHERIT_ACE) && !(ace->AceFlags & NO_PROPAGATE_INHERIT_ACE)) return TRUE;
+        }
+        else if (ace->AceFlags & OBJECT_INHERIT_ACE) return TRUE;
+    }
+    return FALSE;
+}
+
+static BOOL has_inherited_ace( const ACL *acl )
+{
+    const ACE_HEADER *ace;
+    unsigned int i;
+
+    for (i = 0, ace = (const ACE_HEADER *)(acl + 1); i < acl->AceCount; i++,
+         ace = (const ACE_HEADER *)((const char *)ace + ace->AceSize))
+        if (ace->AceFlags & INHERITED_ACE) return TRUE;
+    return FALSE;
+}
+
+static NTSTATUS get_file_security_info( HANDLE file, SECURITY_INFORMATION info,
+                                       PSECURITY_DESCRIPTOR *result )
+{
+    GENERIC_MAPPING mapping = { FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_GENERIC_EXECUTE, FILE_ALL_ACCESS };
+    SECURITY_INFORMATION query_info = info;
+    PSECURITY_DESCRIPTOR current = NULL, parent = NULL, converted = NULL;
+    SECURITY_DESCRIPTOR absolute, conversion_input;
+    FILE_STANDARD_INFORMATION standard;
+    IO_STATUS_BLOCK io;
+    ACL *parent_dacl;
+    BOOLEAN present, defaulted;
+    BOOL expanded = FALSE;
+    ULONG size = 0;
+    NTSTATUS status;
+
+    *result = NULL;
+    /* Legacy conversion needs the object's owner and group. A readable parent
+     * causes these fields to remain in the returned descriptor, even when their
+     * separate output pointers were not requested. */
+    if (info & DACL_SECURITY_INFORMATION) query_info |= OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION;
+    if ((status = query_security_descriptor( file, query_info, &current ))) return status;
+    if (!(info & DACL_SECURITY_INFORMATION))
+    {
+        *result = current;
+        return STATUS_SUCCESS;
+    }
+    RtlCreateSecurityDescriptor( &absolute, SECURITY_DESCRIPTOR_REVISION );
+    absolute.Sbz1 = ((SECURITY_DESCRIPTOR *)current)->Sbz1;
+    absolute.Control = ((SECURITY_DESCRIPTOR *)current)->Control & ~SE_SELF_RELATIVE;
+    RtlGetOwnerSecurityDescriptor( current, &absolute.Owner, &defaulted );
+    RtlGetGroupSecurityDescriptor( current, &absolute.Group, &defaulted );
+    RtlGetDaclSecurityDescriptor( current, &present, &absolute.Dacl, &defaulted );
+    RtlGetSaclSecurityDescriptor( current, &present, &absolute.Sacl, &defaulted );
+
+    if (absolute.Dacl && !(absolute.Control & (SE_DACL_AUTO_INHERITED | SE_DACL_PROTECTED)) &&
+        !has_inherited_ace( absolute.Dacl ) &&
+        !NtQueryInformationFile( file, &io, &standard, sizeof(standard), FileStandardInformation ))
+    {
+        status = get_parent_security_descriptor( file, &parent );
+        if (status == STATUS_NO_MEMORY) goto done;
+        /* Parent lookup is best effort. An unreadable parent does not make the
+         * already retrieved child security descriptor unreadable. */
+        if (!status && parent)
+        {
+            expanded = TRUE;
+            RtlGetDaclSecurityDescriptor( parent, &present, &parent_dacl, &defaulted );
+            if (has_inheritable_ace( parent_dacl, standard.Directory ))
+            {
+                conversion_input = absolute;
+                conversion_input.Sacl = NULL;
+                conversion_input.Control &= ~(SE_SACL_PRESENT | SE_SACL_DEFAULTED | SE_SACL_AUTO_INHERIT_REQ |
+                                              SE_SACL_AUTO_INHERITED | SE_SACL_PROTECTED);
+                status = RtlConvertToAutoInheritSecurityObject( parent, &conversion_input, &converted,
+                                                               NULL, standard.Directory, &mapping );
+                if (status) goto done;
+                RtlGetDaclSecurityDescriptor( converted, &present, &absolute.Dacl, &defaulted );
+                /* The query view retains the stored inheritance model. */
+                absolute.Control |= ((SECURITY_DESCRIPTOR *)converted)->Control & SE_DACL_PROTECTED;
+            }
+        }
+    }
+    status = STATUS_SUCCESS;
+    if (!converted && (expanded || query_info == info))
+    {
+        *result = current;
+        current = NULL;
+        goto done;
+    }
+    if (!expanded && !(info & OWNER_SECURITY_INFORMATION))
+    {
+        absolute.Owner = NULL;
+        absolute.Control &= ~SE_OWNER_DEFAULTED;
+    }
+    if (!expanded && !(info & GROUP_SECURITY_INFORMATION))
+    {
+        absolute.Group = NULL;
+        absolute.Control &= ~SE_GROUP_DEFAULTED;
+    }
+    if ((status = RtlMakeSelfRelativeSD( &absolute, NULL, &size )) != STATUS_BUFFER_TOO_SMALL) goto done;
+    if (!(*result = LocalAlloc( 0, size ))) { status = STATUS_NO_MEMORY; goto done; }
+    if ((status = RtlMakeSelfRelativeSD( &absolute, *result, &size )))
+    {
+        LocalFree( *result );
+        *result = NULL;
+    }
+done:
+    if (converted) RtlDeleteSecurityObject( &converted );
+    LocalFree( parent );
+    LocalFree( current );
+    return status;
+}
+
 /******************************************************************************
  * GetSecurityInfo [ADVAPI32.@]
  *
@@ -1525,6 +1708,12 @@ DWORD WINAPI GetSecurityInfo( HANDLE handle, SE_OBJECT_TYPE type, SECURITY_INFOR
     ||  ((SecurityInfo & SACL_SECURITY_INFORMATION)  && !ppSacl)  ))
         return ERROR_INVALID_PARAMETER;
 
+    if (ppSecurityDescriptor) *ppSecurityDescriptor = NULL;
+    if (ppsidOwner && (SecurityInfo & OWNER_SECURITY_INFORMATION)) *ppsidOwner = NULL;
+    if (ppsidGroup && (SecurityInfo & GROUP_SECURITY_INFORMATION)) *ppsidGroup = NULL;
+    if (ppDacl && (SecurityInfo & DACL_SECURITY_INFORMATION)) *ppDacl = NULL;
+    if (ppSacl && (SecurityInfo & SACL_SECURITY_INFORMATION)) *ppSacl = NULL;
+
     switch (type)
     {
     case SE_SERVICE:
@@ -1556,8 +1745,12 @@ DWORD WINAPI GetSecurityInfo( HANDLE handle, SE_OBJECT_TYPE type, SECURITY_INFOR
         }
         break;
 
-    case SE_KERNEL_OBJECT:
     case SE_FILE_OBJECT:
+        if ((status = get_file_security_info( handle, SecurityInfo, &sd )))
+            return RtlNtStatusToDosError( status );
+        break;
+
+    case SE_KERNEL_OBJECT:
     case SE_WMIGUID_OBJECT:
     case SE_REGISTRY_KEY:
         if (type == SE_REGISTRY_KEY && (HandleToUlong(handle) >= HandleToUlong(HKEY_SPECIAL_ROOT_FIRST))
@@ -1602,22 +1795,22 @@ DWORD WINAPI GetSecurityInfo( HANDLE handle, SE_OBJECT_TYPE type, SECURITY_INFOR
         return ERROR_CALL_NOT_IMPLEMENTED;
     }
 
-    if (ppsidOwner)
+    if (ppsidOwner && (SecurityInfo & OWNER_SECURITY_INFORMATION))
     {
         *ppsidOwner = NULL;
         GetSecurityDescriptorOwner(sd, ppsidOwner, &defaulted);
     }
-    if (ppsidGroup)
+    if (ppsidGroup && (SecurityInfo & GROUP_SECURITY_INFORMATION))
     {
         *ppsidGroup = NULL;
         GetSecurityDescriptorGroup(sd, ppsidGroup, &defaulted);
     }
-    if (ppDacl)
+    if (ppDacl && (SecurityInfo & DACL_SECURITY_INFORMATION))
     {
         *ppDacl = NULL;
         GetSecurityDescriptorDacl(sd, &present, ppDacl, &defaulted);
     }
-    if (ppSacl)
+    if (ppSacl && (SecurityInfo & SACL_SECURITY_INFORMATION))
     {
         *ppSacl = NULL;
         GetSecurityDescriptorSacl(sd, &present, ppSacl, &defaulted);
@@ -2786,6 +2979,12 @@ DWORD WINAPI GetNamedSecurityInfoW( const WCHAR *name, SE_OBJECT_TYPE type,
     ||  ((info & SACL_SECURITY_INFORMATION)  && !sacl)  ))
         return ERROR_INVALID_PARAMETER;
 
+    if (descriptor) *descriptor = NULL;
+    if (owner && (info & OWNER_SECURITY_INFORMATION)) *owner = NULL;
+    if (group && (info & GROUP_SECURITY_INFORMATION)) *group = NULL;
+    if (dacl && (info & DACL_SECURITY_INFORMATION)) *dacl = NULL;
+    if (sacl && (info & SACL_SECURITY_INFORMATION)) *sacl = NULL;
+
     if (info & (OWNER_SECURITY_INFORMATION|GROUP_SECURITY_INFORMATION|DACL_SECURITY_INFORMATION))
         access |= READ_CONTROL;
     if (info & SACL_SECURITY_INFORMATION)
@@ -2808,6 +3007,8 @@ DWORD WINAPI GetNamedSecurityInfoW( const WCHAR *name, SE_OBJECT_TYPE type,
         }
         break;
     case SE_FILE_OBJECT:
+        /* An empty named query still requires security and attribute access. */
+        if (!info) access = READ_CONTROL | FILE_READ_ATTRIBUTES;
         if (!(err = get_security_file( name, access, &handle )))
         {
             err = GetSecurityInfo( handle, type, info, owner, group, dacl, sacl, descriptor );

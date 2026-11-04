@@ -3771,7 +3771,6 @@ static void test_CreateDirectoryA(void)
     error = GetNamedSecurityInfoA(tmpfile, SE_FILE_OBJECT,
                                   OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
                                   (PSID *)&owner, NULL, &pDacl, NULL, &pSD);
-    todo_wine
     ok(error == ERROR_SUCCESS, "GetNamedSecurityInfo failed with error %ld\n", error);
     if (error == ERROR_SUCCESS)
     {
@@ -3848,7 +3847,6 @@ static void test_CreateDirectoryA(void)
     error = GetNamedSecurityInfoA(tmpfile, SE_FILE_OBJECT,
                                   OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
                                   (PSID *)&owner, NULL, &pDacl, NULL, &pSD);
-    todo_wine
     ok(error == ERROR_SUCCESS, "GetNamedSecurityInfo failed with error %ld\n", error);
     if (error == ERROR_SUCCESS)
     {
@@ -5195,6 +5193,113 @@ static void test_GetSecurityInfo(void)
 
         winetest_pop_context();
     }
+}
+
+static void test_GetSecurityInfo_inheritance(void)
+{
+    DWORD world_buffer[SECURITY_MAX_SID_SIZE / sizeof(DWORD)], acl_buffer[64], before[64], after[64];
+    char temp[MAX_PATH], path[MAX_PATH], child_path[MAX_PATH + 16];
+    SECURITY_DESCRIPTOR descriptor;
+    SECURITY_ATTRIBUTES sa = {sizeof(sa), &descriptor, FALSE};
+    PSECURITY_DESCRIPTOR result = NULL;
+    ACL *acl = (ACL *)acl_buffer, *dacl, *sacl;
+    PSID owner, group, sid, world = world_buffer;
+    ACCESS_ALLOWED_ACE *ace;
+    HANDLE file = INVALID_HANDLE_VALUE, metadata = INVALID_HANDLE_VALUE;
+    DWORD size = sizeof(world_buffer), before_size, after_size, error;
+    NTSTATUS status;
+    BOOL ret, present, defaulted;
+
+    if (!GetTempPathA(sizeof(temp), temp) || !GetTempFileNameA(temp, "gsi", 0, path)) return;
+    ret = DeleteFileA(path);
+    ok(ret, "Deleting temporary file failed, error %lu\n", GetLastError());
+    if (!ret) return;
+    ret = CreateWellKnownSid(WinWorldSid, NULL, world, &size);
+    ok(ret, "Creating world SID failed, error %lu\n", GetLastError());
+    if (!ret) return;
+    InitializeSecurityDescriptor(&descriptor, SECURITY_DESCRIPTOR_REVISION);
+    InitializeAcl(acl, sizeof(acl_buffer), ACL_REVISION);
+    AddAccessAllowedAceEx(acl, ACL_REVISION, OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE, FILE_ALL_ACCESS, world);
+    SetSecurityDescriptorDacl(&descriptor, TRUE, acl, FALSE);
+    descriptor.Control |= SE_DACL_PROTECTED;
+    ret = CreateDirectoryA(path, &sa);
+    ok(ret, "Creating directory failed, error %lu\n", GetLastError());
+    if (!ret) return;
+    sprintf(child_path, "%s\\child", path);
+    file = CreateFileA(child_path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                       NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+    ok(file != INVALID_HANDLE_VALUE, "Creating file failed, error %lu\n", GetLastError());
+    if (file == INVALID_HANDLE_VALUE) goto done;
+    status = NtQuerySecurityObject(file, DACL_SECURITY_INFORMATION, before, sizeof(before), &before_size);
+    ok(!status, "Raw query returned %#lx\n", status);
+    if (status) goto done;
+    ok(before_size <= sizeof(before), "Unexpected descriptor size %lu\n", before_size);
+    if (before_size > sizeof(before)) goto done;
+    ret = GetSecurityDescriptorDacl(before, &present, &dacl, &defaulted);
+    ok(ret && present && dacl && dacl->AceCount == 1, "Unexpected raw DACL\n");
+    if (ret && dacl && dacl->AceCount == 1)
+    {
+        GetAce(dacl, 0, (void **)&ace);
+        ok(!ace->Header.AceFlags, "Raw legacy ACE flags %#x\n", ace->Header.AceFlags);
+    }
+    owner = group = (void *)0xdeadbeef;
+    dacl = sacl = (void *)0xdeadbeef;
+    error = GetSecurityInfo(file, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, &owner, &group, &dacl, &sacl, &result);
+    ok(!error, "Win32 query returned %lu\n", error);
+    ok(owner == (void *)0xdeadbeef && group == (void *)0xdeadbeef && sacl == (void *)0xdeadbeef,
+       "Changed unrequested output pointers\n");
+    if (!error && result)
+    {
+        GetSecurityDescriptorOwner(result, &sid, &defaulted);
+        ok(sid && IsValidSid(sid), "Expected the owner in the expanded descriptor\n");
+        GetSecurityDescriptorGroup(result, &sid, &defaulted);
+        ok(sid && IsValidSid(sid), "Expected the group in the expanded descriptor\n");
+        ok(dacl && dacl->AceCount == 1, "Unexpected Win32 DACL\n");
+        if (dacl && dacl->AceCount == 1)
+        {
+            GetAce(dacl, 0, (void **)&ace);
+            ok(ace->Header.AceFlags == INHERITED_ACE && ace->Mask == FILE_ALL_ACCESS && EqualSid(&ace->SidStart, world),
+               "Unexpected Win32 ACE, flags %#x, mask %#lx\n", ace->Header.AceFlags, ace->Mask);
+        }
+    }
+    LocalFree(result);
+    result = NULL;
+    status = NtQuerySecurityObject(file, DACL_SECURITY_INFORMATION, after, sizeof(after), &after_size);
+    ok(!status, "Second raw query returned %#lx\n", status);
+    if (!status)
+        ok(after_size == before_size && !memcmp(before, after, before_size), "Win32 query changed stored security\n");
+
+    metadata = CreateFileA(child_path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    ok(metadata != INVALID_HANDLE_VALUE, "Opening metadata handle failed, error %lu\n", GetLastError());
+    if (metadata == INVALID_HANDLE_VALUE) goto done;
+    owner = group = (void *)0xdeadbeef;
+    dacl = sacl = (void *)0xdeadbeef;
+    error = GetSecurityInfo(metadata, SE_FILE_OBJECT, 0, &owner, &group, &dacl, &sacl, &result);
+    ok(!error, "Empty query returned %lu\n", error);
+    ok(owner == (void *)0xdeadbeef && group == (void *)0xdeadbeef && dacl == (void *)0xdeadbeef && sacl == (void *)0xdeadbeef,
+       "Empty query changed field pointers\n");
+    if (!error && result)
+        ok(GetSecurityDescriptorLength(result) == sizeof(SECURITY_DESCRIPTOR_RELATIVE), "Expected an empty descriptor\n");
+    LocalFree(result);
+    result = NULL;
+    error = GetNamedSecurityInfoA(child_path, SE_FILE_OBJECT, 0, &owner, &group, &dacl, &sacl, &result);
+    ok(!error, "Empty named query returned %lu\n", error);
+    ok(owner == (void *)0xdeadbeef && group == (void *)0xdeadbeef && dacl == (void *)0xdeadbeef && sacl == (void *)0xdeadbeef,
+       "Empty named query changed field pointers\n");
+    if (!error && result)
+        ok(GetSecurityDescriptorLength(result) == sizeof(SECURITY_DESCRIPTOR_RELATIVE), "Expected an empty named descriptor\n");
+done:
+    LocalFree(result);
+    if (metadata != INVALID_HANDLE_VALUE) CloseHandle(metadata);
+    if (file != INVALID_HANDLE_VALUE)
+    {
+        CloseHandle(file);
+        ret = DeleteFileA(child_path);
+        ok(ret, "Deleting file failed, error %lu\n", GetLastError());
+    }
+    ret = RemoveDirectoryA(path);
+    ok(ret, "Removing directory failed, error %lu\n", GetLastError());
 }
 
 static void check_file_dacl(HANDLE file, const ACL *expected, BOOL protected, int line)
@@ -9784,6 +9889,7 @@ START_TEST(security)
     test_GetWindowsAccountDomainSid();
     test_EqualDomainSid();
     test_GetSecurityInfo();
+    test_GetSecurityInfo_inheritance();
     test_file_security_persistence();
     test_file_creation_access();
     test_file_creation_sacl();
