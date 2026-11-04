@@ -1850,7 +1850,10 @@ static NTSTATUS append_inherited_security_ace( struct security_acl_builder *buil
     SIZE_T tail_size = source->header.AceSize - sizeof(*source) - original_size;
     SIZE_T size = sizeof(*source) + sid_size + tail_size;
     struct inherited_security_ace *entry;
+    struct rb_entry *found;
     struct security_ace *ace = builder->scratch;
+    BOOL deduplicate = builder->deduplicate && source->header.AceType != ACCESS_ALLOWED_CALLBACK_ACE_TYPE;
+    BYTE inheritance = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE;
 
     if (size > MAXWORD) return STATUS_INVALID_ACL;
     *ace = *source;
@@ -1859,15 +1862,17 @@ static NTSTATUS append_inherited_security_ace( struct security_acl_builder *buil
     ace->mask = mask;
     memcpy( ace + 1, sid, sid_size );
     memcpy( (BYTE *)(ace + 1) + sid_size, (const BYTE *)(source + 1) + original_size, tail_size );
-    if (builder->deduplicate && !(flags & INHERIT_ONLY_ACE) && rb_get( &builder->effective_tree, ace ))
+    if (deduplicate && rb_get( &builder->tree, ace )) return STATUS_SUCCESS;
+    if (deduplicate && !(flags & INHERIT_ONLY_ACE) && (found = rb_get( &builder->effective_tree, ace )))
     {
-        if (!(flags & (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE))) return STATUS_SUCCESS;
+        entry = RB_ENTRY_VALUE( found, struct inherited_security_ace, effective_entry );
+        if ((entry->ace->header.AceFlags & flags & inheritance) == (flags & inheritance)) return STATUS_SUCCESS;
         ace->header.AceFlags |= INHERIT_ONLY_ACE;
     }
-    if (builder->deduplicate && rb_get( &builder->tree, ace )) return STATUS_SUCCESS;
+    if (deduplicate && rb_get( &builder->tree, ace )) return STATUS_SUCCESS;
     if (size > builder->capacity - builder->used) return STATUS_INVALID_ACL;
     memcpy( (BYTE *)builder->acl + builder->used, ace, size );
-    if (builder->deduplicate)
+    if (deduplicate)
     {
         entry = &builder->entries[builder->acl->AceCount];
         entry->ace = (struct security_ace *)((BYTE *)builder->acl + builder->used);
@@ -1943,7 +1948,7 @@ static NTSTATUS map_security_acl( const ACL *source, BOOL is_dir, BOOL inherited
     }
     capacity = min( capacity, MAXWORD );
     scratch_size = (scratch_size + sizeof(DWORD) - 1) & ~(sizeof(DWORD) - 1);
-    entries_size = inherited ? entry_count * sizeof(*builder.entries) : 0;
+    entries_size = inherited && automatic ? entry_count * sizeof(*builder.entries) : 0;
     if (!(workspace = RtlAllocateHeap( GetProcessHeap(), 0, entries_size + scratch_size + capacity )))
         return STATUS_NO_MEMORY;
     builder.entries = workspace;
@@ -1951,7 +1956,7 @@ static NTSTATUS map_security_acl( const ACL *source, BOOL is_dir, BOOL inherited
     builder.acl = (ACL *)((BYTE *)builder.scratch + scratch_size);
     builder.capacity = capacity;
     builder.used = sizeof(ACL);
-    builder.deduplicate = inherited;
+    builder.deduplicate = inherited && automatic;
     memset( builder.acl, 0, sizeof(*builder.acl) );
     builder.acl->AclRevision = source->AclRevision;
     rb_init( &builder.tree, compare_inherited_security_ace );
