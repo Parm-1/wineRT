@@ -1589,12 +1589,15 @@ static NTSTATUS get_file_security_info( HANDLE file, SECURITY_INFORMATION info,
     NTSTATUS status;
 
     *result = NULL;
-    /* Legacy conversion needs the object's owner and group. A readable parent
+    /* File ACL queries require owner/group access, including SACL-only queries.
+     * Check that access in the same request that retrieves the descriptor.
+     * Legacy conversion needs the object's owner and group. A readable parent
      * causes these fields to remain in the returned descriptor, even when their
      * separate output pointers were not requested. */
-    if (info & DACL_SECURITY_INFORMATION) query_info |= OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION;
+    if (info & (DACL_SECURITY_INFORMATION | SACL_SECURITY_INFORMATION))
+        query_info |= OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION;
     if ((status = query_security_descriptor( file, query_info, &current ))) return status;
-    if (!(info & DACL_SECURITY_INFORMATION))
+    if (!(info & (DACL_SECURITY_INFORMATION | SACL_SECURITY_INFORMATION)))
     {
         *result = current;
         return STATUS_SUCCESS;
@@ -3007,6 +3010,7 @@ DWORD WINAPI GetNamedSecurityInfoW( const WCHAR *name, SE_OBJECT_TYPE type,
         }
         break;
     case SE_FILE_OBJECT:
+        access |= READ_CONTROL;
         /* An empty named query still requires security and attribute access. */
         if (!info) access = READ_CONTROL | FILE_READ_ATTRIBUTES;
         if (!(err = get_security_file( name, access, &handle )))

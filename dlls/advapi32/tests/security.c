@@ -5296,6 +5296,108 @@ static void test_GetSecurityInfo(void)
     }
 }
 
+static void test_GetSecurityInfo_sacl_access(void)
+{
+    HANDLE process = NULL, token = NULL, previous = NULL, file = INVALID_HANDLE_VALUE, event = NULL, handle;
+    TOKEN_PRIVILEGES privileges;
+    PSECURITY_DESCRIPTOR sd;
+    WCHAR directory[MAX_PATH], path[MAX_PATH] = {0};
+    DWORD buffer[128], size, error;
+    NTSTATUS status;
+    unsigned int object, read_control;
+    BOOL ret, impersonating = FALSE, created = FALSE;
+
+    ret = OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE, &process);
+    ok(ret, "OpenProcessToken failed, error %lu\n", GetLastError());
+    if (!ret) goto done;
+    ret = DuplicateTokenEx(process, TOKEN_QUERY | TOKEN_ADJUST_PRIVILEGES | TOKEN_IMPERSONATE,
+                          NULL, SecurityImpersonation, TokenImpersonation, &token);
+    ok(ret, "DuplicateTokenEx failed, error %lu\n", GetLastError());
+    if (!ret) goto done;
+    privileges.PrivilegeCount = 1;
+    privileges.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+    ret = LookupPrivilegeValueW(NULL, L"SeSecurityPrivilege", &privileges.Privileges[0].Luid);
+    ok(ret, "LookupPrivilegeValue failed, error %lu\n", GetLastError());
+    if (!ret) goto done;
+    SetLastError(0);
+    ret = AdjustTokenPrivileges(token, FALSE, &privileges, 0, NULL, NULL);
+    error = GetLastError();
+    ok(ret, "AdjustTokenPrivileges failed, error %lu\n", error);
+    if (!ret) goto done;
+    if (error == ERROR_NOT_ALL_ASSIGNED)
+    {
+        win_skip("SeSecurityPrivilege is unavailable\n");
+        goto done;
+    }
+    ok(!error, "Unexpected privilege adjustment error %lu\n", error);
+    if (error) goto done;
+    ret = OpenThreadToken(GetCurrentThread(), TOKEN_IMPERSONATE, TRUE, &previous);
+    error = GetLastError();
+    ok(ret || error == ERROR_NO_TOKEN, "OpenThreadToken failed, error %lu\n", error);
+    if (!ret && error != ERROR_NO_TOKEN) goto done;
+    ret = SetThreadToken(NULL, token);
+    ok(ret, "SetThreadToken failed, error %lu\n", GetLastError());
+    if (!ret) goto done;
+    impersonating = TRUE;
+    size = GetTempPathW(ARRAY_SIZE(directory), directory);
+    if (size && size < ARRAY_SIZE(directory)) created = GetTempFileNameW(directory, L"acl", 0, path) != 0;
+    if (!created)
+    {
+        ok(0, "Failed to create a temporary path, error %lu\n", GetLastError());
+        goto done;
+    }
+    file = CreateFileW(path, FILE_ALL_ACCESS | ACCESS_SYSTEM_SECURITY,
+                       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+    ok(file != INVALID_HANDLE_VALUE, "CreateFile failed, error %lu\n", GetLastError());
+    if (file == INVALID_HANDLE_VALUE) goto done;
+    event = CreateEventExW(NULL, NULL, 0, EVENT_ALL_ACCESS | ACCESS_SYSTEM_SECURITY);
+    ok(event != NULL, "CreateEventEx failed, error %lu\n", GetLastError());
+    if (!event) goto done;
+
+    for (object = 0; object < 2; object++) for (read_control = 0; read_control < 2; read_control++)
+    {
+        winetest_push_context("object %u, read_control %u", object, read_control);
+        ret = DuplicateHandle(GetCurrentProcess(), object ? event : file, GetCurrentProcess(), &handle,
+                              ACCESS_SYSTEM_SECURITY | (read_control ? READ_CONTROL : 0), FALSE, 0);
+        ok(ret, "DuplicateHandle failed, error %lu\n", GetLastError());
+        if (!ret) { winetest_pop_context(); continue; }
+        status = NtQuerySecurityObject(handle, SACL_SECURITY_INFORMATION, buffer, sizeof(buffer), &size);
+        ok(!status, "NtQuerySecurityObject returned %#lx\n", status);
+        ret = GetKernelObjectSecurity(handle, SACL_SECURITY_INFORMATION, buffer, sizeof(buffer), &size);
+        ok(ret, "GetKernelObjectSecurity failed, error %lu\n", GetLastError());
+        sd = (void *)0xdeadbeef;
+        error = GetSecurityInfo(handle, object ? SE_KERNEL_OBJECT : SE_FILE_OBJECT,
+                                SACL_SECURITY_INFORMATION, NULL, NULL, NULL, NULL, &sd);
+        ok(error == (!object && !read_control ? ERROR_ACCESS_DENIED : ERROR_SUCCESS),
+           "GetSecurityInfo returned %lu\n", error);
+        if (!error) LocalFree(sd);
+        else ok(!sd, "Failed query returned descriptor %p\n", sd);
+        if (!object)
+        {
+            error = GetSecurityInfo(handle, SE_KERNEL_OBJECT, SACL_SECURITY_INFORMATION,
+                                    NULL, NULL, NULL, NULL, &sd);
+            ok(!error, "Kernel provider returned %lu\n", error);
+            if (!error) LocalFree(sd);
+        }
+        CloseHandle(handle);
+        winetest_pop_context();
+    }
+    ret = GetFileSecurityW(path, SACL_SECURITY_INFORMATION, buffer, sizeof(buffer), &size);
+    ok(ret, "GetFileSecurity failed, error %lu\n", GetLastError());
+    error = GetNamedSecurityInfoW(path, SE_FILE_OBJECT, SACL_SECURITY_INFORMATION,
+                                NULL, NULL, NULL, NULL, &sd);
+    ok(!error, "GetNamedSecurityInfo returned %lu\n", error);
+    if (!error) LocalFree(sd);
+done:
+    if (event) CloseHandle(event);
+    if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+    if (created) ok(DeleteFileW(path), "DeleteFile failed, error %lu\n", GetLastError());
+    if (impersonating) ok(SetThreadToken(NULL, previous), "Failed to restore thread token, error %lu\n", GetLastError());
+    if (previous) CloseHandle(previous);
+    if (token) CloseHandle(token);
+    if (process) CloseHandle(process);
+}
+
 static void test_GetSecurityInfo_inheritance(void)
 {
     DWORD world_buffer[SECURITY_MAX_SID_SIZE / sizeof(DWORD)], acl_buffer[64], before[64], after[64];
@@ -9991,6 +10093,7 @@ START_TEST(security)
     test_GetWindowsAccountDomainSid();
     test_EqualDomainSid();
     test_GetSecurityInfo();
+    test_GetSecurityInfo_sacl_access();
     test_GetSecurityInfo_inheritance();
     test_file_security_persistence();
     test_file_creation_access();
