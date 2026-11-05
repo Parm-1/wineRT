@@ -1494,7 +1494,7 @@
     SYSCALL_ENTRY( 0x15d2, NtUserTraceLoggingSendMixedModeTelemetry, 0 ) \
     SYSCALL_ENTRY( 0x15d3, NtUserTrackMouseEvent, 4 ) \
     SYSCALL_ENTRY( 0x15d4, NtUserTrackPopupMenuEx, 24 ) \
-    SYSCALL_ENTRY( 0x15d5, NtUserTransformPoint, 0 ) \
+    SYSCALL_ENTRY( 0x15d5, NtUserTransformPoint, 16 ) \
     SYSCALL_ENTRY( 0x15d6, NtUserTransformRect, 0 ) \
     SYSCALL_ENTRY( 0x15d7, NtUserTranslateAccelerator, 12 ) \
     SYSCALL_ENTRY( 0x15d8, NtUserTranslateMessage, 8 ) \
@@ -3036,7 +3036,7 @@
     SYSCALL_ENTRY( 0x15d2, NtUserTraceLoggingSendMixedModeTelemetry, 0 ) \
     SYSCALL_ENTRY( 0x15d3, NtUserTrackMouseEvent, 8 ) \
     SYSCALL_ENTRY( 0x15d4, NtUserTrackPopupMenuEx, 48 ) \
-    SYSCALL_ENTRY( 0x15d5, NtUserTransformPoint, 0 ) \
+    SYSCALL_ENTRY( 0x15d5, NtUserTransformPoint, 32 ) \
     SYSCALL_ENTRY( 0x15d6, NtUserTransformRect, 0 ) \
     SYSCALL_ENTRY( 0x15d7, NtUserTranslateAccelerator, 24 ) \
     SYSCALL_ENTRY( 0x15d8, NtUserTranslateMessage, 16 ) \
@@ -4112,7 +4112,6 @@
     SYSCALL_STUB( NtUserTestForInteractiveUser ) \
     SYSCALL_STUB( NtUserThreadMessageQueueAttached ) \
     SYSCALL_STUB( NtUserTraceLoggingSendMixedModeTelemetry ) \
-    SYSCALL_STUB( NtUserTransformPoint ) \
     SYSCALL_STUB( NtUserTransformRect ) \
     SYSCALL_STUB( NtUserUndelegateInput ) \
     SYSCALL_STUB( NtUserUnloadKeyboardLayout ) \

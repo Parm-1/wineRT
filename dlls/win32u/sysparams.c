@@ -4941,6 +4941,53 @@ BOOL WINAPI NtUserPerMonitorDPIPhysicalToLogicalPoint( HWND hwnd, POINT *pt )
     return ret;
 }
 
+static struct ratio get_transform_context_dpi( UINT context, POINT point,
+                                               struct ratio point_dpi )
+{
+    struct ratio dpi = {NTUSER_DPI_CONTEXT_GET_DPI( context ), 1};
+
+    if (NTUSER_DPI_CONTEXT_IS_MONITOR_AWARE( context ))
+    {
+        struct ratio raw_dpi;
+        RECT rect = {point.x, point.y, point.x, point.y};
+
+        /* Keep the lookup rectangle nonempty without overflowing LONG_MAX. */
+        if (rect.left == MAXLONG) rect.left--;
+        else rect.right++;
+        if (rect.top == MAXLONG) rect.top--;
+        else rect.bottom++;
+        dpi = monitor_dpi_from_rect( rect, point_dpi, &raw_dpi );
+    }
+    return dpi;
+}
+
+/**********************************************************************
+ *           NtUserTransformPoint   (win32u.@)
+ */
+BOOL WINAPI NtUserTransformPoint( POINT *point, UINT from, UINT to, UINT flags )
+{
+    struct ratio from_dpi, to_dpi, source_space;
+
+    TRACE( "point %p, from %#x, to %#x, flags %#x\n", point, from, to, flags );
+
+    if (!point || flags || !is_valid_dpi_awareness_context( from, system_dpi ) ||
+        !is_valid_dpi_awareness_context( to, system_dpi ))
+    {
+        RtlSetLastWin32Error( ERROR_INVALID_PARAMETER );
+        return FALSE;
+    }
+
+    source_space.num = NTUSER_DPI_CONTEXT_IS_MONITOR_AWARE( from ) ? 0 :
+                       NTUSER_DPI_CONTEXT_GET_DPI( from );
+    source_space.den = source_space.num ? 1 : 0;
+    from_dpi = get_transform_context_dpi( from, *point, source_space );
+    to_dpi = get_transform_context_dpi( to, *point, source_space );
+
+    /* The contexts describe coordinate scales, so conversion is source / target. */
+    *point = map_dpi_point( *point, to_dpi, from_dpi );
+    return TRUE;
+}
+
 /* Set server auto-repeat properties. delay and speed are expressed in terms of
  * SPI_KEYBOARDDELAY and SPI_KEYBOARDSPEED values. Returns whether auto-repeat
  * was enabled before this request. */

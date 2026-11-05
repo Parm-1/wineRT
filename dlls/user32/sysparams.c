@@ -722,6 +722,34 @@ BOOL WINAPI SetProcessDpiAwarenessInternal( DPI_AWARENESS awareness )
 }
 
 /***********************************************************************
+ *              TransformPointForDpi   (USER32.2557)
+ */
+BOOL WINAPI TransformPointForDpi( POINT *point, DPI_AWARENESS_CONTEXT from,
+                                  DPI_AWARENESS_CONTEXT to )
+{
+    UINT from_context = get_ntuser_dpi_context( from );
+    UINT to_context = get_ntuser_dpi_context( to );
+    DWORD error;
+    BOOL ret;
+
+    if (!is_valid_dpi_awareness_context( from_context, system_dpi ) ||
+        !is_valid_dpi_awareness_context( to_context, system_dpi ))
+    {
+        SetLastError( ERROR_INVALID_PARAMETER );
+        return FALSE;
+    }
+
+    /* Windows avoids the syscall when both contexts encode the same DPI. */
+    if (NTUSER_DPI_CONTEXT_GET_DPI( from_context ) == NTUSER_DPI_CONTEXT_GET_DPI( to_context ))
+        return TRUE;
+
+    error = GetLastError();
+    ret = NtUserTransformPoint( point, from_context, to_context, 0 );
+    if (ret) SetLastError( error );
+    return ret;
+}
+
+/***********************************************************************
  *              AreDpiAwarenessContextsEqual   (USER32.@)
  */
 BOOL WINAPI AreDpiAwarenessContextsEqual( DPI_AWARENESS_CONTEXT ctx1, DPI_AWARENESS_CONTEXT ctx2 )

@@ -5168,6 +5168,16 @@ NTSTATUS WINAPI wow64_NtUserTrackPopupMenuEx( UINT *args )
     return NtUserTrackPopupMenuEx( handle, flags, x, y, hwnd, params );
 }
 
+NTSTATUS WINAPI wow64_NtUserTransformPoint( UINT *args )
+{
+    POINT *point = get_ptr( &args );
+    UINT from = get_ulong( &args );
+    UINT to = get_ulong( &args );
+    UINT flags = get_ulong( &args );
+
+    return NtUserTransformPoint( point, from, to, flags );
+}
+
 NTSTATUS WINAPI wow64_NtUserTranslateAccelerator( UINT *args )
 {
     HWND hwnd = get_handle( &args );

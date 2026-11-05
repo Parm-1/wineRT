@@ -51,6 +51,7 @@ static BOOL (WINAPI *pPhysicalToLogicalPointForPerMonitorDPI)(HWND,POINT*);
 static LONG (WINAPI *pGetAutoRotationState)(PAR_STATE);
 static BOOL (WINAPI *pAreDpiAwarenessContextsEqual)(DPI_AWARENESS_CONTEXT,DPI_AWARENESS_CONTEXT);
 static LONG (WINAPI *pGetDpiFromDpiAwarenessContext)(DPI_AWARENESS_CONTEXT);
+static BOOL (WINAPI *pTransformPoint)(POINT*,DPI_AWARENESS_CONTEXT,DPI_AWARENESS_CONTEXT);
 
 static BOOL strict;
 static int dpi, real_dpi;
@@ -4310,6 +4311,93 @@ static void test_AreDpiAwarenessContextsEqual(void)
     ok( ret, "AreDpiAwarenessContextsEqual returned %u\n", ret );
 }
 
+static void test_TransformPoint(void)
+{
+    POINT point;
+    BOOL ret;
+
+    if (!pTransformPoint)
+    {
+        win_skip( "USER32 ordinal 2557 not supported\n" );
+        return;
+    }
+
+    trace( "TransformPoint focused checks begin\n" );
+
+    point.x = 120;
+    point.y = 240;
+    SetLastError( 0xdeadbeef );
+    ret = pTransformPoint( &point, DPI_AWARENESS_CONTEXT_UNAWARE,
+                          DPI_AWARENESS_CONTEXT_UNAWARE_GDISCALED );
+    ok( ret, "TransformPoint failed, error %lu\n", GetLastError() );
+    ok( point.x == 120 && point.y == 240, "got point %ld,%ld\n", point.x, point.y );
+    ok( GetLastError() == 0xdeadbeef, "got error %#lx\n", GetLastError() );
+
+    SetLastError( 0xdeadbeef );
+    ret = pTransformPoint( NULL, DPI_AWARENESS_CONTEXT_UNAWARE,
+                          DPI_AWARENESS_CONTEXT_UNAWARE );
+    ok( ret, "TransformPoint failed, error %lu\n", GetLastError() );
+    ok( GetLastError() == 0xdeadbeef, "got error %#lx\n", GetLastError() );
+
+    point.x = 120;
+    point.y = 240;
+    SetLastError( 0xdeadbeef );
+    ret = pTransformPoint( &point, NULL, DPI_AWARENESS_CONTEXT_UNAWARE );
+    ok( !ret, "TransformPoint succeeded\n" );
+    ok( point.x == 120 && point.y == 240, "got point %ld,%ld\n", point.x, point.y );
+    ok( GetLastError() == ERROR_INVALID_PARAMETER, "got error %#lx\n", GetLastError() );
+
+    point.x = 120;
+    point.y = 240;
+    SetLastError( 0xdeadbeef );
+    ret = pTransformPoint( &point, DPI_AWARENESS_CONTEXT_UNAWARE, NULL );
+    ok( !ret, "TransformPoint succeeded\n" );
+    ok( point.x == 120 && point.y == 240, "got point %ld,%ld\n", point.x, point.y );
+    ok( GetLastError() == ERROR_INVALID_PARAMETER, "got error %#lx\n", GetLastError() );
+
+    point.x = 120;
+    point.y = 240;
+    SetLastError( 0xdeadbeef );
+    ret = pTransformPoint( &point, (DPI_AWARENESS_CONTEXT)-6,
+                          DPI_AWARENESS_CONTEXT_UNAWARE );
+    ok( !ret, "TransformPoint succeeded\n" );
+    ok( point.x == 120 && point.y == 240, "got point %ld,%ld\n", point.x, point.y );
+    ok( GetLastError() == ERROR_INVALID_PARAMETER, "got error %#lx\n", GetLastError() );
+
+    point.x = 120;
+    point.y = 240;
+    SetLastError( 0xdeadbeef );
+    ret = pTransformPoint( &point, DPI_AWARENESS_CONTEXT_UNAWARE,
+                          DPI_AWARENESS_CONTEXT_SYSTEM_AWARE );
+    ok( ret, "TransformPoint failed, error %lu\n", GetLastError() );
+    ok( point.x == MulDiv( 120, USER_DEFAULT_SCREEN_DPI, real_dpi ) &&
+        point.y == MulDiv( 240, USER_DEFAULT_SCREEN_DPI, real_dpi ),
+        "got point %ld,%ld\n", point.x, point.y );
+    ok( GetLastError() == 0xdeadbeef, "got error %#lx\n", GetLastError() );
+
+    point.x = 120;
+    point.y = 240;
+    SetLastError( 0xdeadbeef );
+    ret = pTransformPoint( &point, DPI_AWARENESS_CONTEXT_SYSTEM_AWARE,
+                          DPI_AWARENESS_CONTEXT_UNAWARE );
+    ok( ret, "TransformPoint failed, error %lu\n", GetLastError() );
+    ok( point.x == MulDiv( 120, real_dpi, USER_DEFAULT_SCREEN_DPI ) &&
+        point.y == MulDiv( 240, real_dpi, USER_DEFAULT_SCREEN_DPI ),
+        "got point %ld,%ld\n", point.x, point.y );
+    ok( GetLastError() == 0xdeadbeef, "got error %#lx\n", GetLastError() );
+
+    if (real_dpi != USER_DEFAULT_SCREEN_DPI)
+    {
+        SetLastError( 0xdeadbeef );
+        ret = pTransformPoint( NULL, DPI_AWARENESS_CONTEXT_UNAWARE,
+                              DPI_AWARENESS_CONTEXT_SYSTEM_AWARE );
+        ok( !ret, "TransformPoint succeeded\n" );
+        ok( GetLastError() == ERROR_INVALID_PARAMETER, "got error %#lx\n", GetLastError() );
+    }
+
+    trace( "TransformPoint focused checks end\n" );
+}
+
 static void test_GetAwarenessFromDpiAwarenessContext(void)
 {
     DPI_AWARENESS ret;
@@ -4714,6 +4802,7 @@ START_TEST(sysparams)
     pGetAutoRotationState = (void*)GetProcAddress(hdll, "GetAutoRotationState");
     pAreDpiAwarenessContextsEqual = (void*)GetProcAddress(hdll, "AreDpiAwarenessContextsEqual");
     pGetDpiFromDpiAwarenessContext = (void*)GetProcAddress(hdll, "GetDpiFromDpiAwarenessContext");
+    pTransformPoint = (void *)GetProcAddress(hdll, MAKEINTRESOURCEA(2557));
 
     hInstance = GetModuleHandleA( NULL );
     hdc = GetDC(0);
@@ -4748,6 +4837,7 @@ START_TEST(sysparams)
     test_IsValidDpiAwarenessContext();
     test_GetDpiFromDpiAwarenessContext();
     test_AreDpiAwarenessContextsEqual();
+    test_TransformPoint();
     test_GetAwarenessFromDpiAwarenessContext();
 
     change_counter = 0;

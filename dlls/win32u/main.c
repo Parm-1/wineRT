@@ -2485,6 +2485,11 @@ BOOL SYSCALL_API NtUserTrackPopupMenuEx( HMENU handle, UINT flags, INT x, INT y,
     SYSCALL_FUNC( NtUserTrackPopupMenuEx );
 }
 
+BOOL SYSCALL_API NtUserTransformPoint( POINT *point, UINT from, UINT to, UINT flags )
+{
+    SYSCALL_FUNC( NtUserTransformPoint );
+}
+
 INT SYSCALL_API NtUserTranslateAccelerator( HWND hwnd, HACCEL accel, MSG *msg )
 {
     SYSCALL_FUNC( NtUserTranslateAccelerator );
