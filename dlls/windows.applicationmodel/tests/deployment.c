@@ -17,6 +17,7 @@
  */
 
 #define COBJMACROS
+#include "aclapi.h"
 #include "roapi.h"
 #include "winstring.h"
 #define WIDL_using_Windows_Foundation
@@ -29,6 +30,79 @@
 #include "wine/test.h"
 
 typedef IAsyncOperationWithProgress_DeploymentResult_DeploymentProgress deployment_async;
+
+static PACL copy_named_dacl( const WCHAR *path )
+{
+    PSECURITY_DESCRIPTOR descriptor = NULL;
+    PACL copy = NULL, dacl = NULL;
+    DWORD error;
+
+    error = GetNamedSecurityInfoW( (WCHAR *)path, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+                                   NULL, NULL, &dacl, NULL, &descriptor );
+    ok( !error, "GetNamedSecurityInfoW returned %lu.\n", error );
+    if (!error)
+    {
+        ok( !!dacl, "Expected a DACL.\n" );
+        ok( !dacl || IsValidAcl( dacl ), "Got an invalid DACL.\n" );
+        if (dacl && (copy = HeapAlloc( GetProcessHeap(), 0, dacl->AclSize )))
+            memcpy( copy, dacl, dacl->AclSize );
+        ok( !!copy, "Failed to copy the DACL.\n" );
+    }
+    LocalFree( descriptor );
+    return copy;
+}
+
+static BOOL equal_test_ace( PACL left, DWORD left_index, PACL right, DWORD right_index )
+{
+    ACE_HEADER *left_ace, *right_ace;
+
+    return GetAce( left, left_index, (void **)&left_ace ) &&
+           GetAce( right, right_index, (void **)&right_ace ) &&
+           left_ace->AceSize == right_ace->AceSize && !memcmp( left_ace, right_ace, left_ace->AceSize );
+}
+
+static void check_registered_dacl( PACL before, PACL registered )
+{
+    ACCESS_ALLOWED_ACE *allowed;
+    ACE_HEADER *ace = NULL;
+    DWORD i;
+
+    if (!before || !registered) return;
+    ok( registered->AceCount == before->AceCount + 10, "Got %u ACEs, expected %u.\n",
+        registered->AceCount, (unsigned int)before->AceCount + 10 );
+    if (registered->AceCount < 10) return;
+    for (i = 0; i < before->AceCount; ++i)
+        ok( equal_test_ace( registered, i + 10, before, i ), "Original ACE %lu changed.\n", i );
+    ok( GetAce( registered, 7, (void **)&ace ), "Failed to read callback ACE.\n" );
+    if (ace)
+    {
+        allowed = (ACCESS_ALLOWED_ACE *)ace;
+        ok( ace->AceType == ACCESS_ALLOWED_CALLBACK_ACE_TYPE, "Got ACE type %u.\n", ace->AceType );
+        ok( ace->AceFlags == (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE), "Got flags %#x.\n", ace->AceFlags );
+        ok( allowed->Mask == (FILE_GENERIC_READ | FILE_GENERIC_EXECUTE), "Got mask %#lx.\n", allowed->Mask );
+    }
+    ace = NULL;
+    ok( GetAce( registered, 8, (void **)&ace ), "Failed to read registration ACE.\n" );
+    if (ace)
+    {
+        allowed = (ACCESS_ALLOWED_ACE *)ace;
+        ok( ace->AceType == ACCESS_ALLOWED_ACE_TYPE, "Got ACE type %u.\n", ace->AceType );
+        ok( ace->AceFlags == (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE), "Got flags %#x.\n", ace->AceFlags );
+        ok( allowed->Mask == (FILE_GENERIC_READ | FILE_GENERIC_EXECUTE), "Got mask %#lx.\n", allowed->Mask );
+    }
+}
+
+static void check_removed_dacl( PACL registered, PACL removed )
+{
+    DWORD i;
+
+    if (!registered || !removed) return;
+    ok( registered->AceCount == removed->AceCount + 1, "Got %u ACEs, expected %u.\n",
+        removed->AceCount, (unsigned int)registered->AceCount - 1 );
+    if (registered->AceCount != removed->AceCount + 1 || registered->AceCount < 10) return;
+    for (i = 0; i < removed->AceCount; ++i)
+        ok( equal_test_ace( removed, i, registered, i < 8 ? i : i + 1 ), "ACE %lu changed on removal.\n", i );
+}
 
 static BOOL load_resource( const WCHAR *name, const WCHAR *type, const WCHAR *path )
 {
@@ -646,6 +720,7 @@ static void test_package_registration( IPackageManager *manager )
     deployment_async *operation = NULL;
     IUriRuntimeClass *uri = NULL;
     HSTRING full = NULL, str = NULL;
+    PACL before_dacl = NULL, registered_dacl = NULL, removed_dacl = NULL;
     BOOL registered = FALSE, directory_created = FALSE;
     UINT32 capacity, length;
     unsigned int i;
@@ -689,6 +764,7 @@ static void test_package_registration( IPackageManager *manager )
         }
         if (!load_resource( resource, i ? (const WCHAR *)RT_RCDATA : L"TESTDLL", path )) goto done;
     }
+    before_dacl = copy_named_dacl( temp );
 
     WindowsCreateString( L"Windows.Foundation.Uri", 22, &str );
     hr = RoGetActivationFactory( str, &IID_IUriRuntimeClassFactory, (void **)&factory );
@@ -715,6 +791,8 @@ static void test_package_registration( IPackageManager *manager )
     ok( hr == S_OK, "Registration returned %#lx.\n", hr );
     if (FAILED(hr)) goto done;
     registered = TRUE;
+    registered_dacl = copy_named_dacl( temp );
+    check_registered_dacl( before_dacl, registered_dacl );
 
     length = 0;
     ret = get_path( full_name, &length, NULL );
@@ -737,7 +815,12 @@ static void test_package_registration( IPackageManager *manager )
     {
         hr = await_deployment( operation );
         ok( hr == S_OK, "Removal returned %#lx.\n", hr );
-        if (SUCCEEDED(hr)) registered = FALSE;
+        if (SUCCEEDED(hr))
+        {
+            registered = FALSE;
+            removed_dacl = copy_named_dacl( temp );
+            check_removed_dacl( registered_dacl, removed_dacl );
+        }
         IAsyncOperationWithProgress_DeploymentResult_DeploymentProgress_Release( operation ); operation = NULL;
     }
     length = 0;
@@ -777,6 +860,9 @@ done:
     if (factory) IUriRuntimeClassFactory_Release( factory );
     WindowsDeleteString( str );
     WindowsDeleteString( full );
+    HeapFree( GetProcessHeap(), 0, removed_dacl );
+    HeapFree( GetProcessHeap(), 0, registered_dacl );
+    HeapFree( GetProcessHeap(), 0, before_dacl );
     if (directory_created && !registered) remove_test_directory( temp );
     else if (registered) trace( "Retaining registered package directory %s.\n", wine_dbgstr_w(temp) );
 }
