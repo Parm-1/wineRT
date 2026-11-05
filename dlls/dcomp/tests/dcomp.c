@@ -28,6 +28,17 @@
 static HRESULT (WINAPI *pDCompositionCreateDevice)(IDXGIDevice *, REFIID, void **);
 static HRESULT (WINAPI *pDCompositionCreateDevice2)(IUnknown *, REFIID, void **);
 
+#ifdef __x86_64__
+static const GUID IID_IDCompositionDeviceInternal2 =
+        {0x6b556968, 0x2d25, 0x11e2, {0x99, 0xf6, 0x8b, 0xc3, 0x60, 0x88, 0x70, 0x9b}};
+
+struct dcomp_device_internal2_vtbl
+{
+    IUnknownVtbl base;
+    HRESULT (WINAPI *HintSize)(IUnknown *iface, UINT width, UINT height);
+};
+#endif
+
 #define check_identity(object, iid) check_identity_(__LINE__, (IUnknown *)(object), iid, TRUE)
 #define observe_identity(object, iid) check_identity_(__LINE__, (IUnknown *)(object), iid, FALSE)
 static void check_identity_(unsigned int line, IUnknown *object, REFIID iid, BOOL required)
@@ -526,6 +537,105 @@ static void draw_d2d_surface(IDCompositionSurface *surface, ID2D1Device *device)
     ok(hr == S_OK, "D2D EndDraw returned %#lx.\n", hr);
 }
 
+#ifdef __x86_64__
+static void test_device_internal2(IDXGIDevice *dxgi_device)
+{
+    static const struct
+    {
+        UINT width, height;
+    }
+    cases[] = {{0, 0}, {1, 1}, {500, 400}, {506, 64}, {~0u, ~0u}};
+    const struct dcomp_device_internal2_vtbl *vtbl;
+    IUnknown *internal = NULL, *internal2 = NULL;
+    IUnknown *identity = NULL, *internal_identity = NULL;
+    IDCompositionDevice *device = NULL, *retained = NULL;
+    IDCompositionSurface *surface = NULL;
+    BOOL valid = FALSE;
+    DWORD last_error;
+    ULONG refs;
+    HRESULT hr;
+    unsigned int i;
+
+    if (!pDCompositionCreateDevice2)
+    {
+        win_skip("DCompositionCreateDevice2 is unavailable.\n");
+        return;
+    }
+
+    hr = pDCompositionCreateDevice2((IUnknown *)dxgi_device, &IID_IDCompositionDevice, (void **)&device);
+    ok(hr == S_OK && device, "DCompositionCreateDevice2 returned %#lx, %p.\n", hr, device);
+    if (FAILED(hr) || !device) goto done;
+
+    hr = IDCompositionDevice_QueryInterface(device, &IID_IDCompositionDeviceInternal2, (void **)&internal);
+    ok(hr == S_OK && internal, "IDCompositionDeviceInternal2 returned %#lx, %p.\n", hr, internal);
+    if (FAILED(hr) || !internal) goto done;
+    vtbl = (const struct dcomp_device_internal2_vtbl *)internal->lpVtbl;
+
+    hr = IUnknown_QueryInterface((IUnknown *)device, &IID_IUnknown, (void **)&identity);
+    ok(hr == S_OK && identity, "Public identity returned %#lx, %p.\n", hr, identity);
+    hr = IUnknown_QueryInterface(internal, &IID_IUnknown, (void **)&internal_identity);
+    ok(hr == S_OK && internal_identity == identity, "Internal identity %p, expected %p, hr %#lx.\n",
+            internal_identity, identity, hr);
+    hr = IUnknown_QueryInterface(internal, &IID_IDCompositionDeviceInternal2, (void **)&internal2);
+    ok(hr == S_OK && internal2 == internal, "Reflexive query returned %#lx, %p, expected %p.\n",
+            hr, internal2, internal);
+
+    for (i = 0; i < ARRAY_SIZE(cases); ++i)
+    {
+        SetLastError(0x5a5aa5a5);
+        hr = vtbl->HintSize(internal, cases[i].width, cases[i].height);
+        last_error = GetLastError();
+        ok(hr == S_OK, "HintSize(%u, %u) returned %#lx.\n", cases[i].width, cases[i].height, hr);
+        ok(last_error == 0x5a5aa5a5, "HintSize changed last error to %#lx.\n", last_error);
+    }
+
+    hr = IDCompositionDevice_CreateSurface(device, 64, 64, DXGI_FORMAT_B8G8R8A8_UNORM,
+            DXGI_ALPHA_MODE_PREMULTIPLIED, &surface);
+    ok(hr == S_OK && surface, "CreateSurface returned %#lx, %p.\n", hr, surface);
+    if (surface)
+    {
+        SetLastError(0x5a5aa5a5);
+        hr = vtbl->HintSize(internal, 32, 32);
+        last_error = GetLastError();
+        ok(hr == S_OK, "Post-surface HintSize returned %#lx.\n", hr);
+        ok(last_error == 0x5a5aa5a5, "Post-surface HintSize changed last error to %#lx.\n", last_error);
+    }
+    hr = IDCompositionDevice_Commit(device);
+    ok(hr == S_OK, "Commit returned %#lx.\n", hr);
+    hr = IDCompositionDevice_CheckDeviceState(device, &valid);
+    ok(hr == S_OK && valid, "CheckDeviceState returned %#lx, valid %u.\n", hr, valid);
+
+    if (surface) IDCompositionSurface_Release(surface);
+    surface = NULL;
+    if (internal2) IUnknown_Release(internal2);
+    internal2 = NULL;
+    if (internal_identity) IUnknown_Release(internal_identity);
+    internal_identity = NULL;
+    if (identity) IUnknown_Release(identity);
+    identity = NULL;
+    refs = IDCompositionDevice_Release(device);
+    device = NULL;
+    ok(refs != 0, "Internal interface did not retain the device.\n");
+
+    SetLastError(0x5a5aa5a5);
+    hr = vtbl->HintSize(internal, 500, 400);
+    last_error = GetLastError();
+    ok(hr == S_OK, "Retained HintSize returned %#lx.\n", hr);
+    ok(last_error == 0x5a5aa5a5, "Retained HintSize changed last error to %#lx.\n", last_error);
+    hr = IUnknown_QueryInterface(internal, &IID_IDCompositionDevice, (void **)&retained);
+    ok(hr == S_OK && retained, "Retained public device returned %#lx, %p.\n", hr, retained);
+
+done:
+    if (retained) IDCompositionDevice_Release(retained);
+    if (surface) IDCompositionSurface_Release(surface);
+    if (internal2) IUnknown_Release(internal2);
+    if (internal_identity) IUnknown_Release(internal_identity);
+    if (identity) IUnknown_Release(identity);
+    if (internal) IUnknown_Release(internal);
+    if (device) IDCompositionDevice_Release(device);
+}
+#endif
+
 static void test_device2(IDXGIDevice *dxgi_device)
 {
     ID2D1Factory1 *factory = NULL;
@@ -672,6 +782,9 @@ START_TEST(dcomp)
     test_objects(device, other);
     test_surfaces(device, other, d3d_device, dxgi_device);
     test_device2(dxgi_device);
+#ifdef __x86_64__
+    test_device_internal2(dxgi_device);
+#endif
 
 done:
     if (other) IDCompositionDevice_Release(other);

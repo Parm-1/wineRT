@@ -37,6 +37,24 @@ struct dcomp_device;
 struct dcomp_visual;
 struct dcomp_target;
 
+#ifdef __x86_64__
+static const GUID IID_IDCompositionDeviceInternal2 =
+        {0x6b556968, 0x2d25, 0x11e2, {0x99, 0xf6, 0x8b, 0xc3, 0x60, 0x88, 0x70, 0x9b}};
+
+/* Only the x86-64 ABI of HintSize has been established. Keep every observed
+ * vtable slot in bounds, but do not infer the remaining method prototypes or
+ * expose them on architectures with argument-dependent stack cleanup. */
+struct dcomp_device_internal2_vtbl
+{
+    IUnknownVtbl base;
+    HRESULT (WINAPI *HintSize)(IUnknown *iface, UINT width, UINT height);
+    HRESULT (WINAPI *unimplemented[5])(IUnknown *iface, ...);
+};
+
+C_ASSERT(FIELD_OFFSET(struct dcomp_device_internal2_vtbl, HintSize) == 3 * sizeof(void *));
+C_ASSERT(sizeof(struct dcomp_device_internal2_vtbl) == 9 * sizeof(void *));
+#endif
+
 struct content
 {
     LONG refs;
@@ -67,6 +85,9 @@ struct dcomp_device
 {
     IDCompositionDevice IDCompositionDevice_iface;
     IDCompositionDesktopDevice IDCompositionDesktopDevice_iface;
+#ifdef __x86_64__
+    IUnknown IDCompositionDeviceInternal2_iface;
+#endif
     LONG refs;
     unsigned int version;
     struct dcomp_rendering_device *rendering;
@@ -133,6 +154,10 @@ static UINT64 graph_epoch;
 static UINT64 visit_serial;
 static const IDCompositionDeviceVtbl device_vtbl;
 static const IDCompositionDesktopDeviceVtbl device2_vtbl;
+static HRESULT WINAPI device_QueryInterface(IDCompositionDevice *iface, REFIID iid, void **out);
+#ifdef __x86_64__
+static const struct dcomp_device_internal2_vtbl device_internal2_vtbl;
+#endif
 static const IDCompositionVisualVtbl visual_vtbl;
 static const IDCompositionVisual2Vtbl visual2_vtbl;
 static const IDCompositionTargetVtbl target_vtbl;
@@ -143,6 +168,10 @@ static struct dcomp_visual *visual_from_iface(IDCompositionVisual *iface)
 { return CONTAINING_RECORD(iface, struct dcomp_visual, IDCompositionVisual_iface); }
 static struct dcomp_device *device2_from_iface(IDCompositionDesktopDevice *iface)
 { return CONTAINING_RECORD(iface, struct dcomp_device, IDCompositionDesktopDevice_iface); }
+#ifdef __x86_64__
+static struct dcomp_device *device_internal2_from_iface(IUnknown *iface)
+{ return CONTAINING_RECORD(iface, struct dcomp_device, IDCompositionDeviceInternal2_iface); }
+#endif
 static struct dcomp_visual *visual2_from_iface(IDCompositionVisual2 *iface)
 { return CONTAINING_RECORD(iface, struct dcomp_visual, IDCompositionVisual2_iface); }
 static struct dcomp_target *target_from_iface(IDCompositionTarget *iface)
@@ -352,6 +381,55 @@ static ULONG WINAPI device_Release(IDCompositionDevice *iface)
     return 0;
 }
 
+#ifdef __x86_64__
+static HRESULT WINAPI device_internal2_QueryInterface(IUnknown *iface, REFIID iid, void **out)
+{
+    struct dcomp_device *device = device_internal2_from_iface(iface);
+
+    return device_QueryInterface(&device->IDCompositionDevice_iface, iid, out);
+}
+
+static ULONG WINAPI device_internal2_AddRef(IUnknown *iface)
+{
+    struct dcomp_device *device = device_internal2_from_iface(iface);
+
+    return device_AddRef(&device->IDCompositionDevice_iface);
+}
+
+static ULONG WINAPI device_internal2_Release(IUnknown *iface)
+{
+    struct dcomp_device *device = device_internal2_from_iface(iface);
+
+    return device_Release(&device->IDCompositionDevice_iface);
+}
+
+static HRESULT WINAPI device_internal2_HintSize(IUnknown *iface, UINT width, UINT height)
+{
+    DWORD last_error = GetLastError();
+
+    /* Windows treats these values only as allocation hints. This backend has
+     * no shared surface atlas; backing textures are allocated per update. */
+    TRACE("iface %p, width %u, height %u.\n", iface, width, height);
+    SetLastError(last_error);
+    return S_OK;
+}
+
+static HRESULT WINAPI device_internal2_unimplemented(IUnknown *iface, ...)
+{
+    FIXME("iface %p, unsupported IDCompositionDeviceInternal2 method.\n", iface);
+    return E_NOTIMPL;
+}
+
+static const struct dcomp_device_internal2_vtbl device_internal2_vtbl =
+{
+    {device_internal2_QueryInterface, device_internal2_AddRef, device_internal2_Release},
+    device_internal2_HintSize,
+    {device_internal2_unimplemented, device_internal2_unimplemented,
+            device_internal2_unimplemented, device_internal2_unimplemented,
+            device_internal2_unimplemented},
+};
+#endif
+
 static HRESULT WINAPI device_QueryInterface(IDCompositionDevice *iface, REFIID iid, void **out)
 {
     struct dcomp_device *device = device_from_iface(iface);
@@ -362,6 +440,10 @@ static HRESULT WINAPI device_QueryInterface(IDCompositionDevice *iface, REFIID i
     if (IsEqualGUID(iid, &IID_IUnknown) || IsEqualGUID(iid, &IID_IDCompositionDevice)) *out = iface;
     else if (device->version >= 2 && (IsEqualGUID(iid, &IID_IDCompositionDevice2)
             || IsEqualGUID(iid, &IID_IDCompositionDesktopDevice))) *out = &device->IDCompositionDesktopDevice_iface;
+#ifdef __x86_64__
+    else if (device->version >= 2 && IsEqualGUID(iid, &IID_IDCompositionDeviceInternal2))
+        *out = &device->IDCompositionDeviceInternal2_iface;
+#endif
     else return E_NOINTERFACE;
     device_AddRef(iface);
     return S_OK;
@@ -1703,6 +1785,9 @@ static HRESULT create_device(IUnknown *rendering_device, unsigned int version, R
     if (FAILED(hr = acquire_system(&device->system))) goto failed;
     device->IDCompositionDevice_iface.lpVtbl = &device_vtbl;
     device->IDCompositionDesktopDevice_iface.lpVtbl = &device2_vtbl;
+#ifdef __x86_64__
+    device->IDCompositionDeviceInternal2_iface.lpVtbl = &device_internal2_vtbl.base;
+#endif
     device->refs = 1;
     device->version = version;
     hr = device_QueryInterface(&device->IDCompositionDevice_iface, iid, out);
