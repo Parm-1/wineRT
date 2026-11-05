@@ -48,6 +48,8 @@ static HRESULT (WINAPI *pGetBufferedPaintBits)(HPAINTBUFFER, RGBQUAD **, int *);
 static HDC (WINAPI *pGetBufferedPaintDC)(HPAINTBUFFER);
 static HDC (WINAPI *pGetBufferedPaintTargetDC)(HPAINTBUFFER);
 static HRESULT (WINAPI *pGetBufferedPaintTargetRect)(HPAINTBUFFER, RECT *);
+static HRESULT (WINAPI *pGetThemeAnimationProperty)(HTHEME, int, int, TA_PROPERTY,
+        void *, DWORD, DWORD *);
 static HRESULT (WINAPI *pGetThemeIntList)(HTHEME, int, int, int, INTLIST *);
 static HRESULT (WINAPI *pGetThemeTransitionDuration)(HTHEME, int, int, int, int, DWORD *);
 static BOOLEAN (WINAPI *pShouldSystemUseDarkMode)(void);
@@ -102,6 +104,7 @@ static void init_funcs(void)
     GET_PROC(uxtheme, GetBufferedPaintDC)
     GET_PROC(uxtheme, GetBufferedPaintTargetDC)
     GET_PROC(uxtheme, GetBufferedPaintTargetRect)
+    GET_PROC(uxtheme, GetThemeAnimationProperty)
     GET_PROC(uxtheme, GetThemeIntList)
     GET_PROC(uxtheme, GetThemeTransitionDuration)
     GET_PROC(uxtheme, OpenThemeDataEx)
@@ -1659,6 +1662,86 @@ done:
     DestroyWindow(hwnd);
 }
 
+static void test_GetThemeAnimationProperty(void)
+{
+    static const DWORD expected[] = {0x7, 2, 35, 333, 0x3f800000, 0};
+    BYTE short_value[sizeof(DWORD)];
+    HTHEME theme, button_theme;
+    DWORD value, size_out;
+    unsigned int i;
+    HRESULT hr;
+
+    if (!pGetThemeAnimationProperty)
+    {
+        win_skip("GetThemeAnimationProperty is unavailable.\n");
+        return;
+    }
+
+    theme = OpenThemeData(NULL, L"Animations");
+    if (!theme)
+    {
+        ok(!IsThemeActive(), "OpenThemeData(Animations) failed, error %#lx.\n", GetLastError());
+        skip("Animations theme is unavailable.\n");
+        return;
+    }
+
+    for (i = 0; i < ARRAY_SIZE(expected); ++i)
+    {
+        value = size_out = 0xcccccccc;
+        SetLastError(0xdeadbeef);
+        hr = pGetThemeAnimationProperty(theme, 32, 1, i, &value, sizeof(value), &size_out);
+        ok(hr == S_OK, "Property %u returned %#lx.\n", i, hr);
+        ok(value == expected[i], "Property %u returned %#lx, expected %#lx.\n", i, value, expected[i]);
+        ok(size_out == sizeof(value), "Property %u size is %lu.\n", i, size_out);
+        ok(GetLastError() == 0xdeadbeef, "Property %u changed last error to %#lx.\n", i, GetLastError());
+    }
+
+    value = size_out = 0xcccccccc;
+    hr = pGetThemeAnimationProperty(NULL, 32, 1, TAP_FLAGS, &value, sizeof(value), &size_out);
+    ok(hr == E_INVALIDARG, "Null theme returned %#lx.\n", hr);
+    ok(value == 0xcccccccc && size_out == 0xcccccccc, "Null theme changed outputs.\n");
+
+    value = 0xcccccccc;
+    hr = pGetThemeAnimationProperty(theme, 32, 1, TAP_FLAGS, &value, sizeof(value), NULL);
+    ok(hr == E_INVALIDARG, "Null size output returned %#lx.\n", hr);
+    ok(value == 0xcccccccc, "Null size output changed value to %#lx.\n", value);
+
+    size_out = 0xcccccccc;
+    hr = pGetThemeAnimationProperty(theme, 32, 1, TAP_FLAGS, NULL, 0, &size_out);
+    ok(hr == HRESULT_FROM_WIN32(ERROR_MORE_DATA), "Size query returned %#lx.\n", hr);
+    ok(size_out == sizeof(DWORD), "Size query returned size %lu.\n", size_out);
+
+    memset(short_value, 0xcc, sizeof(short_value));
+    size_out = 0xcccccccc;
+    hr = pGetThemeAnimationProperty(theme, 32, 1, TAP_FLAGS, short_value, 1, &size_out);
+    ok(hr == HRESULT_FROM_WIN32(ERROR_MORE_DATA), "Short buffer returned %#lx.\n", hr);
+    ok(size_out == sizeof(DWORD), "Short buffer returned size %lu.\n", size_out);
+    ok(short_value[0] == 0xcc, "Short buffer was modified.\n");
+
+    value = size_out = 0xcccccccc;
+    hr = pGetThemeAnimationProperty(theme, 0, 1, TAP_FLAGS, &value, sizeof(value), &size_out);
+    ok(hr == E_PROP_ID_UNSUPPORTED, "Missing storyboard returned %#lx.\n", hr);
+    ok(value == 0xcccccccc && size_out == sizeof(DWORD), "Missing storyboard changed outputs incorrectly.\n");
+
+    value = size_out = 0xcccccccc;
+    hr = pGetThemeAnimationProperty(theme, 32, 1, 0x7fffffff, &value, sizeof(value), &size_out);
+    ok(hr == E_INVALIDARG, "Invalid property returned %#lx.\n", hr);
+    ok(value == 0xcccccccc && !size_out, "Invalid property changed outputs incorrectly.\n");
+
+    button_theme = OpenThemeData(NULL, L"Button");
+    if (button_theme)
+    {
+        value = size_out = 0xcccccccc;
+        hr = pGetThemeAnimationProperty(button_theme, 32, 1, TAP_FLAGS,
+                &value, sizeof(value), &size_out);
+        ok(hr == E_PROP_ID_UNSUPPORTED, "Wrong theme class returned %#lx.\n", hr);
+        ok(value == 0xcccccccc && size_out == sizeof(DWORD), "Wrong theme class changed outputs incorrectly.\n");
+        CloseThemeData(button_theme);
+    }
+
+    CloseThemeData(theme);
+}
+
 static const struct message DrawThemeParentBackground_seq[] =
 {
     {WM_ERASEBKGND, sent},
@@ -3037,6 +3120,7 @@ START_TEST(system)
     test_buffered_paint();
     test_GetThemeIntList();
     test_GetThemeTransitionDuration();
+    test_GetThemeAnimationProperty();
     test_DrawThemeParentBackground();
     test_DrawThemeBackgroundEx();
     test_GetThemeBackgroundRegion();

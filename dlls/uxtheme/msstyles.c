@@ -1146,6 +1146,24 @@ HRESULT MSSTYLES_CloseThemeClass(PTHEME_CLASS tc)
     return S_OK;
 }
 
+HRESULT MSSTYLES_ValidateThemeClass(PTHEME_CLASS tc, LPCWSTR name)
+{
+    HRESULT hr = E_HANDLE;
+
+    __TRY
+    {
+        if (tc && tc->signature == THEME_CLASS_SIGNATURE &&
+                InterlockedCompareExchange(&tc->refcount, 0, 0) > 0)
+            hr = wcsicmp(tc->szClassName, name) ? E_PROP_ID_UNSUPPORTED : S_OK;
+    }
+    __EXCEPT_PAGE_FAULT
+    {
+    }
+    __ENDTRY
+
+    return hr;
+}
+
 /***********************************************************************
  *      MSSTYLES_FindProperty
  *
