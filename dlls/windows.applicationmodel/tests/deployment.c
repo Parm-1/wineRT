@@ -19,6 +19,7 @@
 #define COBJMACROS
 #include "aclapi.h"
 #include "roapi.h"
+#include "weakreference.h"
 #include "winstring.h"
 #define WIDL_using_Windows_Foundation
 #define WIDL_using_Windows_Foundation_Collections
@@ -371,6 +372,111 @@ static void check_handler_refs( struct deployment_handler *handler, LONG expecte
     ok( ref == expected, "Expected %ld references, got %ld.\n", expected, ref );
 }
 
+static void check_iids( IInspectable *inspectable, const IID *expected, ULONG expected_count )
+{
+    IID *iids = NULL;
+    ULONG count = 0, i;
+    HRESULT hr;
+
+    hr = IInspectable_GetIids( inspectable, &count, &iids );
+    ok( hr == S_OK, "GetIids returned %#lx.\n", hr );
+    ok( count == expected_count, "Got %lu IIDs, expected %lu.\n", count, expected_count );
+    if (SUCCEEDED(hr) && count == expected_count)
+        for (i = 0; i < count; ++i)
+            ok( IsEqualIID( &iids[i], &expected[i] ), "Unexpected IID %lu.\n", i );
+    CoTaskMemFree( iids );
+}
+
+static IWeakReference *get_weak_reference( IInspectable *inspectable )
+{
+    IWeakReferenceSource *source = NULL;
+    IWeakReference *weak = NULL;
+    HRESULT hr;
+
+    hr = IInspectable_QueryInterface( inspectable, &IID_IWeakReferenceSource, (void **)&source );
+    ok( hr == S_OK && source, "QueryInterface(IWeakReferenceSource) returned %#lx, source %p.\n", hr, source );
+    if (source)
+    {
+        hr = IWeakReferenceSource_GetWeakReference( source, &weak );
+        ok( hr == S_OK && weak, "GetWeakReference returned %#lx, weak reference %p.\n", hr, weak );
+        IWeakReferenceSource_Release( source );
+    }
+    return weak;
+}
+
+static void check_weak_reference( IWeakReference *weak, REFIID iid, IInspectable *expected )
+{
+    IInspectable *resolved = (IInspectable *)0xdeadbeef;
+    IUnknown *resolved_unknown = NULL, *expected_unknown = NULL;
+    HRESULT hr;
+
+    hr = IWeakReference_Resolve( weak, iid, &resolved );
+    ok( hr == S_OK, "Resolve returned %#lx.\n", hr );
+    ok( !!resolved == !!expected, "Got resolved object %p, expected object %p.\n", resolved, expected );
+    if (resolved && resolved != (IInspectable *)0xdeadbeef)
+    {
+        if (expected)
+        {
+            hr = IInspectable_QueryInterface( resolved, &IID_IUnknown, (void **)&resolved_unknown );
+            ok( hr == S_OK, "Resolved QueryInterface(IUnknown) returned %#lx.\n", hr );
+            hr = IInspectable_QueryInterface( expected, &IID_IUnknown, (void **)&expected_unknown );
+            ok( hr == S_OK, "Expected QueryInterface(IUnknown) returned %#lx.\n", hr );
+            ok( resolved_unknown == expected_unknown, "Got identity %p, expected %p.\n",
+                resolved_unknown, expected_unknown );
+            if (expected_unknown) IUnknown_Release( expected_unknown );
+            if (resolved_unknown) IUnknown_Release( resolved_unknown );
+        }
+        IInspectable_Release( resolved );
+    }
+}
+
+static void check_runtime_metadata( IInspectable *inspectable, const WCHAR *expected_name )
+{
+    TrustLevel trust = FullTrust;
+    HSTRING name = NULL;
+    HRESULT hr;
+
+    hr = IInspectable_GetRuntimeClassName( inspectable, &name );
+    ok( hr == S_OK, "GetRuntimeClassName returned %#lx.\n", hr );
+    ok( name && !wcscmp( WindowsGetStringRawBuffer( name, NULL ), expected_name ),
+        "Got runtime class %s.\n", debugstr_hstring(name) );
+    WindowsDeleteString( name );
+    hr = IInspectable_GetTrustLevel( inspectable, &trust );
+    ok( hr == S_OK, "GetTrustLevel returned %#lx.\n", hr );
+    ok( trust == BaseTrust, "Got trust level %u.\n", trust );
+}
+
+static void check_package_interfaces( IPackage *package, IPackageId *id )
+{
+    IPackageIdWithMetadata *metadata = NULL;
+    IUnknown *package_unknown = NULL, *id_unknown = NULL;
+    IAgileObject *agile = NULL;
+    HRESULT hr;
+
+    hr = IPackage_QueryInterface( package, &IID_IAgileObject, (void **)&agile );
+    ok( hr == S_OK && agile, "Package QueryInterface(IAgileObject) returned %#lx, agile %p.\n", hr, agile );
+    if (agile) IAgileObject_Release( agile );
+    agile = NULL;
+    hr = IPackageId_QueryInterface( id, &IID_IAgileObject, (void **)&agile );
+    ok( hr == S_OK && agile, "PackageId QueryInterface(IAgileObject) returned %#lx, agile %p.\n", hr, agile );
+    if (agile) IAgileObject_Release( agile );
+    hr = IPackageId_QueryInterface( id, &IID_IPackageIdWithMetadata, (void **)&metadata );
+    ok( hr == E_NOINTERFACE && !metadata,
+        "PackageId QueryInterface(IPackageIdWithMetadata) returned %#lx, metadata %p.\n", hr, metadata );
+    if (metadata) IPackageIdWithMetadata_Release( metadata );
+
+    hr = IPackage_QueryInterface( package, &IID_IUnknown, (void **)&package_unknown );
+    ok( hr == S_OK && package_unknown, "Package QueryInterface(IUnknown) returned %#lx.\n", hr );
+    hr = IPackageId_QueryInterface( id, &IID_IUnknown, (void **)&id_unknown );
+    ok( hr == S_OK && id_unknown, "PackageId QueryInterface(IUnknown) returned %#lx.\n", hr );
+    ok( package_unknown != id_unknown, "Package and PackageId have the same identity %p.\n", package_unknown );
+    if (id_unknown) IUnknown_Release( id_unknown );
+    if (package_unknown) IUnknown_Release( package_unknown );
+
+    check_runtime_metadata( (IInspectable *)package, L"Windows.ApplicationModel.Package" );
+    check_runtime_metadata( (IInspectable *)id, L"Windows.ApplicationModel.PackageId" );
+}
+
 static void test_deployment_async( IPackageManager *manager )
 {
     static const WCHAR full_name[] = L"WineTest.Async_1.0.0.0_neutral__1dd93kt3jvn14";
@@ -508,10 +614,28 @@ static void check_package_id( IPackageId *id )
         "Got version %u.%u.%u.%u.\n", version.Major, version.Minor, version.Build, version.Revision );
     hr = IPackageId_get_Architecture( id, &architecture );
     ok( hr == S_OK && architecture == ProcessorArchitecture_Neutral, "Got hr %#lx, architecture %u.\n", hr, architecture );
+    hr = IPackageId_get_Name( id, NULL );
+    ok( hr == E_INVALIDARG, "Name returned %#lx.\n", hr );
+    hr = IPackageId_get_Version( id, NULL );
+    ok( hr == E_INVALIDARG, "Version returned %#lx.\n", hr );
+    hr = IPackageId_get_Architecture( id, NULL );
+    ok( hr == E_INVALIDARG, "Architecture returned %#lx.\n", hr );
+    hr = IPackageId_get_ResourceId( id, NULL );
+    ok( hr == E_INVALIDARG, "ResourceId returned %#lx.\n", hr );
+    hr = IPackageId_get_Publisher( id, NULL );
+    ok( hr == E_INVALIDARG, "Publisher returned %#lx.\n", hr );
+    hr = IPackageId_get_PublisherId( id, NULL );
+    ok( hr == E_INVALIDARG, "PublisherId returned %#lx.\n", hr );
+    hr = IPackageId_get_FullName( id, NULL );
+    ok( hr == E_INVALIDARG, "FullName returned %#lx.\n", hr );
+    hr = IPackageId_get_FamilyName( id, NULL );
+    ok( hr == E_INVALIDARG, "FamilyName returned %#lx.\n", hr );
 }
 
 static void test_package_metadata( IPackageManager *manager )
 {
+    const IID package_iids[] = {IID_IPackage, IID_IWeakReferenceSource};
+    const IID package_id_iids[] = {IID_IPackageId, IID_IWeakReferenceSource};
     static const WCHAR full_name[] = L"WineTest.Metadata_1.2.3.4_neutral__1dd93kt3jvn14";
     static const WCHAR *files[] = {L"application.exe", L"AppxManifest.xml", L"logo44.png", L"logo150.png"};
     LONG (WINAPI *get_path)( const WCHAR *, UINT32 *, WCHAR * );
@@ -523,6 +647,7 @@ static void test_package_metadata( IPackageManager *manager )
     IStorageFolder *folder = NULL;
     IStorageItem *item = NULL;
     IPackageId *id = NULL, *id2 = NULL;
+    IWeakReference *package_weak = NULL, *id_weak = NULL;
     IUriRuntimeClass *uri = NULL;
     IUriRuntimeClassFactory *factory;
     deployment_async *operation = NULL;
@@ -596,12 +721,21 @@ static void test_package_metadata( IPackageManager *manager )
     hr = IPackageManager_FindPackageByUserSecurityIdPackageFullName( manager, NULL, full, &package );
     ok( hr == S_OK && package, "Got hr %#lx, package %p.\n", hr, package );
     if (FAILED(hr) || !package) goto cleanup;
+    check_iids( (IInspectable *)package, package_iids, ARRAY_SIZE(package_iids) );
+    package_weak = get_weak_reference( (IInspectable *)package );
+    if (package_weak) check_weak_reference( package_weak, &IID_IPackage, (IInspectable *)package );
+    hr = IPackage_get_Id( package, NULL );
+    ok( hr == E_INVALIDARG, "get_Id returned %#lx.\n", hr );
     hr = IPackage_get_Id( package, &id );
     ok( hr == S_OK && id, "Got hr %#lx, id %p.\n", hr, id );
     if (FAILED(hr) || !id) goto cleanup;
     hr = IPackage_get_Id( package, &id2 );
     ok( hr == S_OK && id == id2, "Got hr %#lx, ids %p, %p.\n", hr, id, id2 );
     if (id2) IPackageId_Release( id2 );
+    check_iids( (IInspectable *)id, package_id_iids, ARRAY_SIZE(package_id_iids) );
+    id_weak = get_weak_reference( (IInspectable *)id );
+    if (id_weak) check_weak_reference( id_weak, &IID_IPackageId, (IInspectable *)id );
+    check_package_interfaces( package, id );
     check_package_id( id );
     hr = IPackage_get_InstalledLocation( package, &folder );
     ok( hr == S_OK && folder, "Got hr %#lx, folder %p.\n", hr, folder );
@@ -660,6 +794,12 @@ static void test_package_metadata( IPackageManager *manager )
         IIterable_Package_Release( packages ); packages = NULL;
     }
     IPackage_Release( package ); package = NULL;
+    if (package_weak)
+    {
+        check_weak_reference( package_weak, &IID_IPackage, NULL );
+        IWeakReference_Release( package_weak ); package_weak = NULL;
+    }
+    if (id_weak) check_weak_reference( id_weak, &IID_IPackageId, (IInspectable *)id );
     check_package_id( id );
     if (item)
     {
@@ -702,8 +842,18 @@ done:
     if (packages) IIterable_Package_Release( packages );
     if (fresh) IPackage_Release( fresh );
     if (item) IStorageItem_Release( item );
-    if (id) IPackageId_Release( id );
     if (package) IPackage_Release( package );
+    if (package_weak)
+    {
+        check_weak_reference( package_weak, &IID_IPackage, NULL );
+        IWeakReference_Release( package_weak );
+    }
+    if (id) IPackageId_Release( id );
+    if (id_weak)
+    {
+        check_weak_reference( id_weak, &IID_IPackageId, NULL );
+        IWeakReference_Release( id_weak );
+    }
     if (uri) IUriRuntimeClass_Release( uri );
     WindowsDeleteString( name ); WindowsDeleteString( publisher ); WindowsDeleteString( full );
     if (directory_created && !registered) remove_test_directory( temp );
