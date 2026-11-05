@@ -1479,6 +1479,7 @@ static HRESULT WINAPI device_CreateTranslateTransform(IDCompositionDevice *iface
 
 static HRESULT WINAPI device_CreateScaleTransform(IDCompositionDevice *iface, IDCompositionScaleTransform **transform)
 {
+    if (!transform) return E_INVALIDARG;
     return dcomp_object_create(iface, DCOMP_OBJECT_SCALE, (void **)transform);
 }
 

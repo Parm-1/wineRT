@@ -189,11 +189,20 @@ DEFINE_OBJECT_IUNKNOWN(translate, IDCompositionTranslateTransform)
 DEFINE_OBJECT_PROPERTY(translate, IDCompositionTranslateTransform, SetOffsetX, 0)
 DEFINE_OBJECT_PROPERTY(translate, IDCompositionTranslateTransform, SetOffsetY, 1)
 
+#define DEFINE_SCALE_PROPERTY(method, index) \
+static HRESULT WINAPI scale_##method(IDCompositionScaleTransform *iface, float value) \
+{ return set_value((struct dcomp_object *)iface, index, value); } \
+static HRESULT WINAPI scale_##method##Animation(IDCompositionScaleTransform *iface, \
+        IDCompositionAnimation *animation) \
+{ return animation ? E_NOTIMPL : E_INVALIDARG; }
+
 DEFINE_OBJECT_IUNKNOWN(scale, IDCompositionScaleTransform)
-DEFINE_OBJECT_PROPERTY(scale, IDCompositionScaleTransform, SetScaleX, 0)
-DEFINE_OBJECT_PROPERTY(scale, IDCompositionScaleTransform, SetScaleY, 1)
-DEFINE_OBJECT_PROPERTY(scale, IDCompositionScaleTransform, SetCenterX, 2)
-DEFINE_OBJECT_PROPERTY(scale, IDCompositionScaleTransform, SetCenterY, 3)
+DEFINE_SCALE_PROPERTY(SetScaleX, 0)
+DEFINE_SCALE_PROPERTY(SetScaleY, 1)
+DEFINE_SCALE_PROPERTY(SetCenterX, 2)
+DEFINE_SCALE_PROPERTY(SetCenterY, 3)
+
+#undef DEFINE_SCALE_PROPERTY
 
 DEFINE_OBJECT_IUNKNOWN(rotate, IDCompositionRotateTransform)
 DEFINE_OBJECT_PROPERTY(rotate, IDCompositionRotateTransform, SetAngle, 0)
