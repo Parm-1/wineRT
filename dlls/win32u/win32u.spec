@@ -1492,7 +1492,7 @@
 @ stub -syscall NtUserTraceLoggingSendMixedModeTelemetry
 @ stdcall -syscall NtUserTrackMouseEvent(ptr)
 @ stdcall -syscall NtUserTrackPopupMenuEx(long long long long long ptr)
-@ stub -syscall NtUserTransformPoint
+@ stdcall -syscall NtUserTransformPoint(ptr long long long)
 @ stub -syscall NtUserTransformRect
 @ stdcall -syscall NtUserTranslateAccelerator(long long ptr)
 @ stdcall -syscall NtUserTranslateMessage(ptr long)
