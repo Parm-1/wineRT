@@ -1535,6 +1535,218 @@ static void test_tp_timer(void)
     CloseHandle(semaphore);
 }
 
+struct timer_finalization_info
+{
+    LONG ticks, finalizations;
+    LONG null_instances, bad_contexts;
+    DWORD finalization_thread;
+    HANDLE tick_event, entered, resume;
+    HANDLE callback_done, finalization_done;
+};
+
+static struct timer_finalization_info timer_finalization_info;
+
+static LONG get_timer_finalization_counter(LONG *counter)
+{
+    return InterlockedCompareExchange(counter, 0, 0);
+}
+
+static void CALLBACK timer_finalization_timer_cb(TP_CALLBACK_INSTANCE *instance, void *userdata,
+                                                 TP_TIMER *timer)
+{
+    struct timer_finalization_info *info = userdata;
+    DWORD result;
+
+    (void)instance;
+    (void)timer;
+
+    InterlockedIncrement(&info->ticks);
+    SetEvent(info->tick_event);
+
+    if (info->entered)
+    {
+        SetEvent(info->entered);
+        result = WaitForSingleObject(info->resume, 5000);
+        ok(result == WAIT_OBJECT_0, "WaitForSingleObject returned %lu\n", result);
+    }
+    SetEvent(info->callback_done);
+}
+
+static void CALLBACK timer_finalization_cb(TP_CALLBACK_INSTANCE *instance, void *userdata)
+{
+    struct timer_finalization_info *info = &timer_finalization_info;
+
+    if (!instance)
+        InterlockedIncrement(&info->null_instances);
+    if (userdata != info)
+        InterlockedIncrement(&info->bad_contexts);
+
+    info->finalization_thread = GetCurrentThreadId();
+    InterlockedIncrement(&info->finalizations);
+    SetEvent(info->finalization_done);
+}
+
+static void reset_timer_finalization_state(void)
+{
+    struct timer_finalization_info *info = &timer_finalization_info;
+
+    info->ticks = 0;
+    info->finalizations = 0;
+    info->null_instances = 0;
+    info->bad_contexts = 0;
+    info->finalization_thread = 0;
+    info->entered = NULL;
+    info->resume = NULL;
+    ResetEvent(info->tick_event);
+    ResetEvent(info->callback_done);
+    ResetEvent(info->finalization_done);
+}
+
+static void check_timer_finalization(DWORD caller_thread, BOOL on_caller)
+{
+    struct timer_finalization_info *info = &timer_finalization_info;
+
+    ok(get_timer_finalization_counter(&info->finalizations) == 1,
+       "expected one finalization, got %ld\n", info->finalizations);
+    ok(!get_timer_finalization_counter(&info->null_instances),
+       "got %ld null instances\n", info->null_instances);
+    ok(!get_timer_finalization_counter(&info->bad_contexts),
+       "got %ld bad contexts\n", info->bad_contexts);
+    ok((info->finalization_thread == caller_thread) == on_caller,
+       "unexpected finalization thread %lu, caller %lu\n",
+       info->finalization_thread, caller_thread);
+}
+
+static void test_tp_timer_finalization(void)
+{
+    struct timer_finalization_info *info = &timer_finalization_info;
+    TP_CALLBACK_ENVIRON environment;
+    HANDLE entered, resume;
+    LARGE_INTEGER when;
+    TP_TIMER *timer;
+    TP_POOL *pool;
+    NTSTATUS status;
+    DWORD main_thread, result, start;
+
+    info->tick_event = CreateEventW(NULL, FALSE, FALSE, NULL);
+    ok(info->tick_event != NULL, "CreateEventW failed %lu\n", GetLastError());
+    info->finalization_done = CreateEventW(NULL, TRUE, FALSE, NULL);
+    ok(info->finalization_done != NULL, "CreateEventW failed %lu\n", GetLastError());
+    info->callback_done = CreateEventW(NULL, TRUE, FALSE, NULL);
+    ok(info->callback_done != NULL, "CreateEventW failed %lu\n", GetLastError());
+    entered = CreateEventW(NULL, TRUE, FALSE, NULL);
+    ok(entered != NULL, "CreateEventW failed %lu\n", GetLastError());
+    resume = CreateEventW(NULL, TRUE, FALSE, NULL);
+    ok(resume != NULL, "CreateEventW failed %lu\n", GetLastError());
+    if (!info->tick_event || !info->finalization_done || !info->callback_done || !entered || !resume)
+        goto done;
+
+    pool = NULL;
+    status = pTpAllocPool(&pool, NULL);
+    ok(!status, "TpAllocPool failed with status %lx\n", status);
+    ok(pool != NULL, "expected pool != NULL\n");
+    if (status || !pool)
+        goto done;
+
+    memset(&environment, 0, sizeof(environment));
+    environment.Version = 1;
+    environment.Pool = pool;
+    environment.FinalizationCallback = timer_finalization_cb;
+    main_thread = GetCurrentThreadId();
+
+    /* A timer that never fires is finalized synchronously when it is released. */
+    reset_timer_finalization_state();
+    timer = NULL;
+    status = pTpAllocTimer(&timer, timer_finalization_timer_cb, info, &environment);
+    ok(!status, "TpAllocTimer failed with status %lx\n", status);
+    ok(timer != NULL, "expected timer != NULL\n");
+    if (!status && timer)
+    {
+        pTpReleaseTimer(timer);
+        result = WaitForSingleObject(info->finalization_done, 1000);
+        ok(result == WAIT_OBJECT_0, "WaitForSingleObject returned %lu\n", result);
+        check_timer_finalization(main_thread, TRUE);
+    }
+
+    /* Periodic ticks do not finalize the timer; releasing the timer does. */
+    reset_timer_finalization_state();
+    timer = NULL;
+    status = pTpAllocTimer(&timer, timer_finalization_timer_cb, info, &environment);
+    ok(!status, "TpAllocTimer failed with status %lx\n", status);
+    ok(timer != NULL, "expected timer != NULL\n");
+    if (!status && timer)
+    {
+        when.QuadPart = (ULONGLONG)10 * -10000;
+        pTpSetTimer(timer, &when, 10, 0);
+        start = GetTickCount();
+        while (get_timer_finalization_counter(&info->ticks) < 3 &&
+               GetTickCount() - start < 3000)
+            WaitForSingleObject(info->tick_event, 100);
+        ok(get_timer_finalization_counter(&info->ticks) >= 3,
+           "expected at least three ticks, got %ld\n", info->ticks);
+        ok(!get_timer_finalization_counter(&info->finalizations),
+           "expected no finalizations, got %ld\n", info->finalizations);
+
+        pTpSetTimer(timer, NULL, 0, 0);
+        pTpWaitForTimer(timer, FALSE);
+        ok(!get_timer_finalization_counter(&info->finalizations),
+           "expected no finalizations, got %ld\n", info->finalizations);
+        pTpReleaseTimer(timer);
+        result = WaitForSingleObject(info->finalization_done, 1000);
+        ok(result == WAIT_OBJECT_0, "WaitForSingleObject returned %lu\n", result);
+        check_timer_finalization(main_thread, TRUE);
+    }
+
+    /* Releasing a busy timer defers finalization to its callback's worker. */
+    reset_timer_finalization_state();
+    ResetEvent(entered);
+    ResetEvent(resume);
+    info->entered = entered;
+    info->resume = resume;
+    timer = NULL;
+    status = pTpAllocTimer(&timer, timer_finalization_timer_cb, info, &environment);
+    ok(!status, "TpAllocTimer failed with status %lx\n", status);
+    ok(timer != NULL, "expected timer != NULL\n");
+    if (!status && timer)
+    {
+        when.QuadPart = 0;
+        pTpSetTimer(timer, &when, 0, 0);
+        result = WaitForSingleObject(entered, 3000);
+        ok(result == WAIT_OBJECT_0, "WaitForSingleObject returned %lu\n", result);
+        if (result == WAIT_OBJECT_0)
+        {
+            pTpReleaseTimer(timer);
+            ok(!get_timer_finalization_counter(&info->finalizations),
+               "expected no finalizations, got %ld\n", info->finalizations);
+            SetEvent(resume);
+            result = WaitForSingleObject(info->callback_done, 3000);
+            ok(result == WAIT_OBJECT_0, "WaitForSingleObject returned %lu\n", result);
+            result = WaitForSingleObject(info->finalization_done, 3000);
+            ok(result == WAIT_OBJECT_0, "WaitForSingleObject returned %lu\n", result);
+            check_timer_finalization(main_thread, FALSE);
+        }
+        else
+        {
+            SetEvent(resume);
+            pTpSetTimer(timer, NULL, 0, 0);
+            pTpWaitForTimer(timer, TRUE);
+            pTpReleaseTimer(timer);
+        }
+    }
+    info->entered = NULL;
+    info->resume = NULL;
+
+    pTpReleasePool(pool);
+
+done:
+    if (resume) CloseHandle(resume);
+    if (entered) CloseHandle(entered);
+    if (info->callback_done) CloseHandle(info->callback_done);
+    if (info->finalization_done) CloseHandle(info->finalization_done);
+    if (info->tick_event) CloseHandle(info->tick_event);
+    memset(info, 0, sizeof(*info));
+}
+
 struct window_length_info
 {
     HANDLE semaphore;
@@ -2512,6 +2724,7 @@ START_TEST(threadpool)
     test_tp_instance();
     test_tp_disassociate();
     test_tp_timer();
+    test_tp_timer_finalization();
     test_tp_window_length();
     test_tp_wait();
     test_tp_multi_wait();

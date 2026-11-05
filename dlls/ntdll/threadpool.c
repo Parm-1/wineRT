@@ -2211,6 +2211,32 @@ static void tp_wait_close_duped_handle( struct threadpool_object *wait )
     }
 }
 
+static void tp_instance_cleanup( struct threadpool_instance *instance )
+{
+    NTSTATUS status;
+
+    if (instance->cleanup.critical_section)
+        RtlLeaveCriticalSection( instance->cleanup.critical_section );
+    if (instance->cleanup.mutex)
+    {
+        status = NtReleaseMutant( instance->cleanup.mutex, NULL );
+        if (status != STATUS_SUCCESS) return;
+    }
+    if (instance->cleanup.semaphore)
+    {
+        status = NtReleaseSemaphore( instance->cleanup.semaphore,
+                                     instance->cleanup.semaphore_count, NULL );
+        if (status != STATUS_SUCCESS) return;
+    }
+    if (instance->cleanup.event)
+    {
+        status = NtSetEvent( instance->cleanup.event, NULL );
+        if (status != STATUS_SUCCESS) return;
+    }
+    if (instance->cleanup.library)
+        LdrUnloadDll( instance->cleanup.library );
+}
+
 /***********************************************************************
  *           tp_object_release    (internal)
  *
@@ -2227,6 +2253,24 @@ static BOOL tp_object_release( struct threadpool_object *object )
     assert( !object->num_pending_callbacks );
     assert( !object->num_running_callbacks );
     assert( !object->num_associated_callbacks );
+
+    /* A timer's finalization callback belongs to the timer lifetime, not to
+     * any individual expiration. */
+    if (object->type == TP_OBJECT_TYPE_TIMER && object->finalization_callback)
+    {
+        struct threadpool_instance instance = {0};
+
+        instance.object = object;
+        instance.threadid = GetCurrentThreadId();
+        instance.may_run_long = object->may_run_long;
+
+        TRACE( "executing finalization callback %p(%p, %p)\n",
+               object->finalization_callback, &instance, object->userdata );
+        object->finalization_callback( (TP_CALLBACK_INSTANCE *)&instance, object->userdata );
+        TRACE( "callback %p returned\n", object->finalization_callback );
+
+        tp_instance_cleanup( &instance );
+    }
 
     /* release reference to the group */
     if (object->group)
@@ -2286,7 +2330,6 @@ static void tp_object_execute( struct threadpool_object *object, BOOL wait_threa
     struct io_completion completion;
     struct threadpool *pool = object->pool;
     TP_WAIT_RESULT wait_result = 0;
-    NTSTATUS status;
 
     object->num_pending_callbacks--;
 
@@ -2376,7 +2419,7 @@ static void tp_object_execute( struct threadpool_object *object, BOOL wait_threa
     }
 
     /* Execute finalization callback. */
-    if (object->finalization_callback)
+    if (object->finalization_callback && object->type != TP_OBJECT_TYPE_TIMER)
     {
         TRACE( "executing finalization callback %p(%p, %p)\n",
                object->finalization_callback, callback_instance, object->userdata );
@@ -2384,32 +2427,7 @@ static void tp_object_execute( struct threadpool_object *object, BOOL wait_threa
         TRACE( "callback %p returned\n", object->finalization_callback );
     }
 
-    /* Execute cleanup tasks. */
-    if (instance.cleanup.critical_section)
-    {
-        RtlLeaveCriticalSection( instance.cleanup.critical_section );
-    }
-    if (instance.cleanup.mutex)
-    {
-        status = NtReleaseMutant( instance.cleanup.mutex, NULL );
-        if (status != STATUS_SUCCESS) goto skip_cleanup;
-    }
-    if (instance.cleanup.semaphore)
-    {
-        status = NtReleaseSemaphore( instance.cleanup.semaphore, instance.cleanup.semaphore_count, NULL );
-        if (status != STATUS_SUCCESS) goto skip_cleanup;
-    }
-    if (instance.cleanup.event)
-    {
-        status = NtSetEvent( instance.cleanup.event, NULL );
-        if (status != STATUS_SUCCESS) goto skip_cleanup;
-    }
-    if (instance.cleanup.library)
-    {
-        LdrUnloadDll( instance.cleanup.library );
-    }
-
-skip_cleanup:
+    tp_instance_cleanup( &instance );
     if (wait_thread) RtlEnterCriticalSection( &waitqueue.cs );
     RtlEnterCriticalSection( &pool->cs );
 
@@ -2463,7 +2481,15 @@ static void CALLBACK threadpool_worker_proc( void *param )
             assert(pool->num_busy_workers);
             pool->num_busy_workers--;
 
-            tp_object_release( object );
+            if (object->type == TP_OBJECT_TYPE_TIMER && object->finalization_callback)
+            {
+                /* Finalization can invoke application code. */
+                RtlLeaveCriticalSection( &pool->cs );
+                tp_object_release( object );
+                RtlEnterCriticalSection( &pool->cs );
+            }
+            else
+                tp_object_release( object );
         }
 
         /* Shutdown worker thread if requested. */
