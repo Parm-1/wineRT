@@ -199,11 +199,21 @@ static void test_objects(IDCompositionDevice *device, IDCompositionDevice *other
         hr = IDCompositionTranslateTransform_SetOffsetX(translate, NAN);
         ok(FAILED(hr), "NaN translation returned %#lx.\n", hr);
     }
+    hr = IDCompositionDevice_CreateScaleTransform(device, NULL);
+    ok(hr == E_INVALIDARG, "Null scale transform output returned %#lx.\n", hr);
     hr = IDCompositionDevice_CreateScaleTransform(device, &scale);
     ok(hr == S_OK && scale, "CreateScaleTransform returned %#lx, %p.\n", hr, scale);
     if (scale)
     {
         check_transform_identity(scale, &IID_IDCompositionScaleTransform);
+        hr = IDCompositionScaleTransform_SetScaleXAnimation(scale, NULL);
+        ok(hr == E_INVALIDARG, "Null ScaleX animation returned %#lx.\n", hr);
+        hr = IDCompositionScaleTransform_SetScaleYAnimation(scale, NULL);
+        ok(hr == E_INVALIDARG, "Null ScaleY animation returned %#lx.\n", hr);
+        hr = IDCompositionScaleTransform_SetCenterXAnimation(scale, NULL);
+        ok(hr == E_INVALIDARG, "Null CenterX animation returned %#lx.\n", hr);
+        hr = IDCompositionScaleTransform_SetCenterYAnimation(scale, NULL);
+        ok(hr == E_INVALIDARG, "Null CenterY animation returned %#lx.\n", hr);
         hr = IDCompositionScaleTransform_SetScaleX(scale, 0.5f);
         ok(hr == S_OK, "Scaling returned %#lx.\n", hr);
         hr = IDCompositionScaleTransform_SetScaleY(scale, -1.0f);
