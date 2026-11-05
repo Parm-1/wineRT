@@ -35,6 +35,24 @@
 
 typedef HANDLE HTHEME;
 
+typedef enum TA_PROPERTY {
+    TAP_FLAGS,
+    TAP_TRANSFORMCOUNT,
+    TAP_STAGGERDELAY,
+    TAP_STAGGERDELAYCAP,
+    TAP_STAGGERDELAYFACTOR,
+    TAP_ZORDER
+} TA_PROPERTY;
+
+typedef enum TA_PROPERTY_FLAG {
+    TAPF_NONE            = 0x00,
+    TAPF_HASSTAGGER      = 0x01,
+    TAPF_ISRTLAWARE      = 0x02,
+    TAPF_ALLOWCOLLECTION = 0x04,
+    TAPF_HASBACKGROUND   = 0x08,
+    TAPF_HASPERSPECTIVE  = 0x10
+} TA_PROPERTY_FLAG;
+
 THEMEAPI CloseThemeData(HTHEME hTheme);
 THEMEAPI DrawThemeBackground(HTHEME,HDC,int,int,const RECT*,const RECT*);
 
@@ -115,6 +133,7 @@ THEMEAPI GetCurrentThemeName(LPWSTR,int,LPWSTR,int,LPWSTR,int);
 #define STAP_ALLOW_CONTROLS     (1<<1)
 #define STAP_ALLOW_WEBCONTENT   (1<<2)
 
+THEMEAPI GetThemeAnimationProperty(HTHEME,int,int,TA_PROPERTY,void*,DWORD,DWORD*);
 THEMEAPI_(DWORD) GetThemeAppProperties(void);
 THEMEAPI GetThemeBackgroundContentRect(HTHEME,HDC,int,int, const RECT*,RECT*);
 THEMEAPI GetThemeBackgroundExtent(HTHEME,HDC,int,int,const RECT*,RECT*);

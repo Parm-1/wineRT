@@ -80,6 +80,7 @@
 @ stdcall GetBufferedPaintTargetDC(ptr)
 @ stdcall GetBufferedPaintTargetRect(ptr ptr)
 @ stdcall GetCurrentThemeName(ptr long ptr long ptr long)
+@ stdcall GetThemeAnimationProperty(ptr long long long ptr long ptr)
 @ stdcall GetThemeAppProperties()
 @ stdcall GetThemeBackgroundContentRect(ptr ptr long long ptr ptr)
 @ stdcall GetThemeBackgroundExtent(ptr ptr long long ptr ptr)
