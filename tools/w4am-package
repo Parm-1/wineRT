@@ -25,6 +25,19 @@ def digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def parse_metadata(text):
+    """Parse unique human-readable build metadata fields."""
+    fields = {}
+    for line in text.splitlines():
+        if ": " not in line:
+            raise ValueError("Malformed build metadata")
+        name, value = line.split(": ", 1)
+        if not name or not value or name in fields:
+            raise ValueError("Malformed or duplicate build metadata")
+        fields[name] = value
+    return fields
+
+
 def package_provisions(name, version):
     """Read the installed provider's ALPM metadata, not formatted pacman output."""
     path = Path("/var/lib/pacman/local") / f"{name}-{version}" / "desc"
@@ -196,7 +209,8 @@ package()
 }}
 """)
     (work / "makepkg.conf").write_text(Path("/etc/makepkg.conf").read_text() +
-        "\nPKGEXT='.pkg.tar.zst'\nPACKAGER='Wine4AppleMusic candidate build'\n"
+        "\nPKGEXT='.pkg.tar.zst'\n"
+        "PACKAGER='Wine4AppleMusic candidate build <noreply@example.invalid>'\n"
         "COMPRESSZST=(zstd -c -T1 -10 -)\n")
     run("makepkg", "--noconfirm", "--nocolor", "--config", str(work / "makepkg.conf"), cwd=work)
 
@@ -218,7 +232,7 @@ def package(build, output, pkgrel):
     for name, checksum in expected.items():
         if digest(build / name) != checksum:
             raise ValueError(f"Checksum mismatch: {name}")
-    info = dict(line.split(": ", 1) for line in (build / "build-info.txt").read_text().splitlines())
+    info = parse_metadata((build / "build-info.txt").read_text())
     if info["Architecture"] != "x86_64":
         raise ValueError("Only x86-64 candidate builds are supported")
     revision, epoch = info["Source revision"], info["SOURCE_DATE_EPOCH"]
@@ -229,9 +243,18 @@ def package(build, output, pkgrel):
     with tarfile.open(build / "source.tar.gz") as archive:
         if archive.pax_headers.get("comment") != revision:
             raise ValueError("Source archive does not match the declared revision")
+        if archive.extractfile("tools/w4am-package").read() != Path(__file__).read_bytes():
+            raise ValueError("Packager does not match the archived source revision")
         version = archive.extractfile("VERSION").read().decode().strip().removeprefix("Wine version ")
         if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)+", version):
             raise ValueError("Unsupported Wine version syntax")
+        if info["Wine release"] != version:
+            raise ValueError("Build metadata does not match the archived Wine version")
+        if info["Wine release tag"] != f"wine-{version}":
+            raise ValueError("Wine release tag does not match the archived version")
+        for field in ("Wine release tag object", "Wine base", "Wine base tree"):
+            if not re.fullmatch(r"[0-9a-f]{40}", info[field]):
+                raise ValueError(f"Invalid {field.lower()}")
         for name in ("LICENSE", "COPYING.LIB", "AUTHORS", "NOTICES.md"):
             if archive.extractfile(name).read() != notices[name]:
                 raise ValueError(f"Binary/source notice mismatch: {name}")
@@ -252,6 +275,10 @@ def package(build, output, pkgrel):
     (output / "package-input.json").write_text(json.dumps({
         "revision": revision, "epoch": int(epoch), "pkgrel": pkgrel,
         "version": f"{version}.r{epoch}.g{revision[:12]}",
+        "wine_release": version,
+        "wine_release_tag": info["Wine release tag"],
+        "wine_release_tag_object": info["Wine release tag object"],
+        "wine_base": info["Wine base"], "wine_base_tree": info["Wine base tree"],
         "source_sha256": expected["source.tar.gz"], "sdk_image": image,
     }, indent=2) + "\n")
     cidfile = output / "container-id"
@@ -273,6 +300,8 @@ def package(build, output, pkgrel):
     shutil.copyfile(results[0], output / results[0].name)
     for name in ("PKGBUILD", "makepkg.conf", "runtime-dependencies.json", "wine-w4am", "wineserver-w4am", "source.sha256"):
         shutil.copyfile(work / name, output / name)
+    shutil.rmtree(work)
+    (output / "package.log").unlink()
     names = sorted([*expected, results[0].name, "PKGBUILD", "makepkg.conf", "runtime-dependencies.json",
                     "wine-w4am", "wineserver-w4am", "source.sha256", "w4am-package", "config.h", "package-input.json"])
     (output / "SHA256SUMS").write_text("".join(f"{digest(output / name)}  {name}\n" for name in names))

@@ -48,7 +48,27 @@ if [ -n "$(git -C "$source_dir" status --porcelain --untracked-files=normal)" ];
     exit 2
 fi
 revision=$(git -C "$source_dir" rev-parse HEAD)
-base=1012f3d99507b80d4869eabf0853567660a7ecbb
+wine_release=11.21
+wine_tag=wine-11.21
+wine_tag_object=2cd98ff6b3df9fd43cbefec3ecde1f014c0dcd72
+base=2528aff26208257fdbf980666a4f0e66d47563ce
+base_tree=db03e4c9d9d2c973fbe7e73ee88a13b459a92ae5
+if ! git -C "$source_dir" cat-file -e "$wine_tag_object^{tag}" 2>/dev/null; then
+    echo "Missing pinned $wine_tag tag object $wine_tag_object" >&2
+    exit 1
+fi
+if [ "$(git -C "$source_dir" rev-parse "$wine_tag_object^{}")" != "$base" ]; then
+    echo "Pinned $wine_tag object does not resolve to the expected Wine commit" >&2
+    exit 1
+fi
+if [ "$(git -C "$source_dir" rev-parse "$base^{tree}")" != "$base_tree" ]; then
+    echo "Pinned Wine commit does not have the expected source tree" >&2
+    exit 1
+fi
+if [ "$(git -C "$source_dir" show "$base:VERSION")" != "Wine version $wine_release" ]; then
+    echo "Pinned Wine commit does not identify itself as Wine $wine_release" >&2
+    exit 1
+fi
 git -C "$source_dir" merge-base --is-ancestor "$base" "$revision"
 epoch=$(git -C "$source_dir" show -s --format=%ct "$revision")
 
@@ -57,7 +77,9 @@ mkdir -- "$output_dir/source" "$output_dir/build" "$output_dir/stage"
 git -C "$source_dir" archive --format=tar --output="$output_dir/source.tar" "$revision"
 tar -xf "$output_dir/source.tar" -C "$output_dir/source"
 gzip -n "$output_dir/source.tar"
-printf '%s\n' "Wine base: $base" "Source revision: $revision" \
+printf '%s\n' "Wine release: $wine_release" "Wine release tag: $wine_tag" \
+    "Wine release tag object: $wine_tag_object" "Wine base: $base" \
+    "Wine base tree: $base_tree" "Source revision: $revision" \
     "SOURCE_DATE_EPOCH: $epoch" "Architecture: x86_64" > "$output_dir/build-info.txt"
 
 # A fixed /src and /build layout avoids embedding checkout-specific paths.
