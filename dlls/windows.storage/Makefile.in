@@ -5,5 +5,7 @@ SOURCES = \
 	async.c \
 	async_private.idl \
 	classes.idl \
+	data_reader.c \
 	main.c \
-	streams.c
+	streams.c \
+	weakref.c
