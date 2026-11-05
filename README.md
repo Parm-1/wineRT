@@ -1,9 +1,9 @@
 <!-- W4AM project introduction added on 2026-10-23; upstream text retained below. -->
 # W4AM Wine integration candidate
 
-This branch reconstructs Apple Music compatibility changes on a pinned Wine
-base, with isolated builds and Arch Linux candidate packages. It does not yet
-provide a qualified Apple Music installation: native Windows comparisons,
+This branch reconstructs Apple Music compatibility changes on the pinned Wine
+11.21 release, with isolated builds and Arch Linux candidate packages. It does
+not yet provide a qualified Apple Music installation: native Windows comparisons,
 Apple package deployment, application behavior and required review remain
 unfinished.
 
