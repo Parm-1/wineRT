@@ -19,6 +19,7 @@
  */
 
 #include "private.h"
+#include "weakref.h"
 #include "appmodel.h"
 #include "winreg.h"
 #include "wine/appmodel.h"
@@ -289,7 +290,7 @@ enum package_string { ID_NAME, ID_PUBLISHER, ID_RESOURCE, ID_PUBLISHER_ID, ID_FU
 struct package_id
 {
     IPackageId IPackageId_iface;
-    LONG ref;
+    struct weak_reference_source weak_reference_source;
     HSTRING strings[ID_STRING_COUNT];
     PackageVersion version;
     ProcessorArchitecture architecture;
@@ -298,7 +299,7 @@ struct package_id
 struct package
 {
     IPackage IPackage_iface;
-    LONG ref;
+    struct weak_reference_source weak_reference_source;
     struct package_id *id;
     struct wine_package_data *data;
 };
@@ -310,23 +311,31 @@ static struct package_id *impl_from_IPackageId( IPackageId *iface )
 
 static HRESULT WINAPI package_id_QueryInterface( IPackageId *iface, REFIID iid, void **out )
 {
+    struct package_id *impl = impl_from_IPackageId( iface );
+
     if (!out) return E_POINTER;
     *out = NULL;
-    if (!IsEqualGUID( iid, &IID_IUnknown ) && !IsEqualGUID( iid, &IID_IInspectable ) &&
-        !IsEqualGUID( iid, &IID_IAgileObject ) && !IsEqualGUID( iid, &IID_IPackageId )) return E_NOINTERFACE;
-    IPackageId_AddRef( (*out = iface) );
+    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
+        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IPackageId ))
+        *out = &impl->IPackageId_iface;
+    else if (IsEqualGUID( iid, &IID_IWeakReferenceSource ))
+        *out = &impl->weak_reference_source.IWeakReferenceSource_iface;
+    else
+        return E_NOINTERFACE;
+
+    IUnknown_AddRef( (IUnknown *)*out );
     return S_OK;
 }
 
 static ULONG WINAPI package_id_AddRef( IPackageId *iface )
 {
-    return InterlockedIncrement( &impl_from_IPackageId( iface )->ref );
+    return weak_reference_strong_add_ref( &impl_from_IPackageId( iface )->weak_reference_source );
 }
 
 static ULONG WINAPI package_id_Release( IPackageId *iface )
 {
     struct package_id *impl = impl_from_IPackageId( iface );
-    ULONG ref = InterlockedDecrement( &impl->ref );
+    ULONG ref = weak_reference_strong_release( &impl->weak_reference_source );
     unsigned int i;
 
     if (!ref)
@@ -349,7 +358,12 @@ static HRESULT get_iid( REFIID iid, ULONG *count, IID **iids )
 
 static HRESULT WINAPI package_id_GetIids( IPackageId *iface, ULONG *count, IID **iids )
 {
-    return get_iid( &IID_IPackageId, count, iids );
+    if (!count || !iids) return E_POINTER;
+    if (!(*iids = CoTaskMemAlloc( 2 * sizeof(**iids) ))) return E_OUTOFMEMORY;
+    (*iids)[0] = IID_IPackageId;
+    (*iids)[1] = IID_IWeakReferenceSource;
+    *count = 2;
+    return S_OK;
 }
 
 static HRESULT WINAPI package_id_GetRuntimeClassName( IPackageId *iface, HSTRING *value )
@@ -368,6 +382,7 @@ static HRESULT WINAPI package_id_GetTrustLevel( IPackageId *iface, TrustLevel *v
 #define DEFINE_ID_STRING( method, member ) \
 static HRESULT WINAPI package_id_get_##method( IPackageId *iface, HSTRING *value ) \
 { \
+    if (!value) return E_INVALIDARG; \
     return WindowsDuplicateString( impl_from_IPackageId( iface )->strings[member], value ); \
 }
 
@@ -381,14 +396,14 @@ DEFINE_ID_STRING( FamilyName, ID_FAMILY_NAME )
 
 static HRESULT WINAPI package_id_get_Version( IPackageId *iface, PackageVersion *value )
 {
-    if (!value) return E_POINTER;
+    if (!value) return E_INVALIDARG;
     *value = impl_from_IPackageId( iface )->version;
     return S_OK;
 }
 
 static HRESULT WINAPI package_id_get_Architecture( IPackageId *iface, ProcessorArchitecture *value )
 {
-    if (!value) return E_POINTER;
+    if (!value) return E_INVALIDARG;
     *value = impl_from_IPackageId( iface )->architecture;
     return S_OK;
 }
@@ -418,23 +433,31 @@ static struct package *impl_from_IPackage( IPackage *iface )
 
 static HRESULT WINAPI package_QueryInterface( IPackage *iface, REFIID iid, void **out )
 {
+    struct package *impl = impl_from_IPackage( iface );
+
     if (!out) return E_POINTER;
     *out = NULL;
-    if (!IsEqualGUID( iid, &IID_IUnknown ) && !IsEqualGUID( iid, &IID_IInspectable ) &&
-        !IsEqualGUID( iid, &IID_IAgileObject ) && !IsEqualGUID( iid, &IID_IPackage )) return E_NOINTERFACE;
-    IPackage_AddRef( (*out = iface) );
+    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
+        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IPackage ))
+        *out = &impl->IPackage_iface;
+    else if (IsEqualGUID( iid, &IID_IWeakReferenceSource ))
+        *out = &impl->weak_reference_source.IWeakReferenceSource_iface;
+    else
+        return E_NOINTERFACE;
+
+    IUnknown_AddRef( (IUnknown *)*out );
     return S_OK;
 }
 
 static ULONG WINAPI package_AddRef( IPackage *iface )
 {
-    return InterlockedIncrement( &impl_from_IPackage( iface )->ref );
+    return weak_reference_strong_add_ref( &impl_from_IPackage( iface )->weak_reference_source );
 }
 
 static ULONG WINAPI package_Release( IPackage *iface )
 {
     struct package *impl = impl_from_IPackage( iface );
-    ULONG ref = InterlockedDecrement( &impl->ref );
+    ULONG ref = weak_reference_strong_release( &impl->weak_reference_source );
 
     if (!ref)
     {
@@ -447,7 +470,12 @@ static ULONG WINAPI package_Release( IPackage *iface )
 
 static HRESULT WINAPI package_GetIids( IPackage *iface, ULONG *count, IID **iids )
 {
-    return get_iid( &IID_IPackage, count, iids );
+    if (!count || !iids) return E_POINTER;
+    if (!(*iids = CoTaskMemAlloc( 2 * sizeof(**iids) ))) return E_OUTOFMEMORY;
+    (*iids)[0] = IID_IPackage;
+    (*iids)[1] = IID_IWeakReferenceSource;
+    *count = 2;
+    return S_OK;
 }
 
 static HRESULT WINAPI package_GetRuntimeClassName( IPackage *iface, HSTRING *value )
@@ -467,7 +495,7 @@ static HRESULT WINAPI package_get_Id( IPackage *iface, IPackageId **out )
 {
     struct package *impl = impl_from_IPackage( iface );
 
-    if (!out) return E_POINTER;
+    if (!out) return E_INVALIDARG;
     IPackageId_AddRef( (*out = &impl->id->IPackageId_iface) );
     return S_OK;
 }
@@ -539,7 +567,13 @@ static HRESULT package_create( const WCHAR *full_name, struct wine_package_data 
         return E_OUTOFMEMORY;
     }
     id->IPackageId_iface.lpVtbl = &package_id_vtbl;
-    id->ref = 1;
+    if (FAILED(hr = weak_reference_source_init( &id->weak_reference_source,
+            (IUnknown *)&id->IPackageId_iface )))
+    {
+        free( id );
+        free( impl );
+        return hr;
+    }
     strings[ID_NAME] = wine_package_string( data, data->name );
     strings[ID_PUBLISHER] = wine_package_string( data, data->publisher );
     strings[ID_RESOURCE] = wine_package_string( data, data->resource_id );
@@ -560,9 +594,15 @@ static HRESULT package_create( const WCHAR *full_name, struct wine_package_data 
     id->version.Revision = data->version;
     id->architecture = data->architecture;
     impl->IPackage_iface.lpVtbl = &package_vtbl;
-    impl->ref = 1;
     impl->id = id;
     impl->data = data;
+    if (FAILED(hr = weak_reference_source_init( &impl->weak_reference_source,
+            (IUnknown *)&impl->IPackage_iface )))
+    {
+        IPackageId_Release( &id->IPackageId_iface );
+        free( impl );
+        return hr;
+    }
     *out = &impl->IPackage_iface;
     return S_OK;
 }
