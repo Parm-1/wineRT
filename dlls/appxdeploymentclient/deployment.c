@@ -19,7 +19,9 @@
  */
 
 #include "private.h"
+#include "aclapi.h"
 #include "roapi.h"
+#include "userenv.h"
 #include "winreg.h"
 #include "wine/appmodel.h"
 #include "wine/debug.h"
@@ -29,6 +31,32 @@ WINE_DEFAULT_DEBUG_CHANNEL(appx);
 typedef IAsyncOperationWithProgress_DeploymentResult_DeploymentProgress deployment_async;
 typedef IAsyncOperationWithProgressCompletedHandler_DeploymentResult_DeploymentProgress deployment_completed;
 typedef IAsyncOperationProgressHandler_DeploymentResult_DeploymentProgress deployment_progress;
+
+/* Family-independent capability entry prepended by Windows package deployment. */
+static const struct
+{
+    BYTE revision;
+    BYTE sub_authority_count;
+    SID_IDENTIFIER_AUTHORITY identifier_authority;
+    DWORD sub_authority[10];
+} package_capability_sid =
+{
+    SID_REVISION, 10, {{0, 0, 0, 0, 0, 15}},
+    {3, 1024, 3635283841u, 2530182609u, 996808640u, 1887759898u,
+     3848208603u, 3313616867u, 983405619u, 2501854204u}
+};
+
+enum package_condition_opcode
+{
+    PACKAGE_CONDITION_STRING = 0x10,
+    PACKAGE_CONDITION_CONTAINS = 0x86,
+    PACKAGE_CONDITION_LOCAL = 0xf8
+};
+
+static const WCHAR package_condition_attribute[] = L"WIN://SYSAPPID";
+static const WCHAR package_deployment_mutex_name[] = L"__WINE_APPX_DEPLOYMENT_MUTEX__";
+
+#define PACKAGE_REGISTRATION_RID 3
 
 struct deployment_result
 {
@@ -474,13 +502,598 @@ static void report_progress( struct deployment_operation *impl, UINT32 percentag
     }
 }
 
+struct package_dacl_change
+{
+    const WCHAR *path;
+    PSECURITY_DESCRIPTOR descriptor;
+    PACL replacement;
+    BOOL changed;
+};
+
+struct package_registry_value
+{
+    BYTE *data;
+    DWORD size;
+    DWORD type;
+    BOOL present;
+};
+
+enum package_acl_action
+{
+    PACKAGE_ACL_NONE,
+    PACKAGE_ACL_PREPEND,
+    PACKAGE_ACL_INSERT_SID,
+    PACKAGE_ACL_REMOVE_SID
+};
+
+static void write_uint32( BYTE **cursor, DWORD value )
+{
+    memcpy( *cursor, &value, sizeof(value) );
+    *cursor += sizeof(value);
+}
+
+static SIZE_T allowed_ace_size( PSID sid )
+{
+    return offsetof(ACCESS_ALLOWED_ACE, SidStart) + GetLengthSid( sid );
+}
+
+static SIZE_T callback_ace_size( PSID sid, const WCHAR *family )
+{
+    SIZE_T condition = 4 + 1 + sizeof(DWORD) +
+                       (ARRAY_SIZE(package_condition_attribute) - 1) * sizeof(WCHAR) +
+                       1 + sizeof(DWORD) + wcslen( family ) * sizeof(WCHAR) + 1;
+
+    condition = (condition + sizeof(DWORD) - 1) & ~(sizeof(DWORD) - 1);
+    return allowed_ace_size( sid ) + condition;
+}
+
+static HRESULT add_callback_ace( PACL acl, PSID sid, const WCHAR *family )
+{
+    ACCESS_ALLOWED_ACE *allowed;
+    SIZE_T family_size = wcslen( family ) * sizeof(WCHAR);
+    SIZE_T ace_size = callback_ace_size( sid, family );
+    SIZE_T sid_size = GetLengthSid( sid );
+    ACE_HEADER *header;
+    BYTE *cursor, *sid_data;
+    HRESULT hr = S_OK;
+
+    if (ace_size > MAXWORD || family_size > MAXDWORD) return HRESULT_FROM_WIN32( ERROR_INVALID_ACL );
+    if (!(header = calloc( 1, ace_size ))) return E_OUTOFMEMORY;
+    header->AceType = ACCESS_ALLOWED_CALLBACK_ACE_TYPE;
+    header->AceFlags = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE;
+    header->AceSize = ace_size;
+    allowed = (ACCESS_ALLOWED_ACE *)header;
+    allowed->Mask = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
+    sid_data = (BYTE *)header + offsetof(ACCESS_ALLOWED_ACE, SidStart);
+    if (!CopySid( sid_size, sid_data, sid ))
+    {
+        hr = HRESULT_FROM_WIN32( GetLastError() );
+        goto done;
+    }
+    cursor = sid_data + sid_size;
+    memcpy( cursor, "artx", 4 );
+    cursor += 4;
+    *cursor++ = PACKAGE_CONDITION_LOCAL;
+    write_uint32( &cursor, (ARRAY_SIZE(package_condition_attribute) - 1) * sizeof(WCHAR) );
+    memcpy( cursor, package_condition_attribute,
+            (ARRAY_SIZE(package_condition_attribute) - 1) * sizeof(WCHAR) );
+    cursor += (ARRAY_SIZE(package_condition_attribute) - 1) * sizeof(WCHAR);
+    *cursor++ = PACKAGE_CONDITION_STRING;
+    write_uint32( &cursor, family_size );
+    memcpy( cursor, family, family_size );
+    cursor += family_size;
+    *cursor = PACKAGE_CONDITION_CONTAINS;
+    if (!AddAce( acl, ACL_REVISION, MAXDWORD, header, header->AceSize ))
+        hr = HRESULT_FROM_WIN32( GetLastError() );
+done:
+    free( header );
+    return hr;
+}
+
+static HRESULT derive_registration_sid( const WCHAR *family, PSID *registration_sid )
+{
+    SID_IDENTIFIER_AUTHORITY authority = {SECURITY_APP_PACKAGE_AUTHORITY};
+    PSID sid;
+    HRESULT hr;
+
+    *registration_sid = NULL;
+    if (FAILED(hr = DeriveAppContainerSidFromAppContainerName( family, &sid ))) return hr;
+    if (!IsValidSid( sid ) || *GetSidSubAuthorityCount( sid ) != SECURITY_APP_PACKAGE_RID_COUNT ||
+        memcmp( GetSidIdentifierAuthority( sid ), &authority, sizeof(authority) ) ||
+        *GetSidSubAuthority( sid, 0 ) != SECURITY_APP_PACKAGE_BASE_RID)
+    {
+        FreeSid( sid );
+        return HRESULT_FROM_WIN32( ERROR_INVALID_SID );
+    }
+    *GetSidSubAuthority( sid, 0 ) = PACKAGE_REGISTRATION_RID;
+    *registration_sid = sid;
+    return S_OK;
+}
+
+static HRESULT create_package_prefix( const WCHAR *family, PACL *result )
+{
+    BYTE system_buffer[SECURITY_MAX_SID_SIZE], local_buffer[SECURITY_MAX_SID_SIZE];
+    BYTE network_buffer[SECURITY_MAX_SID_SIZE], restricted_buffer[SECURITY_MAX_SID_SIZE];
+    BYTE users_buffer[SECURITY_MAX_SID_SIZE];
+    DWORD system_size = sizeof(system_buffer), local_size = sizeof(local_buffer);
+    DWORD network_size = sizeof(network_buffer), restricted_size = sizeof(restricted_buffer);
+    DWORD users_size = sizeof(users_buffer);
+    PSID fixed = (PSID)&package_capability_sid, registration = NULL;
+    PSID system = system_buffer, local = local_buffer, network = network_buffer;
+    PSID restricted = restricted_buffer, users = users_buffer;
+    SIZE_T size;
+    PACL acl = NULL;
+    HRESULT hr;
+
+    *result = NULL;
+    if (!IsValidSid( fixed )) return HRESULT_FROM_WIN32( ERROR_INVALID_SID );
+    if (!CreateWellKnownSid( WinLocalSystemSid, NULL, system, &system_size ) ||
+        !CreateWellKnownSid( WinLocalServiceSid, NULL, local, &local_size ) ||
+        !CreateWellKnownSid( WinNetworkServiceSid, NULL, network, &network_size ) ||
+        !CreateWellKnownSid( WinRestrictedCodeSid, NULL, restricted, &restricted_size ) ||
+        !CreateWellKnownSid( WinBuiltinUsersSid, NULL, users, &users_size ))
+        return HRESULT_FROM_WIN32( GetLastError() );
+    if (FAILED(hr = derive_registration_sid( family, &registration ))) return hr;
+    size = sizeof(ACL) + 2 * allowed_ace_size( fixed ) + 2 * allowed_ace_size( system ) +
+           allowed_ace_size( local ) + allowed_ace_size( network ) + allowed_ace_size( restricted ) +
+           callback_ace_size( users, family ) + allowed_ace_size( registration ) + allowed_ace_size( users );
+    if (size > MAXWORD)
+    {
+        hr = HRESULT_FROM_WIN32( ERROR_INVALID_ACL );
+        goto done;
+    }
+    if (!(acl = malloc( size )))
+    {
+        hr = E_OUTOFMEMORY;
+        goto done;
+    }
+    if (!InitializeAcl( acl, size, ACL_REVISION ) ||
+        !AddAccessAllowedAceEx( acl, ACL_REVISION, 0, FILE_GENERIC_READ | FILE_GENERIC_EXECUTE, fixed ) ||
+        !AddAccessAllowedAceEx( acl, ACL_REVISION, OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE | INHERIT_ONLY_ACE,
+                               GENERIC_READ | GENERIC_EXECUTE, fixed ) ||
+        !AddAccessAllowedAceEx( acl, ACL_REVISION, 0, FILE_ALL_ACCESS, system ) ||
+        !AddAccessAllowedAceEx( acl, ACL_REVISION, OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE | INHERIT_ONLY_ACE,
+                               GENERIC_ALL, system ) ||
+        !AddAccessAllowedAceEx( acl, ACL_REVISION, OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE,
+                               FILE_GENERIC_READ | FILE_GENERIC_EXECUTE, local ) ||
+        !AddAccessAllowedAceEx( acl, ACL_REVISION, OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE,
+                               FILE_GENERIC_READ | FILE_GENERIC_EXECUTE, network ) ||
+        !AddAccessAllowedAceEx( acl, ACL_REVISION, OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE,
+                               FILE_GENERIC_READ | FILE_GENERIC_EXECUTE, restricted ))
+    {
+        hr = HRESULT_FROM_WIN32( GetLastError() );
+        goto done;
+    }
+    if (FAILED(hr = add_callback_ace( acl, users, family ))) goto done;
+    if (!AddAccessAllowedAceEx( acl, ACL_REVISION, OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE,
+                               FILE_GENERIC_READ | FILE_GENERIC_EXECUTE, registration ) ||
+        !AddAccessAllowedAceEx( acl, ACL_REVISION, OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE,
+                               FILE_GENERIC_READ, users ))
+    {
+        hr = HRESULT_FROM_WIN32( GetLastError() );
+        goto done;
+    }
+    if (!IsValidAcl( acl ) || acl->AceCount != 10)
+    {
+        hr = HRESULT_FROM_WIN32( ERROR_INVALID_ACL );
+        goto done;
+    }
+    *result = acl;
+    acl = NULL;
+    hr = S_OK;
+done:
+    free( acl );
+    if (registration) FreeSid( registration );
+    return hr;
+}
+
+static BOOL equal_ace( PACL left, DWORD left_index, PACL right, DWORD right_index )
+{
+    ACE_HEADER *left_ace, *right_ace;
+
+    return GetAce( left, left_index, (void **)&left_ace ) &&
+           GetAce( right, right_index, (void **)&right_ace ) &&
+           left_ace->AceSize == right_ace->AceSize && !memcmp( left_ace, right_ace, left_ace->AceSize );
+}
+
+static DWORD find_package_prefixes( PACL acl, PACL prefix, BOOL registered, DWORD *start )
+{
+    DWORD i, j, matches = 0, count = registered ? 10 : 9;
+
+    if (!acl || acl->AceCount < count) return 0;
+    for (j = 0; j <= acl->AceCount - count; ++j)
+    {
+        for (i = 0; i < 8; ++i) if (!equal_ace( acl, j + i, prefix, i )) break;
+        if (i != 8) continue;
+        if (registered && !equal_ace( acl, j + 8, prefix, 8 )) continue;
+        if (!equal_ace( acl, j + (registered ? 9 : 8), prefix, 9 )) continue;
+        if (!matches) *start = j;
+        matches++;
+    }
+    return matches;
+}
+
+static DWORD count_equal_aces( PACL acl, PACL prefix, DWORD prefix_index )
+{
+    DWORD i, count = 0;
+
+    if (!acl) return 0;
+    for (i = 0; i < acl->AceCount; ++i) if (equal_ace( acl, i, prefix, prefix_index )) count++;
+    return count;
+}
+
+static HRESULT append_ace( PACL target, PACL source, DWORD index )
+{
+    ACE_HEADER *ace;
+
+    if (!GetAce( source, index, (void **)&ace )) return HRESULT_FROM_WIN32( GetLastError() );
+    if (!AddAce( target, target->AclRevision, MAXDWORD, ace, ace->AceSize ))
+        return HRESULT_FROM_WIN32( GetLastError() );
+    return S_OK;
+}
+
+static HRESULT create_updated_acl( PACL original, PACL prefix, BOOL add, PACL *result, BOOL *changed )
+{
+    enum package_acl_action action = PACKAGE_ACL_NONE;
+    DWORD i, skip = MAXDWORD, insert = MAXDWORD, prefix_start = 0, persistent_start = 0;
+    DWORD registered_prefixes, persistent_prefixes, registration_aces, callback_aces;
+    DWORD count = original ? original->AceCount : 0;
+    SIZE_T size = sizeof(ACL);
+    ACE_HEADER *ace;
+    PACL acl;
+    HRESULT hr;
+
+    *result = NULL;
+    *changed = FALSE;
+    if (original && !IsValidAcl( original )) return HRESULT_FROM_WIN32( ERROR_INVALID_ACL );
+    registered_prefixes = find_package_prefixes( original, prefix, TRUE, &prefix_start );
+    persistent_prefixes = find_package_prefixes( original, prefix, FALSE, &persistent_start );
+    registration_aces = count_equal_aces( original, prefix, 8 );
+    callback_aces = count_equal_aces( original, prefix, 7 );
+    if (registered_prefixes > 1 || persistent_prefixes > 1 ||
+        (registered_prefixes && persistent_prefixes))
+        return HRESULT_FROM_WIN32( ERROR_INVALID_ACL );
+    if (add)
+    {
+        if (registered_prefixes)
+        {
+            if (registration_aces != 1 || callback_aces != 1)
+                return HRESULT_FROM_WIN32( ERROR_INVALID_ACL );
+            return S_OK;
+        }
+        if (persistent_prefixes)
+        {
+            if (registration_aces || callback_aces != 1)
+                return HRESULT_FROM_WIN32( ERROR_INVALID_ACL );
+            action = PACKAGE_ACL_INSERT_SID;
+            insert = persistent_start + 8;
+        }
+        else
+        {
+            if (registration_aces || callback_aces) return HRESULT_FROM_WIN32( ERROR_INVALID_ACL );
+            action = PACKAGE_ACL_PREPEND;
+        }
+    }
+    else
+    {
+        if (registered_prefixes)
+        {
+            if (registration_aces != 1 || callback_aces != 1)
+                return HRESULT_FROM_WIN32( ERROR_INVALID_ACL );
+            skip = prefix_start + 8;
+        }
+        else if (persistent_prefixes)
+        {
+            if (registration_aces || callback_aces != 1)
+                return HRESULT_FROM_WIN32( ERROR_INVALID_ACL );
+            return S_OK;
+        }
+        else
+        {
+            if (registration_aces || callback_aces) return HRESULT_FROM_WIN32( ERROR_INVALID_ACL );
+            return S_OK;
+        }
+        action = PACKAGE_ACL_REMOVE_SID;
+    }
+    for (i = 0; i < count; ++i)
+    {
+        if (i == skip) continue;
+        if (!GetAce( original, i, (void **)&ace )) return HRESULT_FROM_WIN32( GetLastError() );
+        size += ace->AceSize;
+    }
+    if (action == PACKAGE_ACL_PREPEND)
+        for (i = 0; i < prefix->AceCount; ++i)
+        {
+            if (!GetAce( prefix, i, (void **)&ace )) return HRESULT_FROM_WIN32( GetLastError() );
+            size += ace->AceSize;
+        }
+    else if (action == PACKAGE_ACL_INSERT_SID)
+    {
+        if (!GetAce( prefix, 8, (void **)&ace )) return HRESULT_FROM_WIN32( GetLastError() );
+        size += ace->AceSize;
+    }
+    if (size > MAXWORD) return HRESULT_FROM_WIN32( ERROR_INVALID_ACL );
+    if (!(acl = malloc( size ))) return E_OUTOFMEMORY;
+    if (!InitializeAcl( acl, size, original ? original->AclRevision : ACL_REVISION ))
+    {
+        hr = HRESULT_FROM_WIN32( GetLastError() );
+        goto failed;
+    }
+    if (action == PACKAGE_ACL_PREPEND)
+        for (i = 0; i < prefix->AceCount; ++i) if (FAILED(hr = append_ace( acl, prefix, i ))) goto failed;
+    for (i = 0; i < count; ++i)
+    {
+        if (action == PACKAGE_ACL_INSERT_SID && i == insert && FAILED(hr = append_ace( acl, prefix, 8 ))) goto failed;
+        if (i != skip && FAILED(hr = append_ace( acl, original, i ))) goto failed;
+    }
+    if (!IsValidAcl( acl ))
+    {
+        hr = HRESULT_FROM_WIN32( ERROR_INVALID_ACL );
+        goto failed;
+    }
+    *result = acl;
+    *changed = TRUE;
+    return S_OK;
+failed:
+    free( acl );
+    return hr;
+}
+
+static void release_registry_value( struct package_registry_value *value )
+{
+    HeapFree( GetProcessHeap(), 0, value->data );
+    memset( value, 0, sizeof(*value) );
+}
+
+static LONG read_registry_value( HKEY key, const WCHAR *name, struct package_registry_value *value )
+{
+    BYTE *buffer = NULL, *new_buffer;
+    DWORD capacity = 0, size, type;
+    LONG status;
+
+    memset( value, 0, sizeof(*value) );
+    for (;;)
+    {
+        size = capacity;
+        status = RegQueryValueExW( key, name, NULL, &type, buffer, &size );
+        if (status == ERROR_FILE_NOT_FOUND)
+        {
+            HeapFree( GetProcessHeap(), 0, buffer );
+            return ERROR_SUCCESS;
+        }
+        if (status != ERROR_MORE_DATA && (status || buffer)) break;
+        if (!size) size = 1;
+        if (buffer) new_buffer = HeapReAlloc( GetProcessHeap(), 0, buffer, size );
+        else new_buffer = HeapAlloc( GetProcessHeap(), 0, size );
+        if (!new_buffer)
+        {
+            HeapFree( GetProcessHeap(), 0, buffer );
+            return ERROR_OUTOFMEMORY;
+        }
+        buffer = new_buffer;
+        capacity = size;
+    }
+    if (status)
+    {
+        HeapFree( GetProcessHeap(), 0, buffer );
+        return status;
+    }
+    value->data = buffer;
+    value->size = size;
+    value->type = type;
+    value->present = TRUE;
+    return ERROR_SUCCESS;
+}
+
+static BOOL registry_value_equal( const struct package_registry_value *value, BOOL present,
+                                  DWORD type, const BYTE *data, DWORD size )
+{
+    return value->present == present && (!present ||
+           (value->type == type && value->size == size && !memcmp( value->data, data, size )));
+}
+
+static LONG rollback_registry_value( HKEY key, const WCHAR *name,
+                                     const struct package_registry_value *before,
+                                     BOOL expected_present, DWORD expected_type,
+                                     const BYTE *expected_data, DWORD expected_size )
+{
+    struct package_registry_value current;
+    LONG status;
+
+    if ((status = read_registry_value( key, name, &current ))) return status;
+    if (!registry_value_equal( &current, expected_present, expected_type, expected_data, expected_size ))
+    {
+        WARN( "Not rolling back concurrently changed package catalog value %s.\n", debugstr_w(name) );
+        release_registry_value( &current );
+        return ERROR_BUSY;
+    }
+    if (before->present)
+        status = RegSetValueExW( key, name, 0, before->type, before->data, before->size );
+    else if (current.present)
+        status = RegDeleteValueW( key, name );
+    else
+        status = ERROR_SUCCESS;
+    release_registry_value( &current );
+    return status;
+}
+
+static LONG remove_empty_registry_key( HKEY user )
+{
+    DWORD subkeys, values;
+    HKEY key;
+    LONG status;
+
+    if ((status = RegOpenKeyExW( user, WINE_PACKAGE_REGISTRY_KEY, 0, KEY_QUERY_VALUE, &key )))
+        return status;
+    status = RegQueryInfoKeyW( key, NULL, NULL, NULL, &subkeys, NULL, NULL,
+                               &values, NULL, NULL, NULL, NULL );
+    RegCloseKey( key );
+    if (status) return status;
+    if (subkeys || values) return ERROR_BUSY;
+    return RegDeleteKeyW( user, WINE_PACKAGE_REGISTRY_KEY );
+}
+
+static HRESULT acquire_package_deployment_mutex( HANDLE *mutex )
+{
+    DWORD wait;
+
+    *mutex = CreateMutexW( NULL, FALSE, package_deployment_mutex_name );
+    if (!*mutex) return HRESULT_FROM_WIN32( GetLastError() );
+    wait = WaitForSingleObject( *mutex, INFINITE );
+    if (wait == WAIT_OBJECT_0) return S_OK;
+    if (wait == WAIT_ABANDONED)
+    {
+        WARN( "Continuing after an abandoned package deployment transaction.\n" );
+        return S_OK;
+    }
+    CloseHandle( *mutex );
+    *mutex = NULL;
+    return wait == WAIT_FAILED ? HRESULT_FROM_WIN32( GetLastError() ) : E_FAIL;
+}
+
+static void release_dacl_change( struct package_dacl_change *change )
+{
+    free( change->replacement );
+    LocalFree( change->descriptor );
+    memset( change, 0, sizeof(*change) );
+}
+
+static HRESULT prepare_package_dacl( const struct wine_package_data *data, BOOL add,
+                                     struct package_dacl_change *change )
+{
+    WCHAR family[PACKAGE_FAMILY_NAME_MAX_LENGTH + 1];
+    const WCHAR *name = wine_package_string( data, data->name );
+    const WCHAR *publisher_id = wine_package_string( data, data->publisher_id );
+    PACL original = NULL;
+    PACL prefix = NULL;
+    DWORD error;
+    HRESULT hr;
+
+    memset( change, 0, sizeof(*change) );
+    change->path = wine_package_string( data, data->path );
+    if (!name || !publisher_id || !change->path ||
+        swprintf( family, ARRAY_SIZE(family), L"%s_%s", name, publisher_id ) < 0)
+        return HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
+    if (FAILED(hr = create_package_prefix( family, &prefix ))) return hr;
+    error = GetNamedSecurityInfoW( (WCHAR *)change->path, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+                                   NULL, NULL, &original, NULL, &change->descriptor );
+    if (error)
+    {
+        hr = HRESULT_FROM_WIN32( error );
+        goto done;
+    }
+    if (FAILED(hr = create_updated_acl( original, prefix, add,
+                                        &change->replacement, &change->changed ))) goto done;
+done:
+    free( prefix );
+    if (FAILED(hr)) release_dacl_change( change );
+    return hr;
+}
+
+static HRESULT apply_package_dacl( const struct package_dacl_change *change )
+{
+    DWORD error;
+
+    if (!change->changed) return S_OK;
+    error = SetNamedSecurityInfoW( (WCHAR *)change->path, SE_FILE_OBJECT,
+                                   DACL_SECURITY_INFORMATION, NULL, NULL,
+                                   change->replacement, NULL );
+    return HRESULT_FROM_WIN32( error );
+}
+
+static HRESULT register_package( HKEY user, const WCHAR *name, const struct wine_package_data *data )
+{
+    struct package_registry_value before = {0};
+    struct package_dacl_change dacl = {0};
+    DWORD disposition = 0;
+    LONG rollback_status = ERROR_SUCCESS, status;
+    BOOL remove_created_key = FALSE;
+    HKEY key;
+    HRESULT hr;
+
+    if (FAILED(hr = prepare_package_dacl( data, TRUE, &dacl ))) return hr;
+    status = RegCreateKeyExW( user, WINE_PACKAGE_REGISTRY_KEY, 0, NULL, 0,
+                              KEY_QUERY_VALUE | KEY_SET_VALUE, NULL, &key, &disposition );
+    if (status)
+    {
+        hr = HRESULT_FROM_WIN32( status );
+        goto done;
+    }
+    if (!(status = read_registry_value( key, name, &before )))
+        status = RegSetValueExW( key, name, 0, REG_BINARY, (const BYTE *)data, data->size );
+    if (status)
+    {
+        hr = HRESULT_FROM_WIN32( status );
+        remove_created_key = disposition == REG_CREATED_NEW_KEY;
+    }
+    else if (FAILED(hr = apply_package_dacl( &dacl )))
+    {
+        rollback_status = rollback_registry_value( key, name, &before, TRUE, REG_BINARY,
+                                                   (const BYTE *)data, data->size );
+        if (rollback_status)
+            WARN( "Failed to roll back package catalog value %s, error %lu.\n",
+                  debugstr_w(name), rollback_status );
+        else if (disposition == REG_CREATED_NEW_KEY && !before.present)
+            remove_created_key = TRUE;
+    }
+    RegCloseKey( key );
+    if (remove_created_key && (status = remove_empty_registry_key( user )))
+        WARN( "Failed to remove newly created package catalog key, error %lu.\n", status );
+done:
+    release_registry_value( &before );
+    release_dacl_change( &dacl );
+    return hr;
+}
+
+static HRESULT remove_package( HKEY user, const WCHAR *name )
+{
+    struct package_registry_value before = {0};
+    struct package_dacl_change dacl = {0};
+    const struct wine_package_data *data;
+    LONG rollback_status, status;
+    HKEY key;
+    HRESULT hr;
+
+    status = RegOpenKeyExW( user, WINE_PACKAGE_REGISTRY_KEY, 0,
+                            KEY_QUERY_VALUE | KEY_SET_VALUE, &key );
+    if (status == ERROR_FILE_NOT_FOUND) return HRESULT_FROM_WIN32( ERROR_INSTALL_PACKAGE_NOT_FOUND );
+    if (status) return HRESULT_FROM_WIN32( status );
+    if (!(status = read_registry_value( key, name, &before )) && !before.present)
+        status = ERROR_INSTALL_PACKAGE_NOT_FOUND;
+    if (!status && (before.type != REG_BINARY ||
+        !wine_package_validate( data = (const struct wine_package_data *)before.data, before.size )))
+        status = ERROR_INVALID_DATA;
+    if (status)
+    {
+        hr = HRESULT_FROM_WIN32( status );
+        goto done;
+    }
+    if (FAILED(hr = prepare_package_dacl( data, FALSE, &dacl ))) goto done;
+    if ((status = RegDeleteValueW( key, name )))
+    {
+        hr = HRESULT_FROM_WIN32( status );
+        goto done;
+    }
+    if (FAILED(hr = apply_package_dacl( &dacl )))
+    {
+        rollback_status = rollback_registry_value( key, name, &before, FALSE, 0, NULL, 0 );
+        if (rollback_status)
+            WARN( "Failed to restore package catalog value %s, error %lu.\n",
+                  debugstr_w(name), rollback_status );
+    }
+done:
+    RegCloseKey( key );
+    release_registry_value( &before );
+    release_dacl_change( &dacl );
+    return hr;
+}
+
 static void CALLBACK deployment_callback( TP_CALLBACK_INSTANCE *instance, void *context )
 {
     struct deployment_operation *impl = context;
     struct wine_package_data *data = NULL;
+    HANDLE deployment_mutex = NULL;
     WCHAR *name = NULL;
-    HKEY key;
-    LONG status;
     BOOL completed, canceled;
     HRESULT hr, init_hr, extended_error = S_OK;
 
@@ -505,22 +1118,15 @@ static void CALLBACK deployment_callback( TP_CALLBACK_INSTANCE *instance, void *
     {
         if (SUCCEEDED(hr))
         {
-            if (impl->remove)
+            if (SUCCEEDED(hr = acquire_package_deployment_mutex( &deployment_mutex )))
             {
-                if (!(status = RegOpenKeyExW( impl->user, WINE_PACKAGE_REGISTRY_KEY, 0, KEY_SET_VALUE, &key )))
-                {
-                    status = RegDeleteValueW( key, impl->path );
-                    RegCloseKey( key );
-                }
-                if (status == ERROR_FILE_NOT_FOUND) status = ERROR_INSTALL_PACKAGE_NOT_FOUND;
+                if (impl->remove) hr = remove_package( impl->user, impl->path );
+                else hr = register_package( impl->user, name, data );
+                if (!ReleaseMutex( deployment_mutex ))
+                    WARN( "Failed to release package deployment mutex, error %lu.\n", GetLastError() );
+                CloseHandle( deployment_mutex );
+                deployment_mutex = NULL;
             }
-            else if (!(status = RegCreateKeyExW( impl->user, WINE_PACKAGE_REGISTRY_KEY, 0, NULL, 0,
-                                                KEY_SET_VALUE, NULL, &key, NULL )))
-            {
-                status = RegSetValueExW( key, name, 0, REG_BINARY, (BYTE *)data, data->size );
-                RegCloseKey( key );
-            }
-            hr = HRESULT_FROM_WIN32( status );
         }
         impl->error = hr;
         InterlockedExchange( &impl->result->error, FAILED(extended_error) ? extended_error : hr );
@@ -528,6 +1134,7 @@ static void CALLBACK deployment_callback( TP_CALLBACK_INSTANCE *instance, void *
     }
     completed = impl->status == Completed;
     LeaveCriticalSection( &impl->cs );
+    if (deployment_mutex) CloseHandle( deployment_mutex );
     free( data );
     free( name );
     if (completed) report_progress( impl, 100 );
