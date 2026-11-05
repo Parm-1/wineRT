@@ -40,6 +40,7 @@
 #include "windows.storage.streams.h"
 #include "robuffer.h"
 #include "async_private.h"
+#include "weakref.h"
 
 HRESULT async_operation_buffer_uint32_create( IUnknown *invoker, IUnknown *param, async_operation_callback callback,
         IAsyncOperationWithProgress_IBuffer_UINT32 **out );
@@ -48,6 +49,7 @@ HRESULT async_operation_uint32_uint32_create( IUnknown *invoker, IUnknown *param
 
 extern IActivationFactory *random_access_stream_reference_factory;
 extern IActivationFactory *memory_stream_activation_factory;
+extern IActivationFactory *data_reader_activation_factory;
 
 #define DEFINE_IINSPECTABLE_( pfx, iface_type, impl_type, impl_from, iface_mem, expr )             \
     static inline impl_type *impl_from( iface_type *iface )                                        \
