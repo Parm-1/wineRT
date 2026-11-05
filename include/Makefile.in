@@ -323,6 +323,8 @@ SOURCES = \
 	dxva2api.idl \
 	dxvahd.idl \
 	dyngraph.idl \
+	elscore.h \
+	elssrvc.h \
 	endpointvolume.idl \
 	errhandlingapi.h \
 	errlup.idl \

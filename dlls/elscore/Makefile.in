@@ -1,0 +1,6 @@
+MODULE    = elscore.dll
+IMPORTLIB = elscore
+IMPORTS   = dwrite uuid
+
+SOURCES = \
+	main.c

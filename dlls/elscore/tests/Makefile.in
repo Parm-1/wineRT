@@ -1,0 +1,5 @@
+TESTDLL = elscore.dll
+IMPORTS = elscore
+
+SOURCES = \
+	elscore.c
