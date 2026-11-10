@@ -25,6 +25,58 @@ def digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def verified_bytes(path, checksum):
+    """Return the exact bytes whose digest is checked for a build input."""
+    data = path.read_bytes()
+    if hashlib.sha256(data).hexdigest() != checksum:
+        raise ValueError(f"Checksum mismatch: {path.name}")
+    return data
+
+
+BUILD_INPUTS = {"source.tar.gz", "binary.tar.gz", "build-info.txt",
+                "sdk-packages.lock", "config.h", "sdk-image-id"}
+
+
+def verified_build_inputs(build):
+    """Admit exactly the sealed build inputs consumed by this packager."""
+    expected = {}
+    for line in (build / "SHA256SUMS").read_text().splitlines():
+        match = re.fullmatch(r"([0-9a-f]{64})  ([a-zA-Z0-9.-]+)", line)
+        if not match or match[2] in expected:
+            raise ValueError("Malformed or duplicate build checksum entry")
+        expected[match[2]] = match[1]
+    if set(expected) != BUILD_INPUTS:
+        if set(expected) == BUILD_INPUTS - {"config.h", "sdk-image-id"}:
+            raise ValueError("Legacy four-input build output is unsupported; rebuild with sealed config.h and sdk-image-id inputs")
+        if set(expected) == BUILD_INPUTS - {"sdk-image-id"}:
+            raise ValueError("Legacy five-input build output is unsupported; rebuild with the sealed sdk-image-id input")
+        raise ValueError("A completed pinned-SDK build with all six artifact checksums is required")
+    for name, checksum in expected.items():
+        if digest(build / name) != checksum:
+            raise ValueError(f"Checksum mismatch: {name}")
+    return expected
+
+
+def copy_build_inputs(build, output, expected):
+    """Copy only the inputs admitted by their build checksum manifest."""
+    for name, checksum in expected.items():
+        shutil.copyfile(build / name, output / name)
+        if digest(output / name) != checksum:
+            raise ValueError(f"Copied artifact changed: {name}")
+
+
+def validate_archived_packager(archived, packager):
+    """Require the executing packager to match the archived source."""
+    if archived != packager.read_bytes():
+        raise ValueError("Packager does not match the archived source revision")
+
+
+def package_checksum_names(expected, package_name):
+    """List each packaged artifact once for the output checksum manifest."""
+    return sorted([*expected, package_name, "PKGBUILD", "makepkg.conf", "runtime-dependencies.json",
+                   "wine-w4am", "wineserver-w4am", "source.sha256", "w4am-package", "package-input.json"])
+
+
 def parse_metadata(text):
     """Parse unique human-readable build metadata fields."""
     fields = {}
@@ -221,17 +273,7 @@ def package(build, output, pkgrel):
         raise ValueError("Choose a new output directory outside the build directory")
     if ":" in str(output):
         raise ValueError("Podman bind-mount paths cannot contain a colon")
-    expected = {}
-    for line in (build / "SHA256SUMS").read_text().splitlines():
-        match = re.fullmatch(r"([0-9a-f]{64})  ([a-zA-Z0-9.-]+)", line)
-        if not match or match[2] in expected:
-            raise ValueError("Malformed or duplicate build checksum entry")
-        expected[match[2]] = match[1]
-    if set(expected) != {"source.tar.gz", "binary.tar.gz", "build-info.txt", "sdk-packages.lock"}:
-        raise ValueError("A completed pinned-SDK build with all four artifact checksums is required")
-    for name, checksum in expected.items():
-        if digest(build / name) != checksum:
-            raise ValueError(f"Checksum mismatch: {name}")
+    expected = verified_build_inputs(build)
     info = parse_metadata((build / "build-info.txt").read_text())
     if info["Architecture"] != "x86_64":
         raise ValueError("Only x86-64 candidate builds are supported")
@@ -243,8 +285,7 @@ def package(build, output, pkgrel):
     with tarfile.open(build / "source.tar.gz") as archive:
         if archive.pax_headers.get("comment") != revision:
             raise ValueError("Source archive does not match the declared revision")
-        if archive.extractfile("tools/w4am-package").read() != Path(__file__).read_bytes():
-            raise ValueError("Packager does not match the archived source revision")
+        validate_archived_packager(archive.extractfile("tools/w4am-package").read(), Path(__file__))
         version = archive.extractfile("VERSION").read().decode().strip().removeprefix("Wine version ")
         if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)+", version):
             raise ValueError("Unsupported Wine version syntax")
@@ -258,7 +299,7 @@ def package(build, output, pkgrel):
         for name in ("LICENSE", "COPYING.LIB", "AUTHORS", "NOTICES.md"):
             if archive.extractfile(name).read() != notices[name]:
                 raise ValueError(f"Binary/source notice mismatch: {name}")
-    image = (build / "sdk-image-id").read_text().strip()
+    image = verified_bytes(build / "sdk-image-id", expected["sdk-image-id"]).decode().strip()
     if not re.fullmatch(r"sha256:[0-9a-f]{64}", image):
         raise ValueError("Invalid SDK image identity")
     if run("podman", "info", "--format", "{{.Host.Security.Rootless}}", capture_output=True).stdout.strip() != "true":
@@ -266,11 +307,7 @@ def package(build, output, pkgrel):
     output.mkdir()
     work = output / "work"
     work.mkdir()
-    for name in expected:
-        shutil.copyfile(build / name, output / name)
-        if digest(output / name) != expected[name]:
-            raise ValueError(f"Copied artifact changed: {name}")
-    shutil.copyfile(build / "build/include/config.h", output / "config.h")
+    copy_build_inputs(build, output, expected)
     shutil.copyfile(__file__, output / "w4am-package")
     (output / "package-input.json").write_text(json.dumps({
         "revision": revision, "epoch": int(epoch), "pkgrel": pkgrel,
@@ -302,8 +339,7 @@ def package(build, output, pkgrel):
         shutil.copyfile(work / name, output / name)
     shutil.rmtree(work)
     (output / "package.log").unlink()
-    names = sorted([*expected, results[0].name, "PKGBUILD", "makepkg.conf", "runtime-dependencies.json",
-                    "wine-w4am", "wineserver-w4am", "source.sha256", "w4am-package", "config.h", "package-input.json"])
+    names = package_checksum_names(expected, results[0].name)
     (output / "SHA256SUMS").write_text("".join(f"{digest(output / name)}  {name}\n" for name in names))
     print(f"Candidate package and corresponding source: {output}")
 
