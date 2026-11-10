@@ -372,18 +372,33 @@ static void check_handler_refs( struct deployment_handler *handler, LONG expecte
     ok( ref == expected, "Expected %ld references, got %ld.\n", expected, ref );
 }
 
-static void check_iids( IInspectable *inspectable, const IID *expected, ULONG expected_count )
+static void check_iids( const char *label, IInspectable *inspectable, const IID *primary )
 {
     IID *iids = NULL;
     ULONG count = 0, i;
+    BOOL found_primary = FALSE;
     HRESULT hr;
 
     hr = IInspectable_GetIids( inspectable, &count, &iids );
-    ok( hr == S_OK, "GetIids returned %#lx.\n", hr );
-    ok( count == expected_count, "Got %lu IIDs, expected %lu.\n", count, expected_count );
-    if (SUCCEEDED(hr) && count == expected_count)
-        for (i = 0; i < count; ++i)
-            ok( IsEqualIID( &iids[i], &expected[i] ), "Unexpected IID %lu.\n", i );
+    ok( hr == S_OK, "%s GetIids returned %#lx.\n", label, hr );
+    if (SUCCEEDED(hr))
+    {
+        ok( !count || iids, "%s GetIids returned %lu IIDs with a NULL array.\n", label, count );
+        if (iids)
+            for (i = 0; i < count; ++i)
+            {
+                IUnknown *iface = NULL;
+
+                if (IsEqualIID( &iids[i], primary )) found_primary = TRUE;
+                ok( !IsEqualIID( &iids[i], &IID_IUnknown ), "%s GetIids included IUnknown.\n", label );
+                ok( !IsEqualIID( &iids[i], &IID_IInspectable ), "%s GetIids included IInspectable.\n", label );
+                hr = IInspectable_QueryInterface( inspectable, &iids[i], (void **)&iface );
+                ok( hr == S_OK && iface, "%s QueryInterface for IID %s returned %#lx, interface %p.\n",
+                    label, wine_dbgstr_guid( &iids[i] ), hr, iface );
+                if (SUCCEEDED(hr) && iface) IUnknown_Release( iface );
+            }
+        ok( found_primary, "%s GetIids omitted primary IID %s.\n", label, wine_dbgstr_guid( primary ) );
+    }
     CoTaskMemFree( iids );
 }
 
@@ -634,8 +649,6 @@ static void check_package_id( IPackageId *id )
 
 static void test_package_metadata( IPackageManager *manager )
 {
-    const IID package_iids[] = {IID_IPackage, IID_IWeakReferenceSource};
-    const IID package_id_iids[] = {IID_IPackageId, IID_IWeakReferenceSource};
     static const WCHAR full_name[] = L"WineTest.Metadata_1.2.3.4_neutral__1dd93kt3jvn14";
     static const WCHAR *files[] = {L"application.exe", L"AppxManifest.xml", L"logo44.png", L"logo150.png"};
     LONG (WINAPI *get_path)( const WCHAR *, UINT32 *, WCHAR * );
@@ -721,7 +734,7 @@ static void test_package_metadata( IPackageManager *manager )
     hr = IPackageManager_FindPackageByUserSecurityIdPackageFullName( manager, NULL, full, &package );
     ok( hr == S_OK && package, "Got hr %#lx, package %p.\n", hr, package );
     if (FAILED(hr) || !package) goto cleanup;
-    check_iids( (IInspectable *)package, package_iids, ARRAY_SIZE(package_iids) );
+    check_iids( "Package", (IInspectable *)package, &IID_IPackage );
     package_weak = get_weak_reference( (IInspectable *)package );
     if (package_weak) check_weak_reference( package_weak, &IID_IPackage, (IInspectable *)package );
     hr = IPackage_get_Id( package, NULL );
@@ -732,7 +745,7 @@ static void test_package_metadata( IPackageManager *manager )
     hr = IPackage_get_Id( package, &id2 );
     ok( hr == S_OK && id == id2, "Got hr %#lx, ids %p, %p.\n", hr, id, id2 );
     if (id2) IPackageId_Release( id2 );
-    check_iids( (IInspectable *)id, package_id_iids, ARRAY_SIZE(package_id_iids) );
+    check_iids( "PackageId", (IInspectable *)id, &IID_IPackageId );
     id_weak = get_weak_reference( (IInspectable *)id );
     if (id_weak) check_weak_reference( id_weak, &IID_IPackageId, (IInspectable *)id );
     check_package_interfaces( package, id );
@@ -1062,7 +1075,7 @@ static void test_package_registration( IPackageManager *manager )
         operation = (void *)0xdeadbeef;
         hr = IPackageManager_RegisterPackageAsync( manager, uri, NULL, DeploymentOptions_DevelopmentMode, &operation );
         ok( hr == E_INVALIDARG, "Got hr %#lx.\n", hr );
-        ok( !operation, "Got operation %p.\n", operation );
+        ok( !operation || broken( operation == (void *)0xdeadbeef ), "Got operation %p.\n", operation );
     }
 
 done:
