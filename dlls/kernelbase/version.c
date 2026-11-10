@@ -1860,6 +1860,171 @@ static const WCHAR *processor_arch_from_code(UINT32 code)
     return NULL;
 }
 
+/* Public package strings have stricter reserved-name rules than Wine's
+ * private development-catalog serializer. Keep the two domains separate. */
+static BOOL valid_package_identity_string( const WCHAR *str, UINT min, UINT max )
+{
+    static const WCHAR *reserved[] = {L"con", L"prn", L"aux", L"nul"};
+    const WCHAR *p;
+    UINT i, len = wcslen( str );
+
+    if (!wine_package_valid_name( str, min, max )) return FALSE;
+    if (!len) return TRUE;
+    if (str[len - 1] == '.' || !wcsnicmp( str, L"xn--", 4 )) return FALSE;
+    for (p = str; (p = wcschr( p, '.' )); ++p)
+        if (!wcsnicmp( p, L".xn--", 5 )) return FALSE;
+    for (i = 0; i < ARRAY_SIZE(reserved); ++i)
+        if (!wcsnicmp( str, reserved[i], 3 ) && (!str[3] || str[3] == '.')) return FALSE;
+    if (len >= 4 && (!wcsnicmp( str, L"com", 3 ) || !wcsnicmp( str, L"lpt", 3 )) &&
+        str[3] >= '1' && str[3] <= '9' && (!str[4] || str[4] == '.')) return FALSE;
+    return TRUE;
+}
+
+/* Lookup eligibility follows the documented public identity domain, including
+ * identities Wine's development installer cannot create. This does not settle
+ * native normalization or malformed-name error precedence. */
+static BOOL valid_package_full_name( const WCHAR *name )
+{
+    WCHAR copy[PACKAGE_FULL_NAME_MAX_LENGTH + 1], *version, *arch, *resource, *publisher, *p;
+    UINT value, i, code;
+    SIZE_T len = wcsnlen( name, ARRAY_SIZE(copy) );
+
+    if (len == ARRAY_SIZE(copy)) return FALSE;
+    memcpy( copy, name, (len + 1) * sizeof(WCHAR) );
+    if (!(version = wcschr( copy, '_' ))) return FALSE;
+    *version++ = 0;
+    if (!(arch = wcschr( version, '_' ))) return FALSE;
+    *arch++ = 0;
+    if (!(resource = wcschr( arch, '_' ))) return FALSE;
+    *resource++ = 0;
+    if (!(publisher = wcschr( resource, '_' ))) return FALSE;
+    *publisher++ = 0;
+    len = wcslen( version );
+    if (len < PACKAGE_VERSION_MIN_LENGTH || len > PACKAGE_VERSION_MAX_LENGTH) return FALSE;
+    if (!valid_package_identity_string( copy, PACKAGE_NAME_MIN_LENGTH, PACKAGE_NAME_MAX_LENGTH ) ||
+        (wcscmp( resource, L"~" ) &&
+         !valid_package_identity_string( resource, PACKAGE_RESOURCEID_MIN_LENGTH, PACKAGE_RESOURCEID_MAX_LENGTH )))
+        return FALSE;
+    /* Publisher IDs are ordinal case-insensitive; preserve the stored spelling
+     * in the returned snapshot instead of normalizing producer data. */
+    for (p = publisher; *p; ++p) if (*p >= 'A' && *p <= 'Z') *p += 'a' - 'A';
+    if (!wine_package_valid_publisher_id( publisher )) return FALSE;
+    code = processor_arch_from_string( arch, wcslen( arch ) );
+    if ((code == ~0u || code == PROCESSOR_ARCHITECTURE_UNKNOWN) && wcsicmp( arch, L"x86a64" )) return FALSE;
+    for (p = version, i = 0; i < 4; ++i)
+    {
+        if (*p < '0' || *p > '9') return FALSE;
+        for (value = 0; *p >= '0' && *p <= '9'; ++p)
+        {
+            value = value * 10 + *p - '0';
+            if (value > 65535) return FALSE;
+        }
+        if (i == 3) return !*p;
+        if (*p++ != '.') return FALSE;
+    }
+    return FALSE;
+}
+
+static LONG package_id_from_development_full_name( const WCHAR *full_name, UINT32 *length, BYTE *buffer )
+{
+    struct wine_package_data *data = NULL;
+    WCHAR canonical[PACKAGE_FULL_NAME_MAX_LENGTH + 1], *next;
+    const WCHAR *strings[4];
+    PACKAGE_ID id = {0};
+    UINT32 capacity = *length, chars = ARRAY_SIZE(canonical), size, bytes[4];
+    SIZE_T total = sizeof(id) + ((ULONG_PTR)buffer % sizeof(WCHAR));
+    HKEY user, key;
+    HANDLE mutex;
+    DWORD wait;
+    LONG status;
+    unsigned int i;
+
+    if (!valid_package_full_name( full_name )) return ERROR_INVALID_PARAMETER;
+    if (!(mutex = CreateMutexW( NULL, FALSE, WINE_PACKAGE_DEPLOYMENT_MUTEX ))) return GetLastError();
+    wait = WaitForSingleObject( mutex, INFINITE );
+    if (wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED)
+    {
+        status = wait == WAIT_FAILED ? GetLastError() : ERROR_GEN_FAILURE;
+        CloseHandle( mutex );
+        return status;
+    }
+    /* Use the effective user's catalog, as development registration does.
+     * Catalog readability is not a complete native package-access check. */
+    if (!(status = RegOpenCurrentUser( KEY_READ, &user )))
+    {
+        if (!(status = RegOpenKeyExW( user, WINE_PACKAGE_REGISTRY_KEY, 0, KEY_QUERY_VALUE, &key )))
+        {
+            status = wine_package_read( key, full_name, &data );
+            RegCloseKey( key );
+        }
+        RegCloseKey( user );
+    }
+    if (!status)
+    {
+        id.processorArchitecture = data->architecture;
+        id.version.Version = data->version;
+        id.name = (WCHAR *)wine_package_string( data, data->name );
+        id.publisher = (WCHAR *)wine_package_string( data, data->publisher );
+        id.resourceId = (WCHAR *)wine_package_string( data, data->resource_id );
+        id.publisherId = (WCHAR *)wine_package_string( data, data->publisher_id );
+        /* Structural validation alone does not bind a value to its registry
+         * name. Reject contradictory identities rather than returning them. */
+        if (PackageFullNameFromId( &id, &chars, canonical ) || wcsicmp( canonical, full_name ))
+            status = ERROR_INVALID_DATA;
+    }
+    ReleaseMutex( mutex );
+    CloseHandle( mutex );
+    if (status) goto done;
+
+    /* PACKAGE_ID represents an absent resource identifier with NULL. The
+     * private snapshot keeps an empty string for canonical-name formatting. */
+    if (!*id.resourceId) id.resourceId = NULL;
+    strings[0] = id.name;
+    strings[1] = id.publisher;
+    strings[2] = id.resourceId;
+    strings[3] = id.publisherId;
+    for (i = 0; i < ARRAY_SIZE(strings); ++i)
+    {
+        SIZE_T count = strings[i] ? wcslen( strings[i] ) + 1 : 0;
+        if (count > (UINT_MAX - total) / sizeof(WCHAR))
+        {
+            status = ERROR_ARITHMETIC_OVERFLOW;
+            goto done;
+        }
+        bytes[i] = count * sizeof(WCHAR);
+        total += bytes[i];
+    }
+    size = total;
+    *length = size;
+    if (capacity < size)
+    {
+        status = ERROR_INSUFFICIENT_BUFFER;
+        goto done;
+    }
+    /* An odd caller buffer needs an extra byte for WCHAR alignment. The
+     * size query describes the usual aligned layout; an odd buffer may need
+     * a second sizing call. Copy the header without an alignment assumption. */
+    memset( buffer, 0, size );
+    next = (WCHAR *)(((ULONG_PTR)(buffer + sizeof(id)) + sizeof(WCHAR) - 1) & ~(ULONG_PTR)(sizeof(WCHAR) - 1));
+    for (i = 0; i < ARRAY_SIZE(strings); ++i)
+    {
+        if (!strings[i]) continue;
+        memcpy( next, strings[i], bytes[i] );
+        switch (i)
+        {
+        case 0: id.name = next; break;
+        case 1: id.publisher = next; break;
+        case 2: id.resourceId = next; break;
+        case 3: id.publisherId = next; break;
+        }
+        next += bytes[i] / sizeof(WCHAR);
+    }
+    memcpy( buffer, &id, sizeof(id) );
+done:
+    HeapFree( GetProcessHeap(), 0, data );
+    return status == ERROR_FILE_NOT_FOUND ? ERROR_NOT_FOUND : status;
+}
+
 /***********************************************************************
  *         PackageIdFromFullName   (kernelbase.@)
  */
@@ -1872,7 +2037,7 @@ LONG WINAPI PackageIdFromFullName(const WCHAR *full_name, UINT32 flags, UINT32 *
     TRACE("full_name %s, flags %#x, buffer_length %p, buffer %p.\n",
             debugstr_w(full_name), flags, buffer_length, buffer);
 
-    if (flags)
+    if (flags && flags != PACKAGE_INFORMATION_FULL)
         FIXME("Flags %#x are not supported.\n", flags);
 
     if (!full_name || !buffer_length)
@@ -1880,6 +2045,9 @@ LONG WINAPI PackageIdFromFullName(const WCHAR *full_name, UINT32 flags, UINT32 *
 
     if (!buffer && *buffer_length)
         return ERROR_INVALID_PARAMETER;
+
+    if (flags == PACKAGE_INFORMATION_FULL)
+        return package_id_from_development_full_name( full_name, buffer_length, buffer );
 
     name = full_name;
     if (!(version_str = wcschr(name, L'_')))
