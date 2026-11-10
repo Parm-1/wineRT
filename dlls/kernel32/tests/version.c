@@ -1145,7 +1145,7 @@ static void test_PackageFullNameFromId(void)
 {
     WCHAR buffer[100];
     PACKAGE_ID id;
-    UINT32 length;
+    UINT32 length, required, i;
     LONG ret;
 
     if (!pPackageFullNameFromId)
@@ -1193,6 +1193,16 @@ static void test_PackageFullNameFromId(void)
     ret = pPackageFullNameFromId(&id, &length, NULL);
     ok(ret == ERROR_INSUFFICIENT_BUFFER, "Unexpected ret %ld.\n", ret);
 
+    required = length;
+    memset(buffer, 0xcc, sizeof(buffer));
+    length = 1;
+    ret = pPackageFullNameFromId(&id, &length, buffer);
+    ok(ret == ERROR_INSUFFICIENT_BUFFER, "Unexpected ret %ld.\n", ret);
+    ok(length == required, "Unexpected length %u, expected %u.\n", length, required);
+    for (i = 1; i < ARRAY_SIZE(buffer); ++i)
+        ok(buffer[i] == 0xcccc, "Buffer[%u] was written beyond declared capacity.\n", i);
+
+    length = required;
     ret = pPackageFullNameFromId(&id, &length, buffer);
     ok(!ret, "Unexpected ret %ld.\n", ret);
     ok(!wcscmp(buffer, L"name_1.2.3.4_x86_resourceid_1234567890abc"),
