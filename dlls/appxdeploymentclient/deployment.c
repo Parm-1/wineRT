@@ -54,7 +54,6 @@ enum package_condition_opcode
 };
 
 static const WCHAR package_condition_attribute[] = L"WIN://SYSAPPID";
-static const WCHAR package_deployment_mutex_name[] = L"__WINE_APPX_DEPLOYMENT_MUTEX__";
 
 #define PACKAGE_REGISTRATION_RID 3
 
@@ -937,7 +936,7 @@ static HRESULT acquire_package_deployment_mutex( HANDLE *mutex )
 {
     DWORD wait;
 
-    *mutex = CreateMutexW( NULL, FALSE, package_deployment_mutex_name );
+    *mutex = CreateMutexW( NULL, FALSE, WINE_PACKAGE_DEPLOYMENT_MUTEX );
     if (!*mutex) return HRESULT_FROM_WIN32( GetLastError() );
     wait = WaitForSingleObject( *mutex, INFINITE );
     if (wait == WAIT_OBJECT_0) return S_OK;

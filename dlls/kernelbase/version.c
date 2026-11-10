@@ -1702,16 +1702,93 @@ LONG WINAPI /* DECLSPEC_HOTPATCH */ GetPackageFamilyName( HANDLE process, UINT32
  *         GetPackagesByPackageFamily   (kernelbase.@)
  */
 LONG WINAPI DECLSPEC_HOTPATCH GetPackagesByPackageFamily(const WCHAR *family_name, UINT32 *count,
-                                                         WCHAR *full_names, UINT32 *buffer_len, WCHAR *buffer)
+                                                         WCHAR **full_names, UINT32 *buffer_len, WCHAR *buffer)
 {
-    FIXME( "(%s %p %p %p %p): stub\n", debugstr_w(family_name), count, full_names, buffer_len, buffer );
+    struct package_name_entry { struct package_name_entry *next; WCHAR name[1]; } *entry, *next, *list = NULL;
+    WCHAR name[PACKAGE_FULL_NAME_MAX_LENGTH + 1], family[PACKAGE_FAMILY_NAME_MAX_LENGTH + 1];
+    struct wine_package_data *data = NULL;
+    UINT32 capacity, chars, total = 0, needed = 0, i;
+    DWORD index, length, wait;
+    HANDLE mutex;
+    LONG status;
+    HKEY key;
 
-    if (!count || !buffer_len)
+    TRACE( "(%s %p %p %p %p)\n", debugstr_w(family_name), count, full_names, buffer_len, buffer );
+    if (!family_name || !count || !buffer_len || (!full_names && *count) || (!buffer && *buffer_len))
         return ERROR_INVALID_PARAMETER;
-
-    *count = 0;
-    *buffer_len = 0;
-    return ERROR_SUCCESS;
+    capacity = *count;
+    chars = *buffer_len;
+    if (!(mutex = CreateMutexW( NULL, FALSE, WINE_PACKAGE_DEPLOYMENT_MUTEX ))) return GetLastError();
+    wait = WaitForSingleObject( mutex, INFINITE );
+    if (wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED)
+    {
+        status = wait == WAIT_FAILED ? GetLastError() : ERROR_GEN_FAILURE;
+        CloseHandle( mutex );
+        return status;
+    }
+    status = RegOpenKeyExW( HKEY_CURRENT_USER, WINE_PACKAGE_REGISTRY_KEY, 0, KEY_QUERY_VALUE, &key );
+    if (status == ERROR_FILE_NOT_FOUND) status = ERROR_SUCCESS;
+    else if (!status)
+    {
+        for (index = 0;; ++index)
+        {
+            length = ARRAY_SIZE(name);
+            status = RegEnumValueW( key, index, name, &length, NULL, NULL, NULL, NULL );
+            if (status == ERROR_NO_MORE_ITEMS) { status = ERROR_SUCCESS; break; }
+            if (status) break;
+            status = wine_package_read( key, name, &data );
+            if (status == ERROR_FILE_NOT_FOUND) continue;
+            if (status) break;
+            swprintf( family, ARRAY_SIZE(family), L"%s_%s", wine_package_string( data, data->name ),
+                      wine_package_string( data, data->publisher_id ) );
+            HeapFree( GetProcessHeap(), 0, data );
+            data = NULL;
+            if (wcsicmp( family_name, family )) continue;
+            if (total == UINT_MAX || length >= UINT_MAX - needed)
+            {
+                status = ERROR_ARITHMETIC_OVERFLOW;
+                break;
+            }
+            if (capacity && chars)
+            {
+                if (!(entry = HeapAlloc( GetProcessHeap(), 0, offsetof( struct package_name_entry, name ) +
+                                          (length + 1) * sizeof(WCHAR) )))
+                {
+                    status = ERROR_OUTOFMEMORY;
+                    break;
+                }
+                memcpy( entry->name, name, (length + 1) * sizeof(WCHAR) );
+                entry->next = list;
+                list = entry;
+            }
+            ++total;
+            needed += length + 1;
+        }
+        RegCloseKey( key );
+    }
+    ReleaseMutex( mutex );
+    CloseHandle( mutex );
+    if (!status)
+    {
+        *count = total;
+        *buffer_len = needed;
+        /* A zero name count requests sizes without writing either output buffer. */
+        if ((capacity && capacity < total) || chars < needed) status = ERROR_INSUFFICIENT_BUFFER;
+        else for (entry = list, i = 0; entry; entry = entry->next, ++i)
+        {
+            length = wcslen( entry->name ) + 1;
+            full_names[i] = buffer;
+            memcpy( buffer, entry->name, length * sizeof(WCHAR) );
+            buffer += length;
+        }
+    }
+    while (list)
+    {
+        next = list->next;
+        HeapFree( GetProcessHeap(), 0, list );
+        list = next;
+    }
+    return status;
 }
 
 /***********************************************************************
