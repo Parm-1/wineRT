@@ -1696,6 +1696,182 @@ done:
 }
 
 
+/* This is a Wine syntactic-tag/normalization regression, not a native oracle. */
+static void save_shared_acl( const char *phase, PACL acl )
+{
+    char directory[MAX_PATH], path[MAX_PATH];
+    DWORD written, length;
+    HANDLE file;
+
+    length = GetEnvironmentVariableA( "W4AM_ACL_OUT", directory, sizeof(directory) );
+    if (!length || length >= sizeof(directory) || !acl) return;
+    snprintf( path, sizeof(path), "%s\\%s.dacl.bin", directory, phase );
+    file = CreateFileA( path, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL );
+    ok( file != INVALID_HANDLE_VALUE, "Cannot capture %s, error %lu.\n", phase, GetLastError() );
+    if (file == INVALID_HANDLE_VALUE) return;
+    ok( WriteFile( file, acl, acl->AclSize, &written, NULL ) && written == acl->AclSize,
+        "Cannot write %s.\n", phase );
+    CloseHandle( file );
+}
+
+static void test_shared_package_acl( IPackageManager *manager )
+{
+    static const char *names[] = {"WineTest.Aaa", "WineTest.Bbb", "WineTest.Ccc"};
+    static const WCHAR *files[] = {L"application.exe", L"AppxManifest.xml", L"logo44.png", L"logo150.png"};
+    WCHAR directory[MAX_PATH], path[MAX_PATH], resource[64], uri_path[MAX_PATH + 32];
+    WCHAR full[3][PACKAGE_FULL_NAME_MAX_LENGTH + 1];
+    IUriRuntimeClassFactory *factory = NULL;
+    IUriRuntimeClass *uri = NULL;
+    deployment_async *operation = NULL;
+    HSTRING str = NULL;
+    PACL before = NULL, removed = NULL, after = NULL;
+    BOOL live[3] = {FALSE};
+    char attributes[512], phase[64];
+    HRESULT hr;
+    unsigned int i, j, index;
+    DWORD skipped;
+
+    if (strcmp( winetest_platform, "wine" )) return;
+    GetTempPathW( ARRAY_SIZE(path), path );
+    GetTempFileNameW( path, L"acl", 0, directory );
+    DeleteFileW( directory );
+    if (!CreateDirectoryW( directory, NULL )) return;
+    for (i = 0; i < ARRAY_SIZE(files); ++i)
+    {
+        swprintf( path, ARRAY_SIZE(path), L"%s\\%s", directory, files[i] );
+        if (!i) wcscpy( resource, files[i] );
+        else if (i == 1) wcscpy( resource, L"metadata.xml" );
+        else swprintf( resource, ARRAY_SIZE(resource), L"metadata_%s", files[i] );
+        if (!load_resource( resource, i ? (const WCHAR *)RT_RCDATA : L"TESTDLL", path )) goto done;
+    }
+    WindowsCreateString( L"Windows.Foundation.Uri", 22, &str );
+    hr = RoGetActivationFactory( str, &IID_IUriRuntimeClassFactory, (void **)&factory );
+    WindowsDeleteString( str ); str = NULL;
+    ok( hr == S_OK, "Uri factory returned %#lx.\n", hr );
+    if (FAILED(hr)) goto done;
+    swprintf( uri_path, ARRAY_SIZE(uri_path), L"file:///%s\\AppxManifest.xml", directory );
+    WindowsCreateString( uri_path, wcslen(uri_path), &str );
+    hr = IUriRuntimeClassFactory_CreateUri( factory, str, &uri );
+    WindowsDeleteString( str ); str = NULL;
+    if (FAILED(hr)) goto done;
+    before = copy_named_dacl( directory );
+    save_shared_acl( "shared-before", before );
+    HeapFree( GetProcessHeap(), 0, before ); before = NULL;
+    for (i = 0; i < ARRAY_SIZE(names); ++i)
+    {
+        swprintf( full[i], ARRAY_SIZE(full[i]), L"%S_1.2.3.4_neutral__1dd93kt3jvn14", names[i] );
+        snprintf( attributes, sizeof(attributes), "<Identity Name=\"%s\" Publisher=\"CN=Wine, O=The Wine Project, C=US\" Version=\"1.2.3.4\" ProcessorArchitecture=\"neutral\" />", names[i] );
+        ok( write_identity_manifest( directory, attributes, FALSE ), "Cannot write manifest.\n" );
+        hr = IPackageManager_RegisterPackageAsync( manager, uri, NULL, DeploymentOptions_DevelopmentMode, &operation );
+        if (SUCCEEDED(hr) && operation) hr = await_deployment( operation );
+        ok( hr == S_OK, "Shared register %u returned %#lx.\n", i, hr );
+        trace( "shared register %u returned %#lx\n", i, hr );
+        if (operation) IAsyncOperationWithProgress_DeploymentResult_DeploymentProgress_Release( operation );
+        operation = NULL;
+        if (FAILED(hr)) goto done;
+        live[i] = TRUE;
+        after = copy_named_dacl( directory );
+        snprintf( phase, sizeof(phase), "shared-after-register-%u", i );
+        save_shared_acl( phase, after );
+        HeapFree( GetProcessHeap(), 0, after ); after = NULL;
+        if (i == 1)
+        {
+            /* Reproduce R235 through the public API before adding family C. */
+            before = copy_named_dacl( directory );
+            WindowsCreateString( full[0], wcslen(full[0]), &str );
+            hr = IPackageManager_RemovePackageAsync( manager, str, &operation );
+            WindowsDeleteString( str ); str = NULL;
+            if (SUCCEEDED(hr) && operation) hr = await_deployment( operation );
+            ok( hr == S_OK, "Two-family remove A returned %#lx.\n", hr );
+            trace( "two-family remove A returned %#lx\n", hr );
+            if (operation) IAsyncOperationWithProgress_DeploymentResult_DeploymentProgress_Release( operation );
+            operation = NULL;
+            if (SUCCEEDED(hr)) live[0] = FALSE;
+            removed = copy_named_dacl( directory );
+            save_shared_acl( "two-family-after-remove-A", removed );
+            snprintf( attributes, sizeof(attributes), "<Identity Name=\"%s\" Publisher=\"CN=Wine, O=The Wine Project, C=US\" Version=\"1.2.3.4\" ProcessorArchitecture=\"neutral\" />", names[0] );
+            write_identity_manifest( directory, attributes, FALSE );
+            hr = IPackageManager_RegisterPackageAsync( manager, uri, NULL, DeploymentOptions_DevelopmentMode, &operation );
+            if (SUCCEEDED(hr) && operation) hr = await_deployment( operation );
+            ok( hr == S_OK, "Two-family re-register A returned %#lx.\n", hr );
+            trace( "two-family re-register A returned %#lx\n", hr );
+            if (operation) IAsyncOperationWithProgress_DeploymentResult_DeploymentProgress_Release( operation );
+            operation = NULL;
+            if (SUCCEEDED(hr)) live[0] = TRUE;
+            after = copy_named_dacl( directory );
+            save_shared_acl( "two-family-after-reregister-A", after );
+            if (before && after)
+                ok( before->AclSize == after->AclSize && !memcmp( before, after, before->AclSize ),
+                    "Two-family re-registration changed the ordered DACL.\n" );
+            HeapFree( GetProcessHeap(), 0, before ); before = NULL;
+            HeapFree( GetProcessHeap(), 0, removed ); removed = NULL;
+            HeapFree( GetProcessHeap(), 0, after ); after = NULL;
+        }
+    }
+    /* The first family is now the tail, the second the middle, the third the head. */
+    for (i = 0; i < ARRAY_SIZE(names); ++i)
+    {
+        index = 2 - i;
+        before = copy_named_dacl( directory );
+        WindowsCreateString( full[index], wcslen(full[index]), &str );
+        hr = IPackageManager_RemovePackageAsync( manager, str, &operation );
+        WindowsDeleteString( str ); str = NULL;
+        if (SUCCEEDED(hr) && operation) hr = await_deployment( operation );
+        ok( hr == S_OK, "Shared remove %u returned %#lx.\n", index, hr );
+        trace( "shared remove %u returned %#lx\n", index, hr );
+        if (operation) IAsyncOperationWithProgress_DeploymentResult_DeploymentProgress_Release( operation );
+        operation = NULL;
+        if (SUCCEEDED(hr)) live[index] = FALSE;
+        removed = copy_named_dacl( directory );
+        snprintf( phase, sizeof(phase), "shared-after-remove-%u", index );
+        save_shared_acl( phase, removed );
+        if (SUCCEEDED(hr) && before && removed)
+        {
+            ok( before->AceCount == removed->AceCount + 1, "Removal changed ACE count unexpectedly.\n" );
+            for (j = skipped = 0; j < removed->AceCount; ++j)
+            {
+                if (!equal_test_ace( before, j + skipped, removed, j ) && !skipped) skipped++;
+                ok( equal_test_ace( before, j + skipped, removed, j ), "Removal reordered another ACE.\n" );
+            }
+        }
+        snprintf( attributes, sizeof(attributes), "<Identity Name=\"%s\" Publisher=\"CN=Wine, O=The Wine Project, C=US\" Version=\"1.2.3.4\" ProcessorArchitecture=\"neutral\" />", names[index] );
+        write_identity_manifest( directory, attributes, FALSE );
+        hr = IPackageManager_RegisterPackageAsync( manager, uri, NULL, DeploymentOptions_DevelopmentMode, &operation );
+        if (SUCCEEDED(hr) && operation) hr = await_deployment( operation );
+        ok( hr == S_OK, "Shared re-register %u returned %#lx.\n", index, hr );
+        trace( "shared re-register %u returned %#lx\n", index, hr );
+        if (operation) IAsyncOperationWithProgress_DeploymentResult_DeploymentProgress_Release( operation );
+        operation = NULL;
+        if (SUCCEEDED(hr)) live[index] = TRUE;
+        after = copy_named_dacl( directory );
+        snprintf( phase, sizeof(phase), "shared-after-reregister-%u", index );
+        save_shared_acl( phase, after );
+        if (before && after)
+            ok( before->AclSize == after->AclSize && !memcmp( before, after, before->AclSize ),
+                "Re-registration failed to restore the exact ordered DACL.\n" );
+        HeapFree( GetProcessHeap(), 0, before ); before = NULL;
+        HeapFree( GetProcessHeap(), 0, removed ); removed = NULL;
+        HeapFree( GetProcessHeap(), 0, after ); after = NULL;
+    }
+done:
+    for (i = 0; i < ARRAY_SIZE(live); ++i) if (live[i])
+    {
+        WindowsCreateString( full[i], wcslen(full[i]), &str );
+        hr = IPackageManager_RemovePackageAsync( manager, str, &operation );
+        WindowsDeleteString( str ); str = NULL;
+        if (SUCCEEDED(hr) && operation) hr = await_deployment( operation );
+        trace( "shared cleanup %u returned %#lx\n", i, hr );
+        if (operation) IAsyncOperationWithProgress_DeploymentResult_DeploymentProgress_Release( operation );
+        operation = NULL;
+    }
+    if (uri) IUriRuntimeClass_Release( uri );
+    if (factory) IUriRuntimeClassFactory_Release( factory );
+    HeapFree( GetProcessHeap(), 0, before );
+    HeapFree( GetProcessHeap(), 0, removed );
+    HeapFree( GetProcessHeap(), 0, after );
+    remove_test_directory( directory );
+}
+
 START_TEST(deployment)
 {
     IPackageManager *manager;
@@ -1719,6 +1895,7 @@ START_TEST(deployment)
             ok( hr == S_OK, "Got hr %#lx.\n", hr );
             if (SUCCEEDED(hr))
             {
+                test_shared_package_acl( manager );
                 test_package_registration( manager );
                 test_package_metadata( manager );
                 test_deployment_async( manager );

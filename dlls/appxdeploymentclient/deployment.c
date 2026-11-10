@@ -695,45 +695,296 @@ static BOOL equal_ace( PACL left, DWORD left_index, PACL right, DWORD right_inde
            left_ace->AceSize == right_ace->AceSize && !memcmp( left_ace, right_ace, left_ace->AceSize );
 }
 
-static DWORD find_package_prefixes( PACL acl, PACL prefix, BOOL registered, DWORD *start )
+/* GetAce/IsValidAcl do not establish that a counted SID fits its ACE. Check
+ * the serialized bounds before either is used to inspect untrusted bytes. */
+static BOOL valid_package_acl( PACL acl )
+{
+    SIZE_T offset = sizeof(ACL), sid_size;
+    ACE_HEADER *ace;
+    SID *sid;
+    DWORD i;
+
+    if (!acl) return TRUE;
+    if (acl->AclSize < sizeof(ACL)) return FALSE;
+    for (i = 0; i < acl->AceCount; ++i)
+    {
+        if (offset > acl->AclSize || acl->AclSize - offset < sizeof(*ace)) return FALSE;
+        ace = (ACE_HEADER *)((BYTE *)acl + offset);
+        if (ace->AceSize < sizeof(*ace) || ace->AceSize % sizeof(DWORD) ||
+            ace->AceSize > acl->AclSize - offset) return FALSE;
+        if (ace->AceType == ACCESS_ALLOWED_ACE_TYPE || ace->AceType == ACCESS_DENIED_ACE_TYPE ||
+            ace->AceType == ACCESS_ALLOWED_CALLBACK_ACE_TYPE || ace->AceType == SYSTEM_AUDIT_ACE_TYPE ||
+            ace->AceType == SYSTEM_ALARM_ACE_TYPE || ace->AceType == SYSTEM_MANDATORY_LABEL_ACE_TYPE)
+        {
+            if (ace->AceSize < offsetof(ACCESS_ALLOWED_ACE, SidStart) + offsetof(SID, SubAuthority))
+                return FALSE;
+            sid = (SID *)((BYTE *)ace + offsetof(ACCESS_ALLOWED_ACE, SidStart));
+            sid_size = offsetof(SID, SubAuthority) + sid->SubAuthorityCount * sizeof(DWORD);
+            if (sid->Revision != SID_REVISION || sid->SubAuthorityCount > SID_MAX_SUB_AUTHORITIES ||
+                sid_size > ace->AceSize - offsetof(ACCESS_ALLOWED_ACE, SidStart)) return FALSE;
+        }
+        offset += ace->AceSize;
+    }
+    return IsValidAcl( acl );
+}
+
+struct package_acl_view
+{
+    PACL acl;
+    ACE_HEADER **ordered, **sorted;
+    BOOL stable;
+};
+
+static int compare_package_ace( const void *left, const void *right )
+{
+    const ACE_HEADER *a = *(const ACE_HEADER *const *)left, *b = *(const ACE_HEADER *const *)right;
+
+    if (a->AceSize != b->AceSize) return a->AceSize < b->AceSize ? -1 : 1;
+    return memcmp( a, b, a->AceSize );
+}
+
+/* Keep the comparison count bounded for adversarial ACL order as well. */
+static void sort_package_aces( ACE_HEADER **aces, DWORD count )
+{
+    DWORD start, end, root, child;
+    ACE_HEADER *value;
+
+    if (count < 2) return;
+    start = count / 2;
+    end = count;
+    while (end > 1)
+    {
+        if (start) value = aces[--start];
+        else
+        {
+            value = aces[--end];
+            aces[end] = aces[0];
+        }
+        root = start;
+        while ((child = 2 * root + 1) < end)
+        {
+            if (child + 1 < end && compare_package_ace( &aces[child], &aces[child + 1] ) < 0) child++;
+            if (compare_package_ace( &value, &aces[child] ) >= 0) break;
+            aces[root] = aces[child];
+            root = child;
+        }
+        aces[root] = value;
+    }
+}
+
+static HRESULT index_package_acl( PACL acl, struct package_acl_view *view )
+{
+    ACE_HEADER *ace;
+    DWORD i;
+
+    memset( view, 0, sizeof(*view) );
+    view->acl = acl;
+    view->stable = TRUE;
+    if (!valid_package_acl( acl )) return HRESULT_FROM_WIN32( ERROR_INVALID_ACL );
+    if (!acl || !acl->AceCount) return S_OK;
+    if (!(view->ordered = malloc( 2 * acl->AceCount * sizeof(*view->ordered) ))) return E_OUTOFMEMORY;
+    view->sorted = view->ordered + acl->AceCount;
+    ace = (ACE_HEADER *)(acl + 1);
+    for (i = 0; i < acl->AceCount; ++i)
+    {
+        view->ordered[i] = view->sorted[i] = ace;
+        ace = (ACE_HEADER *)((BYTE *)ace + ace->AceSize);
+    }
+    sort_package_aces( view->sorted, acl->AceCount );
+    for (i = 1; i < acl->AceCount; ++i)
+    {
+        ace = view->sorted[i];
+        if ((ace->AceType == ACCESS_ALLOWED_ACE_TYPE || ace->AceType == ACCESS_DENIED_ACE_TYPE) &&
+            !compare_package_ace( &view->sorted[i - 1], &view->sorted[i] )) view->stable = FALSE;
+    }
+    return S_OK;
+}
+
+static BOOL equal_indexed_ace( const struct package_acl_view *view, DWORD index, PACL prefix, DWORD prefix_index )
+{
+    ACE_HEADER *ace;
+
+    if (!view->acl || index >= view->acl->AceCount || !GetAce( prefix, prefix_index, (void **)&ace )) return FALSE;
+    return !compare_package_ace( &view->ordered[index], &ace );
+}
+
+static DWORD find_package_prefixes( const struct package_acl_view *view, PACL prefix, BOOL registered, DWORD *start )
 {
     DWORD i, j, matches = 0, count = registered ? 10 : 9;
 
-    if (!acl || acl->AceCount < count) return 0;
-    for (j = 0; j <= acl->AceCount - count; ++j)
+    if (!view->acl || view->acl->AceCount < count) return 0;
+    for (j = 0; j <= view->acl->AceCount - count; ++j)
     {
-        for (i = 0; i < 8; ++i) if (!equal_ace( acl, j + i, prefix, i )) break;
+        for (i = 0; i < 8; ++i) if (!equal_indexed_ace( view, j + i, prefix, i )) break;
         if (i != 8) continue;
-        if (registered && !equal_ace( acl, j + 8, prefix, 8 )) continue;
-        if (!equal_ace( acl, j + (registered ? 9 : 8), prefix, 9 )) continue;
+        if (registered && !equal_indexed_ace( view, j + 8, prefix, 8 )) continue;
+        if (!equal_indexed_ace( view, j + (registered ? 9 : 8), prefix, 9 )) continue;
         if (!matches) *start = j;
         matches++;
     }
     return matches;
 }
 
-static DWORD count_equal_aces( PACL acl, PACL prefix, DWORD prefix_index )
+static DWORD count_equal_aces( const struct package_acl_view *view, PACL prefix, DWORD prefix_index )
 {
-    DWORD i, count = 0;
-
-    if (!acl) return 0;
-    for (i = 0; i < acl->AceCount; ++i) if (equal_ace( acl, i, prefix, prefix_index )) count++;
-    return count;
-}
-
-static HRESULT append_ace( PACL target, PACL source, DWORD index )
-{
+    DWORD low = 0, high = view->acl ? view->acl->AceCount : 0, first, middle, count = high;
     ACE_HEADER *ace;
 
-    if (!GetAce( source, index, (void **)&ace )) return HRESULT_FROM_WIN32( GetLastError() );
-    if (!AddAce( target, target->AclRevision, MAXDWORD, ace, ace->AceSize ))
-        return HRESULT_FROM_WIN32( GetLastError() );
-    return S_OK;
+    GetAce( prefix, prefix_index, (void **)&ace );
+    while (low < high)
+    {
+        middle = low + (high - low) / 2;
+        if (compare_package_ace( &view->sorted[middle], &ace ) < 0) low = middle + 1;
+        else high = middle;
+    }
+    first = low;
+    high = count;
+    while (low < high)
+    {
+        middle = low + (high - low) / 2;
+        if (compare_package_ace( &view->sorted[middle], &ace ) <= 0) low = middle + 1;
+        else high = middle;
+    }
+    return low - first;
 }
 
-static HRESULT create_updated_acl( PACL original, PACL prefix, BOOL add, PACL *result, BOOL *changed )
+/* These are syntactic tags, not authenticated ownership. In particular an
+ * identical user-authored tag cannot be distinguished from a producer tag. */
+static BOOL package_tag_candidate( const struct package_acl_view *view, DWORD index, PACL prefix )
+{
+    ACCESS_ALLOWED_ACE *ace, *callback;
+    SID *sid;
+    SID_IDENTIFIER_AUTHORITY authority = {SECURITY_APP_PACKAGE_AUTHORITY};
+
+    if (index >= view->acl->AceCount) return FALSE;
+    ace = (ACCESS_ALLOWED_ACE *)view->ordered[index];
+    if (ace->Header.AceType == ACCESS_ALLOWED_CALLBACK_ACE_TYPE)
+    {
+        GetAce( prefix, 7, (void **)&callback );
+        return EqualSid( &ace->SidStart, &callback->SidStart );
+    }
+    if (ace->Header.AceType != ACCESS_ALLOWED_ACE_TYPE) return FALSE;
+    sid = (SID *)&ace->SidStart;
+    return sid->SubAuthorityCount == SECURITY_APP_PACKAGE_RID_COUNT &&
+           !memcmp( &sid->IdentifierAuthority, &authority, sizeof(authority) ) &&
+           sid->SubAuthority[0] == PACKAGE_REGISTRATION_RID;
+}
+
+/* Read only the source-form callback envelope. Rebuilding and comparing the
+ * complete ACE checks flags, masks, opcodes, lengths and zero padding. */
+static HRESULT prefix_from_callback( const struct package_acl_view *view, DWORD index, PACL model, PACL *result )
+{
+    WCHAR family[PACKAGE_FAMILY_NAME_MAX_LENGTH + 1];
+    ACCESS_ALLOWED_ACE *ace, *callback;
+    const BYTE *cursor, *end;
+    DWORD size, i;
+    HRESULT hr;
+
+    *result = NULL;
+    if (index >= view->acl->AceCount) goto invalid;
+    ace = (ACCESS_ALLOWED_ACE *)view->ordered[index];
+    GetAce( model, 7, (void **)&callback );
+    if (ace->Header.AceType != ACCESS_ALLOWED_CALLBACK_ACE_TYPE ||
+        !EqualSid( &ace->SidStart, &callback->SidStart )) goto invalid;
+    cursor = (BYTE *)&ace->SidStart + GetLengthSid( &ace->SidStart );
+    end = (BYTE *)ace + ace->Header.AceSize;
+    size = 4 + 1 + sizeof(DWORD) + (ARRAY_SIZE(package_condition_attribute) - 1) * sizeof(WCHAR) + 1;
+    if (end - cursor < size + sizeof(DWORD)) goto invalid;
+    cursor += size;
+    memcpy( &size, cursor, sizeof(size) );
+    cursor += sizeof(size);
+    if (!size || size % sizeof(WCHAR) || size > sizeof(family) - sizeof(WCHAR) || end - cursor < size)
+        goto invalid;
+    memcpy( family, cursor, size );
+    for (i = 0; i < size / sizeof(WCHAR); ++i) if (!family[i]) goto invalid;
+    family[i] = 0;
+    if (FAILED(hr = create_package_prefix( family, result ))) return hr;
+    if (equal_indexed_ace( view, index, *result, 7 )) return S_OK;
+    free( *result );
+    *result = NULL;
+invalid:
+    return HRESULT_FROM_WIN32( ERROR_INVALID_ACL );
+}
+
+/* Normalizing successive prepends produces C[7] Q1 R1? W Q2 R2? ... .
+ * Recognize that ordered region, followed by an opaque tag-free suffix. */
+static HRESULT find_normalized_package( const struct package_acl_view *view, PACL target, DWORD *insert, DWORD *skip, BOOL *found )
+{
+    PACL current = NULL, *families = NULL;
+    ACE_HEADER **registrations = NULL;
+    PACL acl = view->acl;
+    DWORD i, j, count = 0, position = 7, registration;
+    BOOL first = TRUE;
+    HRESULT hr = HRESULT_FROM_WIN32( ERROR_INVALID_ACL );
+
+    *found = FALSE;
+    if (!acl || acl->AceCount < 9) return S_OK;
+    for (i = 0; i < 7; ++i) if (!equal_indexed_ace( view, i, target, i )) return S_OK;
+    /* Each callback consumes at least an ACE header; the count was validated
+     * against the serialized ACL before these bounded arrays are allocated. */
+    if (!(families = calloc( acl->AceCount, sizeof(*families) ))) return E_OUTOFMEMORY;
+    if (!(registrations = malloc( acl->AceCount * sizeof(*registrations) )))
+    {
+        free( families );
+        return E_OUTOFMEMORY;
+    }
+    do
+    {
+        if (FAILED(hr = prefix_from_callback( view, position, target, &current ))) goto done;
+        GetAce( current, 8, (void **)&registrations[count] );
+        families[count++] = current;
+        current = NULL;
+        if (count_equal_aces( view, families[count - 1], 7 ) != 1) goto invalid;
+        registration = count_equal_aces( view, families[count - 1], 8 );
+        if (registration > 1 || (registration &&
+            !equal_indexed_ace( view, position + 1, families[count - 1], 8 ))) goto invalid;
+        if (equal_ace( families[count - 1], 7, target, 7 ))
+        {
+            *found = TRUE;
+            *insert = position + 1;
+            *skip = registration ? position + 1 : MAXDWORD;
+        }
+        position += 1 + registration;
+        if (first)
+        {
+            if (!equal_indexed_ace( view, position, target, 9 )) goto invalid;
+            position++;
+            first = FALSE;
+        }
+    } while (position < acl->AceCount && package_tag_candidate( view, position, target ));
+    /* A later tag or another common ACE is not part of this grammar. */
+    for (i = position; i < acl->AceCount; ++i)
+    {
+        if (package_tag_candidate( view, i, target )) goto invalid;
+        for (j = 0; j < 7; ++j) if (equal_indexed_ace( view, i, target, j )) goto invalid;
+        if (equal_indexed_ace( view, i, target, 9 )) goto invalid;
+    }
+    sort_package_aces( registrations, count );
+    for (i = 1; i < count; ++i)
+        if (!compare_package_ace( &registrations[i - 1], &registrations[i] )) goto invalid;
+    hr = S_OK;
+    goto done;
+invalid:
+    hr = HRESULT_FROM_WIN32( ERROR_INVALID_ACL );
+done:
+    free( current );
+    for (i = 0; i < count; ++i) free( families[i] );
+    free( families );
+    free( registrations );
+    return hr;
+}
+
+static void copy_package_ace( PACL acl, BYTE **cursor, const ACE_HEADER *ace )
+{
+    memcpy( *cursor, ace, ace->AceSize );
+    *cursor += ace->AceSize;
+    acl->AceCount++;
+}
+
+static HRESULT create_updated_acl_indexed( const struct package_acl_view *view, PACL prefix, BOOL add, PACL *result, BOOL *changed )
 {
     enum package_acl_action action = PACKAGE_ACL_NONE;
+    PACL original = view->acl;
     DWORD i, skip = MAXDWORD, insert = MAXDWORD, prefix_start = 0, persistent_start = 0;
     DWORD registered_prefixes, persistent_prefixes, registration_aces, callback_aces;
     DWORD count = original ? original->AceCount : 0;
@@ -741,18 +992,33 @@ static HRESULT create_updated_acl( PACL original, PACL prefix, BOOL add, PACL *r
     ACE_HEADER *ace;
     PACL acl;
     HRESULT hr;
+    BOOL normalized = FALSE;
+    BYTE *cursor;
 
     *result = NULL;
     *changed = FALSE;
-    if (original && !IsValidAcl( original )) return HRESULT_FROM_WIN32( ERROR_INVALID_ACL );
-    registered_prefixes = find_package_prefixes( original, prefix, TRUE, &prefix_start );
-    persistent_prefixes = find_package_prefixes( original, prefix, FALSE, &persistent_start );
-    registration_aces = count_equal_aces( original, prefix, 8 );
-    callback_aces = count_equal_aces( original, prefix, 7 );
+
+    registered_prefixes = find_package_prefixes( view, prefix, TRUE, &prefix_start );
+    persistent_prefixes = find_package_prefixes( view, prefix, FALSE, &persistent_start );
+    registration_aces = count_equal_aces( view, prefix, 8 );
+    callback_aces = count_equal_aces( view, prefix, 7 );
     if (registered_prefixes > 1 || persistent_prefixes > 1 ||
         (registered_prefixes && persistent_prefixes))
         return HRESULT_FROM_WIN32( ERROR_INVALID_ACL );
-    if (add)
+    if (!registered_prefixes && !persistent_prefixes && (registration_aces || callback_aces))
+    {
+        if (FAILED(hr = find_normalized_package( view, prefix, &insert, &skip, &normalized ))) return hr;
+        if (normalized)
+        {
+            if (!view->stable) return HRESULT_FROM_WIN32( ERROR_INVALID_ACL );
+            if (callback_aces != 1 || registration_aces != (skip != MAXDWORD))
+                return HRESULT_FROM_WIN32( ERROR_INVALID_ACL );
+            if (add == (skip != MAXDWORD)) return S_OK;
+            action = add ? PACKAGE_ACL_INSERT_SID : PACKAGE_ACL_REMOVE_SID;
+            if (add) skip = MAXDWORD;
+        }
+    }
+    if (!normalized && add)
     {
         if (registered_prefixes)
         {
@@ -773,7 +1039,7 @@ static HRESULT create_updated_acl( PACL original, PACL prefix, BOOL add, PACL *r
             action = PACKAGE_ACL_PREPEND;
         }
     }
-    else
+    else if (!normalized)
     {
         if (registered_prefixes)
         {
@@ -797,7 +1063,7 @@ static HRESULT create_updated_acl( PACL original, PACL prefix, BOOL add, PACL *r
     for (i = 0; i < count; ++i)
     {
         if (i == skip) continue;
-        if (!GetAce( original, i, (void **)&ace )) return HRESULT_FROM_WIN32( GetLastError() );
+        ace = view->ordered[i];
         size += ace->AceSize;
     }
     if (action == PACKAGE_ACL_PREPEND)
@@ -818,12 +1084,22 @@ static HRESULT create_updated_acl( PACL original, PACL prefix, BOOL add, PACL *r
         hr = HRESULT_FROM_WIN32( GetLastError() );
         goto failed;
     }
+    cursor = (BYTE *)(acl + 1);
     if (action == PACKAGE_ACL_PREPEND)
-        for (i = 0; i < prefix->AceCount; ++i) if (FAILED(hr = append_ace( acl, prefix, i ))) goto failed;
-    for (i = 0; i < count; ++i)
+        for (i = 0; i < prefix->AceCount; ++i)
+        {
+            GetAce( prefix, i, (void **)&ace );
+            copy_package_ace( acl, &cursor, ace );
+        }
+    /* Include count itself so insertion after the last callback is explicit. */
+    for (i = 0; i <= count; ++i)
     {
-        if (action == PACKAGE_ACL_INSERT_SID && i == insert && FAILED(hr = append_ace( acl, prefix, 8 ))) goto failed;
-        if (i != skip && FAILED(hr = append_ace( acl, original, i ))) goto failed;
+        if (action == PACKAGE_ACL_INSERT_SID && i == insert)
+        {
+            GetAce( prefix, 8, (void **)&ace );
+            copy_package_ace( acl, &cursor, ace );
+        }
+        if (i < count && i != skip) copy_package_ace( acl, &cursor, view->ordered[i] );
     }
     if (!IsValidAcl( acl ))
     {
@@ -835,6 +1111,20 @@ static HRESULT create_updated_acl( PACL original, PACL prefix, BOOL add, PACL *r
     return S_OK;
 failed:
     free( acl );
+    return hr;
+}
+
+static HRESULT create_updated_acl( PACL original, PACL prefix, BOOL add, PACL *result, BOOL *changed )
+{
+    struct package_acl_view view;
+    HRESULT hr;
+
+    *result = NULL;
+    *changed = FALSE;
+    if (!valid_package_acl( prefix )) return HRESULT_FROM_WIN32( ERROR_INVALID_ACL );
+    if (FAILED(hr = index_package_acl( original, &view ))) return hr;
+    hr = create_updated_acl_indexed( &view, prefix, add, result, changed );
+    free( view.ordered );
     return hr;
 }
 
