@@ -202,7 +202,7 @@ failed:
     return hr;
 }
 
-enum manifest_section { SECTION_NONE, SECTION_APPLICATIONS, SECTION_DEPENDENCIES };
+enum manifest_section { SECTION_NONE, SECTION_APPLICATIONS, SECTION_DEPENDENCIES, SECTION_PROPERTIES };
 
 static HRESULT read_element( IXmlReader *reader, struct manifest *manifest,
                              BOOL *root, enum manifest_section *section )
@@ -228,6 +228,7 @@ static HRESULT read_element( IXmlReader *reader, struct manifest *manifest,
         if (xml_string_equal( name, name_len, L"Identity" )) return read_identity( reader, manifest );
         else if (xml_string_equal( name, name_len, L"Applications" )) *section = SECTION_APPLICATIONS;
         else if (xml_string_equal( name, name_len, L"Dependencies" )) *section = SECTION_DEPENDENCIES;
+        else if (xml_string_equal( name, name_len, L"Properties" )) *section = SECTION_PROPERTIES;
         else if (xml_string_equal( name, name_len, L"Extensions" ))
         {
             FIXME( "Package extensions are not supported.\n" );
@@ -257,17 +258,79 @@ static HRESULT read_element( IXmlReader *reader, struct manifest *manifest,
     return S_OK;
 }
 
+/* Only explicit false values can be treated as ordinary packages. Keep the
+ * token across text/CDATA nodes without allocating or consuming reader nodes. */
+struct framework_value
+{
+    WCHAR text[5];
+    UINT length;
+    BOOL active, trailing_space;
+};
+
+static HRESULT read_framework( IXmlReader *reader, XmlNodeType type, enum manifest_section section,
+                               struct framework_value *value )
+{
+    const WCHAR *text, *name, *ns;
+    UINT len, name_len, ns_len, depth, i;
+    HRESULT hr;
+
+    if (FAILED(hr = IXmlReader_GetDepth( reader, &depth ))) return hr;
+    if (value->active)
+    {
+        if (type == XmlNodeType_Element) return E_NOTIMPL;
+        /* Nested starts are rejected above. The reader verifies matching end
+         * tags before reporting this node, so it closes Framework. */
+        if (type == XmlNodeType_EndElement)
+        {
+            value->active = FALSE;
+            return xml_string_equal( value->text, value->length, L"false" ) ||
+                   xml_string_equal( value->text, value->length, L"0" ) ? S_OK : E_NOTIMPL;
+        }
+        if (type != XmlNodeType_Text && type != XmlNodeType_CDATA && type != XmlNodeType_Whitespace)
+            return S_OK;
+        if (FAILED(hr = IXmlReader_GetValue( reader, &text, &len ))) return hr;
+        for (i = 0; i < len; ++i)
+        {
+            if (text[i] == ' ' || text[i] == '\t' || text[i] == '\r' || text[i] == '\n')
+            {
+                if (value->length) value->trailing_space = TRUE;
+            }
+            else
+            {
+                if (value->trailing_space || value->length == ARRAY_SIZE(value->text)) return E_NOTIMPL;
+                value->text[value->length++] = text[i];
+            }
+        }
+    }
+    else if (type == XmlNodeType_Element && depth == 2 && section == SECTION_PROPERTIES)
+    {
+        if (FAILED(hr = IXmlReader_GetLocalName( reader, &name, &name_len )) ||
+            FAILED(hr = IXmlReader_GetNamespaceUri( reader, &ns, &ns_len ))) return hr;
+        if (xml_string_equal( name, name_len, L"Framework" ) &&
+            xml_string_equal( ns, ns_len, manifest_namespace ))
+        {
+            if (IXmlReader_IsEmptyElement( reader )) return E_NOTIMPL;
+            memset( value, 0, sizeof(*value) );
+            value->active = TRUE;
+        }
+    }
+    return S_OK;
+}
+
 static HRESULT read_manifest( IXmlReader *reader, struct manifest *manifest, HRESULT *extended_error )
 {
     enum manifest_section section = SECTION_NONE;
+    struct framework_value framework = {0};
     HRESULT hr, validation = S_OK;
     BOOL root = FALSE;
     XmlNodeType type;
 
     while ((hr = IXmlReader_Read( reader, &type )) == S_OK)
     {
-        if (type != XmlNodeType_Element || FAILED(validation)) continue;
-        validation = read_element( reader, manifest, &root, &section );
+        if (FAILED(validation)) continue;
+        validation = read_framework( reader, type, section, &framework );
+        if (SUCCEEDED(validation) && type == XmlNodeType_Element)
+            validation = read_element( reader, manifest, &root, &section );
         if (validation == E_OUTOFMEMORY) return validation;
     }
     /* Report a malformed XML document before a schema error in an earlier node.

@@ -21,6 +21,7 @@
 #include "roapi.h"
 #include "weakreference.h"
 #include "winstring.h"
+#include "xmllite.h"
 #define WIDL_using_Windows_Foundation
 #define WIDL_using_Windows_Foundation_Collections
 #define WIDL_using_Windows_ApplicationModel
@@ -180,7 +181,7 @@ static void remove_test_directory( const WCHAR *directory )
     ok( RemoveDirectoryW( directory ), "Failed to remove test directory %s, error %lu.\n", wine_dbgstr_w(directory), GetLastError() );
 }
 
-static HRESULT await_deployment( deployment_async *operation )
+static HRESULT await_deployment_result( deployment_async *operation, HRESULT *extended_error )
 {
     IDeploymentResult *result = NULL;
     AsyncStatus status = Started;
@@ -188,6 +189,7 @@ static HRESULT await_deployment( deployment_async *operation )
     IAsyncInfo *info;
     DWORD start;
 
+    *extended_error = E_FAIL;
     hr = IAsyncOperationWithProgress_DeploymentResult_DeploymentProgress_QueryInterface( operation, &IID_IAsyncInfo, (void **)&info );
     ok( hr == S_OK, "Got hr %#lx.\n", hr );
     if (FAILED(hr)) return hr;
@@ -217,12 +219,21 @@ static HRESULT await_deployment( deployment_async *operation )
     {
         hr = IDeploymentResult_get_ExtendedErrorCode( result, &extended );
         ok( hr == S_OK, "Got hr %#lx.\n", hr );
-        ok( extended == error, "Got extended error %#lx, operation error %#lx.\n", extended, error );
+        *extended_error = extended;
         IDeploymentResult_Release( result );
     }
     hr = IAsyncInfo_Close( info );
     ok( hr == S_OK, "Got hr %#lx.\n", hr );
     IAsyncInfo_Release( info );
+    return error;
+}
+
+static HRESULT await_deployment( deployment_async *operation )
+{
+    HRESULT error, extended;
+
+    error = await_deployment_result( operation, &extended );
+    ok( extended == error, "Got extended error %#lx, operation error %#lx.\n", extended, error );
     return error;
 }
 
@@ -946,6 +957,162 @@ static void check_package_family_enumeration( const WCHAR *family, const WCHAR *
     HeapFree( GetProcessHeap(), 0, names );
 }
 
+/* Replace only the Properties payload in the owned metadata fixture. */
+static BOOL write_framework_manifest( const WCHAR *directory, const char *property, BOOL malformed )
+{
+    HMODULE module = GetModuleHandleW( NULL );
+    HRSRC resource = FindResourceW( module, L"metadata.xml", (const WCHAR *)RT_RCDATA );
+    WCHAR path[MAX_PATH];
+    const char *data;
+    char *copy, *end;
+    DWORD size, written;
+    HANDLE file;
+    BOOL ret;
+
+    if (!resource) return FALSE;
+    size = SizeofResource( module, resource );
+    data = LockResource( LoadResource( module, resource ) );
+    if (!(copy = HeapAlloc( GetProcessHeap(), 0, size + 1 ))) return FALSE;
+    memcpy( copy, data, size );
+    copy[size] = 0;
+    end = strstr( copy, "</Properties>" );
+    if (!end)
+    {
+        HeapFree( GetProcessHeap(), 0, copy );
+        return FALSE;
+    }
+    swprintf( path, ARRAY_SIZE(path), L"%s\\AppxManifest.xml", directory );
+    file = CreateFileW( path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL );
+    ret = file != INVALID_HANDLE_VALUE;
+    if (ret)
+    {
+        ret = WriteFile( file, copy, end - copy, &written, NULL ) && written == end - copy &&
+              WriteFile( file, property, strlen(property), &written, NULL ) && written == strlen(property);
+        if (ret && malformed)
+            ret = WriteFile( file, "<mismatched></other>", 20, &written, NULL ) && written == 20;
+        ret = ret && WriteFile( file, end, size - (end - copy), &written, NULL ) && written == size - (end - copy);
+        CloseHandle( file );
+    }
+    HeapFree( GetProcessHeap(), 0, copy );
+    return ret;
+}
+
+static void test_framework_registration( IPackageManager *manager, IUriRuntimeClass *uri,
+                                         const WCHAR *directory, BOOL existing )
+{
+    static const WCHAR full_name[] = L"WineTest.Metadata_1.2.3.4_neutral__1dd93kt3jvn14";
+    static const struct
+    {
+        const char *property;
+        HRESULT error;
+        BOOL malformed;
+    } tests[] =
+    {
+        {"", S_OK},
+        {"<Framework>false</Framework>", S_OK},
+        {"<Framework>0</Framework>", S_OK},
+        {"<Framework> \t\r\nfalse \n</Framework>", S_OK},
+        {"<Framework>fa<![CDATA[l]]><!--split-->se</Framework>", S_OK},
+        {"<Framework><![CDATA[ \t0\n]]></Framework>", S_OK},
+        {"<f:Framework xmlns:f=\"http://schemas.microsoft.com/appx/manifest/foundation/windows10\">false</f:Framework>", S_OK},
+        {"<Framework xmlns=\"urn:wine:foreign\">true</Framework>", S_OK},
+        {"<DisplayName><Framework>true</Framework></DisplayName>", S_OK},
+        {"<Framework>false</Framework><Framework>0</Framework>", S_OK},
+        {"<Framework>false</Framework><DisplayName>after</DisplayName>", S_OK},
+        {"<Framework>true</Framework>", E_NOTIMPL},
+        {"<Framework>1</Framework>", E_NOTIMPL},
+        {"<Framework>tr<![CDATA[u]]><!--split-->e</Framework>", E_NOTIMPL},
+        {"<f:Framework xmlns:f=\"http://schemas.microsoft.com/appx/manifest/foundation/windows10\">1</f:Framework>", E_NOTIMPL},
+        {"<Framework/>", E_NOTIMPL},
+        {"<Framework></Framework>", E_NOTIMPL},
+        {"<Framework> \t\n</Framework>", E_NOTIMPL},
+        {"<Framework>unknown</Framework>", E_NOTIMPL},
+        {"<Framework>FALSE</Framework>", E_NOTIMPL},
+        {"<Framework>fal se</Framework>", E_NOTIMPL},
+        {"<Framework>false<x/></Framework>", E_NOTIMPL},
+        {"<Framework><x/>false</Framework>", E_NOTIMPL},
+        {"<Framework>true</Framework><Framework>false</Framework>", E_NOTIMPL},
+        {"<Framework>false</Framework><Framework>true</Framework>", E_NOTIMPL},
+        {"<Framework>true</Framework>", APPX_E_INVALID_MANIFEST, TRUE},
+        {"<Framework>false</Framework>", APPX_E_INVALID_MANIFEST, TRUE},
+    };
+    LONG (WINAPI *get_path)( const WCHAR *, UINT32 *, WCHAR * );
+    deployment_async *operation;
+    BYTE before_data[4096], after_data[4096];
+    DWORD before_size, after_size, before_type, after_type;
+    LSTATUS before_status, after_status;
+    PACL before, after;
+    HSTRING full;
+    HRESULT hr, extended;
+    UINT32 length;
+    unsigned int i;
+    LONG ret;
+
+    /* E_NOTIMPL here documents Wine's unsupported feature boundary, not a
+     * Windows HRESULT contract or framework deployment support. */
+    if (strcmp( winetest_platform, "wine" )) return;
+    get_path = (void *)GetProcAddress( GetModuleHandleW(L"kernel32.dll"), "GetPackagePathByFullName" );
+    WindowsCreateString( full_name, ARRAY_SIZE(full_name) - 1, &full );
+    for (i = 0; i < ARRAY_SIZE(tests); ++i)
+    {
+        if (existing && tests[i].error == S_OK) continue;
+        winetest_push_context( "Framework %u, existing %u", i, existing );
+        before = copy_named_dacl( directory );
+        before_size = sizeof(before_data);
+        before_status = RegGetValueW( HKEY_CURRENT_USER, L"Software\\Wine\\AppModel\\Packages", full_name,
+                                      RRF_RT_ANY, &before_type, before_data, &before_size );
+        ok( before_status == (existing ? ERROR_SUCCESS : ERROR_FILE_NOT_FOUND), "Got catalog status %ld.\n", before_status );
+        ok( write_framework_manifest( directory, tests[i].property, tests[i].malformed ), "Failed to write manifest.\n" );
+        operation = NULL;
+        hr = IPackageManager_RegisterPackageAsync( manager, uri, NULL, DeploymentOptions_DevelopmentMode, &operation );
+        ok( hr == S_OK && operation, "Got hr %#lx, operation %p.\n", hr, operation );
+        if (SUCCEEDED(hr) && operation)
+        {
+            hr = await_deployment_result( operation, &extended );
+            trace( "operation %#lx, extended %#lx, expected %#lx.\n", hr, extended, tests[i].error );
+            ok( hr == tests[i].error, "Got operation error %#lx, expected %#lx.\n", hr, tests[i].error );
+            if (tests[i].malformed)
+                ok( extended == WC_E_ELEMENTMATCH, "Expected XML tag mismatch, got %#lx.\n", extended );
+            else ok( extended == hr, "Got extended error %#lx, operation error %#lx.\n", extended, hr );
+            IAsyncOperationWithProgress_DeploymentResult_DeploymentProgress_Release( operation );
+            after = copy_named_dacl( directory );
+            if (FAILED(tests[i].error) && before && after)
+                ok( before->AclSize == after->AclSize && !memcmp( before, after, before->AclSize ), "Rejection changed DACL.\n" );
+            HeapFree( GetProcessHeap(), 0, after );
+            after_size = sizeof(after_data);
+            after_status = RegGetValueW( HKEY_CURRENT_USER, L"Software\\Wine\\AppModel\\Packages", full_name,
+                                         RRF_RT_ANY, &after_type, after_data, &after_size );
+            if (FAILED(tests[i].error))
+            {
+                ok( after_status == before_status, "Rejection changed catalog status %ld to %ld.\n", before_status, after_status );
+                if (!before_status && !after_status)
+                    ok( before_type == after_type && before_size == after_size && !memcmp( before_data, after_data, before_size ),
+                        "Rejection changed catalog data.\n" );
+            }
+            length = 0;
+            ret = get_path( full_name, &length, NULL );
+            ok( ret == (existing || SUCCEEDED(tests[i].error) ? ERROR_INSUFFICIENT_BUFFER : ERROR_NOT_FOUND),
+                "Unexpected catalog result %ld.\n", ret );
+            if (!existing && SUCCEEDED(hr))
+            {
+                operation = NULL;
+                hr = IPackageManager_RemovePackageAsync( manager, full, &operation );
+                ok( hr == S_OK && operation, "Got cleanup hr %#lx, operation %p.\n", hr, operation );
+                if (SUCCEEDED(hr) && operation)
+                {
+                    hr = await_deployment( operation );
+                    ok( hr == S_OK, "Cleanup removal returned %#lx.\n", hr );
+                    IAsyncOperationWithProgress_DeploymentResult_DeploymentProgress_Release( operation );
+                }
+            }
+        }
+        HeapFree( GetProcessHeap(), 0, before );
+        winetest_pop_context();
+    }
+    ok( write_framework_manifest( directory, "", FALSE ), "Failed to restore ordinary manifest.\n" );
+    WindowsDeleteString( full );
+}
+
 static void test_package_registration( IPackageManager *manager )
 {
     static const WCHAR full_name[] = L"WineTest.Metadata_1.2.3.4_neutral__1dd93kt3jvn14";
@@ -1030,6 +1197,7 @@ static void test_package_registration( IPackageManager *manager )
     check_package_family_enumeration( L"WineTest.Metadata_1dd93kt3jvn14", full_name );
     registered_dacl = copy_named_dacl( temp );
     check_registered_dacl( before_dacl, registered_dacl );
+    test_framework_registration( manager, uri, temp, TRUE );
 
     length = 0;
     ret = get_path( full_name, &length, NULL );
@@ -1063,6 +1231,7 @@ static void test_package_registration( IPackageManager *manager )
     length = 0;
     ret = get_path( full_name, &length, NULL );
     ok( ret == ERROR_NOT_FOUND, "Got ret %ld.\n", ret );
+    test_framework_registration( manager, uri, temp, FALSE );
 
     IUriRuntimeClass_Release( uri ); uri = NULL;
     swprintf( uri_path, ARRAY_SIZE(uri_path), L"file:///%s\\missing.xml", temp );
