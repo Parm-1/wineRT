@@ -860,6 +860,79 @@ done:
     else if (registered) trace( "Retaining registered package directory %s.\n", wine_dbgstr_w(temp) );
 }
 
+static void check_package_family_enumeration( const WCHAR *family, const WCHAR *full_name )
+{
+    LONG (WINAPI *get_packages)( const WCHAR *, UINT32 *, WCHAR **, UINT32 *, WCHAR * );
+    UINT32 count = 0, length = 0, capacity, chars, i;
+    WCHAR **names, *buffer;
+    BOOL found = FALSE;
+    LONG ret;
+
+    get_packages = (void *)GetProcAddress( GetModuleHandleW( L"kernel32.dll" ), "GetPackagesByPackageFamily" );
+    if (!get_packages)
+    {
+        win_skip( "GetPackagesByPackageFamily is not available.\n" );
+        return;
+    }
+    ret = get_packages( family, &count, NULL, &length, NULL );
+    ok( ret == ERROR_INSUFFICIENT_BUFFER, "Got ret %ld.\n", ret );
+    ok( count && length, "Got count %u, length %u.\n", count, length );
+    if (ret != ERROR_INSUFFICIENT_BUFFER || !count || !length) return;
+    names = HeapAlloc( GetProcessHeap(), 0, count * sizeof(*names) );
+    buffer = HeapAlloc( GetProcessHeap(), 0, length * sizeof(*buffer) );
+    ok( !!names && !!buffer, "Failed to allocate enumeration buffers.\n" );
+    if (names && buffer)
+    {
+        capacity = count;
+        chars = length;
+        ret = get_packages( family, &capacity, names, &chars, buffer );
+        ok( ret == ERROR_SUCCESS, "Got ret %ld.\n", ret );
+        ok( capacity <= count && chars <= length, "Got count %u, length %u.\n", capacity, chars );
+        if (!ret && capacity <= count && chars <= length)
+        {
+            for (i = 0; i < capacity; ++i)
+            {
+                BOOL in_buffer = (ULONG_PTR)names[i] >= (ULONG_PTR)buffer &&
+                                  (ULONG_PTR)names[i] < (ULONG_PTR)(buffer + chars) &&
+                                  !((ULONG_PTR)names[i] % sizeof(WCHAR));
+                UINT32 j, remaining;
+
+                ok( in_buffer, "Name %u is outside the buffer.\n", i );
+                if (!in_buffer) continue;
+                remaining = buffer + chars - names[i];
+                for (j = 0; j < remaining && names[i][j]; ++j) /* nothing */;
+                ok( j < remaining, "Name %u is not terminated.\n", i );
+                if (j < remaining && !wcscmp( names[i], full_name )) found = TRUE;
+            }
+            ok( found, "Registered package %s was not enumerated.\n", wine_dbgstr_w(full_name) );
+        }
+        for (i = 0; i < count; ++i) names[i] = (WCHAR *)0xdeadbeef;
+        memset( buffer, 0xcc, length * sizeof(*buffer) );
+        capacity = 0;
+        chars = length;
+        ret = get_packages( family, &capacity, names, &chars, buffer );
+        ok( ret == ERROR_SUCCESS, "Got ret %ld for a zero name count.\n", ret );
+        ok( capacity == count && chars == length, "Got count %u, length %u.\n", capacity, chars );
+        for (i = 0; i < count; ++i) ok( names[i] == (WCHAR *)0xdeadbeef, "Name %u was written.\n", i );
+        for (i = 0; i < length; ++i) if (buffer[i] != 0xcccc) break;
+        ok( i == length, "Character buffer was written at %u.\n", i );
+        capacity = 0;
+        chars = length;
+        ret = get_packages( family, &capacity, NULL, &chars, buffer );
+        ok( ret == ERROR_SUCCESS, "Got ret %ld with no name array.\n", ret );
+        ok( capacity == count && chars == length, "Got count %u, length %u.\n", capacity, chars );
+        for (i = 0; i < length; ++i) if (buffer[i] != 0xcccc) break;
+        ok( i == length, "Character buffer was written at %u.\n", i );
+        capacity = count;
+        chars = length - 1;
+        ret = get_packages( family, &capacity, names, &chars, buffer );
+        ok( ret == ERROR_INSUFFICIENT_BUFFER, "Got ret %ld for a short character buffer.\n", ret );
+        ok( capacity == count && chars == length, "Got count %u, length %u.\n", capacity, chars );
+    }
+    HeapFree( GetProcessHeap(), 0, buffer );
+    HeapFree( GetProcessHeap(), 0, names );
+}
+
 static void test_package_registration( IPackageManager *manager )
 {
     static const WCHAR full_name[] = L"WineTest.Metadata_1.2.3.4_neutral__1dd93kt3jvn14";
@@ -941,6 +1014,7 @@ static void test_package_registration( IPackageManager *manager )
     ok( hr == S_OK, "Registration returned %#lx.\n", hr );
     if (FAILED(hr)) goto done;
     registered = TRUE;
+    check_package_family_enumeration( L"WineTest.Metadata_1dd93kt3jvn14", full_name );
     registered_dacl = copy_named_dacl( temp );
     check_registered_dacl( before_dacl, registered_dacl );
 

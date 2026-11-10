@@ -136,6 +136,8 @@ LONG WINAPI GetCurrentPackagePath(UINT32 *length, WCHAR *path);
 LONG WINAPI GetPackageFamilyName(HANDLE process, UINT32 *length, WCHAR *name);
 LONG WINAPI GetPackageFullName(HANDLE process, UINT32 *length, WCHAR *name);
 LONG WINAPI GetPackagePathByFullName(const WCHAR *name, UINT32 *length, WCHAR *path);
+LONG WINAPI GetPackagesByPackageFamily(const WCHAR *family_name, UINT32 *count, WCHAR **full_names,
+                                      UINT32 *buffer_length, WCHAR *buffer);
 LONG WINAPI PackageFullNameFromId(const PACKAGE_ID *id, UINT32 *name_length, WCHAR *name);
 LONG WINAPI PackageIdFromFullName(const WCHAR *full_name, UINT32 flags, UINT32 *buffer_length, BYTE *buffer);
 
