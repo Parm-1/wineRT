@@ -94,6 +94,7 @@ typedef enum AppPolicyWindowingModel
     AppPolicyWindowingModel_ClassicPhone   = 3
 } AppPolicyWindowingModel;
 
+#include "pshpack4.h"
 typedef struct PACKAGE_VERSION
 {
     union
@@ -123,6 +124,7 @@ typedef struct PACKAGE_ID
     WCHAR *publisherId;
 }
 PACKAGE_ID;
+#include "poppack.h"
 
 LONG WINAPI AppPolicyGetMediaFoundationCodecLoading(HANDLE token, AppPolicyMediaFoundationCodecLoading *policy);
 LONG WINAPI AppPolicyGetProcessTerminationMethod(HANDLE token, AppPolicyProcessTerminationMethod *policy);

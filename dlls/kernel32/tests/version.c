@@ -25,6 +25,11 @@
 #include "winternl.h"
 #include "appmodel.h"
 
+C_ASSERT(__alignof(PACKAGE_VERSION) == 4);
+C_ASSERT(__alignof(PACKAGE_ID) == 4);
+C_ASSERT(FIELD_OFFSET(PACKAGE_ID, version) == 8);
+C_ASSERT(FIELD_OFFSET(PACKAGE_ID, name) == 16);
+
 static BOOL (WINAPI * pGetProductInfo)(DWORD, DWORD, DWORD, DWORD, DWORD *);
 static UINT (WINAPI * pEnumSystemFirmwareTables)(DWORD, void *, DWORD);
 static UINT (WINAPI * pGetSystemFirmwareTable)(DWORD, DWORD, void *, DWORD);
