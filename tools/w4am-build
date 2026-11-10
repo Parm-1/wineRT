@@ -144,9 +144,10 @@ else
 fi
 
 mv -- "$output_dir/build/w4am-binary.tar.gz" "$output_dir/binary.tar.gz"
-(cd -- "$output_dir" && sha256sum source.tar.gz binary.tar.gz build-info.txt > SHA256SUMS)
+cp -- "$output_dir/build/include/config.h" "$output_dir/config.h"
+(cd -- "$output_dir" && sha256sum source.tar.gz binary.tar.gz build-info.txt config.h > SHA256SUMS)
 if ! "$host_sdk"; then
-    (cd -- "$output_dir" && sha256sum sdk-packages.lock >> SHA256SUMS)
+    (cd -- "$output_dir" && sha256sum sdk-packages.lock sdk-image-id >> SHA256SUMS)
 fi
 echo "Candidate artifacts: $output_dir"
 echo "These artifacts do not establish Apple Music compatibility or release acceptance."

@@ -6,12 +6,20 @@ from pathlib import Path
 import runpy
 import sys
 import tarfile
+import tempfile
 import unittest
+from unittest import mock
 
 sys.dont_write_bytecode = True
 package = runpy.run_path(str(Path(__file__).with_name("w4am-package")))
 validate = package["validate_binary"]
 parse_metadata = package["parse_metadata"]
+verified_build_inputs = package["verified_build_inputs"]
+copy_build_inputs = package["copy_build_inputs"]
+validate_archived_packager = package["validate_archived_packager"]
+package_checksum_names = package["package_checksum_names"]
+digest = package["digest"]
+verified_bytes = package["verified_bytes"]
 
 
 def check_archive(entries):
@@ -80,6 +88,235 @@ class MetadataBoundary(unittest.TestCase):
                      "Wine release: 11.21\nWine release: 11.14\n"):
             with self.subTest(text=text), self.assertRaises(ValueError):
                 parse_metadata(text)
+
+
+class SealedConfigBoundary(unittest.TestCase):
+    names = ("source.tar.gz", "binary.tar.gz", "build-info.txt",
+             "sdk-packages.lock", "config.h", "sdk-image-id")
+
+    revision = "a" * 40
+    notices = {name: f"fixture {name}\n".encode()
+               for name in ("LICENSE", "COPYING.LIB", "AUTHORS", "NOTICES.md")}
+
+    @staticmethod
+    def add_file(archive, name, data, mode=0o644):
+        member = tarfile.TarInfo(name)
+        member.size = len(data)
+        member.mode = mode
+        archive.addfile(member, io.BytesIO(data))
+
+    def source_archive(self, packager_bytes):
+        stream = io.BytesIO()
+        with tarfile.open(fileobj=stream, mode="w:gz", format=tarfile.PAX_FORMAT) as archive:
+            record_text = f"comment={self.revision}\n"
+            record_size = len(record_text) + len(str(len(record_text))) + 1
+            while record_size != len(record_text) + len(str(record_size)) + 1:
+                record_size = len(record_text) + len(str(record_size)) + 1
+            record = f"{record_size} {record_text}".encode()
+            member = tarfile.TarInfo("pax_global_header")
+            member.type = tarfile.XGLTYPE
+            member.size = len(record)
+            archive.addfile(member, io.BytesIO(record))
+            for name, data in {
+                    "tools/w4am-package": packager_bytes,
+                    "VERSION": b"Wine version 11.21\n",
+                    **self.notices,
+            }.items():
+                self.add_file(archive, name, data)
+        return stream.getvalue()
+
+    def binary_archive(self):
+        stream = io.BytesIO()
+        with tarfile.open(fileobj=stream, mode="w:gz") as archive:
+            for directory in (".", "opt", "opt/wine-w4am", "opt/wine-w4am/share",
+                              "opt/wine-w4am/share/doc", "opt/wine-w4am/share/doc/wine-w4am"):
+                member = tarfile.TarInfo(directory)
+                member.type, member.mode = tarfile.DIRTYPE, 0o755
+                archive.addfile(member)
+            for name, data in self.notices.items():
+                self.add_file(archive, f"opt/wine-w4am/share/doc/wine-w4am/{name}", data)
+        return stream.getvalue()
+
+    def make_build(self, root, packager_bytes=None):
+        if packager_bytes is None:
+            packager_bytes = Path(__file__).with_name("w4am-package").read_bytes()
+        revision = self.revision
+        (root / "source.tar.gz").write_bytes(self.source_archive(packager_bytes))
+        (root / "binary.tar.gz").write_bytes(self.binary_archive())
+        (root / "build-info.txt").write_text(
+            "Wine release: 11.21\n"
+            "Wine release tag: wine-11.21\n"
+            f"Wine release tag object: {'b' * 40}\n"
+            f"Wine base: {'c' * 40}\n"
+            f"Wine base tree: {'d' * 40}\n"
+            f"Source revision: {revision}\n"
+            "SOURCE_DATE_EPOCH: 1700000000\n"
+            "Architecture: x86_64\n")
+        for name in self.names:
+            if name not in ("source.tar.gz", "binary.tar.gz", "build-info.txt"):
+                (root / name).write_bytes(
+                    b"sha256:" + b"e" * 64 + b"\n" if name == "sdk-image-id" else name.encode())
+        self.write_manifest(root)
+
+    def write_manifest(self, root):
+        (root / "SHA256SUMS").write_text("".join(
+            f"{digest(root / name)}  {name}\n" for name in self.names))
+
+    def test_admits_and_copies_exact_six_sealed_inputs(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "build"
+            output = Path(temporary) / "package"
+            root.mkdir()
+            output.mkdir()
+            self.make_build(root)
+            expected = verified_build_inputs(root)
+            copy_build_inputs(root, output, expected)
+            self.assertEqual(set(expected), set(self.names))
+            self.assertEqual((root / "config.h").read_bytes(), (output / "config.h").read_bytes())
+            self.assertFalse((output / "build").exists())
+
+    def test_rejects_missing_or_tampered_config_or_image_before_copy(self):
+        for filename, mutation in (("config.h", "missing"), ("config.h", "tampered"),
+                                   ("sdk-image-id", "tampered")):
+            with self.subTest(filename=filename, mutation=mutation), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                self.make_build(root)
+                if mutation == "missing":
+                    (root / filename).unlink()
+                else:
+                    (root / filename).write_text("changed")
+                with self.assertRaises((ValueError, OSError)):
+                    verified_build_inputs(root)
+
+    def test_rejects_legacy_four_input_manifest(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            self.make_build(root)
+            (root / "SHA256SUMS").write_text("".join(
+                f"{digest(root / name)}  {name}\n" for name in self.names[:4]))
+            with self.assertRaisesRegex(ValueError, "Legacy four-input"):
+                verified_build_inputs(root)
+
+    def test_rejects_legacy_five_input_manifest_without_sdk_identity(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            self.make_build(root)
+            (root / "SHA256SUMS").write_text("".join(
+                f"{digest(root / name)}  {name}\n" for name in self.names[:-1]))
+            with self.assertRaisesRegex(ValueError, "Legacy five-input"):
+                verified_build_inputs(root)
+
+    def test_rejects_manifest_without_config_or_sdk_image_checksum(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            self.make_build(root)
+            (root / "SHA256SUMS").write_text("".join(
+                f"{digest(root / name)}  {name}\n" for name in self.names[:-1]) +
+                f"{digest(root / 'config.h')}  unexpected.h\n")
+            with self.assertRaises(ValueError):
+                verified_build_inputs(root)
+
+    def test_valid_fixture_reaches_guarded_podman_boundary(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "build"
+            output = Path(temporary) / "package"
+            root.mkdir()
+            self.make_build(root)
+            guard = mock.Mock(side_effect=AssertionError("guarded Podman boundary"))
+            with mock.patch.dict(package["package"].__globals__, {"run": guard}):
+                with self.assertRaisesRegex(AssertionError, "guarded Podman boundary"):
+                    package["package"](root, output, 1)
+            guard.assert_called_once()
+            self.assertFalse(output.exists())
+
+    def test_entrypoint_rejects_bad_config_and_image_before_output_or_subprocess(self):
+        cases = (("config.h", "missing", FileNotFoundError, None),
+                 ("config.h", "tampered", ValueError, "Checksum mismatch: config.h"),
+                 ("sdk-image-id", "missing", FileNotFoundError, None),
+                 ("sdk-image-id", "tampered", ValueError, "Checksum mismatch: sdk-image-id"))
+        for filename, mutation, error, message in cases:
+            with self.subTest(filename=filename, mutation=mutation), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary) / "build"
+                output = Path(temporary) / "package"
+                root.mkdir()
+                self.make_build(root)
+                if mutation == "missing":
+                    (root / filename).unlink()
+                else:
+                    (root / filename).write_text("changed")
+                guard = mock.Mock(side_effect=AssertionError("subprocess reached"))
+                with mock.patch.dict(package["package"].__globals__, {"run": guard}):
+                    with self.assertRaises(error) as caught:
+                        package["package"](root, output, 1)
+                if message:
+                    self.assertIn(message, str(caught.exception))
+                elif error is FileNotFoundError:
+                    self.assertEqual(Path(caught.exception.filename).name, filename)
+                guard.assert_not_called()
+                self.assertFalse(output.exists())
+
+    def test_archived_packager_mismatch_rejected_by_entrypoint(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "build"
+            output = Path(temporary) / "package"
+            root.mkdir()
+            current = Path(__file__).with_name("w4am-package").read_bytes()
+            self.make_build(root, current + b"\n")
+            guard = mock.Mock(side_effect=AssertionError("subprocess reached"))
+            with mock.patch.dict(package["package"].__globals__, {"run": guard}):
+                with self.assertRaisesRegex(ValueError, "Packager does not match the archived source revision"):
+                    package["package"](root, output, 1)
+            guard.assert_not_called()
+            self.assertFalse(output.exists())
+
+    def test_sdk_identity_mutation_after_admission_is_rejected(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "build"
+            output = Path(temporary) / "package"
+            root.mkdir()
+            self.make_build(root)
+            mutate_then_verify = mock.Mock(side_effect=lambda path, checksum: (
+                path.write_text("changed after admission"), verified_bytes(path, checksum))[1])
+            guard = mock.Mock(side_effect=AssertionError("subprocess reached"))
+            globals_ = package["package"].__globals__
+            with mock.patch.dict(globals_, {"verified_bytes": mutate_then_verify, "run": guard}):
+                with self.assertRaisesRegex(ValueError, "Checksum mismatch: sdk-image-id"):
+                    package["package"](root, output, 1)
+            mutate_then_verify.assert_called_once()
+            guard.assert_not_called()
+            self.assertFalse(output.exists())
+
+    def test_rechecks_config_after_copy(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "build"
+            output = Path(temporary) / "package"
+            root.mkdir()
+            output.mkdir()
+            self.make_build(root)
+            expected = verified_build_inputs(root)
+            original_copy = package["shutil"].copyfile
+
+            def mutate_config(source, destination):
+                result = original_copy(source, destination)
+                if Path(source).name == "config.h":
+                    Path(destination).write_text("changed during copy")
+                return result
+
+            with mock.patch.object(package["shutil"], "copyfile", side_effect=mutate_config):
+                with self.assertRaisesRegex(ValueError, "Copied artifact changed: config.h"):
+                    copy_build_inputs(root, output, expected)
+
+    def test_archived_packager_equality_and_mismatch(self):
+        current = Path(__file__).with_name("w4am-package").read_bytes()
+        validate_archived_packager(current, Path(__file__).with_name("w4am-package"))
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            validate_archived_packager(current + b"\n", Path(__file__).with_name("w4am-package"))
+
+    def test_output_checksums_list_each_sealed_input_once(self):
+        names = package_checksum_names({name: "0" * 64 for name in self.names}, "candidate.pkg.tar.zst")
+        self.assertEqual(len(names), len(set(names)))
+        self.assertEqual(names.count("config.h"), 1)
+        self.assertEqual(names.count("sdk-image-id"), 1)
 
 
 if __name__ == "__main__":
