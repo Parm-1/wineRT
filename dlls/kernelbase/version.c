@@ -1860,26 +1860,6 @@ static const WCHAR *processor_arch_from_code(UINT32 code)
     return NULL;
 }
 
-/* Public package strings have stricter reserved-name rules than Wine's
- * private development-catalog serializer. Keep the two domains separate. */
-static BOOL valid_package_identity_string( const WCHAR *str, UINT min, UINT max )
-{
-    static const WCHAR *reserved[] = {L"con", L"prn", L"aux", L"nul"};
-    const WCHAR *p;
-    UINT i, len = wcslen( str );
-
-    if (!wine_package_valid_name( str, min, max )) return FALSE;
-    if (!len) return TRUE;
-    if (str[len - 1] == '.' || !wcsnicmp( str, L"xn--", 4 )) return FALSE;
-    for (p = str; (p = wcschr( p, '.' )); ++p)
-        if (!wcsnicmp( p, L".xn--", 5 )) return FALSE;
-    for (i = 0; i < ARRAY_SIZE(reserved); ++i)
-        if (!wcsnicmp( str, reserved[i], 3 ) && (!str[3] || str[3] == '.')) return FALSE;
-    if (len >= 4 && (!wcsnicmp( str, L"com", 3 ) || !wcsnicmp( str, L"lpt", 3 )) &&
-        str[3] >= '1' && str[3] <= '9' && (!str[4] || str[4] == '.')) return FALSE;
-    return TRUE;
-}
-
 /* Lookup eligibility follows the documented public identity domain, including
  * identities Wine's development installer cannot create. This does not settle
  * native normalization or malformed-name error precedence. */
@@ -1901,9 +1881,9 @@ static BOOL valid_package_full_name( const WCHAR *name )
     *publisher++ = 0;
     len = wcslen( version );
     if (len < PACKAGE_VERSION_MIN_LENGTH || len > PACKAGE_VERSION_MAX_LENGTH) return FALSE;
-    if (!valid_package_identity_string( copy, PACKAGE_NAME_MIN_LENGTH, PACKAGE_NAME_MAX_LENGTH ) ||
+    if (!wine_package_valid_string( copy, PACKAGE_NAME_MIN_LENGTH, PACKAGE_NAME_MAX_LENGTH ) ||
         (wcscmp( resource, L"~" ) &&
-         !valid_package_identity_string( resource, PACKAGE_RESOURCEID_MIN_LENGTH, PACKAGE_RESOURCEID_MAX_LENGTH )))
+         !wine_package_valid_string( resource, PACKAGE_RESOURCEID_MIN_LENGTH, PACKAGE_RESOURCEID_MAX_LENGTH )))
         return FALSE;
     /* Publisher IDs are ordinal case-insensitive; preserve the stored spelling
      * in the returned snapshot instead of normalizing producer data. */

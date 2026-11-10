@@ -79,6 +79,29 @@ static inline BOOL wine_package_valid_name( const WCHAR *str, UINT min, UINT max
     return TRUE;
 }
 
+/* Documented Package String rules for new manifest Name/ResourceId and public
+ * identity input. Keep wine_package_valid_name() for v1 snapshots so records
+ * produced before strict manifest validation remain readable and removable.
+ * https://learn.microsoft.com/windows/apps/desktop/modernize/package-identity-overview
+ */
+static inline BOOL wine_package_valid_string( const WCHAR *str, UINT min, UINT max )
+{
+    static const WCHAR *reserved[] = {L"con", L"prn", L"aux", L"nul"};
+    const WCHAR *p;
+    UINT i, len = wcslen( str );
+
+    if (!wine_package_valid_name( str, min, max )) return FALSE;
+    if (!len) return TRUE;
+    if (str[len - 1] == '.' || !wcsnicmp( str, L"xn--", 4 )) return FALSE;
+    for (p = str; (p = wcschr( p, '.' )); ++p)
+        if (!wcsnicmp( p, L".xn--", 5 )) return FALSE;
+    for (i = 0; i < ARRAY_SIZE(reserved); ++i)
+        if (!wcsnicmp( str, reserved[i], 3 ) && (!str[3] || str[3] == '.')) return FALSE;
+    if (len >= 4 && (!wcsnicmp( str, L"com", 3 ) || !wcsnicmp( str, L"lpt", 3 )) &&
+        str[3] >= '1' && str[3] <= '9' && (!str[4] || str[4] == '.')) return FALSE;
+    return TRUE;
+}
+
 static inline BOOL wine_package_valid_executable( const WCHAR *path )
 {
     const WCHAR *start, *end;

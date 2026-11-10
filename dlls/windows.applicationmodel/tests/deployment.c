@@ -1305,6 +1305,214 @@ done:
     CloseHandle( mutex );
 }
 
+/* Replace Identity only; the rest of the owned package remains unchanged. */
+static BOOL write_identity_manifest( const WCHAR *directory, const char *attributes, BOOL malformed )
+{
+    HMODULE module = GetModuleHandleW( NULL );
+    HRSRC resource = FindResourceW( module, L"metadata.xml", (const WCHAR *)RT_RCDATA );
+    const char *data, *start, *end;
+    char *copy;
+    WCHAR path[MAX_PATH];
+    DWORD size, written;
+    HANDLE file;
+    BOOL ret = FALSE;
+
+    if (!resource) return FALSE;
+    size = SizeofResource( module, resource );
+    data = LockResource( LoadResource( module, resource ) );
+    if (!(copy = HeapAlloc( GetProcessHeap(), 0, size + 1 ))) return FALSE;
+    memcpy( copy, data, size );
+    copy[size] = 0;
+    start = strstr( copy, "<Identity " );
+    end = start ? strstr( start, "/>" ) : NULL;
+    if (!end) goto done;
+    end += 2;
+    swprintf( path, ARRAY_SIZE(path), L"%s\\AppxManifest.xml", directory );
+    file = CreateFileW( path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL );
+    if (file == INVALID_HANDLE_VALUE) goto done;
+    ret = WriteFile( file, copy, start - copy, &written, NULL ) && written == start - copy &&
+          WriteFile( file, attributes, strlen(attributes), &written, NULL ) && written == strlen(attributes);
+    if (ret && malformed)
+        ret = WriteFile( file, "<mismatched></other>", 20, &written, NULL ) && written == 20;
+    ret = ret && WriteFile( file, end, size - (end - copy), &written, NULL ) && written == size - (end - copy);
+    CloseHandle( file );
+done:
+    HeapFree( GetProcessHeap(), 0, copy );
+    return ret;
+}
+
+static DWORD package_catalog_count(void)
+{
+    HKEY key;
+    DWORD count = 0;
+    LONG ret = RegOpenKeyExW( HKEY_CURRENT_USER, WINE_PACKAGE_REGISTRY_KEY, 0, KEY_QUERY_VALUE, &key );
+
+    if (ret == ERROR_FILE_NOT_FOUND) return 0;
+    ok( !ret, "Catalog open returned %ld.\n", ret );
+    if (ret) return 0;
+    ret = RegQueryInfoKeyW( key, NULL, NULL, NULL, NULL, NULL, NULL, &count, NULL, NULL, NULL, NULL );
+    ok( !ret, "Catalog count returned %ld.\n", ret );
+    RegCloseKey( key );
+    return count;
+}
+
+/* Documented Package String domain, exercised through the producer and FULL.
+ * HRESULTs, catalog and ACL invariants here describe Wine, not native parity. */
+static void test_package_strings( IPackageManager *manager, IUriRuntimeClass *uri,
+                                 const WCHAR *directory, BOOL existing )
+{
+    static const char *reserved[] =
+    {
+        ".", "..", "CoN", "pRn", "AuX", "NuL", "CoM1", "cOm2", "Com3", "coM4", "COM5",
+        "com6", "Com7", "cOM8", "CoM9", "LpT1", "lPt2", "lpT3", "LPT4", "Lpt5", "lpt6",
+        "LPt7", "lPT8", "Lpt9", "CoN.foo", "pRn.foo", "AuX.foo", "NuL.foo", "CoM1.foo",
+        "lPt9.foo", "Xn--foo", "foo.XN--bar", "foo.", "~"
+    };
+    static const char *valid[] = {"auxiliary", "com10", "foo.con", "-abc", "MiXeD.Res"};
+    static const WCHAR original_name[] = L"WineTest.Metadata_1.2.3.4_neutral__1dd93kt3jvn14";
+    LONG (WINAPI *get_id)( const WCHAR *, UINT32, UINT32 *, BYTE * );
+    BYTE before_data[4096], after_data[4096], output[1024];
+    char attributes[512], name[52], resource[32];
+    WCHAR full_name[PACKAGE_FULL_NAME_MAX_LENGTH + 1];
+    deployment_async *operation;
+    DWORD before_size, after_size, before_type, after_type;
+    LONG before_status, after_status, ret;
+    UINT32 length;
+    PACL before, after, pristine;
+    HSTRING full;
+    HRESULT hr, extended;
+    unsigned int field, i, j, count = ARRAY_SIZE(reserved) + ARRAY_SIZE(valid) + 6;
+    BOOL accepted, malformed;
+    DWORD catalog_count;
+
+    if (strcmp( winetest_platform, "wine" )) return;
+    get_id = (void *)GetProcAddress( GetModuleHandleW(L"kernel32.dll"), "PackageIdFromFullName" );
+    pristine = copy_named_dacl( directory );
+    for (field = 0; field < 2; ++field) for (i = 0; i < count; ++i)
+    {
+        const char *value;
+        unsigned int extra = i - ARRAY_SIZE(reserved) - ARRAY_SIZE(valid);
+
+        strcpy( name, "WineTest.Metadata" );
+        resource[0] = 0;
+        accepted = i >= ARRAY_SIZE(reserved);
+        malformed = i == count - 1;
+        if (i < ARRAY_SIZE(reserved)) value = reserved[i];
+        else if (i < ARRAY_SIZE(reserved) + ARRAY_SIZE(valid)) value = valid[i - ARRAY_SIZE(reserved)];
+        else
+        {
+            value = "";
+            /* absent, empty, below minimum, maximum, above maximum, invalid + XML error */
+            if (extra == 2) value = field ? "a" : "ab";
+            else if (extra == 3 || extra == 4)
+            {
+                char *str = field ? resource : name;
+                memset( str, 'a', (field ? 30 : 50) + (extra == 4) );
+                str[(field ? 30 : 50) + (extra == 4)] = 0;
+                value = str;
+            }
+            else if (extra == 5) value = "CoN";
+            accepted = field ? extra < 4 : extra == 3;
+        }
+        if (field) { if (value != resource) strcpy( resource, value ); }
+        else if (value != name) strcpy( name, value );
+        winetest_push_context( "Package String field %u case %u existing %u", field, i, existing );
+        if (extra == 0 && i >= ARRAY_SIZE(reserved) + ARRAY_SIZE(valid))
+            snprintf( attributes, sizeof(attributes), "<Identity %s Publisher=\"CN=Wine, O=The Wine Project, C=US\" Version=\"1.2.3.4\" ProcessorArchitecture=\"neutral\" />",
+                      field ? "Name=\"WineTest.Metadata\"" : "ResourceId=\"\"" );
+        else
+            snprintf( attributes, sizeof(attributes), "<Identity Name=\"%s\" ResourceId=\"%s\" Publisher=\"CN=Wine, O=The Wine Project, C=US\" Version=\"1.2.3.4\" ProcessorArchitecture=\"neutral\" />", name, resource );
+        swprintf( full_name, ARRAY_SIZE(full_name), L"%S_1.2.3.4_neutral_%S_1dd93kt3jvn14", name, resource );
+        /* Existing-registration phase only tries invalid replacements. */
+        if (existing && accepted) { winetest_pop_context(); continue; }
+        before = copy_named_dacl( directory );
+        catalog_count = package_catalog_count();
+        before_size = sizeof(before_data);
+        before_status = RegGetValueW( HKEY_CURRENT_USER, WINE_PACKAGE_REGISTRY_KEY, original_name,
+                                     RRF_RT_ANY, &before_type, before_data, &before_size );
+        ok( before_status == (existing ? ERROR_SUCCESS : ERROR_FILE_NOT_FOUND), "Got original status %ld.\n", before_status );
+        ok( write_identity_manifest( directory, attributes, malformed ), "Failed to write identity.\n" );
+        operation = NULL;
+        hr = IPackageManager_RegisterPackageAsync( manager, uri, NULL, DeploymentOptions_DevelopmentMode, &operation );
+        ok( hr == S_OK && operation, "Got hr %#lx, operation %p.\n", hr, operation );
+        if (SUCCEEDED(hr) && operation)
+        {
+            hr = await_deployment_result( operation, &extended );
+            trace( "string operation %#lx, extended %#lx, accepted %u.\n", hr, extended, accepted );
+            ok( hr == (accepted ? S_OK : APPX_E_INVALID_MANIFEST), "Got operation %#lx.\n", hr );
+            ok( extended == (malformed ? WC_E_ELEMENTMATCH : hr), "Got extended %#lx.\n", extended );
+            IAsyncOperationWithProgress_DeploymentResult_DeploymentProgress_Release( operation );
+            after = copy_named_dacl( directory );
+            if (!accepted && before && after)
+                ok( before->AclSize == after->AclSize && !memcmp( before, after, before->AclSize ), "Rejection changed DACL.\n" );
+            HeapFree( GetProcessHeap(), 0, after );
+            after_size = sizeof(after_data);
+            after_status = RegGetValueW( HKEY_CURRENT_USER, WINE_PACKAGE_REGISTRY_KEY, original_name,
+                                        RRF_RT_ANY, &after_type, after_data, &after_size );
+            if (!accepted)
+            {
+                ok( package_catalog_count() == catalog_count, "Rejection changed catalog value count.\n" );
+                ok( before_status == after_status, "Rejection changed original status to %ld.\n", after_status );
+                if (!before_status && !after_status)
+                    ok( before_size == after_size && before_type == after_type && !memcmp( before_data, after_data, before_size ), "Rejection changed original catalog bytes.\n" );
+            }
+            if (get_id && (i < ARRAY_SIZE(reserved) + ARRAY_SIZE(valid) || extra == 3 || extra == 4))
+            {
+                memset( output, 0xcc, sizeof(output) );
+                length = sizeof(output);
+                ret = get_id( full_name, PACKAGE_INFORMATION_FULL, &length, output );
+                /* '~' remains a public bundle exception outside Package String. */
+                ok( ret == (accepted ? ERROR_SUCCESS : !strcmp(value, "~") && field ? ERROR_NOT_FOUND : ERROR_INVALID_PARAMETER), "FULL returned %ld.\n", ret );
+                if (accepted && !ret)
+                {
+                    PACKAGE_ID *id = (PACKAGE_ID *)output;
+                    ok( !wcscmp( id->name, field ? L"WineTest.Metadata" : full_name ) ||
+                        (!field && wcslen(id->name) == strlen(name) && !wcsncmp( id->name, full_name, strlen(name) )), "FULL changed name spelling.\n" );
+                    if (resource[0])
+                    {
+                        WCHAR expected[32];
+                        swprintf( expected, ARRAY_SIZE(expected), L"%S", resource );
+                        ok( id->resourceId && !wcscmp( id->resourceId, expected ), "FULL changed resource spelling.\n" );
+                    }
+                    for (j = 0; full_name[j]; ++j)
+                        if (full_name[j] >= 'a' && full_name[j] <= 'z') full_name[j] -= 'a' - 'A';
+                    length = sizeof(output);
+                    ret = get_id( full_name, PACKAGE_INFORMATION_FULL, &length, output );
+                    ok( !ret, "Case-insensitive FULL returned %ld.\n", ret );
+                }
+                else
+                {
+                    for (j = 0; j < sizeof(output); ++j) if (output[j] != 0xcc) break;
+                    ok( length == sizeof(output) && j == sizeof(output), "Failed FULL changed output.\n" );
+                }
+            }
+            if (SUCCEEDED(hr))
+            {
+                WindowsCreateString( full_name, wcslen(full_name), &full );
+                operation = NULL;
+                hr = IPackageManager_RemovePackageAsync( manager, full, &operation );
+                ok( hr == S_OK && operation, "Cleanup returned %#lx.\n", hr );
+                if (SUCCEEDED(hr) && operation)
+                {
+                    hr = await_deployment( operation );
+                    ok( hr == S_OK, "Cleanup result %#lx.\n", hr );
+                    IAsyncOperationWithProgress_DeploymentResult_DeploymentProgress_Release( operation );
+                }
+                WindowsDeleteString( full );
+            }
+        }
+        HeapFree( GetProcessHeap(), 0, before );
+        /* Removal deliberately leaves persistent family ACEs. Keep cases
+         * independent without obscuring the pre-restoration failure checks. */
+        if (pristine)
+            ok( !SetNamedSecurityInfoW( (WCHAR *)directory, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+                                        NULL, NULL, pristine, NULL ), "Failed to restore fixture DACL.\n" );
+        winetest_pop_context();
+    }
+    HeapFree( GetProcessHeap(), 0, pristine );
+    ok( write_framework_manifest( directory, "", FALSE ), "Failed to restore manifest.\n" );
+}
+
 static void test_package_registration( IPackageManager *manager )
 {
     static const WCHAR full_name[] = L"WineTest.Metadata_1.2.3.4_neutral__1dd93kt3jvn14";
@@ -1404,6 +1612,7 @@ static void test_package_registration( IPackageManager *manager )
     registered_dacl = copy_named_dacl( temp );
     check_registered_dacl( before_dacl, registered_dacl );
     test_framework_registration( manager, uri, temp, TRUE );
+    test_package_strings( manager, uri, temp, TRUE );
 
     length = 0;
     ret = get_path( full_name, &length, NULL );
@@ -1443,6 +1652,7 @@ static void test_package_registration( IPackageManager *manager )
     if (full_id && !strcmp( winetest_platform, "wine" ))
         check_full_package_id_buffer( full_id + 8, full_id_size );
     test_framework_registration( manager, uri, temp, FALSE );
+    test_package_strings( manager, uri, temp, FALSE );
 
     IUriRuntimeClass_Release( uri ); uri = NULL;
     swprintf( uri_path, ARRAY_SIZE(uri_path), L"file:///%s\\missing.xml", temp );

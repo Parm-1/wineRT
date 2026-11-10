@@ -153,8 +153,8 @@ static HRESULT read_identity( IXmlReader *reader, struct manifest *manifest )
 
     if (!manifest->resource_id && !(manifest->resource_id = wcsdup( L"" ))) return E_OUTOFMEMORY;
     if (!manifest->architecture_name && !(manifest->architecture_name = wcsdup( L"neutral" ))) return E_OUTOFMEMORY;
-    if (!wine_package_valid_name( manifest->name, PACKAGE_NAME_MIN_LENGTH, PACKAGE_NAME_MAX_LENGTH ) ||
-        !wine_package_valid_name( manifest->resource_id, PACKAGE_RESOURCEID_MIN_LENGTH, PACKAGE_RESOURCEID_MAX_LENGTH ) ||
+    if (!wine_package_valid_string( manifest->name, PACKAGE_NAME_MIN_LENGTH, PACKAGE_NAME_MAX_LENGTH ) ||
+        !wine_package_valid_string( manifest->resource_id, PACKAGE_RESOURCEID_MIN_LENGTH, PACKAGE_RESOURCEID_MAX_LENGTH ) ||
         wcslen( manifest->publisher ) < PACKAGE_PUBLISHER_MIN_LENGTH ||
         wcslen( manifest->publisher ) > PACKAGE_PUBLISHER_MAX_LENGTH) return APPX_E_INVALID_MANIFEST;
     for (i = 0; i < ARRAY_SIZE(architectures); ++i)
