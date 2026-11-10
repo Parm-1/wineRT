@@ -58,6 +58,9 @@
 #define PACKAGE_VERSION_MIN_LENGTH 7
 #define PACKAGE_VERSION_MAX_LENGTH 23
 
+#define PACKAGE_INFORMATION_BASIC 0x00000000
+#define PACKAGE_INFORMATION_FULL  0x00000100
+
 #if defined(__cplusplus)
 extern "C" {
 #endif

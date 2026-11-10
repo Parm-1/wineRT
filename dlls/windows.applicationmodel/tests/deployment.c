@@ -18,6 +18,7 @@
 
 #define COBJMACROS
 #include "aclapi.h"
+#include "appmodel.h"
 #include "roapi.h"
 #include "weakreference.h"
 #include "winstring.h"
@@ -30,6 +31,7 @@
 #define WIDL_using_Windows_System
 #include "windows.management.deployment.h"
 #include "wine/test.h"
+#include "wine/appmodel.h"
 
 typedef IAsyncOperationWithProgress_DeploymentResult_DeploymentProgress deployment_async;
 
@@ -1113,9 +1115,200 @@ static void test_framework_registration( IPackageManager *manager, IUriRuntimeCl
     WindowsDeleteString( full );
 }
 
+static void check_full_package_id_buffer( const BYTE *buffer, UINT32 size )
+{
+    const PACKAGE_ID *id = (const PACKAGE_ID *)buffer;
+    const WCHAR *strings[] = {id->name, id->publisher, id->publisherId};
+    static const WCHAR *expected[] = {L"WineTest.Metadata", L"CN=Wine, O=The Wine Project, C=US",
+                                       L"1dd93kt3jvn14"};
+    BOOL wine = !strcmp( winetest_platform, "wine" );
+    unsigned int i;
+
+    if (wine) ok( !id->reserved, "Got reserved %u.\n", id->reserved );
+    ok( id->processorArchitecture == PROCESSOR_ARCHITECTURE_NEUTRAL, "Got architecture %u.\n",
+        id->processorArchitecture );
+    ok( id->version.Major == 1 && id->version.Minor == 2 && id->version.Build == 3 &&
+        id->version.Revision == 4, "Got version %s.\n", wine_dbgstr_longlong(id->version.Version) );
+    ok( !id->resourceId, "Expected absent resource ID, got %p.\n", id->resourceId );
+    for (i = 0; i < ARRAY_SIZE(strings); ++i)
+    {
+        SIZE_T bytes = (wcslen( expected[i] ) + 1) * sizeof(WCHAR);
+        BOOL valid = !!strings[i];
+
+        ok( valid, "String %u is NULL.\n", i );
+        /* Caller-storage layout/alignment is a Wine safety invariant; native
+         * pointer layout has not been observed for this FULL fixture. */
+        if (wine)
+        {
+            valid = (ULONG_PTR)strings[i] >= (ULONG_PTR)(buffer + sizeof(*id)) &&
+                    size >= bytes && (ULONG_PTR)strings[i] <= (ULONG_PTR)(buffer + size - bytes) &&
+                    !((ULONG_PTR)strings[i] % sizeof(WCHAR));
+            ok( valid, "String %u is outside the caller buffer or unaligned: %p.\n", i, strings[i] );
+        }
+        if (valid) ok( i == 1 ? !wcscmp( strings[i], expected[i] ) : !wcsicmp( strings[i], expected[i] ),
+                       "String %u differs.\n", i );
+    }
+}
+
+static BYTE *check_full_package_id( const WCHAR *full_name, BOOL registered, UINT32 *size )
+{
+    LONG (WINAPI *get_id)( const WCHAR *, UINT32, UINT32 *, BYTE * );
+    BYTE absent[1024], *buffer;
+    UINT32 length = 0;
+    unsigned int i;
+    LONG ret;
+
+    get_id = (void *)GetProcAddress( GetModuleHandleW(L"kernel32.dll"), "PackageIdFromFullName" );
+    if (!get_id)
+    {
+        win_skip( "PackageIdFromFullName is not available.\n" );
+        return NULL;
+    }
+    ret = get_id( full_name, PACKAGE_INFORMATION_FULL, &length, NULL );
+    if (!registered)
+    {
+        ok( ret == ERROR_NOT_FOUND, "Unregistered FULL query returned %ld.\n", ret );
+        length = sizeof(absent);
+        memset( absent, 0xcc, sizeof(absent) );
+        ret = get_id( full_name, PACKAGE_INFORMATION_FULL, &length, absent );
+        ok( ret == ERROR_NOT_FOUND, "Supplied unregistered FULL query returned %ld.\n", ret );
+        trace( "FULL absent %s: supplied ret %ld, length %u.\n", wine_dbgstr_w(full_name), ret, length );
+        return NULL;
+    }
+    ok( ret == ERROR_INSUFFICIENT_BUFFER, "FULL size query returned %ld.\n", ret );
+    ok( length >= sizeof(PACKAGE_ID) && length < 32768, "Got FULL size %u.\n", length );
+    if (ret != ERROR_INSUFFICIENT_BUFFER || length < sizeof(PACKAGE_ID) || length >= 32768) return NULL;
+    *size = length;
+    buffer = HeapAlloc( GetProcessHeap(), 0, length + 16 );
+    ok( !!buffer, "Failed to allocate FULL buffer.\n" );
+    if (!buffer) return NULL;
+    memset( buffer, 0xcc, length + 16 );
+    --length;
+    ret = get_id( full_name, PACKAGE_INFORMATION_FULL, &length, buffer + 8 );
+    ok( ret == ERROR_INSUFFICIENT_BUFFER, "Short FULL query returned %ld.\n", ret );
+    ok( length == *size, "Got short FULL size %u, expected %u.\n", length, *size );
+    for (i = 0; i < 8; ++i) if (buffer[i] != 0xcc) break;
+    ok( i == 8, "Short FULL query changed prefix guard byte %u.\n", i );
+    for (i = 8 + *size - 1; i < *size + 16; ++i) if (buffer[i] != 0xcc) break;
+    ok( i == *size + 16, "Short FULL query changed suffix guard byte %u.\n", i );
+    if (!strcmp( winetest_platform, "wine" ))
+    {
+        for (i = 0; i < *size + 16; ++i) if (buffer[i] != 0xcc) break;
+        ok( i == *size + 16, "Wine short FULL query changed byte %u.\n", i );
+    }
+    length = *size;
+    ret = get_id( full_name, PACKAGE_INFORMATION_FULL, &length, buffer + 8 );
+    ok( ret == ERROR_SUCCESS, "Exact FULL query returned %ld.\n", ret );
+    ok( length == *size, "Got exact FULL size %u, expected %u.\n", length, *size );
+    for (i = 0; i < 8; ++i) if (buffer[i] != 0xcc || buffer[8 + *size + i] != 0xcc) break;
+    ok( i == 8, "Exact FULL query changed guard byte %u.\n", i );
+    if (ret) { HeapFree( GetProcessHeap(), 0, buffer ); return NULL; }
+    trace( "FULL registered %s: size %u.\n", wine_dbgstr_w(full_name), *size );
+    check_full_package_id_buffer( buffer + 8, *size );
+    if (!strcmp( winetest_platform, "wine" ))
+    {
+        BYTE *odd = HeapAlloc( GetProcessHeap(), 0, *size + 19 );
+        PACKAGE_ID id;
+
+        ok( !!odd, "Failed to allocate odd FULL buffer.\n" );
+        if (odd)
+        {
+            memset( odd, 0xcc, *size + 19 );
+            length = *size;
+            ret = get_id( full_name, PACKAGE_INFORMATION_FULL, &length, odd + 9 );
+            ok( ret == ERROR_INSUFFICIENT_BUFFER && length == *size + 1,
+                "Odd FULL sizing returned %ld, length %u.\n", ret, length );
+            for (i = 0; i < *size + 19; ++i) if (odd[i] != 0xcc) break;
+            ok( i == *size + 19, "Odd FULL sizing changed byte %u.\n", i );
+            length = *size + 1;
+            ret = get_id( full_name, PACKAGE_INFORMATION_FULL, &length, odd + 9 );
+            ok( !ret && length == *size + 1, "Odd FULL query returned %ld, length %u.\n", ret, length );
+            for (i = 0; i < 9; ++i) if (odd[i] != 0xcc || odd[10 + *size + i] != 0xcc) break;
+            ok( i == 9, "Odd FULL query changed guard byte %u.\n", i );
+            if (!ret)
+            {
+                memcpy( &id, odd + 9, sizeof(id) );
+                ok( !((ULONG_PTR)id.publisher % sizeof(WCHAR)), "Odd publisher is unaligned.\n" );
+                ok( !wcscmp( id.publisher, L"CN=Wine, O=The Wine Project, C=US" ), "Odd publisher differs.\n" );
+            }
+            HeapFree( GetProcessHeap(), 0, odd );
+        }
+    }
+    return buffer;
+}
+
+/* These corruptions exercise Wine's private snapshot safety policy, not
+ * Windows registry layouts or native malformed-name/error precedence. */
+static void check_full_package_id_catalog( const WCHAR *full_name )
+{
+    LONG (WINAPI *get_id)( const WCHAR *, UINT32, UINT32 *, BYTE * );
+    struct wine_package_data *original = NULL, *changed = NULL;
+    BYTE output[1024];
+    HKEY user = NULL, key = NULL;
+    HANDLE mutex;
+    DWORD size = 0, wait;
+    UINT32 length;
+    unsigned int i, j;
+    LONG ret;
+
+    if (strcmp( winetest_platform, "wine" )) return;
+    get_id = (void *)GetProcAddress( GetModuleHandleW(L"kernel32.dll"), "PackageIdFromFullName" );
+    if (!get_id) return;
+    mutex = CreateMutexW( NULL, FALSE, WINE_PACKAGE_DEPLOYMENT_MUTEX );
+    ok( !!mutex, "Failed to create deployment mutex.\n" );
+    if (!mutex) return;
+    wait = WaitForSingleObject( mutex, INFINITE );
+    ok( wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED, "Wait returned %lu.\n", wait );
+    if (wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED) { CloseHandle( mutex ); return; }
+    ret = RegOpenCurrentUser( KEY_READ | KEY_WRITE, &user );
+    if (!ret) ret = RegOpenKeyExW( user, WINE_PACKAGE_REGISTRY_KEY, 0, KEY_QUERY_VALUE | KEY_SET_VALUE, &key );
+    if (!ret) ret = RegQueryValueExW( key, full_name, NULL, NULL, NULL, &size );
+    ok( !ret && size >= sizeof(*original), "Catalog read returned %ld, size %lu.\n", ret, size );
+    if (ret || size < sizeof(*original)) goto done;
+    original = HeapAlloc( GetProcessHeap(), 0, size );
+    changed = HeapAlloc( GetProcessHeap(), 0, size );
+    if (!original || !changed) goto done;
+    ret = RegQueryValueExW( key, full_name, NULL, NULL, (BYTE *)original, &size );
+    ok( !ret, "Catalog snapshot returned %ld.\n", ret );
+    if (ret) goto done;
+    for (i = 0; i < 6; ++i)
+    {
+        memcpy( changed, original, size );
+        switch (i)
+        {
+        case 0: changed->format = ~0u; break;
+        case 1: ((WCHAR *)((BYTE *)changed + changed->name))[0] = 'X'; break;
+        case 2: ++changed->version; break;
+        case 3: changed->architecture = PROCESSOR_ARCHITECTURE_AMD64; break;
+        case 4: changed->resource_id = changed->name; break;
+        case 5: ((WCHAR *)((BYTE *)changed + changed->publisher_id))[0] = '0'; break;
+        }
+        ret = RegSetValueExW( key, full_name, 0, REG_BINARY, (BYTE *)changed, size );
+        ok( !ret, "Corruption %u write returned %ld.\n", i, ret );
+        if (ret) break;
+        memset( output, 0xcc, sizeof(output) );
+        length = sizeof(output);
+        ret = get_id( full_name, PACKAGE_INFORMATION_FULL, &length, output );
+        ok( ret == ERROR_INVALID_DATA, "Corruption %u returned %ld.\n", i, ret );
+        ok( length == sizeof(output), "Corruption %u changed length to %u.\n", i, length );
+        for (j = 0; j < sizeof(output); ++j) if (output[j] != 0xcc) break;
+        ok( j == sizeof(output), "Corruption %u changed byte %u.\n", i, j );
+    }
+    ret = RegSetValueExW( key, full_name, 0, REG_BINARY, (BYTE *)original, size );
+    ok( !ret, "Catalog restore returned %ld.\n", ret );
+done:
+    HeapFree( GetProcessHeap(), 0, original );
+    HeapFree( GetProcessHeap(), 0, changed );
+    if (key) RegCloseKey( key );
+    if (user) RegCloseKey( user );
+    ReleaseMutex( mutex );
+    CloseHandle( mutex );
+}
+
 static void test_package_registration( IPackageManager *manager )
 {
     static const WCHAR full_name[] = L"WineTest.Metadata_1.2.3.4_neutral__1dd93kt3jvn14";
+    static const WCHAR upper_full_name[] = L"WINETEST.METADATA_1.2.3.4_NEUTRAL__1DD93KT3JVN14";
     static const WCHAR *files[] = {L"application.exe", L"AppxManifest.xml", L"logo44.png", L"logo150.png"};
     LONG (WINAPI *get_path)( const WCHAR *, UINT32 *, WCHAR * );
     WCHAR temp[MAX_PATH], path[MAX_PATH], uri_path[MAX_PATH + 10];
@@ -1125,7 +1318,8 @@ static void test_package_registration( IPackageManager *manager )
     HSTRING full = NULL, str = NULL;
     PACL before_dacl = NULL, registered_dacl = NULL, removed_dacl = NULL;
     BOOL registered = FALSE, directory_created = FALSE;
-    UINT32 capacity, length;
+    BYTE *full_id = NULL;
+    UINT32 capacity, length, full_id_size = 0;
     unsigned int i;
     HRESULT hr;
     LONG ret;
@@ -1142,6 +1336,9 @@ static void test_package_registration( IPackageManager *manager )
         win_skip( "The registration test package is already present.\n" );
         return;
     }
+
+    check_full_package_id( full_name, FALSE, &full_id_size );
+    check_full_package_id( upper_full_name, FALSE, &full_id_size );
 
     GetTempPathW( ARRAY_SIZE(temp), temp );
     GetTempFileNameW( temp, L"wdr", 0, path );
@@ -1194,6 +1391,15 @@ static void test_package_registration( IPackageManager *manager )
     ok( hr == S_OK, "Registration returned %#lx.\n", hr );
     if (FAILED(hr)) goto done;
     registered = TRUE;
+    check_full_package_id_catalog( full_name );
+    full_id = check_full_package_id( full_name, TRUE, &full_id_size );
+    {
+        UINT32 size;
+        BYTE *upper_id = check_full_package_id( upper_full_name, TRUE, &size );
+        HeapFree( GetProcessHeap(), 0, upper_id );
+        upper_id = check_full_package_id( L"WineTest.Metadata_1.2.3.4_neutral__1DD93KT3JVN14", TRUE, &size );
+        HeapFree( GetProcessHeap(), 0, upper_id );
+    }
     check_package_family_enumeration( L"WineTest.Metadata_1dd93kt3jvn14", full_name );
     registered_dacl = copy_named_dacl( temp );
     check_registered_dacl( before_dacl, registered_dacl );
@@ -1231,6 +1437,11 @@ static void test_package_registration( IPackageManager *manager )
     length = 0;
     ret = get_path( full_name, &length, NULL );
     ok( ret == ERROR_NOT_FOUND, "Got ret %ld.\n", ret );
+    check_full_package_id( full_name, FALSE, &full_id_size );
+    check_full_package_id( upper_full_name, FALSE, &full_id_size );
+    /* Retained caller-string ownership across removal is Wine-only evidence. */
+    if (full_id && !strcmp( winetest_platform, "wine" ))
+        check_full_package_id_buffer( full_id + 8, full_id_size );
     test_framework_registration( manager, uri, temp, FALSE );
 
     IUriRuntimeClass_Release( uri ); uri = NULL;
@@ -1266,6 +1477,7 @@ done:
     if (factory) IUriRuntimeClassFactory_Release( factory );
     WindowsDeleteString( str );
     WindowsDeleteString( full );
+    HeapFree( GetProcessHeap(), 0, full_id );
     HeapFree( GetProcessHeap(), 0, removed_dacl );
     HeapFree( GetProcessHeap(), 0, registered_dacl );
     HeapFree( GetProcessHeap(), 0, before_dacl );
