@@ -1958,11 +1958,14 @@ LONG WINAPI PackageFullNameFromId(const PACKAGE_ID *id, UINT32 *length, WCHAR *b
     WCHAR version[PACKAGE_VERSION_MAX_LENGTH + 1];
     const WCHAR *arch;
     size_t len;
+    UINT32 capacity;
 
     TRACE("id %p, length %p, buffer %p\n", id, length, buffer);
 
     if (!id || !length)
         return ERROR_INVALID_PARAMETER;
+
+    capacity = *length;
 
     len = id->name ? wcslen(id->name) : 0;
     if (len < PACKAGE_NAME_MIN_LENGTH || len > PACKAGE_NAME_MAX_LENGTH)
@@ -2020,7 +2023,7 @@ LONG WINAPI PackageFullNameFromId(const PACKAGE_ID *id, UINT32 *length, WCHAR *b
     len = wcslen(full_name);
     *length = len + 1;
 
-    if (!buffer || *length <= len)
+    if (!buffer || capacity < *length)
         return ERROR_INSUFFICIENT_BUFFER;
 
     wcscpy(buffer, full_name);
