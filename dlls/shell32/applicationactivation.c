@@ -189,6 +189,8 @@ static HRESULT WINAPI manager_ActivateApplication( IApplicationActivationManager
     memcpy( family, app_id, (relative_id - app_id - 1) * sizeof(WCHAR) );
     family[relative_id - app_id - 1] = 0;
     if (FAILED(hr = find_package( family, full_name, &data ))) return hr;
+    hr = E_APPLICATION_NOT_REGISTERED;
+    if (wine_package_is_framework( data )) goto done;
     for (i = 0; i < data->application_count; ++i)
         if (!wcsicmp( relative_id, wine_package_string( data, data->applications[i].id ) )) break;
     hr = E_APPLICATION_NOT_REGISTERED;

@@ -20,6 +20,7 @@
 #include "aclapi.h"
 #include "appmodel.h"
 #include "roapi.h"
+#include "shobjidl.h"
 #include "weakreference.h"
 #include "winstring.h"
 #include "xmllite.h"
@@ -1019,22 +1020,22 @@ static void test_framework_registration( IPackageManager *manager, IUriRuntimeCl
         {"<f:Framework xmlns:f=\"http://schemas.microsoft.com/appx/manifest/foundation/windows10\">false</f:Framework>", S_OK},
         {"<Framework xmlns=\"urn:wine:foreign\">true</Framework>", S_OK},
         {"<DisplayName><Framework>true</Framework></DisplayName>", S_OK},
-        {"<Framework>false</Framework><Framework>0</Framework>", S_OK},
+        {"<Framework>false</Framework><Framework>0</Framework>", APPX_E_INVALID_MANIFEST},
         {"<Framework>false</Framework><DisplayName>after</DisplayName>", S_OK},
-        {"<Framework>true</Framework>", E_NOTIMPL},
-        {"<Framework>1</Framework>", E_NOTIMPL},
-        {"<Framework>tr<![CDATA[u]]><!--split-->e</Framework>", E_NOTIMPL},
-        {"<f:Framework xmlns:f=\"http://schemas.microsoft.com/appx/manifest/foundation/windows10\">1</f:Framework>", E_NOTIMPL},
-        {"<Framework/>", E_NOTIMPL},
-        {"<Framework></Framework>", E_NOTIMPL},
-        {"<Framework> \t\n</Framework>", E_NOTIMPL},
-        {"<Framework>unknown</Framework>", E_NOTIMPL},
-        {"<Framework>FALSE</Framework>", E_NOTIMPL},
-        {"<Framework>fal se</Framework>", E_NOTIMPL},
-        {"<Framework>false<x/></Framework>", E_NOTIMPL},
-        {"<Framework><x/>false</Framework>", E_NOTIMPL},
-        {"<Framework>true</Framework><Framework>false</Framework>", E_NOTIMPL},
-        {"<Framework>false</Framework><Framework>true</Framework>", E_NOTIMPL},
+        {"<Framework>true</Framework>", APPX_E_INVALID_MANIFEST},
+        {"<Framework>1</Framework>", APPX_E_INVALID_MANIFEST},
+        {"<Framework>tr<![CDATA[u]]><!--split-->e</Framework>", APPX_E_INVALID_MANIFEST},
+        {"<f:Framework xmlns:f=\"http://schemas.microsoft.com/appx/manifest/foundation/windows10\">1</f:Framework>", APPX_E_INVALID_MANIFEST},
+        {"<Framework/>", APPX_E_INVALID_MANIFEST},
+        {"<Framework></Framework>", APPX_E_INVALID_MANIFEST},
+        {"<Framework> \t\n</Framework>", APPX_E_INVALID_MANIFEST},
+        {"<Framework>unknown</Framework>", APPX_E_INVALID_MANIFEST},
+        {"<Framework>FALSE</Framework>", APPX_E_INVALID_MANIFEST},
+        {"<Framework>fal se</Framework>", APPX_E_INVALID_MANIFEST},
+        {"<Framework>false<x/></Framework>", APPX_E_INVALID_MANIFEST},
+        {"<Framework><x/>false</Framework>", APPX_E_INVALID_MANIFEST},
+        {"<Framework>true</Framework><Framework>false</Framework>", APPX_E_INVALID_MANIFEST},
+        {"<Framework>false</Framework><Framework>true</Framework>", APPX_E_INVALID_MANIFEST},
         {"<Framework>true</Framework>", APPX_E_INVALID_MANIFEST, TRUE},
         {"<Framework>false</Framework>", APPX_E_INVALID_MANIFEST, TRUE},
     };
@@ -1050,8 +1051,8 @@ static void test_framework_registration( IPackageManager *manager, IUriRuntimeCl
     unsigned int i;
     LONG ret;
 
-    /* E_NOTIMPL here documents Wine's unsupported feature boundary, not a
-     * Windows HRESULT contract or framework deployment support. */
+    /* Wine schema-error and rollback policy, without a native HRESULT claim.
+     * Every true case here has prohibited Applications and Capabilities. */
     if (strcmp( winetest_platform, "wine" )) return;
     get_path = (void *)GetProcAddress( GetModuleHandleW(L"kernel32.dll"), "GetPackagePathByFullName" );
     WindowsCreateString( full_name, ARRAY_SIZE(full_name) - 1, &full );
@@ -1513,6 +1514,8 @@ static void test_package_strings( IPackageManager *manager, IUriRuntimeClass *ur
     ok( write_framework_manifest( directory, "", FALSE ), "Failed to restore manifest.\n" );
 }
 
+static void test_leaf_frameworks( IPackageManager *manager );
+
 static void test_package_registration( IPackageManager *manager )
 {
     static const WCHAR full_name[] = L"WineTest.Metadata_1.2.3.4_neutral__1dd93kt3jvn14";
@@ -1611,6 +1614,7 @@ static void test_package_registration( IPackageManager *manager )
     check_package_family_enumeration( L"WineTest.Metadata_1dd93kt3jvn14", full_name );
     registered_dacl = copy_named_dacl( temp );
     check_registered_dacl( before_dacl, registered_dacl );
+    test_leaf_frameworks( manager );
     test_framework_registration( manager, uri, temp, TRUE );
     test_package_strings( manager, uri, temp, TRUE );
 
@@ -2222,6 +2226,437 @@ cleanup:
         winetest_pop_context();
     }
     IUriRuntimeClassFactory_Release( factory );
+}
+
+/* Generic leaf frameworks. These checks describe Wine policy, not Windows
+ * HRESULT parity or dependency resolution/process graph support. */
+static BOOL write_leaf_manifest( const WCHAR *directory, const char *property, const char *nodes )
+{
+    static const char format[] =
+        "<Package xmlns=\"http://schemas.microsoft.com/appx/manifest/foundation/windows10\">"
+        "<Identity Name=\"WineTest.Framework\" Publisher=\"CN=Wine, O=The Wine Project, C=US\" "
+        "Version=\"1.2.3.4\" ProcessorArchitecture=\"neutral\"/>"
+        "<Properties>%s</Properties>%s</Package>";
+    WCHAR path[MAX_PATH];
+    char xml[2048];
+    DWORD written;
+    HANDLE file;
+    int len;
+    BOOL ret;
+
+    len = snprintf( xml, sizeof(xml), format, property, nodes );
+    if (len < 0 || len >= sizeof(xml)) return FALSE;
+    swprintf( path, ARRAY_SIZE(path), L"%s\\AppxManifest.xml", directory );
+    file = CreateFileW( path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL );
+    if (file == INVALID_HANDLE_VALUE) return FALSE;
+    ret = WriteFile( file, xml, len, &written, NULL ) && written == len;
+    CloseHandle( file );
+    return ret;
+}
+
+static HRESULT register_leaf_manifest( IPackageManager *manager, IUriRuntimeClass *uri, HRESULT *extended )
+{
+    deployment_async *operation = NULL;
+    HRESULT hr = IPackageManager_RegisterPackageAsync( manager, uri, NULL, DeploymentOptions_DevelopmentMode, &operation );
+
+    ok( hr == S_OK && operation, "Register returned %#lx, %p.\n", hr, operation );
+    if (SUCCEEDED(hr) && operation) hr = await_deployment_result( operation, extended );
+    if (operation) IAsyncOperationWithProgress_DeploymentResult_DeploymentProgress_Release( operation );
+    return hr;
+}
+
+/* Consumes the view reference; the iterator must keep the empty collection alive. */
+static void check_empty_dependency_view( IVectorView_Package *view )
+{
+    IIterable_Package *iterable = NULL;
+    IIterator_Package *iterator = NULL;
+    IUnknown *unknown = NULL, *other = NULL;
+    IPackage *item = (void *)0xdeadbeef;
+    UINT32 size = 0xdeadbeef, index = 0xdeadbeef;
+    boolean found = TRUE;
+    HRESULT hr;
+
+    hr = IVectorView_Package_get_Size( view, &size );
+    ok( hr == S_OK && !size, "Size returned %#lx, %u.\n", hr, size );
+    hr = IVectorView_Package_GetAt( view, 0, &item );
+    ok( hr == E_BOUNDS && !item, "GetAt returned %#lx, %p.\n", hr, item );
+    hr = IVectorView_Package_IndexOf( view, NULL, &index, &found );
+    ok( hr == S_OK && !found && !index, "IndexOf returned %#lx, %u, %u.\n", hr, index, found );
+    item = (void *)0xdeadbeef;
+    size = 0xdeadbeef;
+    hr = IVectorView_Package_GetMany( view, 0, 1, &item, &size );
+    ok( hr == E_BOUNDS && size == 0xdeadbeef && item == (void *)0xdeadbeef,
+        "GetMany returned %#lx, %u, %p.\n", hr, size, item );
+    hr = IVectorView_Package_GetMany( view, 1, 0, NULL, &size );
+    ok( hr == E_BOUNDS && size == 0xdeadbeef, "GetMany beyond end returned %#lx, %u.\n", hr, size );
+    hr = IVectorView_Package_QueryInterface( view, &IID_IIterable_Package, (void **)&iterable );
+    ok( hr == S_OK && iterable, "Iterable query returned %#lx.\n", hr );
+    IVectorView_Package_QueryInterface( view, &IID_IUnknown, (void **)&unknown );
+    if (iterable)
+    {
+        IIterable_Package_QueryInterface( iterable, &IID_IUnknown, (void **)&other );
+        ok( unknown && unknown == other, "View and iterable have different identities.\n" );
+        hr = IIterable_Package_First( iterable, &iterator );
+        ok( hr == S_OK && iterator, "First returned %#lx.\n", hr );
+        IIterable_Package_Release( iterable );
+    }
+    if (other) IUnknown_Release( other );
+    if (unknown) IUnknown_Release( unknown );
+    IVectorView_Package_Release( view );
+    if (iterator)
+    {
+        hr = IIterator_Package_get_HasCurrent( iterator, &found );
+        ok( hr == S_OK && !found, "HasCurrent returned %#lx, %u.\n", hr, found );
+        hr = IIterator_Package_get_Current( iterator, &item );
+        ok( hr == E_BOUNDS && !item, "Current returned %#lx, %p.\n", hr, item );
+        hr = IIterator_Package_MoveNext( iterator, &found );
+        ok( hr == S_OK && !found, "MoveNext returned %#lx, %u.\n", hr, found );
+        IIterator_Package_Release( iterator );
+    }
+}
+
+static void check_leaf_catalog( IPackageManager *manager, HKEY key, HSTRING full, const WCHAR *directory )
+{
+    const WCHAR *name = WindowsGetStringRawBuffer( full, NULL );
+    struct wine_package_data *data = NULL, *changed = NULL;
+    LONG (WINAPI *get_path)( const WCHAR *, UINT32 *, WCHAR * );
+    LONG (WINAPI *get_id)( const WCHAR *, UINT32, UINT32 *, BYTE * );
+    IPackage *package = NULL;
+    PACL before = NULL, after;
+    DWORD size = 0, flags;
+    UINT32 length;
+    unsigned int i;
+    HRESULT hr;
+    LONG ret;
+
+    get_path = (void *)GetProcAddress( GetModuleHandleW(L"kernel32.dll"), "GetPackagePathByFullName" );
+    get_id = (void *)GetProcAddress( GetModuleHandleW(L"kernel32.dll"), "PackageIdFromFullName" );
+    ret = RegQueryValueExW( key, name, NULL, NULL, NULL, &size );
+    ok( !ret, "Snapshot size returned %ld.\n", ret );
+    if (ret || !(data = malloc(size)) || !(changed = malloc(size))) goto done;
+    ret = RegQueryValueExW( key, name, NULL, NULL, (BYTE *)data, &size );
+    ok( !ret, "Snapshot returned %ld.\n", ret );
+    if (ret) goto done;
+    /* These constants pin the private wire contract independently of the
+     * version-dispatch helper. In v2 flags occupy bytes 44..47; strings follow. */
+    ok( offsetof(struct wine_package_data, applications) == 44, "V1 prefix layout changed.\n" );
+    memcpy( &flags, (BYTE *)data + 44, sizeof(flags) );
+    ok( data->format == 2 && !data->application_count && flags == 1 && data->name == 48,
+        "Unexpected v2 header: format %u, apps %u, flags %#lx, name %u.\n",
+        data->format, data->application_count, flags, data->name );
+    save_sibling_value( "leaf-valid", key, name );
+    before = copy_named_dacl( directory );
+    for (i = 0; i < 8; ++i)
+    {
+        winetest_push_context( "v2 corruption %u", i );
+        memcpy( changed, data, size );
+        switch (i)
+        {
+        case 0: flags = 0; memcpy( (BYTE *)changed + 44, &flags, sizeof(flags) ); break;
+        case 1: flags = 3; memcpy( (BYTE *)changed + 44, &flags, sizeof(flags) ); break;
+        case 2: changed->application_count = 1; break;
+        case 3: changed->name = 44; break;
+        case 4: changed->path = size; break;
+        case 5: changed->publisher = 49; break;
+        case 6: changed->format = 3; break;
+        case 7: changed->size = 46; break;
+        }
+        ret = RegSetValueExW( key, name, 0, REG_BINARY, (BYTE *)changed, i == 7 ? 46 : size );
+        ok( !ret, "Corruption write returned %ld.\n", ret );
+        length = 0;
+        ret = get_path( name, &length, NULL );
+        ok( ret == ERROR_INVALID_DATA && !length, "Path returned %ld, %u.\n", ret, length );
+        length = 0;
+        ret = get_id( name, PACKAGE_INFORMATION_FULL, &length, NULL );
+        ok( ret == ERROR_INVALID_DATA && !length, "FULL returned %ld, %u.\n", ret, length );
+        hr = IPackageManager_FindPackageByUserSecurityIdPackageFullName( manager, NULL, full, &package );
+        ok( hr == HRESULT_FROM_WIN32(ERROR_INVALID_DATA) && !package, "Lookup returned %#lx, %p.\n", hr, package );
+        if (package) { IPackage_Release(package); package = NULL; }
+        hr = remove_sibling_test_package( manager, name );
+        ok( hr == HRESULT_FROM_WIN32(ERROR_INVALID_DATA), "Removal returned %#lx.\n", hr );
+        after = copy_named_dacl( directory );
+        if (before && after) ok( before->AclSize == after->AclSize && !memcmp(before,after,before->AclSize), "Corrupt removal changed ACL.\n" );
+        HeapFree( GetProcessHeap(), 0, after );
+        winetest_pop_context();
+    }
+    ret = RegSetValueExW( key, name, 0, REG_BINARY, (BYTE *)data, size );
+    ok( !ret, "Snapshot restore returned %ld.\n", ret );
+done:
+    HeapFree( GetProcessHeap(), 0, before ); free(changed); free(data);
+}
+
+/* The harness may supply a frozen record from a previous producer. Replay its
+ * bytes without reserializing its header, application table or strings. */
+static void test_historical_v1( IPackageManager *manager )
+{
+    static const WCHAR name[] = L"WineTest.Survivor_1.2.3.4_neutral__1dd93kt3jvn14";
+    WCHAR filename[MAX_PATH], path[MAX_PATH];
+    struct wine_package_data *data = NULL;
+    LONG (WINAPI *get_path)( const WCHAR *, UINT32 *, WCHAR * );
+    HKEY key = NULL;
+    HANDLE file;
+    HSTRING full = NULL;
+    IPackage *package = NULL;
+    IVectorView_Package *view = NULL;
+    DWORD size, read, attributes;
+    UINT32 length;
+    boolean framework = TRUE;
+    BOOL created = FALSE, inserted = FALSE;
+    HRESULT hr;
+    LONG ret;
+
+    if (strcmp(winetest_platform,"wine") || !GetEnvironmentVariableW(L"W4AM_LEGACY_V1",filename,ARRAY_SIZE(filename))) return;
+    file = CreateFileW(filename,GENERIC_READ,FILE_SHARE_READ,NULL,OPEN_EXISTING,0,NULL);
+    ok(file != INVALID_HANDLE_VALUE,"Cannot open historical v1 fixture.\n");
+    if (file == INVALID_HANDLE_VALUE) return;
+    size = GetFileSize(file,NULL);
+    if (size < sizeof(*data) || size > 4096 || !(data = malloc(size))) { CloseHandle(file); return; }
+    ok(ReadFile(file,data,size,&read,NULL) && read == size,"Cannot read historical fixture.\n");
+    CloseHandle(file);
+    if (read != size) goto done;
+    ok(data->format == 1 && data->application_count == 1 && data->name == 56,"Historical fixture identity changed.\n");
+    if (!wine_package_validate(data,size)) { ok(0,"Historical v1 no longer validates.\n"); goto done; }
+    if (wcslen(wine_package_string(data,data->path)) >= ARRAY_SIZE(path)) goto done;
+    wcscpy(path,wine_package_string(data,data->path));
+    attributes = GetFileAttributesW(path);
+    if (attributes != INVALID_FILE_ATTRIBUTES) { skip("Historical path already exists.\n"); goto done; }
+    created = CreateDirectoryW(path,NULL);
+    ok(created,"Cannot create historical fixture directory.\n");
+    if (!created) goto done;
+    ret = RegOpenKeyExW(HKEY_CURRENT_USER,WINE_PACKAGE_REGISTRY_KEY,0,KEY_QUERY_VALUE|KEY_SET_VALUE,&key);
+    ok(!ret,"Catalog open returned %ld.\n",ret);
+    if (ret) goto done;
+    ret = RegQueryValueExW(key,name,NULL,NULL,NULL,NULL);
+    ok(ret == ERROR_FILE_NOT_FOUND,"Historical identity already present: %ld.\n",ret);
+    if (ret != ERROR_FILE_NOT_FOUND) goto done;
+    ret = RegSetValueExW(key,name,0,REG_BINARY,(BYTE *)data,size);
+    ok(!ret,"Historical replay write returned %ld.\n",ret);
+    if (ret) goto done;
+    inserted = TRUE;
+    trace("Replayed frozen v1 bytes: size %lu, path %s.\n",size,wine_dbgstr_w(path));
+    get_path = (void *)GetProcAddress(GetModuleHandleW(L"kernel32.dll"),"GetPackagePathByFullName");
+    length = 0;
+    ret = get_path(name,&length,NULL);
+    ok(ret == ERROR_INSUFFICIENT_BUFFER && length == wcslen(path)+1,"Historical path returned %ld,%u.\n",ret,length);
+    WindowsCreateString(name,ARRAY_SIZE(name)-1,&full);
+    hr = IPackageManager_FindPackageByUserSecurityIdPackageFullName(manager,NULL,full,&package);
+    ok(hr == S_OK && package,"Historical lookup returned %#lx,%p.\n",hr,package);
+    if (package)
+    {
+        hr = IPackage_get_IsFramework(package,&framework);
+        ok(hr == S_OK && !framework,"Historical IsFramework returned %#lx,%u.\n",hr,framework);
+        hr = IPackage_get_Dependencies(package,&view);
+        ok(hr == S_OK && view,"Historical dependencies returned %#lx,%p.\n",hr,view);
+        IPackage_Release(package); package = NULL;
+    }
+    hr = remove_sibling_test_package(manager,name);
+    ok(hr == S_OK,"Historical removal returned %#lx.\n",hr);
+    if (SUCCEEDED(hr)) inserted = FALSE;
+    if (view) { check_empty_dependency_view(view); view = NULL; }
+done:
+    if (inserted) RegDeleteValueW(key,name);
+    if (key) RegCloseKey(key);
+    WindowsDeleteString(full);
+    if (created) ok(RemoveDirectoryW(path),"Historical directory cleanup failed.\n");
+    free(data);
+}
+
+static void test_leaf_frameworks( IPackageManager *manager )
+{
+    static const WCHAR fullname[] = L"WineTest.Framework_1.2.3.4_neutral__1dd93kt3jvn14";
+    static const char application[] = "<Applications><Application Id=\"Probe\" Executable=\"application.exe\" EntryPoint=\"Windows.FullTrustApplication\"/></Applications>";
+    static const struct { const char *property, *nodes; HRESULT error; BOOL framework; } tests[] =
+    {
+        {"<Framework>true</Framework>", "", S_OK, TRUE},
+        {"<Framework>1</Framework>", "", S_OK, TRUE},
+        {"<Framework> \ttr<![CDATA[u]]><!--split-->e \n</Framework>", "<Dependencies><TargetDeviceFamily Name=\"Windows.Desktop\" MinVersion=\"10.0.0.0\" MaxVersionTested=\"10.0.65535.0\"/></Dependencies>", S_OK, TRUE},
+        {"<Framework>false</Framework>", application, S_OK, FALSE},
+        {"<Framework>0</Framework>", application, S_OK, FALSE},
+        {"", application, S_OK, FALSE},
+        {"<Framework>false</Framework>", "", APPX_E_INVALID_MANIFEST},
+        {"", "", APPX_E_INVALID_MANIFEST},
+        {"<Framework>true</Framework>", "<Applications/>", APPX_E_INVALID_MANIFEST},
+        {"<Framework>true</Framework>", "<Capabilities/>", APPX_E_INVALID_MANIFEST},
+        {"<Framework>true</Framework>", application, APPX_E_INVALID_MANIFEST},
+        {"<Framework>true</Framework>", "<Dependencies><PackageDependency Name=\"Unsupported.Graph\" Publisher=\"CN=Wine\" MinVersion=\"1.0.0.0\"/></Dependencies>", E_NOTIMPL},
+        {"<Framework>true</Framework>", "<Extensions/>", E_NOTIMPL},
+        {"<Framework>true</Framework>", "<Capabilities/><mismatch></other>", APPX_E_INVALID_MANIFEST},
+    };
+    WCHAR directory[MAX_PATH] = {0}, path[MAX_PATH + 10];
+    IUriRuntimeClassFactory *factory = NULL;
+    IUriRuntimeClass *uri = NULL;
+    HSTRING full = NULL, str = NULL;
+    IVectorView_Package *view = NULL;
+    IIterable_Package *packages = NULL;
+    IIterator_Package *iterator = NULL;
+    IPackage *package = NULL;
+    IApplicationActivationManager *activation = NULL;
+    struct wine_package_data *data = NULL;
+    BYTE before_data[4096], after_data[4096];
+    DWORD before_size, after_size, size, pid;
+    PACL before, after;
+    boolean framework, current;
+    HKEY key = NULL;
+    UINT32 length, count;
+    unsigned int i, existing;
+    LONG ret, before_status, after_status;
+    HRESULT hr, extended;
+    BOOL registered = FALSE;
+
+    if (strcmp(winetest_platform,"wine")) return;
+    test_historical_v1(manager);
+    if (!create_sibling_test_directory(directory)) goto done;
+    WindowsCreateString(fullname, ARRAY_SIZE(fullname)-1, &full);
+    WindowsCreateString(L"Windows.Foundation.Uri", 22, &str);
+    hr = RoGetActivationFactory(str, &IID_IUriRuntimeClassFactory, (void **)&factory);
+    WindowsDeleteString(str); str = NULL;
+    ok(hr == S_OK, "Factory returned %#lx.\n", hr);
+    if (FAILED(hr)) goto done;
+    swprintf(path, ARRAY_SIZE(path), L"file:///%s\\AppxManifest.xml", directory);
+    WindowsCreateString(path, wcslen(path), &str);
+    hr = IUriRuntimeClassFactory_CreateUri(factory, str, &uri);
+    WindowsDeleteString(str); str = NULL;
+    ok(hr == S_OK, "Uri returned %#lx.\n", hr);
+    if (FAILED(hr)) goto done;
+    ret = RegOpenKeyExW(HKEY_CURRENT_USER,WINE_PACKAGE_REGISTRY_KEY,0,KEY_QUERY_VALUE|KEY_SET_VALUE,&key);
+    ok(!ret, "Catalog open returned %ld.\n",ret);
+    if (ret) goto done;
+    for (existing = 0; existing < 2; ++existing)
+    {
+        if (existing)
+        {
+            ok(write_leaf_manifest(directory,tests[0].property,tests[0].nodes), "Write failed.\n");
+            hr = register_leaf_manifest(manager,uri,&extended);
+            ok(hr == S_OK, "Initial registration returned %#lx.\n",hr);
+            if (FAILED(hr)) break;
+            registered = TRUE;
+        }
+        for (i = 0; i < ARRAY_SIZE(tests); ++i)
+        {
+            if (existing && SUCCEEDED(tests[i].error)) continue;
+            winetest_push_context("leaf %u existing %u",i,existing);
+            before_size = sizeof(before_data);
+            before_status = RegQueryValueExW(key,fullname,NULL,NULL,before_data,&before_size);
+            before = copy_named_dacl(directory);
+            ok(write_leaf_manifest(directory,tests[i].property,tests[i].nodes), "Write failed.\n");
+            hr = register_leaf_manifest(manager,uri,&extended);
+            trace("leaf result %#lx expected %#lx framework %u.\n",hr,tests[i].error,tests[i].framework);
+            ok(hr == tests[i].error, "Registration returned %#lx expected %#lx.\n",hr,tests[i].error);
+            ok(extended == (i == 13 ? WC_E_ELEMENTMATCH : hr),
+               "Extended error %#lx does not preserve the parser/operation distinction.\n",extended);
+            if (SUCCEEDED(hr)) registered = TRUE;
+            after = copy_named_dacl(directory);
+            after_size = sizeof(after_data);
+            after_status = RegQueryValueExW(key,fullname,NULL,NULL,after_data,&after_size);
+            if (FAILED(tests[i].error))
+            {
+                ok(before_status == after_status, "Failure changed catalog status.\n");
+                if (!before_status && !after_status) ok(before_size == after_size && !memcmp(before_data,after_data,before_size), "Failure changed catalog bytes.\n");
+                if (before && after) ok(before->AclSize == after->AclSize && !memcmp(before,after,before->AclSize), "Failure changed ACL.\n");
+            }
+            else if (SUCCEEDED(hr))
+            {
+                data = (void *)after_data;
+                ok(!after_status && data->format == (tests[i].framework ? 2 : 1), "Wrong record version %u.\n",data->format);
+                hr = IPackageManager_FindPackageByUserSecurityIdPackageFullName(manager,NULL,full,&package);
+                ok(hr == S_OK && package, "Lookup returned %#lx, %p.\n",hr,package);
+                if (package)
+                {
+                    framework = !tests[i].framework;
+                    hr = IPackage_get_IsFramework(package,&framework);
+                    ok(hr == S_OK && framework == tests[i].framework, "IsFramework returned %#lx, %u.\n",hr,framework);
+                    hr = IPackage_get_Dependencies(package,&view);
+                    ok(hr == S_OK && view, "Dependencies returned %#lx, %p.\n",hr,view);
+                    IPackage_Release(package); package = NULL;
+                }
+                /* The ordinary v1 package from the caller and this v2 framework
+                 * must both survive a single catalog enumeration. */
+                hr = IPackageManager_FindPackagesByUserSecurityId(manager,NULL,&packages);
+                ok(hr == S_OK && packages, "Mixed enumeration returned %#lx.\n",hr);
+                count = 0;
+                if (packages)
+                {
+                    hr = IIterable_Package_First(packages,&iterator);
+                    ok(hr == S_OK && iterator, "First returned %#lx.\n",hr);
+                    if (iterator)
+                    {
+                        while (IIterator_Package_get_HasCurrent(iterator,&current) == S_OK && current)
+                        {
+                            ++count;
+                            hr = IIterator_Package_MoveNext(iterator,&current);
+                            if (FAILED(hr)) break;
+                        }
+                        IIterator_Package_Release(iterator); iterator = NULL;
+                    }
+                    IIterable_Package_Release(packages); packages = NULL;
+                }
+                ok(count >= 2, "Mixed catalog had only %u records.\n",count);
+                check_package_family_enumeration(L"WineTest.Framework_1dd93kt3jvn14",fullname);
+                if (!i)
+                {
+                    check_leaf_catalog(manager,key,full,directory);
+                    hr = CoCreateInstance(&CLSID_ApplicationActivationManager,NULL,CLSCTX_INPROC_SERVER,
+                                          &IID_IApplicationActivationManager,(void **)&activation);
+                    ok(hr == S_OK && activation,"Activation manager returned %#lx.\n",hr);
+                    if (activation)
+                    {
+                        pid = 0xdeadbeef;
+                        hr = IApplicationActivationManager_ActivateApplication(activation,
+                            L"WineTest.Framework_1dd93kt3jvn14!Probe",NULL,AO_NONE,&pid);
+                        ok(hr == E_APPLICATION_NOT_REGISTERED && !pid,"Framework activation returned %#lx, pid %lu.\n",hr,pid);
+                        IApplicationActivationManager_Release(activation); activation = NULL;
+                    }
+                }
+                hr = remove_sibling_test_package(manager,fullname);
+                ok(hr == S_OK, "Removal returned %#lx.\n",hr);
+                if (SUCCEEDED(hr)) registered = FALSE;
+                if (view) { check_empty_dependency_view(view); view = NULL; }
+                hr = IPackageManager_FindPackageByUserSecurityIdPackageFullName(manager,NULL,full,&package);
+                ok(hr == S_OK && !package, "Removed lookup returned %#lx, %p.\n",hr,package);
+                if (package) { IPackage_Release(package); package = NULL; }
+            }
+            HeapFree( GetProcessHeap(), 0, before ); HeapFree( GetProcessHeap(), 0, after );
+            winetest_pop_context();
+        }
+        if (registered)
+        {
+            hr = remove_sibling_test_package(manager,fullname);
+            ok(hr == S_OK, "Final removal returned %#lx.\n",hr);
+            if (SUCCEEDED(hr)) registered = FALSE;
+        }
+    }
+    /* Replay the historical permissive v1 field domain, retaining the original
+     * application table and all offsets. Current manifest validation rejects
+     * this reserved package Name, but an old snapshot remains removable. */
+    size = sizeof(before_data);
+    ret = RegQueryValueExW(key,L"WineTest.Metadata_1.2.3.4_neutral__1dd93kt3jvn14",NULL,NULL,before_data,&size);
+    ok(!ret,"Ordinary v1 snapshot returned %ld.\n",ret);
+    if (!ret)
+    {
+        data = (void *)before_data;
+        ok(data->format == 1 && data->application_count == 1 && data->name == 56,"V1 layout changed.\n");
+        memcpy((BYTE *)data + data->name,L"con",4*sizeof(WCHAR));
+        ret = RegSetValueExW(key,L"con_1.2.3.4_neutral__1dd93kt3jvn14",0,REG_BINARY,before_data,size);
+        ok(!ret,"Legacy replay write returned %ld.\n",ret);
+        if (!ret)
+        {
+            LONG (WINAPI *get_path)(const WCHAR *,UINT32 *,WCHAR *) = (void *)GetProcAddress(GetModuleHandleW(L"kernel32.dll"),"GetPackagePathByFullName");
+            length = 0;
+            ret = get_path(L"con_1.2.3.4_neutral__1dd93kt3jvn14",&length,NULL);
+            ok(ret == ERROR_INSUFFICIENT_BUFFER,"Legacy v1 path returned %ld.\n",ret);
+            hr = remove_sibling_test_package(manager,L"con_1.2.3.4_neutral__1dd93kt3jvn14");
+            ok(hr == S_OK,"Legacy v1 removal returned %#lx.\n",hr);
+            if (FAILED(hr)) RegDeleteValueW(key,L"con_1.2.3.4_neutral__1dd93kt3jvn14");
+        }
+    }
+done:
+    if (registered) remove_sibling_test_package(manager,fullname);
+    if (key) RegCloseKey(key);
+    if (view) IVectorView_Package_Release(view);
+    if (uri) IUriRuntimeClass_Release(uri);
+    if (factory) IUriRuntimeClassFactory_Release(factory);
+    WindowsDeleteString(full);
+    if (directory[0] && !registered) remove_test_directory(directory);
 }
 
 START_TEST(deployment)
