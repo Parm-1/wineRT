@@ -23,6 +23,8 @@
 #include "roapi.h"
 #include "userenv.h"
 #include "winreg.h"
+#include "winternl.h"
+#include "winioctl.h"
 #include "wine/appmodel.h"
 #include "wine/debug.h"
 
@@ -1247,7 +1249,7 @@ static void release_dacl_change( struct package_dacl_change *change )
     memset( change, 0, sizeof(*change) );
 }
 
-static HRESULT prepare_package_dacl( const struct wine_package_data *data, BOOL add,
+static HRESULT prepare_package_dacl( const struct wine_package_data *data, BOOL add, HANDLE directory,
                                      struct package_dacl_change *change )
 {
     WCHAR family[PACKAGE_FAMILY_NAME_MAX_LENGTH + 1];
@@ -1264,8 +1266,12 @@ static HRESULT prepare_package_dacl( const struct wine_package_data *data, BOOL 
         swprintf( family, ARRAY_SIZE(family), L"%s_%s", name, publisher_id ) < 0)
         return HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
     if (FAILED(hr = create_package_prefix( family, &prefix ))) return hr;
-    error = GetNamedSecurityInfoW( (WCHAR *)change->path, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
-                                   NULL, NULL, &original, NULL, &change->descriptor );
+    if (directory)
+        error = GetSecurityInfo( directory, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+                                  NULL, NULL, &original, NULL, &change->descriptor );
+    else
+        error = GetNamedSecurityInfoW( (WCHAR *)change->path, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+                                       NULL, NULL, &original, NULL, &change->descriptor );
     if (error)
     {
         hr = HRESULT_FROM_WIN32( error );
@@ -1279,14 +1285,18 @@ done:
     return hr;
 }
 
-static HRESULT apply_package_dacl( const struct package_dacl_change *change )
+static HRESULT apply_package_dacl( const struct package_dacl_change *change, HANDLE directory )
 {
     DWORD error;
 
     if (!change->changed) return S_OK;
-    error = SetNamedSecurityInfoW( (WCHAR *)change->path, SE_FILE_OBJECT,
-                                   DACL_SECURITY_INFORMATION, NULL, NULL,
-                                   change->replacement, NULL );
+    if (directory)
+        error = SetSecurityInfo( directory, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+                                  NULL, NULL, change->replacement, NULL );
+    else
+        error = SetNamedSecurityInfoW( (WCHAR *)change->path, SE_FILE_OBJECT,
+                                       DACL_SECURITY_INFORMATION, NULL, NULL,
+                                       change->replacement, NULL );
     return HRESULT_FROM_WIN32( error );
 }
 
@@ -1300,7 +1310,7 @@ static HRESULT register_package( HKEY user, const WCHAR *name, const struct wine
     HKEY key;
     HRESULT hr;
 
-    if (FAILED(hr = prepare_package_dacl( data, TRUE, &dacl ))) return hr;
+    if (FAILED(hr = prepare_package_dacl( data, TRUE, NULL, &dacl ))) return hr;
     status = RegCreateKeyExW( user, WINE_PACKAGE_REGISTRY_KEY, 0, NULL, 0,
                               KEY_QUERY_VALUE | KEY_SET_VALUE, NULL, &key, &disposition );
     if (status)
@@ -1315,7 +1325,7 @@ static HRESULT register_package( HKEY user, const WCHAR *name, const struct wine
         hr = HRESULT_FROM_WIN32( status );
         remove_created_key = disposition == REG_CREATED_NEW_KEY;
     }
-    else if (FAILED(hr = apply_package_dacl( &dacl )))
+    else if (FAILED(hr = apply_package_dacl( &dacl, NULL )))
     {
         rollback_status = rollback_registry_value( key, name, &before, TRUE, REG_BINARY,
                                                    (const BYTE *)data, data->size );
@@ -1334,11 +1344,156 @@ done:
     return hr;
 }
 
+/* Bind a catalog value to the identity serialized by the manifest producer.
+ * Do not use the stricter public full-name parser here: v1 snapshots may have
+ * been produced before strict package-string validation was introduced. */
+static BOOL package_value_identity( const WCHAR *name, const struct wine_package_data *data )
+{
+    WCHAR expected[PACKAGE_FULL_NAME_MAX_LENGTH + 1];
+    const WCHAR *architecture;
+
+    switch (data->architecture)
+    {
+    case PROCESSOR_ARCHITECTURE_INTEL: architecture = L"x86"; break;
+    case PROCESSOR_ARCHITECTURE_AMD64: architecture = L"x64"; break;
+    case PROCESSOR_ARCHITECTURE_ARM: architecture = L"arm"; break;
+    case PROCESSOR_ARCHITECTURE_ARM64: architecture = L"arm64"; break;
+    case PROCESSOR_ARCHITECTURE_NEUTRAL: architecture = L"neutral"; break;
+    default: return FALSE;
+    }
+    if (swprintf( expected, ARRAY_SIZE(expected), L"%s_%u.%u.%u.%u_%s_%s_%s",
+                  wine_package_string( data, data->name ), (UINT)(data->version >> 48),
+                  (UINT)((data->version >> 32) & 0xffff), (UINT)((data->version >> 16) & 0xffff),
+                  (UINT)(data->version & 0xffff), architecture,
+                  wine_package_string( data, data->resource_id ),
+                  wine_package_string( data, data->publisher_id ) ) < 0) return FALSE;
+    return !wcsicmp( name, expected );
+}
+
+static HRESULT open_package_directory( const WCHAR *path, HANDLE *directory )
+{
+    UNICODE_STRING name;
+    OBJECT_ATTRIBUTES attr;
+    IO_STATUS_BLOCK io;
+    NTSTATUS status;
+
+    *directory = NULL;
+    if (!RtlDosPathNameToNtPathName_U( path, &name, NULL, NULL ))
+        return HRESULT_FROM_WIN32( ERROR_PATH_NOT_FOUND );
+    InitializeObjectAttributes( &attr, &name, OBJ_CASE_INSENSITIVE, NULL, NULL );
+    status = NtOpenFile( directory, READ_CONTROL, &attr, &io,
+                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                         FILE_DIRECTORY_FILE | FILE_OPEN_FOR_BACKUP_INTENT );
+    RtlFreeUnicodeString( &name );
+    return HRESULT_FROM_WIN32( RtlNtStatusToDosError( status ) );
+}
+
+static HRESULT package_directory_id( HANDLE directory, FILE_OBJECTID_BUFFER *id )
+{
+    DWORD size = 0;
+
+    memset( id, 0, sizeof(*id) );
+    if (!DeviceIoControl( directory, FSCTL_GET_OBJECT_ID, NULL, 0, id, sizeof(*id), &size, NULL ))
+        return HRESULT_FROM_WIN32( GetLastError() );
+    if (size != sizeof(*id)) return HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
+    return S_OK;
+}
+
+struct package_directory
+{
+    struct package_directory *next;
+    HANDLE handle;
+};
+
+static void release_package_directories( struct package_directory *directories )
+{
+    struct package_directory *next;
+
+    while (directories)
+    {
+        next = directories->next;
+        CloseHandle( directories->handle );
+        free( directories );
+        directories = next;
+    }
+}
+
+/* The deployment mutex serializes cooperating current-user catalog writers.
+ * Keep every compared directory open through the catalog/ACL change. This is
+ * live-object identity only; it does not establish historical path identity or
+ * exclude external catalog and namespace changes. */
+static HRESULT find_package_survivor( HKEY key, const WCHAR *removed,
+                                      const struct wine_package_data *target,
+                                      const FILE_OBJECTID_BUFFER *target_id,
+                                      struct package_directory **directories, BOOL *survivor )
+{
+    WCHAR name[PACKAGE_FULL_NAME_MAX_LENGTH + 1];
+    const struct wine_package_data *data;
+    struct package_registry_value value;
+    struct package_directory *directory;
+    FILE_OBJECTID_BUFFER id;
+    DWORD index = 0, length;
+    LONG status;
+    HRESULT hr;
+
+    *survivor = FALSE;
+    for (;;)
+    {
+        length = ARRAY_SIZE(name);
+        status = RegEnumValueW( key, index++, name, &length, NULL, NULL, NULL, NULL );
+        if (status == ERROR_NO_MORE_ITEMS) return S_OK;
+        if (status) return HRESULT_FROM_WIN32( status );
+        if (!wcsicmp( name, removed )) continue;
+        if ((status = read_registry_value( key, name, &value ))) return HRESULT_FROM_WIN32( status );
+        data = (const struct wine_package_data *)value.data;
+        if (!value.present || value.type != REG_BINARY || !wine_package_validate( data, value.size ) ||
+            !package_value_identity( name, data )) hr = HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
+        else if (wcsicmp( wine_package_string( target, target->name ), wine_package_string( data, data->name ) ) ||
+                 wcsicmp( wine_package_string( target, target->publisher_id ),
+                           wine_package_string( data, data->publisher_id ) )) hr = S_OK;
+        else if (!(directory = calloc( 1, sizeof(*directory) ))) hr = E_OUTOFMEMORY;
+        else
+        {
+            if (SUCCEEDED(hr = open_package_directory( wine_package_string( data, data->path ), &directory->handle )))
+            {
+                directory->next = *directories;
+                *directories = directory;
+                if (SUCCEEDED(hr = package_directory_id( directory->handle, &id )) &&
+                    !memcmp( id.ObjectId, target_id->ObjectId, sizeof(id.ObjectId) )) *survivor = TRUE;
+            }
+            else free( directory );
+        }
+        release_registry_value( &value );
+        /* Do not stop at the first survivor: another relevant record may be
+         * corrupt or unresolvable and must fail before any mutation. */
+        if (FAILED(hr)) return hr;
+    }
+}
+
+static HRESULT reopen_package_directory( HANDLE directory, HANDLE *writable )
+{
+    UNICODE_STRING name = RTL_CONSTANT_STRING(L"");
+    OBJECT_ATTRIBUTES attr;
+    IO_STATUS_BLOCK io;
+    NTSTATUS status;
+
+    *writable = NULL;
+    InitializeObjectAttributes( &attr, &name, OBJ_CASE_INSENSITIVE, directory, NULL );
+    status = NtOpenFile( writable, READ_CONTROL | WRITE_DAC, &attr, &io,
+                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                         FILE_DIRECTORY_FILE | FILE_OPEN_FOR_BACKUP_INTENT );
+    return HRESULT_FROM_WIN32( RtlNtStatusToDosError( status ) );
+}
+
 static HRESULT remove_package( HKEY user, const WCHAR *name )
 {
     struct package_registry_value before = {0};
     struct package_dacl_change dacl = {0};
     const struct wine_package_data *data;
+    struct package_directory *directories = NULL;
+    FILE_OBJECTID_BUFFER id, writable_id;
+    HANDLE directory = NULL, writable = NULL;
+    BOOL survivor;
     LONG rollback_status, status;
     HKEY key;
     HRESULT hr;
@@ -1350,20 +1505,34 @@ static HRESULT remove_package( HKEY user, const WCHAR *name )
     if (!(status = read_registry_value( key, name, &before )) && !before.present)
         status = ERROR_INSTALL_PACKAGE_NOT_FOUND;
     if (!status && (before.type != REG_BINARY ||
-        !wine_package_validate( data = (const struct wine_package_data *)before.data, before.size )))
+        !wine_package_validate( data = (const struct wine_package_data *)before.data, before.size ) ||
+        !package_value_identity( name, data )))
         status = ERROR_INVALID_DATA;
     if (status)
     {
         hr = HRESULT_FROM_WIN32( status );
         goto done;
     }
-    if (FAILED(hr = prepare_package_dacl( data, FALSE, &dacl ))) goto done;
+    if (FAILED(hr = open_package_directory( wine_package_string( data, data->path ), &directory ))) goto done;
+    if (FAILED(hr = prepare_package_dacl( data, FALSE, directory, &dacl ))) goto done;
+    if (FAILED(hr = package_directory_id( directory, &id ))) goto done;
+    if (FAILED(hr = find_package_survivor( key, name, data, &id, &directories, &survivor ))) goto done;
+    if (!survivor && dacl.changed)
+    {
+        if (FAILED(hr = reopen_package_directory( directory, &writable ))) goto done;
+        if (FAILED(hr = package_directory_id( writable, &writable_id ))) goto done;
+        if (memcmp( id.ObjectId, writable_id.ObjectId, sizeof(id.ObjectId) ))
+        {
+            hr = HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
+            goto done;
+        }
+    }
     if ((status = RegDeleteValueW( key, name )))
     {
         hr = HRESULT_FROM_WIN32( status );
         goto done;
     }
-    if (FAILED(hr = apply_package_dacl( &dacl )))
+    if (!survivor && FAILED(hr = apply_package_dacl( &dacl, writable )))
     {
         rollback_status = rollback_registry_value( key, name, &before, FALSE, 0, NULL, 0 );
         if (rollback_status)
@@ -1371,6 +1540,9 @@ static HRESULT remove_package( HKEY user, const WCHAR *name )
                   debugstr_w(name), rollback_status );
     }
 done:
+    if (writable) CloseHandle( writable );
+    if (directory) CloseHandle( directory );
+    release_package_directories( directories );
     RegCloseKey( key );
     release_registry_value( &before );
     release_dacl_change( &dacl );

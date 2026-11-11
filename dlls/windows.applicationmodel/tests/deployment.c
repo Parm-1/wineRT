@@ -1872,6 +1872,358 @@ done:
     remove_test_directory( directory );
 }
 
+
+static void check_one_removed_sibling_ace( PACL before, PACL after )
+{
+    DWORD i, skipped = 0;
+
+    if (!before || !after) return;
+    ok( before->AceCount == after->AceCount + 1, "Expected exactly one removed ACE.\n" );
+    if (before->AceCount != after->AceCount + 1) return;
+    for (i = 0; i < after->AceCount; ++i)
+    {
+        if (!skipped && !equal_test_ace( before, i, after, i )) ++skipped;
+        ok( equal_test_ace( before, i + skipped, after, i ), "Unrelated ACE %lu changed.\n", i );
+    }
+}
+
+static HRESULT remove_sibling_test_package( IPackageManager *manager, const WCHAR *name )
+{
+    deployment_async *operation = NULL;
+    HSTRING str;
+    HRESULT hr, extended = E_FAIL;
+
+    WindowsCreateString( name, wcslen(name), &str );
+    hr = IPackageManager_RemovePackageAsync( manager, str, &operation );
+    WindowsDeleteString( str );
+    if (SUCCEEDED(hr) && operation) hr = await_deployment_result( operation, &extended );
+    trace( "sibling remove %s: hr %#lx, extended %#lx.\n", wine_dbgstr_w(name), hr, extended );
+    if (operation) IAsyncOperationWithProgress_DeploymentResult_DeploymentProgress_Release( operation );
+    return hr;
+}
+
+static void save_sibling_value( const char *phase, HKEY key, const WCHAR *name )
+{
+    char directory[MAX_PATH], path[MAX_PATH];
+    DWORD size = 0, type, written;
+    BYTE *data;
+    HANDLE file;
+    LONG status;
+
+    status = RegQueryValueExW( key, name, NULL, &type, NULL, &size );
+    trace( "sibling catalog %s %s: status %ld, type %lu, size %lu.\n",
+           phase, wine_dbgstr_w(name), status, status ? 0 : type, size );
+    if (status || !GetEnvironmentVariableA( "W4AM_ACL_OUT", directory, sizeof(directory) )) return;
+    if (!(data = malloc( size ))) return;
+    if (!RegQueryValueExW( key, name, NULL, NULL, data, &size ))
+    {
+        snprintf( path, sizeof(path), "%s\\%s.catalog.bin", directory, phase );
+        file = CreateFileA( path, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL );
+        ok( file != INVALID_HANDLE_VALUE, "Cannot capture catalog %s.\n", phase );
+        if (file != INVALID_HANDLE_VALUE)
+        {
+            ok( WriteFile( file, data, size, &written, NULL ) && written == size, "Cannot save catalog.\n" );
+            CloseHandle( file );
+        }
+    }
+    free( data );
+}
+
+/* Capture the enumeration order and each original value, rather than infer
+ * order from insertion or the spelling of the fixture's names. */
+static void save_sibling_catalog_order( const char *phase, HKEY key, const WCHAR *sibling,
+                                        const WCHAR *invalid )
+{
+    char directory[MAX_PATH], path[MAX_PATH];
+    DWORD count, max_name, max_data, i, name_size, data_size, type, header[4], written;
+    DWORD sibling_index = MAXDWORD, invalid_index = MAXDWORD;
+    HANDLE file = INVALID_HANDLE_VALUE;
+    WCHAR *name;
+    BYTE *data;
+    LONG status;
+
+    status = RegQueryInfoKeyW( key, NULL, NULL, NULL, NULL, NULL, NULL,
+                               &count, &max_name, &max_data, NULL, NULL );
+    ok( !status, "Catalog enumeration sizing returned %ld.\n", status );
+    if (status) return;
+    name = malloc( (max_name + 1) * sizeof(WCHAR) );
+    data = malloc( max_data ? max_data : 1 );
+    ok( name && data, "Cannot allocate catalog enumeration capture.\n" );
+    if (!name || !data) goto done;
+    if (GetEnvironmentVariableA( "W4AM_ACL_OUT", directory, sizeof(directory) ))
+    {
+        snprintf( path, sizeof(path), "%s\\%s.order.bin", directory, phase );
+        file = CreateFileA( path, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL );
+        ok( file != INVALID_HANDLE_VALUE, "Cannot capture catalog enumeration.\n" );
+        if (file != INVALID_HANDLE_VALUE)
+        {
+            ok( WriteFile( file, "W4ACAT02", 8, &written, NULL ) && written == 8, "Cannot write capture tag.\n" );
+            ok( WriteFile( file, &count, sizeof(count), &written, NULL ) && written == sizeof(count),
+                "Cannot write capture count.\n" );
+        }
+    }
+    for (i = 0; i < count; ++i)
+    {
+        name_size = max_name + 1; data_size = max_data;
+        status = RegEnumValueW( key, i, name, &name_size, NULL, &type, data, &data_size );
+        ok( !status, "Catalog enumeration index %lu returned %ld.\n", i, status );
+        if (status) break;
+        trace( "sibling order %s: index %lu name %s type %lu size %lu.\n",
+               phase, i, wine_dbgstr_w(name), type, data_size );
+        if (!wcsicmp( name, sibling )) sibling_index = i;
+        if (!wcsicmp( name, invalid )) invalid_index = i;
+        if (file != INVALID_HANDLE_VALUE)
+        {
+            header[0] = i; header[1] = name_size; header[2] = type; header[3] = data_size;
+            ok( WriteFile( file, header, sizeof(header), &written, NULL ) && written == sizeof(header),
+                "Cannot write enumeration header.\n" );
+            ok( WriteFile( file, name, name_size * sizeof(WCHAR), &written, NULL ) && written == name_size * sizeof(WCHAR),
+                "Cannot write enumeration name.\n" );
+            ok( WriteFile( file, data, data_size, &written, NULL ) && written == data_size,
+                "Cannot write original catalog value.\n" );
+        }
+    }
+    ok( sibling_index != MAXDWORD && invalid_index != MAXDWORD && sibling_index < invalid_index,
+        "Sibling index %lu must precede invalid index %lu.\n", sibling_index, invalid_index );
+done:
+    if (file != INVALID_HANDLE_VALUE) CloseHandle( file );
+    free( name ); free( data );
+}
+
+static BOOL create_sibling_test_directory( WCHAR *directory )
+{
+    static const WCHAR *files[] = {L"application.exe", L"AppxManifest.xml", L"logo44.png", L"logo150.png"};
+    WCHAR path[MAX_PATH], resource[64];
+    unsigned int i;
+
+    GetTempPathW( ARRAY_SIZE(path), path );
+    GetTempFileNameW( path, L"sib", 0, directory );
+    DeleteFileW( directory );
+    if (!CreateDirectoryW( directory, NULL )) return FALSE;
+    for (i = 0; i < ARRAY_SIZE(files); ++i)
+    {
+        swprintf( path, ARRAY_SIZE(path), L"%s\\%s", directory, files[i] );
+        if (!i) wcscpy( resource, files[i] );
+        else if (i == 1) wcscpy( resource, L"metadata.xml" );
+        else swprintf( resource, ARRAY_SIZE(resource), L"metadata_%s", files[i] );
+        if (!load_resource( resource, i ? (const WCHAR *)RT_RCDATA : L"TESTDLL", path )) return FALSE;
+    }
+    return TRUE;
+}
+
+/* Wine's v1 catalog and live-directory policy. Native Windows does not use
+ * this registry representation. Raw snapshots supplement the public operations. */
+static void test_sibling_package_acl( IPackageManager *manager )
+{
+    static const char *cases[] = {"same", "dot-alias", "distinct-dir", "distinct-family", "missing-ace",
+                                "corrupt-sibling", "mismatched-sibling", "unresolved-sibling", "mismatched-target",
+                                "later-corrupt", "read-control-only"};
+    static const WCHAR full_a[] = L"WineTest.Survivor_1.2.3.4_neutral__1dd93kt3jvn14";
+    WCHAR full_b[PACKAGE_FULL_NAME_MAX_LENGTH + 1], dir[2][MAX_PATH], uri_path[MAX_PATH + 32], child[MAX_PATH];
+    struct wine_package_data *original = NULL, *changed = NULL;
+    IUriRuntimeClassFactory *factory = NULL;
+    IUriRuntimeClass *uri = NULL;
+    deployment_async *operation = NULL;
+    HSTRING str = NULL;
+    PACL before = NULL, after = NULL, saved_acl = NULL, limited = NULL, child_before = NULL, child_after = NULL;
+    HANDLE retained = INVALID_HANDLE_VALUE, query, write;
+    BYTE owner_rights[SECURITY_MAX_SID_SIZE], everyone[SECURITY_MAX_SID_SIZE];
+    DWORD sid_size, size, got_size, type, attributes;
+    HKEY key = NULL;
+    char identity[512], phase[96];
+    BOOL live_a, live_b, failure;
+    unsigned int i, j;
+    LONG status;
+    HRESULT hr;
+
+    if (strcmp( winetest_platform, "wine" )) return;
+    WindowsCreateString( L"Windows.Foundation.Uri", 22, &str );
+    hr = RoGetActivationFactory( str, &IID_IUriRuntimeClassFactory, (void **)&factory );
+    WindowsDeleteString( str ); str = NULL;
+    ok( hr == S_OK, "Uri factory returned %#lx.\n", hr );
+    if (FAILED(hr)) return;
+    for (i = 0; i < ARRAY_SIZE(cases); ++i)
+    {
+        live_a = live_b = FALSE;
+        dir[0][0] = dir[1][0] = 0;
+        winetest_push_context( "%s", cases[i] );
+        if (!create_sibling_test_directory( dir[0] ) || !create_sibling_test_directory( dir[1] )) goto cleanup;
+        for (j = 0; j < 2; ++j)
+        {
+            const char *name = i == 3 && j ? "WineTest.OtherFamily" : "WineTest.Survivor";
+            const WCHAR *directory = i == 2 && j ? dir[1] : dir[0];
+            snprintf( identity, sizeof(identity), "<Identity Name=\"%s\" Publisher=\"CN=Wine, O=The Wine Project, C=US\" Version=\"1.2.3.4\" ProcessorArchitecture=\"neutral\" ResourceId=\"%s\" />", name, j ? "SiblingB" : "" );
+            ok( write_identity_manifest( directory, identity, FALSE ), "Cannot write manifest.\n" );
+            swprintf( uri_path, ARRAY_SIZE(uri_path), L"file:///%s\\AppxManifest.xml", directory );
+            WindowsCreateString( uri_path, wcslen(uri_path), &str );
+            hr = IUriRuntimeClassFactory_CreateUri( factory, str, &uri );
+            WindowsDeleteString( str ); str = NULL;
+            if (FAILED(hr)) goto cleanup;
+            hr = IPackageManager_RegisterPackageAsync( manager, uri, NULL, DeploymentOptions_DevelopmentMode, &operation );
+            if (SUCCEEDED(hr) && operation) hr = await_deployment( operation );
+            if (operation) IAsyncOperationWithProgress_DeploymentResult_DeploymentProgress_Release( operation );
+            operation = NULL;
+            IUriRuntimeClass_Release( uri ); uri = NULL;
+            ok( hr == S_OK, "Registration %u returned %#lx.\n", j, hr );
+            if (FAILED(hr)) goto cleanup;
+            if (!j) live_a = TRUE;
+            else live_b = TRUE;
+        }
+        swprintf( full_b, ARRAY_SIZE(full_b), L"%s_1.2.3.4_neutral_SiblingB_1dd93kt3jvn14",
+                  i == 3 ? L"WineTest.OtherFamily" : L"WineTest.Survivor" );
+        status = RegOpenKeyExW( HKEY_CURRENT_USER, WINE_PACKAGE_REGISTRY_KEY, 0, KEY_QUERY_VALUE | KEY_SET_VALUE, &key );
+        ok( !status, "Catalog open returned %ld.\n", status );
+        if (status) goto cleanup;
+        size = 0;
+        status = RegQueryValueExW( key, i == 8 ? full_a : full_b, NULL, &type, NULL, &size );
+        if (status || !(original = malloc( size )) || !(changed = malloc( size + 8 ))) goto cleanup;
+        status = RegQueryValueExW( key, i == 8 ? full_a : full_b, NULL, &type, (BYTE *)original, &size );
+        ok( !status, "Catalog read returned %ld.\n", status );
+        if (status) goto cleanup;
+        memcpy( changed, original, size );
+        if (i == 1)
+        {
+            WCHAR *path = (WCHAR *)((BYTE *)changed + changed->path);
+            /* The path is followed by application strings; append into a new
+             * tail so all unrelated snapshot offsets remain unchanged. */
+            got_size = size + (wcslen(path) + 3) * sizeof(WCHAR);
+            free( changed ); changed = malloc( got_size );
+            if (!changed) goto cleanup;
+            memcpy( changed, original, size ); changed->path = size; changed->size = got_size;
+            swprintf( (WCHAR *)((BYTE *)changed + size), (got_size-size)/sizeof(WCHAR), L"%s\\.", wine_package_string(original, original->path) );
+            status = RegSetValueExW( key, full_b, 0, REG_BINARY, (BYTE *)changed, got_size );
+            ok( !status, "Alias catalog write returned %ld.\n", status );
+        }
+        else if (i == 5 || i == 9) changed->format = ~0u;
+        else if (i == 6 || i == 8) ++changed->version;
+        else if (i == 7) wcscpy( (WCHAR *)((BYTE *)changed + changed->path), L"Z:\\missing-sibling" );
+        if (i >= 5 && i <= 9)
+        {
+            status = RegSetValueExW( key, i == 8 ? full_a : i == 9 ? L"WineTest.ZzzCorrupt" : full_b,
+                                     0, REG_BINARY, (BYTE *)changed, size );
+            ok( !status, "Corrupt catalog write returned %ld.\n", status );
+        }
+        if (i == 4)
+        {
+            before = copy_named_dacl( dir[0] );
+            ok( before && DeleteAce( before, 8 ), "Cannot remove registration ACE.\n" );
+            status = SetNamedSecurityInfoW( dir[0], SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, before, NULL );
+            ok( !status, "Cannot prepare missing ACE: %ld.\n", status );
+            HeapFree( GetProcessHeap(), 0, before ); before = NULL;
+        }
+        if (i == 10)
+        {
+            retained = CreateFileW( dir[0], READ_CONTROL | WRITE_DAC, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                    NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL );
+            saved_acl = copy_named_dacl( dir[0] );
+            limited = malloc( saved_acl->AclSize + 128 );
+            sid_size = sizeof(owner_rights); CreateWellKnownSid( WinCreatorOwnerRightsSid, NULL, owner_rights, &sid_size );
+            sid_size = sizeof(everyone); CreateWellKnownSid( WinWorldSid, NULL, everyone, &sid_size );
+            InitializeAcl( limited, saved_acl->AclSize + 128, ACL_REVISION );
+            AddAccessDeniedAce( limited, ACL_REVISION, WRITE_DAC, owner_rights );
+            AddAccessDeniedAce( limited, ACL_REVISION, WRITE_DAC, everyone );
+            AddAce( limited, ACL_REVISION, MAXDWORD, (BYTE *)saved_acl + sizeof(ACL), saved_acl->AclSize - sizeof(ACL) );
+            status = SetSecurityInfo( retained, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, limited, NULL );
+            ok( !status, "Cannot restrict WRITE_DAC: %ld.\n", status );
+            query = CreateFileW( dir[0], READ_CONTROL, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                                 OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL );
+            write = CreateFileW( dir[0], READ_CONTROL | WRITE_DAC, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                 NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL );
+            attributes = GetLastError();
+            trace( "sibling rights READ_CONTROL=%p WRITE_DAC=%p error=%lu.\n", query, write, attributes );
+            ok( query != INVALID_HANDLE_VALUE && write == INVALID_HANDLE_VALUE && attributes == ERROR_ACCESS_DENIED,
+                "Rights discriminator invalid.\n" );
+            if (query != INVALID_HANDLE_VALUE) CloseHandle( query );
+            if (write != INVALID_HANDLE_VALUE) CloseHandle( write );
+        }
+        before = copy_named_dacl( dir[0] );
+        swprintf( child, ARRAY_SIZE(child), L"%s\\application.exe", dir[0] );
+        child_before = copy_named_dacl( child );
+        snprintf( phase, sizeof(phase), "sibling-%s-child-before", cases[i] ); save_shared_acl( phase, child_before );
+        snprintf( phase, sizeof(phase), "sibling-%s-before", cases[i] ); save_shared_acl( phase, before );
+        snprintf( phase, sizeof(phase), "sibling-%s-A-before", cases[i] ); save_sibling_value( phase, key, full_a );
+        snprintf( phase, sizeof(phase), "sibling-%s-B-before", cases[i] ); save_sibling_value( phase, key, full_b );
+        if (i == 9) save_sibling_catalog_order( "sibling-later-corrupt-before", key, full_b, L"WineTest.ZzzCorrupt" );
+        hr = remove_sibling_test_package( manager, full_a );
+        failure = i >= 5 && i <= 9;
+        ok( failure ? FAILED(hr) : hr == S_OK, "Removal returned %#lx.\n", hr );
+        if (SUCCEEDED(hr)) live_a = FALSE;
+        after = copy_named_dacl( dir[0] );
+        child_after = copy_named_dacl( child );
+        snprintf( phase, sizeof(phase), "sibling-%s-child-after", cases[i] ); save_shared_acl( phase, child_after );
+        if (child_before && child_after)
+        {
+            if (i == 2 || i == 3) check_one_removed_sibling_ace( child_before, child_after );
+            else ok( child_before->AclSize == child_after->AclSize && !memcmp(child_before, child_after, child_before->AclSize),
+                     "Child DACL changed.\n" );
+        }
+        snprintf( phase, sizeof(phase), "sibling-%s-after", cases[i] ); save_shared_acl( phase, after );
+        snprintf( phase, sizeof(phase), "sibling-%s-A-after", cases[i] ); save_sibling_value( phase, key, full_a );
+        snprintf( phase, sizeof(phase), "sibling-%s-B-after", cases[i] ); save_sibling_value( phase, key, full_b );
+        if (i == 9) save_sibling_catalog_order( "sibling-later-corrupt-after", key, full_b, L"WineTest.ZzzCorrupt" );
+        if (before && after)
+        {
+            if (i == 2 || i == 3) check_one_removed_sibling_ace( before, after );
+            else ok( before->AclSize == after->AclSize && !memcmp(before, after, before->AclSize), "DACL changed.\n" );
+        }
+        got_size = 0;
+        status = RegQueryValueExW( key, full_a, NULL, NULL, NULL, &got_size );
+        ok( failure ? !status : status == ERROR_FILE_NOT_FOUND, "Target catalog status %ld.\n", status );
+        got_size = 0;
+        status = RegQueryValueExW( key, full_b, NULL, NULL, NULL, &got_size );
+        ok( !status, "Survivor catalog status %ld.\n", status );
+        if (i == 10)
+        {
+            hr = remove_sibling_test_package( manager, full_b );
+            ok( hr == HRESULT_FROM_WIN32(ERROR_ACCESS_DENIED), "Last removal without WRITE_DAC returned %#lx.\n", hr );
+            got_size = 0;
+            status = RegQueryValueExW( key, full_b, NULL, NULL, NULL, &got_size );
+            ok( !status, "Denied last removal deleted catalog: %ld.\n", status );
+        }
+cleanup:
+        if (retained != INVALID_HANDLE_VALUE)
+        {
+            status = SetSecurityInfo( retained, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, saved_acl, NULL );
+            ok( !status, "Rights restore returned %ld.\n", status );
+            CloseHandle( retained ); retained = INVALID_HANDLE_VALUE;
+        }
+        if (key)
+        {
+            if (original) RegSetValueExW( key, i == 8 ? full_a : full_b, 0, REG_BINARY, (BYTE *)original, size );
+            if (i == 9) RegDeleteValueW( key, L"WineTest.ZzzCorrupt" );
+            RegCloseKey( key ); key = NULL;
+        }
+        if (live_a) ok( remove_sibling_test_package( manager, full_a ) == S_OK, "A cleanup failed.\n" );
+        if (live_b)
+        {
+            PACL last_before = copy_named_dacl( i == 2 ? dir[1] : dir[0] ), last_after;
+            swprintf( child, ARRAY_SIZE(child), L"%s\\application.exe", i == 2 ? dir[1] : dir[0] );
+            HeapFree( GetProcessHeap(), 0, child_before ); child_before = copy_named_dacl( child );
+            hr = remove_sibling_test_package( manager, full_b );
+            ok( hr == S_OK, "B cleanup returned %#lx.\n", hr );
+            HeapFree( GetProcessHeap(), 0, child_after ); child_after = copy_named_dacl( child );
+            snprintf( phase, sizeof(phase), "sibling-%s-child-last", cases[i] ); save_shared_acl( phase, child_after );
+            if (SUCCEEDED(hr) && i != 4) check_one_removed_sibling_ace( child_before, child_after );
+            last_after = copy_named_dacl( i == 2 ? dir[1] : dir[0] );
+            snprintf( phase, sizeof(phase), "sibling-%s-last", cases[i] ); save_shared_acl( phase, last_after );
+            if (SUCCEEDED(hr) && i != 4 && last_before && last_after) check_one_removed_sibling_ace( last_before, last_after );
+            HeapFree( GetProcessHeap(), 0, last_before ); HeapFree( GetProcessHeap(), 0, last_after );
+        }
+        if (uri) IUriRuntimeClass_Release( uri ); uri = NULL;
+        free( original ); original = NULL; free( changed ); changed = NULL;
+        free( limited ); limited = NULL;
+        HeapFree( GetProcessHeap(), 0, saved_acl ); saved_acl = NULL;
+        HeapFree( GetProcessHeap(), 0, before ); before = NULL;
+        HeapFree( GetProcessHeap(), 0, after ); after = NULL;
+        HeapFree( GetProcessHeap(), 0, child_before ); child_before = NULL;
+        HeapFree( GetProcessHeap(), 0, child_after ); child_after = NULL;
+        if (dir[0][0]) remove_test_directory( dir[0] );
+        if (dir[1][0]) remove_test_directory( dir[1] );
+        winetest_pop_context();
+    }
+    IUriRuntimeClassFactory_Release( factory );
+}
+
 START_TEST(deployment)
 {
     IPackageManager *manager;
@@ -1895,6 +2247,7 @@ START_TEST(deployment)
             ok( hr == S_OK, "Got hr %#lx.\n", hr );
             if (SUCCEEDED(hr))
             {
+                test_sibling_package_acl( manager );
                 test_shared_package_acl( manager );
                 test_package_registration( manager );
                 test_package_metadata( manager );
