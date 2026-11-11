@@ -666,7 +666,7 @@ HRESULT rpc_get_local_class_object(REFCLSID rclsid, REFIID riid, void **obj)
         if (process) CloseHandle(process);
     }
 
-    if (!objref || tries >= MAXTRIES)
+    if (!objref || tries > MAXTRIES)
         return E_NOINTERFACE;
 
     if (SUCCEEDED(hr = CreateStreamOnHGlobal(0, TRUE, &stream)))
