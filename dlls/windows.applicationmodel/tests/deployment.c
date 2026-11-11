@@ -1515,6 +1515,7 @@ static void test_package_strings( IPackageManager *manager, IUriRuntimeClass *ur
 }
 
 static void test_leaf_frameworks( IPackageManager *manager );
+static void check_catalog_identity( IPackageManager *manager, HKEY key, HSTRING full );
 
 static void test_package_registration( IPackageManager *manager )
 {
@@ -2315,6 +2316,129 @@ static void check_empty_dependency_view( IVectorView_Package *view )
     }
 }
 
+/* Use unchanged producer snapshots for the controls. Only the serialized
+ * version changes under the original value name in the negative phase. The
+ * v1 application exists in the record but its executable is absent; v2 has
+ * no applications. Neither control can create an activation child. */
+static void check_catalog_identity( IPackageManager *manager, HKEY key, HSTRING full )
+{
+    const WCHAR *name = WindowsGetStringRawBuffer( full, NULL );
+    struct wine_package_data *data = NULL, *changed = NULL;
+    IApplicationActivationManager *activation = NULL;
+    IIterable_Package *packages = NULL;
+    IPackage *package = NULL, *retained = NULL;
+    IPackageId *id = NULL;
+    PackageVersion version;
+    WCHAR family[PACKAGE_FAMILY_NAME_MAX_LENGTH + 1], aumid[APPLICATION_USER_MODEL_ID_MAX_LENGTH + 1];
+    WCHAR path[MAX_PATH], executable[MAX_PATH], backup[MAX_PATH + 12], *names[4];
+    BYTE output[1024];
+    BOOL moved = FALSE;
+    DWORD size = 0, pid;
+    UINT32 length, count;
+    unsigned int phase, i;
+    HRESULT hr;
+    LONG ret;
+
+    ret = RegQueryValueExW( key, name, NULL, NULL, NULL, &size );
+    ok( !ret, "Identity snapshot size returned %ld.\n", ret );
+    if (ret || !(data = malloc(size)) || !(changed = malloc(size))) goto done;
+    ret = RegQueryValueExW( key, name, NULL, NULL, (BYTE *)data, &size );
+    ok( !ret, "Identity snapshot returned %ld.\n", ret );
+    if (ret) goto done;
+    swprintf( family, ARRAY_SIZE(family), L"%s_%s", wine_package_string(data,data->name),
+              wine_package_string(data,data->publisher_id) );
+    swprintf( aumid, ARRAY_SIZE(aumid), L"%s!%s", family,
+              data->application_count ? wine_package_string(data,data->applications[0].id) : L"Probe" );
+    if (data->application_count)
+    {
+        swprintf( executable, ARRAY_SIZE(executable), L"%s\\%s", wine_package_string(data,data->path),
+                  wine_package_string(data,data->applications[0].executable) );
+        swprintf( backup, ARRAY_SIZE(backup), L"%s.identity", executable );
+        moved = MoveFileW( executable, backup );
+        ok( moved, "Cannot move owned activation executable, error %lu.\n", GetLastError() );
+        if (!moved) goto done;
+        wcscpy( path, executable );
+        SetLastError(0xdeadbeef);
+        ok( GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_FILE_NOT_FOUND,
+            "Activation executable must be absent.\n" );
+    }
+    hr = CoCreateInstance( &CLSID_ApplicationActivationManager, NULL, CLSCTX_INPROC_SERVER,
+                           &IID_IApplicationActivationManager, (void **)&activation );
+    ok( hr == S_OK && activation, "Activation manager returned %#lx.\n", hr );
+    hr = IPackageManager_FindPackageByUserSecurityIdPackageFullName( manager, NULL, full, &retained );
+    ok( hr == S_OK && retained, "Retained snapshot returned %#lx.\n", hr );
+    for (phase = 0; phase < 3; ++phase)
+    {
+        winetest_push_context( "identity v%u phase %u", data->format, phase );
+        memcpy( changed, data, size );
+        if (phase == 1) ++changed->version;
+        ret = RegSetValueExW( key, name, 0, REG_BINARY, (BYTE *)changed, size );
+        ok( !ret, "Identity write returned %ld.\n", ret );
+        save_sibling_value( phase == 1 ? (data->format == 1 ? "identity-v1-mismatch" : "identity-v2-mismatch") :
+                            phase == 0 ? (data->format == 1 ? "identity-v1-original" : "identity-v2-original") :
+                                         (data->format == 1 ? "identity-v1-restored" : "identity-v2-restored"), key, name );
+        length = ARRAY_SIZE(path);
+        memset( path, 0xcc, sizeof(path) );
+        ret = GetPackagePathByFullName( name, &length, path );
+        ok( ret == (phase == 1 ? ERROR_INVALID_DATA : ERROR_SUCCESS), "Path returned %ld.\n", ret );
+        if (phase == 1) ok( length == ARRAY_SIZE(path) && path[0] == 0xcccc, "Path wrote failure outputs.\n" );
+        else ok( !wcscmp(path,wine_package_string(data,data->path)), "Path changed.\n" );
+        memset( output, 0xcc, sizeof(output) );
+        length = sizeof(output);
+        ret = PackageIdFromFullName( name, PACKAGE_INFORMATION_FULL, &length, output );
+        ok( ret == (phase == 1 ? ERROR_INVALID_DATA : ERROR_SUCCESS), "FULL returned %ld.\n", ret );
+        if (phase == 1)
+        {
+            for (i = 0; i < sizeof(output); ++i) if (output[i] != 0xcc) break;
+            ok( length == sizeof(output) && i == sizeof(output), "FULL wrote failure outputs.\n" );
+        }
+        else ok( ((PACKAGE_ID *)output)->version.Version == data->version, "FULL returned wrong version.\n" );
+        hr = IPackageManager_FindPackageByUserSecurityIdPackageFullName( manager, NULL, full, &package );
+        ok( hr == (phase == 1 ? HRESULT_FROM_WIN32(ERROR_INVALID_DATA) : S_OK) &&
+            (phase == 1 ? !package : !!package), "Metadata returned %#lx, %p.\n", hr, package );
+        if (package) { IPackage_Release(package); package = NULL; }
+        count = ARRAY_SIZE(names); length = ARRAY_SIZE(path);
+        ret = GetPackagesByPackageFamily( family, &count, names, &length, path );
+        ok( ret == (phase == 1 ? ERROR_INVALID_DATA : ERROR_SUCCESS), "Family returned %ld.\n", ret );
+        if (phase != 1) ok( count == 1 && !wcscmp(names[0],name), "Wrong family result.\n" );
+        hr = IPackageManager_FindPackagesByUserSecurityId( manager, NULL, &packages );
+        ok( hr == (phase == 1 ? HRESULT_FROM_WIN32(ERROR_INVALID_DATA) : S_OK) &&
+            (phase == 1 ? !packages : !!packages), "Enumeration returned %#lx, %p.\n", hr, packages );
+        if (packages) { IIterable_Package_Release(packages); packages = NULL; }
+        if (activation)
+        {
+            pid = 0xdeadbeef;
+            hr = IApplicationActivationManager_ActivateApplication( activation, aumid, NULL, AO_NONE, &pid );
+            trace( "Activation %s returned %#lx, pid %lu.\n", wine_dbgstr_w(aumid), hr, pid );
+            ok( hr == (phase == 1 ? HRESULT_FROM_WIN32(ERROR_INVALID_DATA) :
+                       data->application_count ? HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) : E_APPLICATION_NOT_REGISTERED) && !pid,
+                "Activation returned %#lx, pid %lu.\n", hr, pid );
+        }
+        if (retained)
+        {
+            hr = IPackage_get_Id( retained, &id );
+            ok( hr == S_OK && id, "Retained Id returned %#lx.\n", hr );
+            if (id)
+            {
+                hr = IPackageId_get_Version( id, &version );
+                ok( hr == S_OK && version.Major == (data->version >> 48) &&
+                    version.Minor == ((data->version >> 32) & 0xffff) &&
+                    version.Build == ((data->version >> 16) & 0xffff) && version.Revision == (data->version & 0xffff),
+                    "Retained version changed.\n" );
+                IPackageId_Release(id); id = NULL;
+            }
+        }
+        winetest_pop_context();
+    }
+    ret = RegSetValueExW( key, name, 0, REG_BINARY, (BYTE *)data, size );
+    ok( !ret, "Final identity restore returned %ld.\n", ret );
+done:
+    if (moved) ok( MoveFileW(backup,executable), "Cannot restore owned executable.\n" );
+    if (retained) IPackage_Release(retained);
+    if (activation) IApplicationActivationManager_Release(activation);
+    free(changed); free(data);
+}
+
 static void check_leaf_catalog( IPackageManager *manager, HKEY key, HSTRING full, const WCHAR *directory )
 {
     const WCHAR *name = WindowsGetStringRawBuffer( full, NULL );
@@ -2387,9 +2511,8 @@ done:
 
 /* The harness may supply a frozen record from a previous producer. Replay its
  * bytes without reserializing its header, application table or strings. */
-static void test_historical_v1( IPackageManager *manager )
+static void test_historical_v1( IPackageManager *manager, const WCHAR *variable, const WCHAR *name, BOOL permissive )
 {
-    static const WCHAR name[] = L"WineTest.Survivor_1.2.3.4_neutral__1dd93kt3jvn14";
     WCHAR filename[MAX_PATH], path[MAX_PATH];
     struct wine_package_data *data = NULL;
     LONG (WINAPI *get_path)( const WCHAR *, UINT32 *, WCHAR * );
@@ -2405,7 +2528,7 @@ static void test_historical_v1( IPackageManager *manager )
     HRESULT hr;
     LONG ret;
 
-    if (strcmp(winetest_platform,"wine") || !GetEnvironmentVariableW(L"W4AM_LEGACY_V1",filename,ARRAY_SIZE(filename))) return;
+    if (strcmp(winetest_platform,"wine") || !GetEnvironmentVariableW(variable,filename,ARRAY_SIZE(filename))) return;
     file = CreateFileW(filename,GENERIC_READ,FILE_SHARE_READ,NULL,OPEN_EXISTING,0,NULL);
     ok(file != INVALID_HANDLE_VALUE,"Cannot open historical v1 fixture.\n");
     if (file == INVALID_HANDLE_VALUE) return;
@@ -2438,9 +2561,63 @@ static void test_historical_v1( IPackageManager *manager )
     length = 0;
     ret = get_path(name,&length,NULL);
     ok(ret == ERROR_INSUFFICIENT_BUFFER && length == wcslen(path)+1,"Historical path returned %ld,%u.\n",ret,length);
-    WindowsCreateString(name,ARRAY_SIZE(name)-1,&full);
-    hr = IPackageManager_FindPackageByUserSecurityIdPackageFullName(manager,NULL,full,&package);
-    ok(hr == S_OK && package,"Historical lookup returned %#lx,%p.\n",hr,package);
+    WindowsCreateString(name,wcslen(name),&full);
+    if (permissive)
+    {
+        IIterable_Package *packages = NULL;
+        IIterator_Package *iterator = NULL;
+        IPackageId *id = NULL;
+        HSTRING short_name = NULL;
+        boolean current;
+        BYTE output[1024];
+        UINT32 j, found = 0;
+        hr = IPackageManager_FindPackagesByUserSecurityId(manager,NULL,&packages);
+        ok(hr == S_OK && packages,"Permissive enumeration returned %#lx.\n",hr);
+        if (packages)
+        {
+            hr = IIterable_Package_First(packages,&iterator);
+            ok(hr == S_OK && iterator,"Permissive iterator returned %#lx.\n",hr);
+            if (iterator)
+            {
+                while (IIterator_Package_get_HasCurrent(iterator,&current) == S_OK && current)
+                {
+                    package = NULL;
+                    hr = IIterator_Package_get_Current(iterator,&package);
+                    ok(hr == S_OK && package,"Permissive Current returned %#lx.\n",hr);
+                    if (package)
+                    {
+                        hr = IPackage_get_Id(package,&id);
+                        ok(hr == S_OK && id,"Permissive Id returned %#lx.\n",hr);
+                        if (id)
+                        {
+                            hr = IPackageId_get_Name(id,&short_name);
+                            ok(hr == S_OK,"Permissive Name returned %#lx.\n",hr);
+                            if (hr == S_OK && !wcscmp(WindowsGetStringRawBuffer(short_name,NULL),L"CoN")) ++found;
+                            WindowsDeleteString(short_name); short_name = NULL;
+                            IPackageId_Release(id); id = NULL;
+                        }
+                        IPackage_Release(package); package = NULL;
+                    }
+                    hr = IIterator_Package_MoveNext(iterator,&current);
+                    if (FAILED(hr)) break;
+                }
+                IIterator_Package_Release(iterator);
+            }
+            IIterable_Package_Release(packages);
+        }
+        ok(found == 1,"Permissive enumeration found %u records.\n",found);
+        check_package_family_enumeration(L"CoN_1dd93kt3jvn14",name);
+        memset(output,0xcc,sizeof(output)); length = sizeof(output);
+        ret = PackageIdFromFullName(name,PACKAGE_INFORMATION_FULL,&length,output);
+        for (j = 0; j < sizeof(output); ++j) if (output[j] != 0xcc) break;
+        ok(ret == ERROR_INVALID_PARAMETER && length == sizeof(output) && j == sizeof(output),
+           "Permissive FULL returned %ld, length %u.\n",ret,length);
+    }
+    else
+    {
+        hr = IPackageManager_FindPackageByUserSecurityIdPackageFullName(manager,NULL,full,&package);
+        ok(hr == S_OK && package,"Historical lookup returned %#lx,%p.\n",hr,package);
+    }
     if (package)
     {
         hr = IPackage_get_IsFramework(package,&framework);
@@ -2504,7 +2681,8 @@ static void test_leaf_frameworks( IPackageManager *manager )
     BOOL registered = FALSE;
 
     if (strcmp(winetest_platform,"wine")) return;
-    test_historical_v1(manager);
+    test_historical_v1(manager,L"W4AM_LEGACY_V1",L"WineTest.Survivor_1.2.3.4_neutral__1dd93kt3jvn14",FALSE);
+    test_historical_v1(manager,L"W4AM_PERMISSIVE_V1",L"CoN_1.2.3.4_neutral__1dd93kt3jvn14",TRUE);
     if (!create_sibling_test_directory(directory)) goto done;
     WindowsCreateString(fullname, ARRAY_SIZE(fullname)-1, &full);
     WindowsCreateString(L"Windows.Foundation.Uri", 22, &str);
@@ -2592,8 +2770,10 @@ static void test_leaf_frameworks( IPackageManager *manager )
                 }
                 ok(count >= 2, "Mixed catalog had only %u records.\n",count);
                 check_package_family_enumeration(L"WineTest.Framework_1dd93kt3jvn14",fullname);
+                if (i == 5) check_catalog_identity(manager,key,full);
                 if (!i)
                 {
+                    check_catalog_identity(manager,key,full);
                     check_leaf_catalog(manager,key,full,directory);
                     hr = CoCreateInstance(&CLSID_ApplicationActivationManager,NULL,CLSCTX_INPROC_SERVER,
                                           &IID_IApplicationActivationManager,(void **)&activation);
