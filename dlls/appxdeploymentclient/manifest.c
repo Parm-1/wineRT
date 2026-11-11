@@ -43,6 +43,7 @@ struct manifest
     PACKAGE_VERSION version;
     struct manifest_application *applications;
     UINT32 application_count;
+    BOOL framework, applications_present, capabilities_present;
 };
 
 static void free_application( struct manifest_application *app )
@@ -226,7 +227,12 @@ static HRESULT read_element( IXmlReader *reader, struct manifest *manifest,
         *section = SECTION_NONE;
         if (!xml_string_equal( ns, ns_len, manifest_namespace )) return E_NOTIMPL;
         if (xml_string_equal( name, name_len, L"Identity" )) return read_identity( reader, manifest );
-        else if (xml_string_equal( name, name_len, L"Applications" )) *section = SECTION_APPLICATIONS;
+        else if (xml_string_equal( name, name_len, L"Applications" ))
+        {
+            manifest->applications_present = TRUE;
+            *section = SECTION_APPLICATIONS;
+        }
+        else if (xml_string_equal( name, name_len, L"Capabilities" )) manifest->capabilities_present = TRUE;
         else if (xml_string_equal( name, name_len, L"Dependencies" )) *section = SECTION_DEPENDENCIES;
         else if (xml_string_equal( name, name_len, L"Properties" )) *section = SECTION_PROPERTIES;
         else if (xml_string_equal( name, name_len, L"Extensions" ))
@@ -258,17 +264,17 @@ static HRESULT read_element( IXmlReader *reader, struct manifest *manifest,
     return S_OK;
 }
 
-/* Only explicit false values can be treated as ordinary packages. Keep the
- * token across text/CDATA nodes without allocating or consuming reader nodes. */
+/* XML boolean tokens may span text/CDATA nodes. Keep parsing to EOF after
+ * validation failures so malformed XML retains precedence over schema errors. */
 struct framework_value
 {
     WCHAR text[5];
     UINT length;
-    BOOL active, trailing_space;
+    BOOL active, trailing_space, seen;
 };
 
 static HRESULT read_framework( IXmlReader *reader, XmlNodeType type, enum manifest_section section,
-                               struct framework_value *value )
+                               struct framework_value *value, struct manifest *manifest )
 {
     const WCHAR *text, *name, *ns;
     UINT len, name_len, ns_len, depth, i;
@@ -277,14 +283,17 @@ static HRESULT read_framework( IXmlReader *reader, XmlNodeType type, enum manife
     if (FAILED(hr = IXmlReader_GetDepth( reader, &depth ))) return hr;
     if (value->active)
     {
-        if (type == XmlNodeType_Element) return E_NOTIMPL;
+        if (type == XmlNodeType_Element) return APPX_E_INVALID_MANIFEST;
         /* Nested starts are rejected above. The reader verifies matching end
          * tags before reporting this node, so it closes Framework. */
         if (type == XmlNodeType_EndElement)
         {
             value->active = FALSE;
-            return xml_string_equal( value->text, value->length, L"false" ) ||
-                   xml_string_equal( value->text, value->length, L"0" ) ? S_OK : E_NOTIMPL;
+            if (xml_string_equal( value->text, value->length, L"true" ) ||
+                xml_string_equal( value->text, value->length, L"1" )) manifest->framework = TRUE;
+            else if (!xml_string_equal( value->text, value->length, L"false" ) &&
+                     !xml_string_equal( value->text, value->length, L"0" )) return APPX_E_INVALID_MANIFEST;
+            return S_OK;
         }
         if (type != XmlNodeType_Text && type != XmlNodeType_CDATA && type != XmlNodeType_Whitespace)
             return S_OK;
@@ -297,7 +306,7 @@ static HRESULT read_framework( IXmlReader *reader, XmlNodeType type, enum manife
             }
             else
             {
-                if (value->trailing_space || value->length == ARRAY_SIZE(value->text)) return E_NOTIMPL;
+                if (value->trailing_space || value->length == ARRAY_SIZE(value->text)) return APPX_E_INVALID_MANIFEST;
                 value->text[value->length++] = text[i];
             }
         }
@@ -309,9 +318,8 @@ static HRESULT read_framework( IXmlReader *reader, XmlNodeType type, enum manife
         if (xml_string_equal( name, name_len, L"Framework" ) &&
             xml_string_equal( ns, ns_len, manifest_namespace ))
         {
-            if (IXmlReader_IsEmptyElement( reader )) return E_NOTIMPL;
-            memset( value, 0, sizeof(*value) );
-            value->active = TRUE;
+            if (value->seen || IXmlReader_IsEmptyElement( reader )) return APPX_E_INVALID_MANIFEST;
+            value->seen = value->active = TRUE;
         }
     }
     return S_OK;
@@ -328,7 +336,7 @@ static HRESULT read_manifest( IXmlReader *reader, struct manifest *manifest, HRE
     while ((hr = IXmlReader_Read( reader, &type )) == S_OK)
     {
         if (FAILED(validation)) continue;
-        validation = read_framework( reader, type, section, &framework );
+        validation = read_framework( reader, type, section, &framework, manifest );
         if (SUCCEEDED(validation) && type == XmlNodeType_Element)
             validation = read_element( reader, manifest, &root, &section );
         if (validation == E_OUTOFMEMORY) return validation;
@@ -342,7 +350,15 @@ static HRESULT read_manifest( IXmlReader *reader, struct manifest *manifest, HRE
         return hr == E_OUTOFMEMORY ? hr : APPX_E_INVALID_MANIFEST;
     }
     if (FAILED(validation)) return validation;
-    if (!root || !manifest->name || !manifest->application_count) return APPX_E_INVALID_MANIFEST;
+    if (!root || !manifest->name) return APPX_E_INVALID_MANIFEST;
+    /* Framework defaults to false. Even empty Applications/Capabilities nodes
+     * are prohibited for frameworks. PackageDependency is rejected by
+     * read_element(), rather than silently recording an unresolved graph. */
+    if (manifest->framework)
+    {
+        if (manifest->applications_present || manifest->capabilities_present) return APPX_E_INVALID_MANIFEST;
+    }
+    else if (!manifest->application_count) return APPX_E_INVALID_MANIFEST;
     return S_OK;
 }
 
@@ -415,7 +431,7 @@ HRESULT package_manifest_read( const WCHAR *filename, WCHAR **full_name, struct 
               manifest.version.Major, manifest.version.Minor, manifest.version.Build, manifest.version.Revision,
               manifest.architecture_name, manifest.resource_id, id );
     size = offsetof(struct wine_package_data, applications) +
-           (UINT64)manifest.application_count * sizeof(data->applications[0]);
+           (manifest.framework ? sizeof(UINT32) : (UINT64)manifest.application_count * sizeof(data->applications[0]));
     size += (wcslen( manifest.name ) + wcslen( manifest.publisher ) + wcslen( id ) +
              wcslen( manifest.resource_id ) + wcslen( path ) + 5) * sizeof(WCHAR);
     for (app = manifest.applications; app; app = app->next)
@@ -431,12 +447,19 @@ HRESULT package_manifest_read( const WCHAR *filename, WCHAR **full_name, struct 
         hr = E_OUTOFMEMORY;
         goto done;
     }
-    data->format = WINE_PACKAGE_DATA_VERSION;
+    data->format = manifest.framework ? WINE_PACKAGE_DATA_VERSION_2 : WINE_PACKAGE_DATA_VERSION;
     data->size = size;
     data->architecture = manifest.architecture;
     data->version = manifest.version.Version;
     data->application_count = manifest.application_count;
-    offset = offsetof(struct wine_package_data, applications) + manifest.application_count * sizeof(data->applications[0]);
+    offset = offsetof(struct wine_package_data, applications);
+    if (manifest.framework)
+    {
+        UINT32 flags = WINE_PACKAGE_FLAG_FRAMEWORK;
+        memcpy( (BYTE *)data + offset, &flags, sizeof(flags) );
+        offset += sizeof(flags);
+    }
+    else offset += manifest.application_count * sizeof(data->applications[0]);
     data->name = append_string( data, &offset, manifest.name );
     data->publisher = append_string( data, &offset, manifest.publisher );
     data->publisher_id = append_string( data, &offset, id );

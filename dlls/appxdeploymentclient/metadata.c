@@ -522,16 +522,20 @@ static HRESULT WINAPI package_get_InstalledLocation( IPackage *iface, IStorageFo
     return S_OK;
 }
 
+static HRESULT packages_empty_view( IVectorView_Package **out );
+
 static HRESULT WINAPI package_get_IsFramework( IPackage *iface, boolean *value )
 {
-    FIXME( "iface %p, value %p stub!\n", iface, value );
-    return E_NOTIMPL;
+    if (!value) return E_INVALIDARG;
+    *value = wine_package_is_framework( impl_from_IPackage( iface )->data );
+    return S_OK;
 }
 
 static HRESULT WINAPI package_get_Dependencies( IPackage *iface, IVectorView_Package **value )
 {
-    FIXME( "iface %p, value %p stub!\n", iface, value );
-    return E_NOTIMPL;
+    /* Every accepted manifest is dependency-free: PackageDependency remains
+     * unsupported. The returned immutable collection owns its lifetime. */
+    return packages_empty_view( value );
 }
 
 static const struct IPackageVtbl package_vtbl =
@@ -638,6 +642,7 @@ HRESULT package_lookup( HSTRING name, IPackage **out )
 struct packages
 {
     IIterable_Package IIterable_Package_iface;
+    IVectorView_Package IVectorView_Package_iface;
     LONG ref;
     UINT32 count;
     IPackage **items;
@@ -666,9 +671,13 @@ static HRESULT WINAPI packages_QueryInterface( IIterable_Package *iface, REFIID 
 {
     if (!out) return E_POINTER;
     *out = NULL;
-    if (!IsEqualGUID( iid, &IID_IUnknown ) && !IsEqualGUID( iid, &IID_IInspectable ) &&
-        !IsEqualGUID( iid, &IID_IAgileObject ) && !IsEqualGUID( iid, &IID_IIterable_Package )) return E_NOINTERFACE;
-    IIterable_Package_AddRef( (*out = iface) );
+    if (IsEqualGUID( iid, &IID_IVectorView_Package ) &&
+        impl_from_IIterable_Package( iface )->IVectorView_Package_iface.lpVtbl)
+        *out = &impl_from_IIterable_Package( iface )->IVectorView_Package_iface;
+    else if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
+             IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IIterable_Package )) *out = iface;
+    else return E_NOINTERFACE;
+    IIterable_Package_AddRef( iface );
     return S_OK;
 }
 
@@ -694,7 +703,15 @@ static ULONG WINAPI packages_Release( IIterable_Package *iface )
 
 static HRESULT WINAPI packages_GetIids( IIterable_Package *iface, ULONG *count, IID **iids )
 {
-    return get_iid( &IID_IIterable_Package, count, iids );
+    UINT size = impl_from_IIterable_Package( iface )->IVectorView_Package_iface.lpVtbl ? 2 : 1;
+
+    if (!count || !iids) return E_POINTER;
+    *count = 0;
+    if (!(*iids = CoTaskMemAlloc( size * sizeof(**iids) ))) return E_OUTOFMEMORY;
+    (*iids)[0] = IID_IIterable_Package;
+    if (size == 2) (*iids)[1] = IID_IVectorView_Package;
+    *count = size;
+    return S_OK;
 }
 
 static HRESULT WINAPI packages_GetRuntimeClassName( IIterable_Package *iface, HSTRING *value )
@@ -847,6 +864,121 @@ static const struct IIterable_PackageVtbl packages_vtbl =
     packages_GetTrustLevel,
     packages_First,
 };
+
+static struct packages *impl_from_IVectorView_Package( IVectorView_Package *iface )
+{
+    return CONTAINING_RECORD( iface, struct packages, IVectorView_Package_iface );
+}
+
+static HRESULT WINAPI view_QueryInterface( IVectorView_Package *iface, REFIID iid, void **out )
+{
+    return packages_QueryInterface( &impl_from_IVectorView_Package( iface )->IIterable_Package_iface, iid, out );
+}
+
+static ULONG WINAPI view_AddRef( IVectorView_Package *iface )
+{
+    return packages_AddRef( &impl_from_IVectorView_Package( iface )->IIterable_Package_iface );
+}
+
+static ULONG WINAPI view_Release( IVectorView_Package *iface )
+{
+    return packages_Release( &impl_from_IVectorView_Package( iface )->IIterable_Package_iface );
+}
+
+static HRESULT WINAPI view_GetIids( IVectorView_Package *iface, ULONG *count, IID **iids )
+{
+    return packages_GetIids( &impl_from_IVectorView_Package( iface )->IIterable_Package_iface, count, iids );
+}
+
+static HRESULT WINAPI view_GetRuntimeClassName( IVectorView_Package *iface, HSTRING *value )
+{
+    return packages_GetRuntimeClassName( &impl_from_IVectorView_Package( iface )->IIterable_Package_iface, value );
+}
+
+static HRESULT WINAPI view_GetTrustLevel( IVectorView_Package *iface, TrustLevel *value )
+{
+    return packages_GetTrustLevel( &impl_from_IVectorView_Package( iface )->IIterable_Package_iface, value );
+}
+
+static HRESULT WINAPI view_GetAt( IVectorView_Package *iface, UINT32 index, IPackage **value )
+{
+    struct packages *impl = impl_from_IVectorView_Package( iface );
+
+    if (!value) return E_POINTER;
+    *value = NULL;
+    if (index >= impl->count) return E_BOUNDS;
+    IPackage_AddRef( (*value = impl->items[index]) );
+    return S_OK;
+}
+
+static HRESULT WINAPI view_get_Size( IVectorView_Package *iface, UINT32 *value )
+{
+    if (!value) return E_POINTER;
+    *value = impl_from_IVectorView_Package( iface )->count;
+    return S_OK;
+}
+
+static HRESULT WINAPI view_IndexOf( IVectorView_Package *iface, IPackage *value, UINT32 *index, boolean *found )
+{
+    struct packages *impl = impl_from_IVectorView_Package( iface );
+    UINT32 i;
+
+    if (!index || !found) return E_POINTER;
+    *index = 0;
+    *found = FALSE;
+    for (i = 0; i < impl->count; ++i)
+        if (impl->items[i] == value)
+        {
+            *index = i;
+            *found = TRUE;
+            break;
+        }
+    return S_OK;
+}
+
+static HRESULT WINAPI view_GetMany( IVectorView_Package *iface, UINT32 start, UINT32 capacity,
+                                    IPackage **items, UINT32 *count )
+{
+    struct packages *impl = impl_from_IVectorView_Package( iface );
+    UINT32 i;
+
+    if (!count || (capacity && !items)) return E_POINTER;
+    /* Match Wine's existing generic vector boundary, including leaving the
+     * count/items untouched for an out-of-range starting index. Native Package
+     * dependency-view ABI parity is not established by this local choice. */
+    if (start >= impl->count) return E_BOUNDS;
+    *count = min( capacity, impl->count - start );
+    for (i = 0; i < *count; ++i) IPackage_AddRef( (items[i] = impl->items[start + i]) );
+    return S_OK;
+}
+
+static const struct IVectorView_PackageVtbl view_vtbl =
+{
+    view_QueryInterface,
+    view_AddRef,
+    view_Release,
+    view_GetIids,
+    view_GetRuntimeClassName,
+    view_GetTrustLevel,
+    view_GetAt,
+    view_get_Size,
+    view_IndexOf,
+    view_GetMany,
+};
+
+static HRESULT packages_empty_view( IVectorView_Package **out )
+{
+    struct packages *impl;
+
+    if (!out) return E_POINTER;
+    *out = NULL;
+    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
+    impl->IIterable_Package_iface.lpVtbl = &packages_vtbl;
+    impl->IVectorView_Package_iface.lpVtbl = &view_vtbl;
+    impl->ref = 1;
+    *out = &impl->IVectorView_Package_iface;
+    return S_OK;
+}
 
 HRESULT packages_enumerate( HSTRING name, HSTRING publisher, HSTRING family, IIterable_Package **out )
 {

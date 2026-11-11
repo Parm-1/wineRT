@@ -30,6 +30,8 @@
 #define WINE_PACKAGE_REGISTRY_KEY L"Software\\Wine\\AppModel\\Packages"
 #define WINE_PACKAGE_DEPLOYMENT_MUTEX L"__WINE_APPX_DEPLOYMENT_MUTEX__"
 #define WINE_PACKAGE_DATA_VERSION 1
+#define WINE_PACKAGE_DATA_VERSION_2 2
+#define WINE_PACKAGE_FLAG_FRAMEWORK 0x1
 
 struct wine_package_application
 {
@@ -53,15 +55,44 @@ struct wine_package_data
     struct wine_package_application applications[1];
 };
 
+/* The v1 header and application table above are immutable. V2 is exclusively
+ * a leaf framework: the common prefix ends at applications, followed by one
+ * UINT32 flags word and then strings. No application table exists in v2.
+ * An older reader rejects v2; ordinary packages continue to emit v1. */
+static inline SIZE_T wine_package_strings_start( const struct wine_package_data *data )
+{
+    SIZE_T start = offsetof(struct wine_package_data, applications);
+    unsigned int flags;
+
+    if (data->size < start) return 0;
+    switch (data->format)
+    {
+    case WINE_PACKAGE_DATA_VERSION:
+        if (data->application_count > (data->size - start) / sizeof(data->applications[0])) return 0;
+        return start + data->application_count * sizeof(data->applications[0]);
+    case WINE_PACKAGE_DATA_VERSION_2:
+        if (data->application_count || data->size - start < sizeof(flags)) return 0;
+        memcpy( &flags, (const BYTE *)data + start, sizeof(flags) );
+        if (flags != WINE_PACKAGE_FLAG_FRAMEWORK) return 0;
+        return start + sizeof(flags);
+    default:
+        return 0;
+    }
+}
+
+/* Call only for a validated snapshot, as with other snapshot field access. */
+static inline BOOL wine_package_is_framework( const struct wine_package_data *data )
+{
+    return data->format == WINE_PACKAGE_DATA_VERSION_2;
+}
+
 static inline const WCHAR *wine_package_string( const struct wine_package_data *data, unsigned int offset )
 {
     const WCHAR *str, *end;
-    SIZE_T start = offsetof(struct wine_package_data, applications);
+    SIZE_T start = wine_package_strings_start( data );
 
-    if (data->size < start || data->format != WINE_PACKAGE_DATA_VERSION ||
-        data->application_count > (data->size - start) / sizeof(data->applications[0])) return NULL;
-    start += data->application_count * sizeof(data->applications[0]);
-    if (offset < start || offset >= data->size || offset % sizeof(WCHAR) || data->size % sizeof(WCHAR)) return NULL;
+    if (!start || offset < start || offset >= data->size || offset % sizeof(WCHAR) ||
+        data->size % sizeof(WCHAR)) return NULL;
     str = (const WCHAR *)((const BYTE *)data + offset);
     end = (const WCHAR *)((const BYTE *)data + data->size);
     while (str < end) if (!*str++) return (const WCHAR *)((const BYTE *)data + offset);
@@ -150,7 +181,12 @@ static inline BOOL wine_package_validate( const struct wine_package_data *data, 
         !(publisher_id = wine_package_string( data, data->publisher_id )) ||
         !(resource_id = wine_package_string( data, data->resource_id )) ||
         !(path = wine_package_string( data, data->path ))) return FALSE;
-    if (!data->application_count ||
+    /* Preserve the historical permissive v1 name validation exactly. V2 has
+     * never had that legacy contract and uses the current Package String rules. */
+    if ((data->format == WINE_PACKAGE_DATA_VERSION && !data->application_count) ||
+        (data->format == WINE_PACKAGE_DATA_VERSION_2 &&
+         (!wine_package_valid_string( name, PACKAGE_NAME_MIN_LENGTH, PACKAGE_NAME_MAX_LENGTH ) ||
+          !wine_package_valid_string( resource_id, PACKAGE_RESOURCEID_MIN_LENGTH, PACKAGE_RESOURCEID_MAX_LENGTH ))) ||
         !wine_package_valid_name( name, PACKAGE_NAME_MIN_LENGTH, PACKAGE_NAME_MAX_LENGTH ) ||
         wcslen( publisher ) < PACKAGE_PUBLISHER_MIN_LENGTH || wcslen( publisher ) > PACKAGE_PUBLISHER_MAX_LENGTH ||
         !wine_package_valid_publisher_id( publisher_id ) ||

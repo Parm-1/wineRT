@@ -25,6 +25,7 @@
 #include "winstring.h"
 
 #include "roapi.h"
+#include "shobjidl.h"
 #include "weakreference.h"
 
 #define WIDL_using_Windows_Foundation
