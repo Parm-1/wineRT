@@ -1344,32 +1344,6 @@ done:
     return hr;
 }
 
-/* Bind a catalog value to the identity serialized by the manifest producer.
- * Do not use the stricter public full-name parser here: v1 snapshots may have
- * been produced before strict package-string validation was introduced. */
-static BOOL package_value_identity( const WCHAR *name, const struct wine_package_data *data )
-{
-    WCHAR expected[PACKAGE_FULL_NAME_MAX_LENGTH + 1];
-    const WCHAR *architecture;
-
-    switch (data->architecture)
-    {
-    case PROCESSOR_ARCHITECTURE_INTEL: architecture = L"x86"; break;
-    case PROCESSOR_ARCHITECTURE_AMD64: architecture = L"x64"; break;
-    case PROCESSOR_ARCHITECTURE_ARM: architecture = L"arm"; break;
-    case PROCESSOR_ARCHITECTURE_ARM64: architecture = L"arm64"; break;
-    case PROCESSOR_ARCHITECTURE_NEUTRAL: architecture = L"neutral"; break;
-    default: return FALSE;
-    }
-    if (swprintf( expected, ARRAY_SIZE(expected), L"%s_%u.%u.%u.%u_%s_%s_%s",
-                  wine_package_string( data, data->name ), (UINT)(data->version >> 48),
-                  (UINT)((data->version >> 32) & 0xffff), (UINT)((data->version >> 16) & 0xffff),
-                  (UINT)(data->version & 0xffff), architecture,
-                  wine_package_string( data, data->resource_id ),
-                  wine_package_string( data, data->publisher_id ) ) < 0) return FALSE;
-    return !wcsicmp( name, expected );
-}
-
 static HRESULT open_package_directory( const WCHAR *path, HANDLE *directory )
 {
     UNICODE_STRING name;
@@ -1447,7 +1421,7 @@ static HRESULT find_package_survivor( HKEY key, const WCHAR *removed,
         if ((status = read_registry_value( key, name, &value ))) return HRESULT_FROM_WIN32( status );
         data = (const struct wine_package_data *)value.data;
         if (!value.present || value.type != REG_BINARY || !wine_package_validate( data, value.size ) ||
-            !package_value_identity( name, data )) hr = HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
+            !wine_package_value_identity( name, data )) hr = HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
         else if (wcsicmp( wine_package_string( target, target->name ), wine_package_string( data, data->name ) ) ||
                  wcsicmp( wine_package_string( target, target->publisher_id ),
                            wine_package_string( data, data->publisher_id ) )) hr = S_OK;
@@ -1506,7 +1480,7 @@ static HRESULT remove_package( HKEY user, const WCHAR *name )
         status = ERROR_INSTALL_PACKAGE_NOT_FOUND;
     if (!status && (before.type != REG_BINARY ||
         !wine_package_validate( data = (const struct wine_package_data *)before.data, before.size ) ||
-        !package_value_identity( name, data )))
+        !wine_package_value_identity( name, data )))
         status = ERROR_INVALID_DATA;
     if (status)
     {

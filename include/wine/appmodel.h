@@ -21,6 +21,8 @@
 #ifndef __WINE_APPMODEL_H
 #define __WINE_APPMODEL_H
 
+#include <stdio.h>
+
 #include "winreg.h"
 #include <appmodel.h>
 
@@ -216,6 +218,33 @@ static inline BOOL wine_package_validate( const struct wine_package_data *data, 
     return TRUE;
 }
 
+/* Bind a catalog value to the identity serialized by the manifest producer.
+ * Call only after structural validation. Do not use the stricter public
+ * full-name parser here: v1 snapshots may have been produced before strict
+ * package-string validation was introduced. */
+static inline BOOL wine_package_value_identity( const WCHAR *name, const struct wine_package_data *data )
+{
+    WCHAR expected[PACKAGE_FULL_NAME_MAX_LENGTH + 1];
+    const WCHAR *architecture;
+
+    switch (data->architecture)
+    {
+    case PROCESSOR_ARCHITECTURE_INTEL: architecture = L"x86"; break;
+    case PROCESSOR_ARCHITECTURE_AMD64: architecture = L"x64"; break;
+    case PROCESSOR_ARCHITECTURE_ARM: architecture = L"arm"; break;
+    case PROCESSOR_ARCHITECTURE_ARM64: architecture = L"arm64"; break;
+    case PROCESSOR_ARCHITECTURE_NEUTRAL: architecture = L"neutral"; break;
+    default: return FALSE;
+    }
+    if (swprintf( expected, ARRAY_SIZE(expected), L"%s_%u.%u.%u.%u_%s_%s_%s",
+                  wine_package_string( data, data->name ), (UINT)(data->version >> 48),
+                  (UINT)((data->version >> 32) & 0xffff), (UINT)((data->version >> 16) & 0xffff),
+                  (UINT)(data->version & 0xffff), architecture,
+                  wine_package_string( data, data->resource_id ),
+                  wine_package_string( data, data->publisher_id ) ) < 0) return FALSE;
+    return !wcsicmp( name, expected );
+}
+
 /* Returns a caller-owned process-heap allocation. The registry read copies one
  * complete value; retries only accommodate a replacement with a larger value. */
 static inline LONG wine_package_read( HKEY key, const WCHAR *name, struct wine_package_data **out )
@@ -238,7 +267,8 @@ static inline LONG wine_package_read( HKEY key, const WCHAR *name, struct wine_p
         }
         data = buffer;
     }
-    if (!status && !wine_package_validate( data, size )) status = ERROR_INVALID_DATA;
+    if (!status && (!wine_package_validate( data, size ) || !wine_package_value_identity( name, data )))
+        status = ERROR_INVALID_DATA;
     if (status) HeapFree( GetProcessHeap(), 0, data );
     else *out = data;
     return status;
