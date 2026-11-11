@@ -6650,7 +6650,12 @@ NTSTATUS WINAPI NtFsControlFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE ap
         {
             status = server_get_unix_fd( handle, 0, &fd, &needs_close, NULL, NULL );
             if (status) break;
-            fstat( fd, &st );
+            if (fstat( fd, &st ) == -1)
+            {
+                status = errno_to_status( errno );
+                if (needs_close) close( fd );
+                break;
+            }
             if (needs_close) close( fd );
             memset( info, 0, sizeof(*info) );
             memcpy( info->ObjectId, &st.st_dev, sizeof(st.st_dev) );
