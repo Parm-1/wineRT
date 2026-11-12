@@ -121,6 +121,52 @@ static void test_json( IJsonValueStatics *statics )
     }
 }
 
+/* JSON number grammar, independent of both the implementation's printf path
+ * and CRT parsing, which also accepts non-JSON tokens such as +0.5 and 00.5. */
+static BOOL is_json_number( const WCHAR *text, UINT32 length )
+{
+    UINT32 i = 0, start;
+
+    if (i < length && text[i] == '-') ++i;
+    if (i == length) return FALSE;
+    if (text[i] == '0') ++i;
+    else
+    {
+        if (text[i] < '1' || text[i] > '9') return FALSE;
+        do { ++i; } while (i < length && text[i] >= '0' && text[i] <= '9');
+    }
+    if (i < length && text[i] == '.')
+    {
+        start = ++i;
+        while (i < length && text[i] >= '0' && text[i] <= '9') ++i;
+        if (i == start) return FALSE;
+    }
+    if (i < length && (text[i] == 'e' || text[i] == 'E'))
+    {
+        ++i;
+        if (i < length && (text[i] == '+' || text[i] == '-')) ++i;
+        start = i;
+        while (i < length && text[i] >= '0' && text[i] <= '9') ++i;
+        if (i == start) return FALSE;
+    }
+    return i == length;
+}
+
+static void test_number_grammar(void)
+{
+    static const WCHAR *valid[] = {L"0", L"-0", L"0.5", L"-42.5", L"1e+2", L"1E-2"};
+    static const WCHAR *invalid[] = {L"", L"-", L"+0.5", L"00.5", L"01", L".5", L"1.",
+        L"1e", L"1e+", L" 1", L"1 ", L"NaN", L"Infinity"};
+    static const WCHAR embedded_nul[] = {'1', 0, '2'};
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE(valid); ++i)
+        ok( is_json_number(valid[i], wcslen(valid[i])), "Rejected valid number %s.\n", wine_dbgstr_w(valid[i]) );
+    for (i = 0; i < ARRAY_SIZE(invalid); ++i)
+        ok( !is_json_number(invalid[i], wcslen(invalid[i])), "Accepted invalid number %s.\n", wine_dbgstr_w(invalid[i]) );
+    ok( !is_json_number(embedded_nul, ARRAY_SIZE(embedded_nul)), "Accepted embedded NUL in number.\n" );
+}
+
 static void test_numbers( IJsonValueStatics *statics )
 {
     const double numbers[] = {DBL_MAX, DBL_MIN, 0x1p-1074, 0.1, -0.0, -42.5};
@@ -148,6 +194,8 @@ static void test_numbers( IJsonValueStatics *statics )
         if (SUCCEEDED(hr))
         {
             raw = WindowsGetStringRawBuffer( text, &length );
+            ok( is_json_number(raw, length), "Number %u is not a JSON number: %s.\n",
+                    i, wine_dbgstr_wn(raw, length) );
             result = _wcstod_l( raw, &end, locale );
             ok( end == raw + length && result == numbers[i],
                     "Number %u did not round trip: %.17g.\n", i, result );
@@ -375,7 +423,10 @@ START_TEST(json_stringify)
 {
     IJsonValueStatics *statics = NULL;
     HSTRING name;
-    HRESULT hr = RoInitialize( RO_INIT_MULTITHREADED );
+    HRESULT hr;
+
+    test_number_grammar();
+    hr = RoInitialize( RO_INIT_MULTITHREADED );
     if (FAILED(hr)) { win_skip("RoInitialize returned %#lx.\n", hr); return; }
     if (make_string( RuntimeClass_Windows_Data_Json_JsonValue,
             wcslen(RuntimeClass_Windows_Data_Json_JsonValue), &name ))
