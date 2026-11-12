@@ -138,7 +138,7 @@ def validate_binary(archive):
             if member.mode & 0o7000:
                 raise ValueError(f"Privileged archive mode: {name}")
             if member.isfile():
-                if name.startswith("opt/wine-w4am/share/doc/wine-w4am/") and path.name in (
+                if path.parent == PurePosixPath("opt/wine-w4am/share/doc/wine-w4am") and path.name in (
                         "LICENSE", "COPYING.LIB", "AUTHORS", "NOTICES.md"):
                     notices[path.name] = archive.extractfile(member).read()
                 continue
@@ -297,6 +297,8 @@ def package(build, output, pkgrel):
             if not re.fullmatch(r"[0-9a-f]{40}", info[field]):
                 raise ValueError(f"Invalid {field.lower()}")
         for name in ("LICENSE", "COPYING.LIB", "AUTHORS", "NOTICES.md"):
+            if name not in notices:
+                raise ValueError(f"Missing binary notice: opt/wine-w4am/share/doc/wine-w4am/{name}")
             if archive.extractfile(name).read() != notices[name]:
                 raise ValueError(f"Binary/source notice mismatch: {name}")
     image = verified_bytes(build / "sdk-image-id", expected["sdk-image-id"]).decode().strip()

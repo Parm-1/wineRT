@@ -125,7 +125,7 @@ class SealedConfigBoundary(unittest.TestCase):
                 self.add_file(archive, name, data)
         return stream.getvalue()
 
-    def binary_archive(self):
+    def binary_archive(self, notices=None, extra_files=()):
         stream = io.BytesIO()
         with tarfile.open(fileobj=stream, mode="w:gz") as archive:
             for directory in (".", "opt", "opt/wine-w4am", "opt/wine-w4am/share",
@@ -133,8 +133,10 @@ class SealedConfigBoundary(unittest.TestCase):
                 member = tarfile.TarInfo(directory)
                 member.type, member.mode = tarfile.DIRTYPE, 0o755
                 archive.addfile(member)
-            for name, data in self.notices.items():
+            for name, data in (self.notices if notices is None else notices).items():
                 self.add_file(archive, f"opt/wine-w4am/share/doc/wine-w4am/{name}", data)
+            for name, data in extra_files:
+                self.add_file(archive, name, data)
         return stream.getvalue()
 
     def make_build(self, root, packager_bytes=None):
@@ -228,6 +230,50 @@ class SealedConfigBoundary(unittest.TestCase):
                     package["package"](root, output, 1)
             guard.assert_called_once()
             self.assertFalse(output.exists())
+
+    def check_notice_entrypoint(self, notices, extra_files, error=None):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "build"
+            output = Path(temporary) / "package"
+            root.mkdir()
+            self.make_build(root)
+            (root / "binary.tar.gz").write_bytes(self.binary_archive(notices, extra_files))
+            self.write_manifest(root)
+            guard = mock.Mock(side_effect=AssertionError("guarded Podman boundary"))
+            with mock.patch.dict(package["package"].__globals__, {"run": guard}):
+                if error is None:
+                    with self.assertRaisesRegex(AssertionError, "guarded Podman boundary"):
+                        package["package"](root, output, 1)
+                else:
+                    with self.assertRaises(ValueError) as caught:
+                        package["package"](root, output, 1)
+                    self.assertEqual(str(caught.exception), error)
+            if error is None:
+                guard.assert_called_once_with("podman", "info", "--format",
+                                              "{{.Host.Security.Rootless}}", capture_output=True)
+            else:
+                guard.assert_not_called()
+            self.assertFalse(output.exists())
+
+    def test_direct_notices_match_despite_later_nested_documentation(self):
+        nested = [(f"opt/wine-w4am/share/doc/wine-w4am/nested/{name}", b"other documentation")
+                  for name in self.notices]
+        self.check_notice_entrypoint(self.notices, nested)
+
+    def test_bad_direct_notice_cannot_be_replaced_by_later_nested_notice(self):
+        for name, data in self.notices.items():
+            with self.subTest(name=name):
+                direct = {**self.notices, name: b"incorrect installed notice"}
+                nested = [(f"opt/wine-w4am/share/doc/wine-w4am/nested/{name}", data)]
+                self.check_notice_entrypoint(direct, nested, f"Binary/source notice mismatch: {name}")
+
+    def test_missing_direct_notice_cannot_be_supplied_by_nested_notice(self):
+        for name, data in self.notices.items():
+            with self.subTest(name=name):
+                direct = {key: value for key, value in self.notices.items() if key != name}
+                nested = [(f"opt/wine-w4am/share/doc/wine-w4am/nested/{name}", data)]
+                self.check_notice_entrypoint(direct, nested,
+                    f"Missing binary notice: opt/wine-w4am/share/doc/wine-w4am/{name}")
 
     def test_entrypoint_rejects_bad_config_and_image_before_output_or_subprocess(self):
         cases = (("config.h", "missing", FileNotFoundError, None),
