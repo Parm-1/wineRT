@@ -1100,18 +1100,24 @@ static HRESULT reader_more(xmlreader *reader)
     xmlreaderinput *readerinput = reader->input;
     encoded_buffer *src = &readerinput->buffer->encoded;
     encoded_buffer *dest = &readerinput->buffer->utf16;
-    UINT cp = readerinput->buffer->code_page;
+    UINT cp = readerinput->buffer->code_page, written;
     int len, dest_len, prev_len;
     HRESULT hr;
     WCHAR *ptr;
 
     if (FAILED(reader->read_result)) return reader->read_result;
 
-    /* get some raw data from stream first */
-    if (FAILED(hr = readerinput_growraw(readerinput)))
-        return reader->read_result = hr;
-
-    len = readerinput_get_convlen(readerinput);
+    /* A successful short read may leave only part of an encoded character.
+     * Keep reading while bytes arrive, preserving E_PENDING and real errors. */
+    for (;;)
+    {
+        written = src->written;
+        if (FAILED(hr = readerinput_growraw(readerinput)))
+            return reader->read_result = hr;
+        if ((len = readerinput_get_convlen(readerinput))) break;
+        /* Raw leftovers alone do not mean that the stream made progress. */
+        if (src->written == written) return reader->read_result = MX_E_INPUTEND;
+    }
     prev_len = dest->written / sizeof(WCHAR);
 
     /* just copy for UTF-16 case */
@@ -2506,7 +2512,8 @@ static HRESULT reader_parse_chardata(xmlreader *reader)
         ptr = reader_get_ptr(reader);
         start = reader_get_cur(reader);
         /* There's no text */
-        if (!*ptr || *ptr == '<') return S_OK;
+        if (!*ptr) return FAILED(reader->read_result) ? reader->read_result : S_OK;
+        if (*ptr == '<') return S_OK;
         reader->nodetype = is_wchar_space(*ptr) ? XmlNodeType_Whitespace : XmlNodeType_Text;
         reader->resume[XmlReadResume_Body] = start;
         reader->resumestate = XmlReadResumeState_CharData;
@@ -2554,7 +2561,9 @@ static HRESULT reader_parse_chardata(xmlreader *reader)
         ptr = reader_get_ptr(reader);
     }
 
-    return S_OK;
+    /* A partial value may be resumed after E_PENDING. A terminal refill failure
+     * must reach Read() instead of repeatedly reporting an unfinished node. */
+    return reader->read_result != E_PENDING && FAILED(reader->read_result) ? reader->read_result : S_OK;
 }
 
 /* [43] content ::= CharData? ((element | Reference | CDSect | PI | Comment) CharData?)* */
