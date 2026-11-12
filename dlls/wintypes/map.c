@@ -3,6 +3,7 @@
  *
  * Modified for W4AM, 2026-11-12: release retained map view entries and fix
  * map iterator GetMany count and advancement, and partition map view snapshots.
+ * Reconstruct map storage with immutable node pins for callback-safe snapshots.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -59,19 +60,84 @@ static void map_entry_clear( struct map_entry *entry )
 /* returns the first entry which is not less than addr, or entries + size if there's none. */
 static struct map_entry *map_entries_lower_bound( struct map_entry *entries, UINT32 size, HSTRING key, int *ret )
 {
-    struct map_entry *begin = entries, *end = begin + size, *mid;
-    int order = -1;
+    UINT32 begin = 0, end = size, mid;
+    INT32 order;
 
     while (begin < end)
     {
         mid = begin + (end - begin) / 2;
-        WindowsCompareStringOrdinal( mid->key, key, &order );
+        WindowsCompareStringOrdinal( entries[mid].key, key, &order );
         if (order < 0) begin = mid + 1;
-        else if (order > 0) end = mid;
-        else begin = end = mid;
+        else end = mid;
     }
+    *ret = -1;
+    if (begin < size) WindowsCompareStringOrdinal( entries[begin].key, key, ret );
+    return entries + begin;
+}
 
-    *ret = order;
+static BOOL map_array_size( SIZE_T count, SIZE_T item_size, SIZE_T offset, SIZE_T *size )
+{
+    if (count > ((SIZE_T)-1 - offset) / item_size) return FALSE;
+    *size = offset + count * item_size;
+    return TRUE;
+}
+
+/* Each node owns one COM reference. Internal pins never call foreign code. */
+struct map_node
+{
+    LONG ref;
+    struct map_entry entry;
+};
+
+static HRESULT map_node_create( HSTRING key, IInspectable *value, struct map_node **out )
+{
+    struct map_node *node;
+    HRESULT hr;
+
+    if (!(node = malloc( sizeof(*node) ))) return E_OUTOFMEMORY;
+    if (FAILED(hr = map_entry_init( key, value, &node->entry )))
+    {
+        free( node );
+        return hr;
+    }
+    node->ref = 1;
+    *out = node;
+    return S_OK;
+}
+
+static void map_node_addref( struct map_node *node )
+{
+    InterlockedIncrement( &node->ref );
+}
+
+static void map_node_release( struct map_node *node )
+{
+    if (!InterlockedDecrement( &node->ref ))
+    {
+        map_entry_clear( &node->entry );
+        free( node );
+    }
+}
+
+/* Called only with the storage lock held. No COM callbacks or allocations. */
+static UINT32 map_nodes_lower_bound( struct map_node **nodes, UINT32 size, HSTRING key, boolean *found )
+{
+    UINT32 begin = 0, end = size, mid;
+    INT32 order;
+
+    while (begin < end)
+    {
+        mid = begin + (end - begin) / 2;
+        WindowsCompareStringOrdinal( nodes[mid]->entry.key, key, &order );
+        if (order < 0) begin = mid + 1;
+        else end = mid;
+    }
+    *found = FALSE;
+    if (begin < size)
+    {
+        WindowsCompareStringOrdinal( nodes[begin]->entry.key, key, &order );
+        *found = !order;
+    }
     return begin;
 }
 
@@ -203,10 +269,13 @@ struct map
     struct map_iids iids;
     LONG ref;
 
+    /* All mutable storage, including serial, is protected by this lock.
+     * Never call a foreign COM interface while holding it. */
+    SRWLOCK lock;
     LONG64 serial;
     UINT32 size;
     UINT32 capacity;
-    struct map_entry *entries;
+    struct map_node **nodes;
 };
 
 struct map_view
@@ -232,7 +301,12 @@ struct iterator
 
 static HRESULT map_view_check_serial( struct map_view *view )
 {
-    return ReadNoFence64( &view->map->serial ) == view->serial ? S_OK : E_CHANGED_STATE;
+    HRESULT hr;
+
+    AcquireSRWLockShared( &view->map->lock );
+    hr = view->map->serial == view->serial ? S_OK : E_CHANGED_STATE;
+    ReleaseSRWLockShared( &view->map->lock );
+    return hr;
 }
 
 static struct iterator *impl_from_IIterator_IKeyValuePair_HSTRING_IInspectable( IIterator_IKeyValuePair_HSTRING_IInspectable *iface )
@@ -582,8 +656,11 @@ static HRESULT map_view_create( struct map *map, const struct map_entry *entries
                                 IMapView_HSTRING_IInspectable **out )
 {
     struct map_view *view;
+    SIZE_T size;
 
-    if (!(view = calloc( 1, offsetof( struct map_view, entries[count] ) ))) return E_OUTOFMEMORY;
+    if (!map_array_size( count, sizeof(*view->entries), offsetof( struct map_view, entries ), &size ))
+        return E_OUTOFMEMORY;
+    if (!(view = calloc( 1, size ))) return E_OUTOFMEMORY;
     view->IMapView_HSTRING_IInspectable_iface.lpVtbl = &map_view_vtbl;
     view->IIterable_IKeyValuePair_HSTRING_IInspectable_iface.lpVtbl = &iterable_view_vtbl;
     view->ref = 1;
@@ -642,6 +719,24 @@ static ULONG WINAPI map_inner_AddRef( IInspectable *iface )
     return ref;
 }
 
+static void map_clear_storage( struct map *impl )
+{
+    struct map_node **nodes;
+    UINT32 size;
+
+    AcquireSRWLockExclusive( &impl->lock );
+    nodes = impl->nodes;
+    size = impl->size;
+    impl->nodes = NULL;
+    impl->capacity = 0;
+    impl->size = 0;
+    InterlockedIncrement64( &impl->serial );
+    ReleaseSRWLockExclusive( &impl->lock );
+
+    while (size) map_node_release( nodes[--size] );
+    free( nodes );
+}
+
 static ULONG WINAPI map_inner_Release( IInspectable *iface )
 {
     struct map *impl = impl_from_IInspectable( iface );
@@ -651,7 +746,8 @@ static ULONG WINAPI map_inner_Release( IInspectable *iface )
 
     if (!ref)
     {
-        IMap_HSTRING_IInspectable_Clear( &impl->IMap_HSTRING_IInspectable_iface );
+        /* No owner AddRef at final Release: resurrection is not supported. */
+        map_clear_storage( impl );
         free( impl );
     }
 
@@ -693,107 +789,180 @@ DEFINE_IINSPECTABLE_OUTER( map, IMap_HSTRING_IInspectable, struct map, IInspecta
 static HRESULT WINAPI map_Lookup( IMap_HSTRING_IInspectable *iface, HSTRING key, IInspectable **value )
 {
     struct map *impl = impl_from_IMap_HSTRING_IInspectable( iface );
-    struct map_entry *entry;
-    int order;
+    struct map_node *node = NULL;
+    boolean found;
+    UINT32 index;
 
     TRACE( "iface %p, key %s, value %p\n", iface, debugstr_hstring( key ), value );
 
-    if (!(entry = map_entries_lower_bound( impl->entries, impl->size, key, &order )) || order) return E_BOUNDS;
-    IInspectable_AddRef( (*value = entry->value ));
-    return S_OK;
+    IInspectable_AddRef( impl->IInspectable_outer );
+    AcquireSRWLockShared( &impl->lock );
+    index = map_nodes_lower_bound( impl->nodes, impl->size, key, &found );
+    if (found) map_node_addref( (node = impl->nodes[index]) );
+    ReleaseSRWLockShared( &impl->lock );
+
+    if (node)
+    {
+        IInspectable_AddRef( (*value = node->entry.value) );
+        map_node_release( node );
+    }
+    IInspectable_Release( impl->IInspectable_outer );
+    return found ? S_OK : E_BOUNDS;
 }
 
 static HRESULT WINAPI map_get_Size( IMap_HSTRING_IInspectable *iface, UINT32 *size )
 {
     struct map *impl = impl_from_IMap_HSTRING_IInspectable( iface );
     TRACE( "iface %p, size %p\n", iface, size );
+
+    AcquireSRWLockShared( &impl->lock );
     *size = impl->size;
+    ReleaseSRWLockShared( &impl->lock );
     return S_OK;
 }
 
 static HRESULT WINAPI map_HasKey( IMap_HSTRING_IInspectable *iface, HSTRING key, boolean *exists )
 {
     struct map *impl = impl_from_IMap_HSTRING_IInspectable( iface );
-    int order;
 
     TRACE( "iface %p, key %s, exists %p\n", iface, debugstr_hstring( key ), exists );
 
-    map_entries_lower_bound( impl->entries, impl->size, key, &order );
-    *exists = !order;
+    AcquireSRWLockShared( &impl->lock );
+    map_nodes_lower_bound( impl->nodes, impl->size, key, exists );
+    ReleaseSRWLockShared( &impl->lock );
     return S_OK;
 }
 
 static HRESULT WINAPI map_GetView( IMap_HSTRING_IInspectable *iface, IMapView_HSTRING_IInspectable **value )
 {
     struct map *impl = impl_from_IMap_HSTRING_IInspectable( iface );
+    struct map_node **nodes = NULL;
+    struct map_view *view;
+    UINT32 count, i;
+    SIZE_T nodes_size, view_size;
+    LONG64 serial;
+    HRESULT hr = E_OUTOFMEMORY;
 
     TRACE( "iface %p, value %p.\n", iface, value );
 
-    return map_view_create( impl, impl->entries, impl->size, impl->serial, value );
+    IInspectable_AddRef( impl->IInspectable_outer );
+    AcquireSRWLockShared( &impl->lock );
+    count = impl->size;
+    serial = impl->serial;
+    if (!map_array_size( count, sizeof(*nodes), 0, &nodes_size ) ||
+        !map_array_size( count, sizeof(*view->entries), offsetof( struct map_view, entries ), &view_size ))
+        goto unlock;
+    if (count && !(nodes = malloc( nodes_size ))) goto unlock;
+    for (i = 0; i < count; ++i) map_node_addref( (nodes[i] = impl->nodes[i]) );
+    hr = S_OK;
+unlock:
+    ReleaseSRWLockShared( &impl->lock );
+    if (FAILED(hr)) goto done;
+
+    if (!(view = calloc( 1, view_size ))) hr = E_OUTOFMEMORY;
+    else
+    {
+        view->IMapView_HSTRING_IInspectable_iface.lpVtbl = &map_view_vtbl;
+        view->IIterable_IKeyValuePair_HSTRING_IInspectable_iface.lpVtbl = &iterable_view_vtbl;
+        view->ref = 1;
+        IMap_HSTRING_IInspectable_AddRef( &impl->IMap_HSTRING_IInspectable_iface );
+        view->map = impl;
+        /* Keep the captured serial even if AddRef reenters and mutates the map. */
+        view->serial = serial;
+        for (i = 0; i < count; ++i) map_entry_copy( view->entries + view->size++, &nodes[i]->entry );
+        *value = &view->IMapView_HSTRING_IInspectable_iface;
+    }
+    for (i = 0; i < count; ++i) map_node_release( nodes[i] );
+    free( nodes );
+done:
+    IInspectable_Release( impl->IInspectable_outer );
+    return hr;
 }
 
 static HRESULT WINAPI map_Insert( IMap_HSTRING_IInspectable *iface, HSTRING key, IInspectable *value, boolean *replaced )
 {
     struct map *impl = impl_from_IMap_HSTRING_IInspectable( iface );
-    struct map_entry *tmp = impl->entries, *entry, copy;
+    struct map_node *node, *old = NULL, **tmp;
+    UINT32 index, capacity;
+    SIZE_T size;
+    boolean found;
     HRESULT hr;
-    int order;
 
     TRACE( "iface %p, key %p, value %p, replaced %p\n", iface, key, value, replaced );
 
-    if (impl->size == impl->capacity)
+    IInspectable_AddRef( impl->IInspectable_outer );
+    if (FAILED(hr = map_node_create( key, value, &node ))) goto done;
+
+    AcquireSRWLockExclusive( &impl->lock );
+    /* The node's value AddRef may have changed the map. Find the position now. */
+    index = map_nodes_lower_bound( impl->nodes, impl->size, node->entry.key, &found );
+    if (!found && impl->size == impl->capacity)
     {
-        impl->capacity = max( 32, impl->capacity * 3 / 2 );
-        if (!(impl->entries = realloc( impl->entries, impl->capacity * sizeof(*impl->entries) )))
-        {
-            impl->entries = tmp;
-            return E_OUTOFMEMORY;
-        }
+        if (impl->capacity == ~(UINT32)0) goto oom;
+        capacity = impl->capacity + max( 1, impl->capacity / 2 );
+        if (capacity < impl->capacity) capacity = ~(UINT32)0;
+        capacity = max( 32, capacity );
+        if (!map_array_size( capacity, sizeof(*tmp), 0, &size ) || !(tmp = realloc( impl->nodes, size ))) goto oom;
+        impl->nodes = tmp;
+        impl->capacity = capacity;
     }
-
-    if (!(entry = map_entries_lower_bound( impl->entries, impl->size, key, &order ))) return E_OUTOFMEMORY;
-    if (FAILED(hr = map_entry_init( key, value, &copy ))) return hr;
-
-    if ((*replaced = !order)) map_entry_clear( entry );
-    else memmove( entry + 1, entry, (impl->entries + impl->size++ - entry) * sizeof(*impl->entries) );
-    *entry = copy;
-
+    if (found) old = impl->nodes[index];
+    else
+    {
+        memmove( impl->nodes + index + 1, impl->nodes + index,
+                 (SIZE_T)(impl->size - index) * sizeof(*impl->nodes) );
+        ++impl->size;
+    }
+    impl->nodes[index] = node;
+    *replaced = found;
     InterlockedIncrement64( &impl->serial );
-    return S_OK;
+    ReleaseSRWLockExclusive( &impl->lock );
+    if (old) map_node_release( old );
+    hr = S_OK;
+    goto done;
+oom:
+    ReleaseSRWLockExclusive( &impl->lock );
+    map_node_release( node );
+    hr = E_OUTOFMEMORY;
+done:
+    IInspectable_Release( impl->IInspectable_outer );
+    return hr;
 }
 
 static HRESULT WINAPI map_Remove( IMap_HSTRING_IInspectable *iface, HSTRING key )
 {
     struct map *impl = impl_from_IMap_HSTRING_IInspectable( iface );
-    struct map_entry *entry;
-    int order;
+    struct map_node *node = NULL;
+    boolean found;
+    UINT32 index;
 
     TRACE( "iface %p, key %s\n", iface, debugstr_hstring( key ) );
 
-    if (!(entry = map_entries_lower_bound( impl->entries, impl->size, key, &order )) || order) return E_BOUNDS;
-    map_entry_clear( entry );
-    memmove( entry, entry + 1, (impl->entries + --impl->size - entry) * sizeof(*impl->entries) );
-
-    InterlockedIncrement64( &impl->serial );
-    return S_OK;
+    IInspectable_AddRef( impl->IInspectable_outer );
+    AcquireSRWLockExclusive( &impl->lock );
+    index = map_nodes_lower_bound( impl->nodes, impl->size, key, &found );
+    if (found)
+    {
+        node = impl->nodes[index];
+        memmove( impl->nodes + index, impl->nodes + index + 1,
+                 (SIZE_T)(--impl->size - index) * sizeof(*impl->nodes) );
+        InterlockedIncrement64( &impl->serial );
+    }
+    ReleaseSRWLockExclusive( &impl->lock );
+    if (node) map_node_release( node );
+    IInspectable_Release( impl->IInspectable_outer );
+    return found ? S_OK : E_BOUNDS;
 }
 
 static HRESULT WINAPI map_Clear( IMap_HSTRING_IInspectable *iface )
 {
     struct map *impl = impl_from_IMap_HSTRING_IInspectable( iface );
-    struct map_entry *entries = impl->entries;
-    UINT32 size = impl->size;
 
     TRACE( "iface %p\n", iface );
 
-    impl->entries = NULL;
-    impl->capacity = 0;
-    impl->size = 0;
-
-    while (size) map_entry_clear( entries + --size );
-    free( entries );
-
-    InterlockedIncrement64( &impl->serial );
+    IInspectable_AddRef( impl->IInspectable_outer );
+    map_clear_storage( impl );
+    IInspectable_Release( impl->IInspectable_outer );
     return S_OK;
 }
 
@@ -865,6 +1034,7 @@ HRESULT single_threaded_map_create( const struct map_iids *iids, IInspectable *o
     impl->IInspectable_outer = outer ? outer : (IInspectable *)&impl->IInspectable_iface;
     impl->iids = *iids;
     impl->ref = 1;
+    InitializeSRWLock( &impl->lock );
 
     *out = &impl->IInspectable_iface;
     TRACE( "created %p\n", *out );
@@ -879,7 +1049,6 @@ struct locked_map
     struct map_iids iids;
     LONG ref;
 
-    SRWLOCK lock;
     IInspectable *inner;
     IMap_HSTRING_IInspectable *inner_map;
 };
@@ -973,88 +1142,55 @@ static const IInspectableVtbl locked_map_inner_vtbl =
 DEFINE_IINSPECTABLE_( locked_map, IMap_HSTRING_IInspectable, struct locked_map, locked_map_from_IMap_HSTRING_IInspectable,
                       IMap_HSTRING_IInspectable_iface, impl->IInspectable_outer );
 
+/* The core owns synchronization, including accesses through its raw iterable.
+ * Do not hold a wrapper lock across calls which can invoke a value callback. */
 static HRESULT WINAPI locked_map_Lookup( IMap_HSTRING_IInspectable *iface, HSTRING key, IInspectable **value )
 {
     struct locked_map *impl = locked_map_from_IMap_HSTRING_IInspectable( iface );
-    HRESULT hr;
 
-    AcquireSRWLockExclusive( &impl->lock );
-    hr = IMap_HSTRING_IInspectable_Lookup( impl->inner_map, key, value );
-    ReleaseSRWLockExclusive( &impl->lock );
-
-    return hr;
+    return IMap_HSTRING_IInspectable_Lookup( impl->inner_map, key, value );
 }
 
 static HRESULT WINAPI locked_map_get_Size( IMap_HSTRING_IInspectable *iface, UINT32 *size )
 {
     struct locked_map *impl = locked_map_from_IMap_HSTRING_IInspectable( iface );
-    HRESULT hr;
 
-    AcquireSRWLockExclusive( &impl->lock );
-    hr = IMap_HSTRING_IInspectable_get_Size( impl->inner_map, size );
-    ReleaseSRWLockExclusive( &impl->lock );
-
-    return hr;
+    return IMap_HSTRING_IInspectable_get_Size( impl->inner_map, size );
 }
 
 static HRESULT WINAPI locked_map_HasKey( IMap_HSTRING_IInspectable *iface, HSTRING key, boolean *exists )
 {
     struct locked_map *impl = locked_map_from_IMap_HSTRING_IInspectable( iface );
-    HRESULT hr;
 
-    AcquireSRWLockExclusive( &impl->lock );
-    hr = IMap_HSTRING_IInspectable_HasKey( impl->inner_map, key, exists );
-    ReleaseSRWLockExclusive( &impl->lock );
-
-    return hr;
+    return IMap_HSTRING_IInspectable_HasKey( impl->inner_map, key, exists );
 }
 
 static HRESULT WINAPI locked_map_GetView( IMap_HSTRING_IInspectable *iface, IMapView_HSTRING_IInspectable **value )
 {
     struct locked_map *impl = locked_map_from_IMap_HSTRING_IInspectable( iface );
-    HRESULT hr;
 
-    AcquireSRWLockExclusive( &impl->lock );
-    hr = IMap_HSTRING_IInspectable_GetView( impl->inner_map, value );
-    ReleaseSRWLockExclusive( &impl->lock );
-
-    return hr;
+    return IMap_HSTRING_IInspectable_GetView( impl->inner_map, value );
 }
 
 static HRESULT WINAPI locked_map_Insert( IMap_HSTRING_IInspectable *iface, HSTRING key, IInspectable *value, boolean *replaced )
 {
     struct locked_map *impl = locked_map_from_IMap_HSTRING_IInspectable( iface );
-    HRESULT hr;
 
-    AcquireSRWLockExclusive( &impl->lock );
-    hr = IMap_HSTRING_IInspectable_Insert( impl->inner_map, key, value, replaced );
-    ReleaseSRWLockExclusive( &impl->lock );
-
-    return hr;
+    return IMap_HSTRING_IInspectable_Insert( impl->inner_map, key, value, replaced );
 }
 
 static HRESULT WINAPI locked_map_Remove( IMap_HSTRING_IInspectable *iface, HSTRING key )
 {
     struct locked_map *impl = locked_map_from_IMap_HSTRING_IInspectable( iface );
-    HRESULT hr;
 
-    AcquireSRWLockExclusive( &impl->lock );
-    hr = IMap_HSTRING_IInspectable_Remove( impl->inner_map, key );
-    ReleaseSRWLockExclusive( &impl->lock );
-
-    return hr;
+    return IMap_HSTRING_IInspectable_Remove( impl->inner_map, key );
 }
 
 static HRESULT WINAPI locked_map_Clear( IMap_HSTRING_IInspectable *iface )
 {
     struct locked_map *impl = locked_map_from_IMap_HSTRING_IInspectable( iface );
-    HRESULT hr;
 
-    AcquireSRWLockExclusive( &impl->lock );
-    hr = IMap_HSTRING_IInspectable_Clear( impl->inner_map );
-    ReleaseSRWLockExclusive( &impl->lock );
-
-    return hr;
+    return IMap_HSTRING_IInspectable_Clear( impl->inner_map );
 }
 
 static const IMap_HSTRING_IInspectableVtbl locked_map_vtbl =

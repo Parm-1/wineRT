@@ -1703,6 +1703,221 @@ done:
 }
 
 
+/* Local regression controls, not native assertions about custom COM values or
+ * the timing of map invalidation. The harness keeps a live map reference across
+ * every callback; no callback uses an object after its controlling final Release. */
+struct map_reentrant_value
+{
+    IInspectable IInspectable_iface;
+    LONG ref;
+    LONG armed;
+    LONG destroyed;
+    LONG revived;
+    LONG callbacks;
+    HRESULT clear_hr;
+    IMap_HSTRING_IInspectable *map; /* borrowed from the still-live harness */
+    struct map_reentrant_value *second;
+};
+
+static HRESULT WINAPI map_reentrant_value_QueryInterface( IInspectable *iface, REFIID iid, void **out )
+{
+    *out = NULL;
+    if (!IsEqualGUID( iid, &IID_IUnknown ) && !IsEqualGUID( iid, &IID_IInspectable ) &&
+        !IsEqualGUID( iid, &IID_IAgileObject )) return E_NOINTERFACE;
+    IInspectable_AddRef( (*out = iface) );
+    return S_OK;
+}
+
+static ULONG WINAPI map_reentrant_value_AddRef( IInspectable *iface )
+{
+    struct map_reentrant_value *value = CONTAINING_RECORD( iface, struct map_reentrant_value, IInspectable_iface );
+    ULONG ref = InterlockedIncrement( &value->ref );
+
+    if (ref == 1) InterlockedIncrement( &value->revived );
+    if (InterlockedExchange( &value->armed, 0 ))
+    {
+        InterlockedIncrement( &value->callbacks );
+        value->clear_hr = IMap_HSTRING_IInspectable_Clear( value->map );
+        if (value->second)
+            ok( !value->second->destroyed, "Second value destroyed inside snapshot AddRef/Clear.\n" );
+    }
+    return ref;
+}
+
+static ULONG WINAPI map_reentrant_value_Release( IInspectable *iface )
+{
+    struct map_reentrant_value *value = CONTAINING_RECORD( iface, struct map_reentrant_value, IInspectable_iface );
+    ULONG ref = InterlockedDecrement( &value->ref );
+
+    if (!ref) InterlockedIncrement( &value->destroyed );
+    /* Stack storage deliberately survives a broken implementation's premature
+     * Release, so the retention assertion can detect it without freeing memory. */
+    return ref;
+}
+
+static const IInspectableVtbl map_reentrant_value_vtbl =
+{
+    map_reentrant_value_QueryInterface,
+    map_reentrant_value_AddRef,
+    map_reentrant_value_Release,
+    map_view_value_GetIids,
+    map_view_value_GetRuntimeClassName,
+    map_view_value_GetTrustLevel,
+};
+
+static void test_map_reentrant_snapshot(void)
+{
+    IActivationFactory *factory = NULL;
+    unsigned int mode, i;
+    HRESULT hr;
+
+    if (strcmp( winetest_platform, "wine" ))
+    {
+        win_skip( "Wine map reentrant storage regression; native policy is unqualified.\n" );
+        return;
+    }
+    hr = RoInitialize( RO_INIT_MULTITHREADED );
+    ok( hr == S_OK, "RoInitialize failed, hr %#lx.\n", hr );
+    if (FAILED(hr)) return;
+    hr = get_activation_factory( RuntimeClass_Windows_Foundation_Collections_PropertySet, &factory );
+    if (FAILED(hr)) goto done;
+
+    /* Positive snapshot, GetView/Clear, raw First/Clear, Insert/Clear, Lookup/Clear. */
+    for (mode = 0; mode < 5; ++mode)
+    {
+        struct map_reentrant_value values[3] = {0};
+        IMap_HSTRING_IInspectable *map = NULL;
+        IMapView_HSTRING_IInspectable *view = NULL;
+        IIterable_IKeyValuePair_HSTRING_IInspectable *iterable = NULL;
+        IIterator_IKeyValuePair_HSTRING_IInspectable *iterator = NULL;
+        IInspectable *inspectable = NULL, *lookup = NULL;
+        HSTRING keys[2] = {0};
+        UINT32 size = 0xdeadbeef;
+        boolean replaced = FALSE;
+        BOOL owned[3] = {TRUE, TRUE, TRUE};
+
+        winetest_push_context( "mode %u", mode );
+        for (i = 0; i < ARRAY_SIZE(values); ++i)
+        {
+            values[i].IInspectable_iface.lpVtbl = &map_reentrant_value_vtbl;
+            values[i].ref = 1;
+            values[i].clear_hr = E_UNEXPECTED;
+        }
+        hr = IActivationFactory_ActivateInstance( factory, &inspectable );
+        ok( hr == S_OK && inspectable, "ActivateInstance failed, hr %#lx, instance %p.\n", hr, inspectable );
+        if (FAILED(hr) || !inspectable) goto next;
+        hr = IInspectable_QueryInterface( inspectable, &IID_IMap_HSTRING_IInspectable, (void **)&map );
+        IInspectable_Release( inspectable );
+        inspectable = NULL;
+        ok( hr == S_OK && map, "Map QI failed, hr %#lx, map %p.\n", hr, map );
+        if (FAILED(hr) || !map) goto next;
+        for (i = 0; i < ARRAY_SIZE(values); ++i) values[i].map = map;
+        for (i = 0; i < ARRAY_SIZE(keys); ++i)
+        {
+            hr = WindowsCreateString( i ? L"b" : L"a", 1, &keys[i] );
+            ok( hr == S_OK, "WindowsCreateString failed, hr %#lx.\n", hr );
+            if (FAILED(hr)) goto next;
+            hr = IMap_HSTRING_IInspectable_Insert( map, keys[i], &values[i].IInspectable_iface, &replaced );
+            ok( hr == S_OK && !replaced, "Insert failed, hr %#lx, replaced %u.\n", hr, replaced );
+            if (FAILED(hr)) goto next;
+            IInspectable_Release( &values[i].IInspectable_iface );
+            owned[i] = FALSE;
+            ok( values[i].ref == 1, "Value %u ref %ld.\n", i, values[i].ref );
+        }
+        if (mode == 1 || mode == 2)
+        {
+            values[0].second = &values[1];
+            values[0].armed = 1;
+        }
+        if (mode <= 1)
+        {
+            hr = IMap_HSTRING_IInspectable_GetView( map, &view );
+            ok( hr == S_OK && view, "GetView failed, hr %#lx, view %p.\n", hr, view );
+            if (FAILED(hr) || !view) goto next;
+            hr = IMapView_HSTRING_IInspectable_get_Size( view, &size );
+            ok( hr == (mode ? E_CHANGED_STATE : S_OK), "View size hr %#lx.\n", hr );
+            if (!mode) ok( size == 2, "View size %u.\n", size );
+            if (!mode)
+            {
+                hr = IMap_HSTRING_IInspectable_Clear( map );
+                ok( hr == S_OK, "Clear failed, hr %#lx.\n", hr );
+            }
+            for (i = 0; i < 2; ++i)
+            {
+                ok( values[i].ref == 1, "Value %u ref %ld after snapshot/Clear.\n", i, values[i].ref );
+                ok( !values[i].destroyed, "Value %u destroyed before view release.\n", i );
+            }
+        }
+        else if (mode == 2)
+        {
+            hr = IMap_HSTRING_IInspectable_QueryInterface( map,
+                    &IID_IIterable_IKeyValuePair_HSTRING_IInspectable, (void **)&iterable );
+            ok( hr == S_OK && iterable, "Iterable QI failed, hr %#lx, iterable %p.\n", hr, iterable );
+            if (FAILED(hr) || !iterable) goto next;
+            hr = IIterable_IKeyValuePair_HSTRING_IInspectable_First( iterable, &iterator );
+            /* Existing Wine policy: the mutation invalidates the captured view. */
+            ok( hr == E_CHANGED_STATE, "First returned hr %#lx.\n", hr );
+        }
+        else if (mode == 3)
+        {
+            values[2].armed = 1;
+            replaced = TRUE;
+            hr = IMap_HSTRING_IInspectable_Insert( map, keys[0], &values[2].IInspectable_iface, &replaced );
+            ok( hr == S_OK && !replaced, "Reentrant Insert hr %#lx, replaced %u.\n", hr, replaced );
+            if (FAILED(hr)) goto next;
+            hr = IMap_HSTRING_IInspectable_get_Size( map, &size );
+            ok( hr == S_OK && size == 1, "Inserted map size %u, hr %#lx.\n", size, hr );
+            hr = IMap_HSTRING_IInspectable_Lookup( map, keys[0], &lookup );
+            ok( hr == S_OK && lookup == &values[2].IInspectable_iface,
+                    "Inserted value lost, hr %#lx, value %p.\n", hr, lookup );
+            if (lookup) IInspectable_Release( lookup );
+            lookup = NULL;
+            ok( values[2].callbacks == 1 && values[2].clear_hr == S_OK,
+                    "Insert callback count %ld, hr %#lx.\n", values[2].callbacks, values[2].clear_hr );
+        }
+        else
+        {
+            values[0].armed = 1;
+            hr = IMap_HSTRING_IInspectable_Lookup( map, keys[0], &lookup );
+            ok( hr == S_OK && lookup == &values[0].IInspectable_iface,
+                    "Lookup value lost, hr %#lx, value %p.\n", hr, lookup );
+            ok( !values[0].destroyed, "Lookup value destroyed before return.\n" );
+            if (lookup) IInspectable_Release( lookup );
+            lookup = NULL;
+        }
+        if (mode == 1 || mode == 2 || mode == 4)
+            ok( values[0].callbacks == 1 && values[0].clear_hr == S_OK,
+                    "Snapshot/lookup callback count %ld, hr %#lx.\n", values[0].callbacks, values[0].clear_hr );
+        if (mode != 3)
+        {
+            hr = IMap_HSTRING_IInspectable_get_Size( map, &size );
+            ok( hr == S_OK && !size, "Map size %u after Clear, hr %#lx.\n", size, hr );
+        }
+next:
+        if (lookup) IInspectable_Release( lookup );
+        if (iterator) IIterator_IKeyValuePair_HSTRING_IInspectable_Release( iterator );
+        if (iterable) IIterable_IKeyValuePair_HSTRING_IInspectable_Release( iterable );
+        if (view) IMapView_HSTRING_IInspectable_Release( view );
+        /* Keep the harness map reference until every possible value callback ends. */
+        if (map) IMap_HSTRING_IInspectable_Clear( map );
+        for (i = 0; i < ARRAY_SIZE(values); ++i)
+        {
+            values[i].armed = 0;
+            if (owned[i]) IInspectable_Release( &values[i].IInspectable_iface );
+            ok( !values[i].ref, "Value %u leaked ref %ld.\n", i, values[i].ref );
+            ok( values[i].destroyed == 1, "Value %u destroyed %ld times.\n", i, values[i].destroyed );
+            ok( !values[i].revived, "Value %u revived %ld times.\n", i, values[i].revived );
+        }
+        if (map) IMap_HSTRING_IInspectable_Release( map );
+        if (inspectable) IInspectable_Release( inspectable );
+        for (i = 0; i < ARRAY_SIZE(keys); ++i) WindowsDeleteString( keys[i] );
+        winetest_pop_context();
+    }
+done:
+    if (factory) IActivationFactory_Release( factory );
+    RoUninitialize();
+}
+
 static void check_map_getmany_pair( IKeyValuePair_HSTRING_IInspectable *pair, HSTRING *keys,
                                    unsigned int *seen )
 {
@@ -2563,6 +2778,7 @@ START_TEST(wintypes)
     test_RoResolveNamespace();
     test_IPropertySet();
     test_map_view_release();
+    test_map_reentrant_snapshot();
     test_map_getmany();
     test_map_split();
     test_DataWriter();
