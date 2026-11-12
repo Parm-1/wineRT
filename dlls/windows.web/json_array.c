@@ -198,6 +198,29 @@ static const struct IJsonArrayVtbl json_array_vtbl =
     json_array_GetBooleanAt,
 };
 
+HRESULT json_write_array( struct json_writer *writer, IJsonArray *array )
+{
+    struct json_array *impl;
+    struct json_path path;
+    UINT32 i;
+    HRESULT hr;
+
+    /* There is no public vector implementation here. Parsed arrays are only
+     * populated before publication; foreign arrays remain unsupported. */
+    if (array->lpVtbl != &json_array_vtbl) return E_NOTIMPL;
+    impl = impl_from_IJsonArray( array );
+    if (FAILED(hr = json_write_enter( writer, (IUnknown *)array, &path ))) return hr;
+    hr = json_write( writer, L"[", 1 );
+    for (i = 0; SUCCEEDED(hr) && i < impl->length; ++i)
+    {
+        if (i) hr = json_write( writer, L",", 1 );
+        if (SUCCEEDED(hr)) hr = json_write_value( writer, impl->elements[i] );
+    }
+    if (SUCCEEDED(hr)) hr = json_write( writer, L"]", 1 );
+    json_write_leave( writer, &path );
+    return hr;
+}
+
 struct json_array_statics
 {
     IActivationFactory IActivationFactory_iface;

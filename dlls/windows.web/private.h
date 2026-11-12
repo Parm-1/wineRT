@@ -43,6 +43,29 @@ extern IActivationFactory *json_value_factory;
 
 HRESULT json_array_push( IJsonArray *iface, IJsonValue *value );
 
+/* Provisional JSON writer. Only complete output is exposed as an HSTRING. */
+struct json_path
+{
+    struct json_path *parent;
+    IUnknown *identity;
+};
+
+struct json_writer
+{
+    WCHAR *buffer;
+    UINT32 length, capacity, depth;
+    struct json_path *path;
+};
+
+HRESULT json_write( struct json_writer *writer, const WCHAR *str, UINT32 length );
+HRESULT json_write_string( struct json_writer *writer, HSTRING value );
+HRESULT json_write_value( struct json_writer *writer, IJsonValue *value );
+HRESULT json_write_enter( struct json_writer *writer, IUnknown *object, struct json_path *path );
+void json_write_leave( struct json_writer *writer, struct json_path *path );
+HRESULT json_write_object( struct json_writer *writer, IJsonObject *object );
+HRESULT json_write_array( struct json_writer *writer, IJsonArray *array );
+HRESULT json_stringify( IJsonValue *value, HSTRING *output );
+
 #define DEFINE_IINSPECTABLE_( pfx, iface_type, impl_type, impl_from, iface_mem, expr )             \
     static inline impl_type *impl_from( iface_type *iface )                                        \
     {                                                                                              \
