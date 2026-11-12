@@ -379,7 +379,7 @@ static HRESULT parse_json_string( struct json_buffer *json, HSTRING *output )
             }
             dst++;
         }
-        else if (*json->str >= ' ')
+        else if (*json->str >= ' ' && *json->str != '\\')
         {
             *(dst++) = *(json->str++);
             json->len--;
