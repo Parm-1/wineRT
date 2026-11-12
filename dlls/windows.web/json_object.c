@@ -26,6 +26,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(web);
 struct json_object
 {
     IJsonObject IJsonObject_iface;
+    IJsonObjectWithDefaultValues IJsonObjectWithDefaultValues_iface;
     LONG ref;
     IMap_HSTRING_IInspectable *members;
 };
@@ -48,6 +49,13 @@ static HRESULT WINAPI json_object_QueryInterface( IJsonObject *iface, REFIID iid
     {
         *out = &impl->IJsonObject_iface;
         IInspectable_AddRef( *out );
+        return S_OK;
+    }
+
+    if (IsEqualGUID( iid, &IID_IJsonObjectWithDefaultValues ))
+    {
+        *out = &impl->IJsonObjectWithDefaultValues_iface;
+        IJsonObject_AddRef( iface );
         return S_OK;
     }
 
@@ -218,6 +226,153 @@ static HRESULT WINAPI json_object_GetNamedBoolean( IJsonObject *iface, HSTRING n
     return IJsonValue_GetBoolean( internal_value, value );
 }
 
+DEFINE_IINSPECTABLE( json_object_defaults, IJsonObjectWithDefaultValues, struct json_object, IJsonObject_iface )
+
+/* Lookup holds the map lock until it has acquired the value reference. Do not
+ * split this into HasKey/Lookup, or release the value before converting it. */
+static HRESULT json_object_defaults_lookup( IJsonObjectWithDefaultValues *iface, HSTRING name, IJsonValue **value )
+{
+    struct json_object *impl = impl_from_IJsonObjectWithDefaultValues( iface );
+    return IMap_HSTRING_IInspectable_Lookup( impl->members, name, (IInspectable **)value );
+}
+
+static HRESULT WINAPI json_object_defaults_GetNamedValueOrDefault( IJsonObjectWithDefaultValues *iface,
+        HSTRING name, IJsonValue *default_value, IJsonValue **value )
+{
+    HRESULT hr;
+
+    TRACE( "iface %p, name %s, default_value %p, value %p.\n", iface, debugstr_hstring( name ), default_value, value );
+
+    if (!value) return E_POINTER;
+    hr = json_object_defaults_lookup( iface, name, value );
+    if (hr != E_BOUNDS) return hr;
+    if (default_value) IJsonValue_AddRef( default_value );
+    *value = default_value;
+    return S_OK;
+}
+
+static HRESULT WINAPI json_object_defaults_GetNamedObjectOrDefault( IJsonObjectWithDefaultValues *iface,
+        HSTRING name, IJsonObject *default_value, IJsonObject **value )
+{
+    IJsonValue *internal_value;
+    HRESULT hr;
+
+    TRACE( "iface %p, name %s, default_value %p, value %p.\n", iface, debugstr_hstring( name ), default_value, value );
+
+    if (!value) return E_POINTER;
+    hr = json_object_defaults_lookup( iface, name, &internal_value );
+    if (hr == E_BOUNDS)
+    {
+        if (default_value) IJsonObject_AddRef( default_value );
+        *value = default_value;
+        return S_OK;
+    }
+    if (FAILED(hr)) return hr;
+    hr = IJsonValue_GetObject( internal_value, value );
+    IJsonValue_Release( internal_value );
+    return hr;
+}
+
+static HRESULT WINAPI json_object_defaults_GetNamedStringOrDefault( IJsonObjectWithDefaultValues *iface,
+        HSTRING name, HSTRING default_value, HSTRING *value )
+{
+    IJsonValue *internal_value;
+    HRESULT hr;
+
+    TRACE( "iface %p, name %s, default_value %p, value %p.\n", iface, debugstr_hstring( name ), default_value, value );
+
+    if (!value) return E_POINTER;
+    hr = json_object_defaults_lookup( iface, name, &internal_value );
+    if (hr == E_BOUNDS)
+    {
+        return WindowsDuplicateString( default_value, value );
+    }
+    if (FAILED(hr)) return hr;
+    hr = IJsonValue_GetString( internal_value, value );
+    IJsonValue_Release( internal_value );
+    return hr;
+}
+
+static HRESULT WINAPI json_object_defaults_GetNamedArrayOrDefault( IJsonObjectWithDefaultValues *iface,
+        HSTRING name, IJsonArray *default_value, IJsonArray **value )
+{
+    IJsonValue *internal_value;
+    HRESULT hr;
+
+    TRACE( "iface %p, name %s, default_value %p, value %p.\n", iface, debugstr_hstring( name ), default_value, value );
+
+    if (!value) return E_POINTER;
+    hr = json_object_defaults_lookup( iface, name, &internal_value );
+    if (hr == E_BOUNDS)
+    {
+        if (default_value) IJsonArray_AddRef( default_value );
+        *value = default_value;
+        return S_OK;
+    }
+    if (FAILED(hr)) return hr;
+    hr = IJsonValue_GetArray( internal_value, value );
+    IJsonValue_Release( internal_value );
+    return hr;
+}
+
+static HRESULT WINAPI json_object_defaults_GetNamedNumberOrDefault( IJsonObjectWithDefaultValues *iface,
+        HSTRING name, DOUBLE default_value, DOUBLE *value )
+{
+    IJsonValue *internal_value;
+    HRESULT hr;
+
+    TRACE( "iface %p, name %s, default_value %g, value %p.\n", iface, debugstr_hstring( name ), default_value, value );
+
+    if (!value) return E_POINTER;
+    hr = json_object_defaults_lookup( iface, name, &internal_value );
+    if (hr == E_BOUNDS)
+    {
+        *value = default_value;
+        return S_OK;
+    }
+    if (FAILED(hr)) return hr;
+    hr = IJsonValue_GetNumber( internal_value, value );
+    IJsonValue_Release( internal_value );
+    return hr;
+}
+
+static HRESULT WINAPI json_object_defaults_GetNamedBooleanOrDefault( IJsonObjectWithDefaultValues *iface,
+        HSTRING name, boolean default_value, boolean *value )
+{
+    IJsonValue *internal_value;
+    HRESULT hr;
+
+    TRACE( "iface %p, name %s, default_value %u, value %p.\n", iface, debugstr_hstring( name ), default_value, value );
+
+    if (!value) return E_POINTER;
+    hr = json_object_defaults_lookup( iface, name, &internal_value );
+    if (hr == E_BOUNDS)
+    {
+        *value = default_value;
+        return S_OK;
+    }
+    if (FAILED(hr)) return hr;
+    hr = IJsonValue_GetBoolean( internal_value, value );
+    IJsonValue_Release( internal_value );
+    return hr;
+}
+
+static const struct IJsonObjectWithDefaultValuesVtbl json_object_defaults_vtbl =
+{
+    json_object_defaults_QueryInterface,
+    json_object_defaults_AddRef,
+    json_object_defaults_Release,
+    json_object_defaults_GetIids,
+    json_object_defaults_GetRuntimeClassName,
+    json_object_defaults_GetTrustLevel,
+    json_object_defaults_GetNamedValueOrDefault,
+    json_object_defaults_GetNamedObjectOrDefault,
+    json_object_defaults_GetNamedStringOrDefault,
+    json_object_defaults_GetNamedArrayOrDefault,
+    json_object_defaults_GetNamedNumberOrDefault,
+    json_object_defaults_GetNamedBooleanOrDefault,
+};
+
 static const struct IJsonObjectVtbl json_object_vtbl =
 {
     json_object_QueryInterface,
@@ -317,6 +472,7 @@ static HRESULT WINAPI factory_ActivateInstance( IActivationFactory *iface, IInsp
     if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
 
     impl->IJsonObject_iface.lpVtbl = &json_object_vtbl;
+    impl->IJsonObjectWithDefaultValues_iface.lpVtbl = &json_object_defaults_vtbl;
     impl->ref = 1;
 
     WindowsCreateStringReference( RuntimeClass_Windows_Foundation_Collections_PropertySet, wcslen( RuntimeClass_Windows_Foundation_Collections_PropertySet ),
