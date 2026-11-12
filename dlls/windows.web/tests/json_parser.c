@@ -8,6 +8,9 @@
  */
 #define COBJMACROS
 #include <stdarg.h>
+#include <float.h>
+#include <math.h>
+#include <locale.h>
 #include <string.h>
 #include "windef.h"
 #include "winbase.h"
@@ -146,7 +149,11 @@ static void test_numbers_and_errors( IJsonValueStatics *statics )
 {
     static const struct { const WCHAR *text; DOUBLE number; } numbers[] =
     {
-        {L"0", 0}, {L"-12", -12}, {L"1.25", 1.25}, {L"2e3", 2000}, {L" -2.5E-2 \r\n", -0.025},
+        {L"0", 0}, {L"-0", -0.0}, {L"-12", -12}, {L"1.25", 1.25}, {L"2e3", 2000},
+        {L" -2.5E-2 \r\n", -0.025}, {L"1E+2", 100}, {L"0.1", 0.1},
+        {L"1.7976931348623157e308", DBL_MAX}, {L"2.2250738585072014e-308", DBL_MIN},
+        {L"4.9406564584124654e-324", 0x1p-1074}, {L"-4.9406564584124654e-324", -0x1p-1074},
+        {L"9007199254740993", 9007199254740992.0},
     };
     static const WCHAR *invalid[] =
     {
@@ -154,6 +161,10 @@ static void test_numbers_and_errors( IJsonValueStatics *statics )
         L"[1,]", L"{\"x\":1,}", L"[", L"{", L"x", L"-", L"[1 2]",
         L"null x", L"true x", L"12 x", L"\"owned\" x", L"[] x", L"{} x",
         L"{\"x\":[\"owned\",true,1]} x",
+        L"+1", L"01", L"-01", L".5", L"-.5", L"1.", L"1.e2", L"1e", L"1e+", L"1e-",
+        L"1d2", L"1D2", L"inf", L"-Infinity", L"nan", L"NaN", L"0x1", L"0x1p2",
+        L"\v1", L"\f1", L"1\v", L"1\f", L"\x00a0" L"1", L"1\x00a0", L"1\x2003",
+        L"[01]", L"[1.e2]", L"[1e+]", L"{\"x\":+1}", L"[1:2]",
     };
     IJsonValue *value;
     JsonValueType type = JsonValueType_Null;
@@ -167,12 +178,15 @@ static void test_numbers_and_errors( IJsonValueStatics *statics )
         value = NULL;
         hr = parse( statics, numbers[i].text, &value );
         ok( hr == S_OK, "Parse returned %#lx.\n", hr );
+        if (SUCCEEDED(hr)) ok( !!value, "Parse returned NULL.\n" );
         if (SUCCEEDED(hr) && value)
         {
             hr = IJsonValue_get_ValueType( value, &type );
             ok( hr == S_OK && type == JsonValueType_Number, "Type returned %#lx, %u.\n", hr, type );
             hr = IJsonValue_GetNumber( value, &number );
             ok( hr == S_OK && number == numbers[i].number, "GetNumber returned %#lx, %g.\n", hr, number );
+            if (!strcmp(winetest_platform, "wine") && !numbers[i].number)
+                ok( !!signbit(number) == !!signbit(numbers[i].number), "Zero sign was lost.\n" );
             IJsonValue_Release( value );
         }
         winetest_pop_context();
@@ -190,6 +204,166 @@ static void test_numbers_and_errors( IJsonValueStatics *statics )
     }
 }
 
+
+/* Error categories and untouched failure outputs below are provisional Wine
+ * policy. They do not claim measured native Windows behavior. */
+static void test_number_boundaries( IJsonValueStatics *statics )
+{
+    static const WCHAR *range[] =
+    {
+        L"1.7976931348623158e+3080", L"2.2250738585072014e-3080",
+        L"1e309", L"-1e309", L"1e-9999",
+    };
+    static const struct { const WCHAR *text; UINT32 length; } raw[] =
+    {
+        {L"\0", 1}, {L"\0" L"1", 2}, {L"1\0", 2}, {L"1\0" L"2", 3},
+        {L"1 \0", 3}, {L"1e\0" L"2", 4}, {L"[\0]", 3}, {L"[1\0]", 4},
+        {L"[1,\0" L"2]", 6}, {L"{\"x\":1\0}", 8}, {L"[]\0", 3},
+        {L"null\0", 5}, {L"\"a\0b\"", 5}, {L"\"\\u00\0" L"0\"", 8},
+    };
+    static const double expected[] = {0, 100, -0.25, 0x1p-1074};
+    IJsonValue *value;
+    IJsonArray *array;
+    HSTRING input;
+    DOUBLE number;
+    HRESULT hr;
+    unsigned int i;
+
+    /* Explicit source length excludes the following nonnumeric code unit. */
+    hr = WindowsCreateString( L"12x", 2, &input );
+    ok( hr == S_OK, "WindowsCreateString returned %#lx.\n", hr );
+    if (SUCCEEDED(hr))
+    {
+        value = NULL;
+        hr = IJsonValueStatics_Parse( statics, input, &value );
+        ok( hr == S_OK && value, "Bounded Parse returned %#lx, %p.\n", hr, value );
+        if (SUCCEEDED(hr) && value)
+        {
+            number = 0;
+            hr = IJsonValue_GetNumber( value, &number );
+            ok( hr == S_OK && number == 12, "GetNumber returned %#lx, %g.\n", hr, number );
+            IJsonValue_Release( value );
+        }
+        WindowsDeleteString( input );
+    }
+    value = NULL;
+    hr = parse( statics, L"[0,1e+2,-0.25,4.9406564584124654e-324]", &value );
+    ok( hr == S_OK && value, "Array Parse returned %#lx, %p.\n", hr, value );
+    if (SUCCEEDED(hr) && value)
+    {
+        array = NULL;
+        hr = IJsonValue_GetArray( value, &array );
+        ok( hr == S_OK && array, "GetArray returned %#lx, %p.\n", hr, array );
+        if (SUCCEEDED(hr) && array)
+        {
+            for (i = 0; i < ARRAY_SIZE(expected); ++i)
+            {
+                number = -1;
+                hr = IJsonArray_GetNumberAt( array, i, &number );
+                ok( hr == S_OK && number == expected[i], "Index %u returned %#lx, %.17g.\n", i, hr, number );
+            }
+            hr = IJsonArray_GetNumberAt( array, ARRAY_SIZE(expected), &number );
+            ok( hr == E_BOUNDS, "Unexpected array element, hr %#lx.\n", hr );
+            IJsonArray_Release( array );
+        }
+        IJsonValue_Release( value );
+    }
+    for (i = 0; i < ARRAY_SIZE(raw); ++i)
+    {
+        winetest_push_context( "raw NUL %u", i );
+        hr = WindowsCreateString( raw[i].text, raw[i].length, &input );
+        ok( hr == S_OK, "WindowsCreateString returned %#lx.\n", hr );
+        if (SUCCEEDED(hr))
+        {
+            value = NULL;
+            hr = IJsonValueStatics_Parse( statics, input, &value );
+            ok( hr == WEB_E_INVALID_JSON_STRING, "Parse returned %#lx.\n", hr );
+            if (SUCCEEDED(hr) && value) IJsonValue_Release( value );
+            WindowsDeleteString( input );
+        }
+        winetest_pop_context();
+    }
+    if (strcmp(winetest_platform, "wine")) return;
+    for (i = 0; i < ARRAY_SIZE(range); ++i)
+    {
+        winetest_push_context( "range %u", i );
+        value = (IJsonValue *)0xdeadbeef;
+        hr = parse( statics, range[i], &value );
+        ok( hr == WEB_E_INVALID_JSON_NUMBER, "Parse returned %#lx.\n", hr );
+        if (FAILED(hr)) ok( value == (IJsonValue *)0xdeadbeef, "Failure changed output %p.\n", value );
+        else if (value && value != (IJsonValue *)0xdeadbeef) IJsonValue_Release( value );
+        winetest_pop_context();
+    }
+    value = (IJsonValue *)0xdeadbeef;
+    hr = IJsonValueStatics_Parse( statics, NULL, &value );
+    ok( hr == WEB_E_INVALID_JSON_STRING && value == (IJsonValue *)0xdeadbeef,
+            "NULL input returned %#lx, %p.\n", hr, value );
+    if (SUCCEEDED(hr) && value && value != (IJsonValue *)0xdeadbeef) IJsonValue_Release( value );
+    hr = parse( statics, L"1", NULL );
+    ok( hr == E_POINTER, "NULL output returned %#lx.\n", hr );
+}
+
+static void test_number_locale( IJsonValueStatics *statics )
+{
+    int (__cdecl *configure)(int);
+    char *(__cdecl *numeric_locale)(int, const char *);
+    double (__cdecl *ambient_wcstod)(const WCHAR *, WCHAR **);
+    HMODULE module;
+    IJsonValue *value;
+    char *saved, *current;
+    const WCHAR *text = L"1.5";
+    WCHAR *end;
+    double number;
+    int previous;
+    HRESULT hr;
+
+    /* The Wine implementation uses UCRT. The test's own MSVCRT locale would
+     * not exercise that dependency; alter only UCRT's current-thread locale. */
+    if (strcmp(winetest_platform, "wine")) return;
+    module = LoadLibraryW( L"ucrtbase.dll" );
+    ok( !!module, "Could not load UCRT.\n" );
+    if (!module) return;
+    configure = (void *)GetProcAddress( module, "_configthreadlocale" );
+    numeric_locale = (void *)GetProcAddress( module, "setlocale" );
+    ambient_wcstod = (void *)GetProcAddress( module, "wcstod" );
+    ok( configure && numeric_locale && ambient_wcstod, "Missing UCRT locale exports.\n" );
+    if (!configure || !numeric_locale || !ambient_wcstod) { FreeLibrary( module ); return; }
+    previous = configure( _ENABLE_PER_THREAD_LOCALE );
+    ok( previous != -1, "Could not enable thread locale.\n" );
+    if (previous == -1) { FreeLibrary( module ); return; }
+    current = numeric_locale( LC_NUMERIC, NULL );
+    saved = current ? malloc( strlen(current) + 1 ) : NULL;
+    ok( !!saved, "Could not save numeric locale.\n" );
+    if (!saved) { configure( previous ); FreeLibrary( module ); return; }
+    strcpy( saved, current );
+    if (!numeric_locale( LC_NUMERIC, "de-DE" )) win_skip( "Comma numeric locale is unavailable.\n" );
+    else
+    {
+        number = ambient_wcstod( text, &end );
+        ok( number == 1 && end == text + 1, "Ambient comma control returned %g, offset %Id.\n", number, end - text );
+        value = NULL;
+        hr = parse( statics, text, &value );
+        ok( hr == S_OK && value, "C-locale Parse returned %#lx, %p.\n", hr, value );
+        if (SUCCEEDED(hr) && value)
+        {
+            number = 0;
+            hr = IJsonValue_GetNumber( value, &number );
+            ok( hr == S_OK && number == 1.5, "GetNumber returned %#lx, %g.\n", hr, number );
+            IJsonValue_Release( value );
+        }
+        number = ambient_wcstod( text, &end );
+        ok( number == 1 && end == text + 1, "Parse changed ambient locale: %g, offset %Id.\n", number, end - text );
+        value = NULL;
+        hr = parse( statics, L"1,5", &value );
+        ok( hr == WEB_E_INVALID_JSON_STRING, "Comma Parse returned %#lx.\n", hr );
+        if (SUCCEEDED(hr) && value) IJsonValue_Release( value );
+    }
+    current = numeric_locale( LC_NUMERIC, saved );
+    ok( !!current, "Could not restore numeric locale.\n" );
+    free( saved );
+    configure( previous );
+    FreeLibrary( module );
+}
 
 static void test_string_escapes( IJsonValueStatics *statics )
 {
@@ -317,6 +491,8 @@ START_TEST(json_parser)
         test_string_escapes( statics );
         test_containers( statics );
         test_numbers_and_errors( statics );
+        test_number_boundaries( statics );
+        test_number_locale( statics );
         IJsonValueStatics_Release( statics );
     }
     RoUninitialize();

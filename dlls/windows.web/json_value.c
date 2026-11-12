@@ -501,10 +501,13 @@ struct json_buffer
 
 static WCHAR json_buffer_next( struct json_buffer *json, const WCHAR *valid )
 {
-    const WCHAR chr = *json->str;
+    WCHAR chr;
 
     if (!json->len) return 0;
-    if (valid && !wcschr( valid, chr )) return 0;
+    chr = *json->str;
+    /* wcschr also matches the terminator of valid. A raw NUL is never a
+     * JSON token or whitespace, and must remain for the parser to reject. */
+    if (!chr || (valid && !wcschr( valid, chr ))) return 0;
     json->str++;
     json->len--;
 
@@ -655,6 +658,69 @@ static HRESULT parse_json_object( struct json_buffer *json, IJsonObject **value 
     return hr;
 }
 
+static BOOL json_number_digit( WCHAR ch )
+{
+    return ch >= '0' && ch <= '9';
+}
+
+static HRESULT parse_json_number( struct json_buffer *json, double *value )
+{
+    UINT32 length = 0, digits;
+    WCHAR *token, *end;
+    _locale_t locale;
+    double result;
+    int error;
+    HRESULT hr = S_OK;
+
+    /* Recognize RFC 8259 number syntax within the explicit HSTRING length.
+     * The CRT accepts additional spellings and must not select the token. */
+    if (length < json->len && json->str[length] == '-') ++length;
+    if (length == json->len) return WEB_E_INVALID_JSON_STRING;
+    if (json->str[length] == '0') ++length;
+    else
+    {
+        if (json->str[length] < '1' || json->str[length] > '9') return WEB_E_INVALID_JSON_STRING;
+        do { ++length; } while (length < json->len && json_number_digit( json->str[length] ));
+    }
+    if (length < json->len && json->str[length] == '.')
+    {
+        digits = ++length;
+        while (length < json->len && json_number_digit( json->str[length] )) ++length;
+        if (length == digits) return WEB_E_INVALID_JSON_STRING;
+    }
+    if (length < json->len && (json->str[length] == 'e' || json->str[length] == 'E'))
+    {
+        ++length;
+        if (length < json->len && (json->str[length] == '+' || json->str[length] == '-')) ++length;
+        digits = length;
+        while (length < json->len && json_number_digit( json->str[length] )) ++length;
+        if (length == digits) return WEB_E_INVALID_JSON_STRING;
+    }
+    if (length < json->len && (!json->str[length] || !wcschr( L" \t\n\r,]}", json->str[length] )))
+        return WEB_E_INVALID_JSON_STRING;
+
+    if ((SIZE_T)length > (SIZE_T)-1 / sizeof(*token) - 1) return E_OUTOFMEMORY;
+    if (!(token = malloc( ((SIZE_T)length + 1) * sizeof(*token) ))) return E_OUTOFMEMORY;
+    memcpy( token, json->str, (SIZE_T)length * sizeof(*token) );
+    token[length] = 0;
+    if (!(locale = _create_locale( LC_NUMERIC, "C" ))) { free( token ); return E_OUTOFMEMORY; }
+    errno = 0;
+    result = _wcstod_l( token, &end, locale );
+    error = errno;
+    /* Provisional Wine error classification, not native HRESULT parity.
+     * Preserve conversion errors (including underflow); do not publish a
+     * nonfinite, partially converted, or failed numeric result. */
+    if (end != token + length || error || !isfinite(result)) hr = WEB_E_INVALID_JSON_NUMBER;
+    _free_locale( locale );
+    free( token );
+    if (FAILED(hr)) return hr;
+
+    json->str += length;
+    json->len -= length;
+    *value = result;
+    return S_OK;
+}
+
 static HRESULT parse_json_value( struct json_buffer *json, IJsonValue **value )
 {
     struct json_value *impl;
@@ -704,20 +770,8 @@ static HRESULT parse_json_value( struct json_buffer *json, IJsonValue **value )
     }
     else
     {
-        double result = 0;
-        WCHAR *end;
-
-        errno = 0;
-        result = wcstold( json->str, &end );
-        if (end == json->str) hr = WEB_E_INVALID_JSON_STRING;
-
-        json->len -= end - json->str;
-        json->str = end;
-
-        if (errno || errno == ERANGE) hr = WEB_E_INVALID_JSON_NUMBER;
-
-        impl->number_value = result;
-        impl->json_value_type = JsonValueType_Number;
+        if (SUCCEEDED(hr = parse_json_number( json, &impl->number_value )))
+            impl->json_value_type = JsonValueType_Number;
     }
 
     if (FAILED(hr)) IJsonValue_Release( &impl->IJsonValue_iface );
