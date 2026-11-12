@@ -543,7 +543,7 @@ static struct ns *reader_lookup_ns(xmlreader *reader, const strval *prefix)
     struct list *nslist = prefix ? &reader->ns : &reader->nsdef;
     struct ns *ns;
 
-    LIST_FOR_EACH_ENTRY_REV(ns, nslist, struct ns, entry) {
+    LIST_FOR_EACH_ENTRY(ns, nslist, struct ns, entry) {
         if (strval_eq(reader, prefix, &ns->prefix))
             return ns;
     }
@@ -646,7 +646,7 @@ static void reader_pop_ns_nodes(xmlreader *reader, struct element *element)
 {
     struct ns *ns, *ns2;
 
-    LIST_FOR_EACH_ENTRY_SAFE_REV(ns, ns2, &reader->ns, struct ns, entry) {
+    LIST_FOR_EACH_ENTRY_SAFE(ns, ns2, &reader->ns, struct ns, entry) {
         if (ns->element != element)
             break;
 

@@ -2404,6 +2404,113 @@ static void test_namespaceuri(void)
     IXmlReader_Release(reader);
 }
 
+static void test_namespace_scope(void)
+{
+    static const struct
+    {
+        const char *xml;
+        BOOL prefixed;
+        const WCHAR *uris[7];
+        const WCHAR *quris[7];
+    } tests[] =
+    {
+        { "<p:r xmlns:p='urn:outer' xmlns:q='urn:q' p:a='v' q:b='w' c='u'>"
+          "<p:n xmlns:p='urn:inner' xmlns:q='urn:qq' p:a='v' q:b='w' c='u'>"
+          "<p:e xmlns:p='urn:leaf' p:a='v' q:b='w' c='u'/>"
+          "<p:s p:a='v' q:b='w' c='u'/></p:n>"
+          "<p:s p:a='v' q:b='w' c='u'/></p:r>", TRUE,
+          { L"urn:outer", L"urn:inner", L"urn:leaf", L"urn:inner", L"urn:inner", L"urn:outer", L"urn:outer" },
+          { L"urn:q", L"urn:qq", L"urn:qq", L"urn:qq", L"urn:qq", L"urn:q", L"urn:q" } },
+        { "<r xmlns='urn:outer' xmlns:p='urn:p' p:a='v' c='u'>"
+          "<n xmlns='urn:inner' p:a='v' c='u'>"
+          "<e xmlns='' p:a='v' c='u'/><s p:a='v' c='u'/></n>"
+          "<s p:a='v' c='u'/></r>", FALSE,
+          { L"urn:outer", L"urn:inner", L"", L"urn:inner", L"urn:inner", L"urn:outer", L"urn:outer" } },
+    };
+    static const XmlNodeType types[] = { XmlNodeType_Element, XmlNodeType_Element,
+        XmlNodeType_Element, XmlNodeType_Element, XmlNodeType_EndElement,
+        XmlNodeType_Element, XmlNodeType_EndElement };
+    IXmlReader *reader;
+    unsigned int i, j, mode;
+    XmlNodeType type;
+    const WCHAR *str, *expected;
+    HRESULT hr;
+
+    hr = CreateXmlReader(&IID_IXmlReader, (void **)&reader, NULL);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+
+    /* Both getter-only and attribute-enumerating traversals must preserve scope. */
+    for (mode = 0; mode < 2; ++mode)
+    for (i = 0; i < ARRAY_SIZE(tests); ++i)
+    {
+        winetest_push_context("mode %u, test %u", mode, i);
+        set_input_string(reader, tests[i].xml);
+        for (j = 0; j < ARRAY_SIZE(types); ++j)
+        {
+            const WCHAR *puri = tests[i].prefixed ? tests[i].uris[j] : L"urn:p";
+
+            winetest_push_context("node %u", j);
+            hr = IXmlReader_Read(reader, &type);
+            ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+            if (hr != S_OK)
+            {
+                winetest_pop_context();
+                break;
+            }
+            ok(type == types[j], "Unexpected node type %u.\n", type);
+            reader_namespace(reader, tests[i].uris[j]);
+            if (mode && type == XmlNodeType_Element)
+            {
+                hr = IXmlReader_MoveToFirstAttribute(reader);
+                while (hr == S_OK)
+                {
+                    hr = IXmlReader_GetQualifiedName(reader, &str, NULL);
+                    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+                    if (!lstrcmpW(str, L"xmlns:p") || !lstrcmpW(str, L"xmlns:q") || !lstrcmpW(str, L"xmlns"))
+                    {
+                        expected = !lstrcmpW(str, L"xmlns:p") ? puri :
+                                !lstrcmpW(str, L"xmlns:q") ? tests[i].quris[j] : tests[i].uris[j];
+                        reader_namespace(reader, L"http://www.w3.org/2000/xmlns/");
+                        hr = IXmlReader_GetValue(reader, &str, NULL);
+                        ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+                        ok(!lstrcmpW(str, expected), "Unexpected declaration value %s, expected %s.\n",
+                                wine_dbgstr_w(str), wine_dbgstr_w(expected));
+                    }
+                    else if (!lstrcmpW(str, L"p:a")) reader_namespace(reader, puri);
+                    else if (!lstrcmpW(str, L"q:b")) reader_namespace(reader, tests[i].quris[j]);
+                    else
+                    {
+                        ok(!lstrcmpW(str, L"c"), "Unexpected attribute %s.\n", wine_dbgstr_w(str));
+                        reader_namespace(reader, L"");
+                    }
+                    hr = IXmlReader_MoveToNextAttribute(reader);
+                }
+                ok(hr == S_FALSE, "Unexpected hr %#lx.\n", hr);
+                hr = IXmlReader_MoveToElement(reader);
+                ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+                reader_namespace(reader, tests[i].uris[j]);
+            }
+            winetest_pop_context();
+        }
+        hr = IXmlReader_Read(reader, &type);
+        ok(hr == S_FALSE, "Unexpected hr %#lx.\n", hr);
+        winetest_pop_context();
+    }
+
+    /* Replacing the input also retires declarations in an unfinished subtree. */
+    set_input_string(reader, tests[0].xml);
+    for (j = 0; j < 3; ++j)
+    {
+        hr = IXmlReader_Read(reader, &type);
+        ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    }
+    set_input_string(reader, "<p:r xmlns:p='urn:replacement'/>");
+    hr = IXmlReader_Read(reader, &type);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    reader_namespace(reader, L"urn:replacement");
+    IXmlReader_Release(reader);
+}
+
 static void test_read_charref(void)
 {
     static const char testA[] = "<a b=\"c\">&#x1f3;&#x103;&gt;</a>";
@@ -2969,6 +3076,7 @@ START_TEST(reader)
     test_reader_properties();
     test_prefix();
     test_namespaceuri();
+    test_namespace_scope();
     test_read_charref();
     test_encoding_detection();
     test_endoffile();
