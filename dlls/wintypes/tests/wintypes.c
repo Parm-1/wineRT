@@ -4,6 +4,7 @@
  *
  * Modified for W4AM, 2026-10-22 and 2026-10-23: check returned array ownership
  * and identify the distribution changes.
+ * Modified for W4AM, 2026-11-12: cover map view value cleanup.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1515,6 +1516,193 @@ static void test_RoParseTypeName(void)
     }
 }
 
+struct map_view_value
+{
+    IInspectable IInspectable_iface;
+    LONG ref;
+    unsigned int destroyed;
+    IMap_HSTRING_IInspectable *map;
+};
+
+static HRESULT WINAPI map_view_value_QueryInterface( IInspectable *iface, REFIID iid, void **out )
+{
+    *out = NULL;
+    if (!IsEqualGUID( iid, &IID_IUnknown ) && !IsEqualGUID( iid, &IID_IInspectable ) &&
+        !IsEqualGUID( iid, &IID_IAgileObject )) return E_NOINTERFACE;
+    IInspectable_AddRef( (*out = iface) );
+    return S_OK;
+}
+
+static ULONG WINAPI map_view_value_AddRef( IInspectable *iface )
+{
+    struct map_view_value *value = CONTAINING_RECORD( iface, struct map_view_value, IInspectable_iface );
+    return InterlockedIncrement( &value->ref );
+}
+
+static ULONG WINAPI map_view_value_Release( IInspectable *iface )
+{
+    struct map_view_value *value = CONTAINING_RECORD( iface, struct map_view_value, IInspectable_iface );
+    ULONG ref = InterlockedDecrement( &value->ref );
+    UINT32 size = 0xdeadbeef;
+    HRESULT hr;
+
+    if (!ref)
+    {
+        ++value->destroyed;
+        /* The view must keep the map alive throughout its value callbacks. */
+        hr = IMap_HSTRING_IInspectable_get_Size( value->map, &size );
+        ok( hr == S_OK, "get_Size failed, hr %#lx.\n", hr );
+        ok( !size, "Got size %u.\n", size );
+    }
+    return ref;
+}
+
+static HRESULT WINAPI map_view_value_GetIids( IInspectable *iface, ULONG *count, IID **iids )
+{
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI map_view_value_GetRuntimeClassName( IInspectable *iface, HSTRING *name )
+{
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI map_view_value_GetTrustLevel( IInspectable *iface, TrustLevel *level )
+{
+    return E_NOTIMPL;
+}
+
+static const IInspectableVtbl map_view_value_vtbl =
+{
+    map_view_value_QueryInterface,
+    map_view_value_AddRef,
+    map_view_value_Release,
+    map_view_value_GetIids,
+    map_view_value_GetRuntimeClassName,
+    map_view_value_GetTrustLevel,
+};
+
+static void test_map_view_release(void)
+{
+    IActivationFactory *factory;
+    HRESULT hr;
+    unsigned int mode, i;
+
+    /* Custom value acceptance and exact view retention are not qualified on Windows. */
+    if (strcmp( winetest_platform, "wine" ))
+    {
+        win_skip( "Wine map view ownership regression.\n" );
+        return;
+    }
+
+    hr = RoInitialize( RO_INIT_MULTITHREADED );
+    ok( hr == S_OK, "RoInitialize failed, hr %#lx.\n", hr );
+    if (FAILED(hr)) return;
+    hr = get_activation_factory( RuntimeClass_Windows_Foundation_Collections_PropertySet, &factory );
+    if (FAILED(hr)) goto done;
+
+    for (mode = 0; mode < 2; ++mode)
+    {
+        struct map_view_value values[2] = {0};
+        IMap_HSTRING_IInspectable *map = NULL;
+        IMapView_HSTRING_IInspectable *view = NULL;
+        IIterable_IKeyValuePair_HSTRING_IInspectable *iterable = NULL;
+        IIterator_IKeyValuePair_HSTRING_IInspectable *iterator = NULL;
+        IInspectable *inspectable;
+        HSTRING keys[2] = {0};
+        boolean replaced;
+
+        winetest_push_context( "mode %u", mode );
+        hr = IActivationFactory_ActivateInstance( factory, &inspectable );
+        ok( hr == S_OK, "ActivateInstance failed, hr %#lx.\n", hr );
+        if (FAILED(hr)) goto next;
+        hr = IInspectable_QueryInterface( inspectable, &IID_IMap_HSTRING_IInspectable, (void **)&map );
+        IInspectable_Release( inspectable );
+        ok( hr == S_OK, "QueryInterface failed, hr %#lx.\n", hr );
+        if (FAILED(hr)) goto next;
+
+        for (i = 0; i < ARRAY_SIZE(values); ++i)
+        {
+            values[i].IInspectable_iface.lpVtbl = &map_view_value_vtbl;
+            values[i].ref = 1;
+            values[i].map = map; /* borrowed; the view owns the map during the final callback */
+            hr = WindowsCreateString( i ? L"second" : L"first", i ? 6 : 5, &keys[i] );
+            ok( hr == S_OK, "WindowsCreateString failed, hr %#lx.\n", hr );
+            if (FAILED(hr)) goto next;
+            hr = IMap_HSTRING_IInspectable_Insert( map, keys[i], &values[i].IInspectable_iface, &replaced );
+            ok( hr == S_OK, "Insert failed, hr %#lx.\n", hr );
+            if (FAILED(hr)) goto next;
+            ok( !replaced, "Unexpected replacement.\n" );
+            ok( values[i].ref == 2, "Got value %u ref %ld.\n", i, values[i].ref );
+        }
+        hr = IMap_HSTRING_IInspectable_GetView( map, &view );
+        ok( hr == S_OK, "GetView failed, hr %#lx.\n", hr );
+        if (FAILED(hr)) goto next;
+        if (mode)
+        {
+            hr = IMapView_HSTRING_IInspectable_QueryInterface( view,
+                    &IID_IIterable_IKeyValuePair_HSTRING_IInspectable, (void **)&iterable );
+            ok( hr == S_OK, "QueryInterface failed, hr %#lx.\n", hr );
+            if (FAILED(hr)) goto next;
+            hr = IIterable_IKeyValuePair_HSTRING_IInspectable_First( iterable, &iterator );
+            IIterable_IKeyValuePair_HSTRING_IInspectable_Release( iterable );
+            iterable = NULL;
+            ok( hr == S_OK, "First failed, hr %#lx.\n", hr );
+            if (FAILED(hr)) goto next;
+        }
+        for (i = 0; i < ARRAY_SIZE(values); ++i)
+            ok( values[i].ref == 3, "Got value %u ref %ld.\n", i, values[i].ref );
+
+        if (mode)
+        {
+            hr = IMap_HSTRING_IInspectable_Clear( map );
+            ok( hr == S_OK, "Clear failed, hr %#lx.\n", hr );
+        }
+        else for (i = 0; i < ARRAY_SIZE(keys); ++i)
+        {
+            hr = IMap_HSTRING_IInspectable_Remove( map, keys[i] );
+            ok( hr == S_OK, "Remove failed, hr %#lx.\n", hr );
+        }
+        IMap_HSTRING_IInspectable_Release( map );
+        map = NULL;
+        for (i = 0; i < ARRAY_SIZE(values); ++i)
+        {
+            ok( values[i].ref == 2, "Got value %u ref %ld.\n", i, values[i].ref );
+            IInspectable_Release( &values[i].IInspectable_iface );
+            ok( values[i].ref == 1, "Got value %u ref %ld.\n", i, values[i].ref );
+            ok( !values[i].destroyed, "Value %u destroyed prematurely.\n", i );
+        }
+        IMapView_HSTRING_IInspectable_Release( view );
+        view = NULL;
+        if (iterator)
+        {
+            for (i = 0; i < ARRAY_SIZE(values); ++i)
+            {
+                ok( values[i].ref == 1, "Got value %u ref %ld.\n", i, values[i].ref );
+                ok( !values[i].destroyed, "Value %u destroyed before iterator release.\n", i );
+            }
+            IIterator_IKeyValuePair_HSTRING_IInspectable_Release( iterator );
+            iterator = NULL;
+        }
+        for (i = 0; i < ARRAY_SIZE(values); ++i)
+        {
+            ok( !values[i].ref, "Got value %u ref %ld.\n", i, values[i].ref );
+            ok( values[i].destroyed == 1, "Value %u destroyed %u times.\n", i, values[i].destroyed );
+        }
+next:
+        if (iterator) IIterator_IKeyValuePair_HSTRING_IInspectable_Release( iterator );
+        if (iterable) IIterable_IKeyValuePair_HSTRING_IInspectable_Release( iterable );
+        if (view) IMapView_HSTRING_IInspectable_Release( view );
+        if (map) IMap_HSTRING_IInspectable_Release( map );
+        for (i = 0; i < ARRAY_SIZE(keys); ++i) WindowsDeleteString( keys[i] );
+        winetest_pop_context();
+    }
+    IActivationFactory_Release( factory );
+done:
+    RoUninitialize();
+}
+
+
 static void test_IPropertySet(void)
 {
     static const WCHAR *class_name = RuntimeClass_Windows_Foundation_Collections_PropertySet;
@@ -1985,5 +2173,6 @@ START_TEST(wintypes)
     test_RoParseTypeName();
     test_RoResolveNamespace();
     test_IPropertySet();
+    test_map_view_release();
     test_DataWriter();
 }
