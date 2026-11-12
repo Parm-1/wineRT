@@ -5,8 +5,10 @@ IMPORTS   = combase kernelbase
 SOURCES = \
 	buffer.c \
 	classes.idl \
+	deferral.c \
 	main.c \
 	map.c \
 	propertyset.c \
 	storage.c \
+	weakref.c \
 	wintypes_private.idl

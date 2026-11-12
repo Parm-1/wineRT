@@ -1836,6 +1836,8 @@ HRESULT WINAPI DllGetActivationFactory(HSTRING classid, IActivationFactory **fac
 
     if (!wcscmp(buffer, L"Windows.Foundation.Metadata.ApiInformation"))
         IActivationFactory_AddRef((*factory = &api_information_statics.IActivationFactory_iface));
+    if (!wcscmp(buffer, L"Windows.Foundation.Deferral"))
+        IActivationFactory_AddRef((*factory = deferral_activation_factory));
     if (!wcscmp(buffer, L"Windows.Foundation.PropertyValue"))
         IActivationFactory_AddRef((*factory = &property_value_statics.IActivationFactory_iface));
     if (!wcscmp(buffer, L"Windows.Foundation.Collections.PropertySet"))
