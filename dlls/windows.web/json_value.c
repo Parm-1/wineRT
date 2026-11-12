@@ -393,13 +393,6 @@ HRESULT json_write_enter( struct json_writer *writer, IUnknown *object, struct j
     return S_OK;
 }
 
-HRESULT json_write_foreign_step( struct json_writer *writer )
-{
-    if (writer->foreign_work == JSON_FOREIGN_WORK_LIMIT) return E_NOTIMPL;
-    ++writer->foreign_work;
-    return S_OK;
-}
-
 void json_write_leave( struct json_writer *writer, struct json_path *path )
 {
     writer->path = path->parent;

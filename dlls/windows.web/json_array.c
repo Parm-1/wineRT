@@ -280,7 +280,6 @@ static HRESULT json_write_foreign_array( struct json_writer *writer, IJsonArray 
     UINT32 size = ~0u, final_size = ~0u, i;
     HRESULT hr;
 
-    if (FAILED(hr = json_write_foreign_step( writer ))) return hr;
     if (FAILED(hr = json_write_enter( writer, (IUnknown *)array, &path ))) return hr;
     hr = IJsonArray_QueryInterface( array, &IID_IVector_IJsonValue, (void **)&vector );
     if (FAILED(hr)) { vector = NULL; goto done; }
@@ -289,11 +288,13 @@ static HRESULT json_write_foreign_array( struct json_writer *writer, IJsonArray 
     if (FAILED(hr)) { view = NULL; goto done; }
     if (!view) { hr = E_FAIL; goto done; }
     if (FAILED(hr = IVectorView_IJsonValue_get_Size( view, &size ))) goto done;
-    if (size > JSON_FOREIGN_WORK_LIMIT - writer->foreign_work) { hr = E_NOTIMPL; goto done; }
+    /* A nonempty array needs at least 2 * size + 1 UTF-16 units. This
+     * rejects only outputs that cannot fit the writer's UINT32 length. */
+    if (writer->length > ~0u - 2 || (size && size > (~0u - writer->length - 1) / 2))
+    { hr = E_OUTOFMEMORY; goto done; }
     if (FAILED(hr = json_write( writer, L"[", 1 ))) goto done;
     for (i = 0; i < size; ++i)
     {
-        if (FAILED(hr = json_write_foreign_step( writer ))) goto done;
         hr = IVectorView_IJsonValue_GetAt( view, i, &value );
         if (FAILED(hr)) { value = NULL; goto done; }
         if (!value) { hr = E_FAIL; goto done; }
