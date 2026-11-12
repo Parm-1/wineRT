@@ -1,0 +1,364 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: LGPL-2.1-or-later
+"""Small local-Git contract checks for w4am-fetch-wine-tag."""
+import pathlib
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+
+SCRIPT = pathlib.Path(__file__).with_name("w4am-fetch-wine-tag")
+PIN = "2cd98ff6b3df9fd43cbefec3ecde1f014c0dcd72"
+
+
+def git(*args, cwd=None, check=True):
+    result = subprocess.run(
+        ["git", *map(str, args)], cwd=cwd, text=True,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+    )
+    if check and result.returncode:
+        raise AssertionError(result.stdout)
+    return result
+
+
+class FetchWineTagTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="w4am-tag-fetch-")
+        self.root = pathlib.Path(self.temp.name)
+        self.upstream = self.make_repo("upstream")
+        self.tag(self.upstream, "wine-11.21", "pinned release")
+        self.expected = git("rev-parse", "refs/tags/wine-11.21", cwd=self.upstream).stdout.strip()
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def make_repo(self, name, bare=False):
+        path = self.root / name
+        if bare:
+            git("init", "--bare", "-q", path)
+        else:
+            path.mkdir()
+            git("init", "-q", cwd=path)
+            git("config", "user.name", "Fixture", cwd=path)
+            git("config", "user.email", "fixture@example.invalid", cwd=path)
+            (path / "file").write_text("fixture\n")
+            git("add", "file", cwd=path)
+            git("commit", "-qm", "fixture", cwd=path)
+        return path
+
+    def tag(self, repo, name, message):
+        git("tag", "-a", name, "-m", message, cwd=repo)
+
+    def install_helper(self, repo):
+        tools = repo / "tools"
+        tools.mkdir(exist_ok=True)
+        text = SCRIPT.read_text().replace(PIN, self.expected)
+        (tools / SCRIPT.name).write_text(text)
+        (tools / SCRIPT.name).chmod(0o755)
+        return tools / SCRIPT.name
+
+    def run_helper(self, repo, remote, env=None):
+        return subprocess.run(
+            [str(self.install_helper(repo)), "--remote", str(remote)],
+            text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env,
+        )
+
+    def refs(self, repo):
+        return git("for-each-ref", "--format=%(refname)", "refs/w4am", cwd=repo).stdout.strip()
+
+    def test_fetches_exact_tag_and_keeps_stable_ref_through_gc(self):
+        target = self.make_repo("target")
+        result = self.run_helper(target, self.upstream)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(self.refs(target), "refs/w4am/recovery/wine-11.21")
+        self.assertFalse((target / ".git/FETCH_HEAD").exists())
+        self.assertEqual(git("for-each-ref", "--format=%(refname)", "refs/w4am/recovery-fetch", cwd=target).stdout.strip(), "")
+        self.assertEqual(git("cat-file", "-t", self.expected, cwd=target).stdout.strip(), "tag")
+        git("gc", "--prune=now", cwd=target)
+        self.assertEqual(git("cat-file", "-t", self.expected, cwd=target).stdout.strip(), "tag")
+        self.assertEqual(git("tag", "-l", cwd=target).stdout.strip(), "")
+
+    def test_moved_local_tag_is_preserved(self):
+        target = self.make_repo("target")
+        self.tag(target, "wine-11.21", "local moved tag")
+        before = git("rev-parse", "refs/tags/wine-11.21", cwd=target).stdout.strip()
+        result = self.run_helper(target, self.upstream)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(git("rev-parse", "refs/tags/wine-11.21", cwd=target).stdout.strip(), before)
+
+    def test_named_remote_with_tag_refspec_is_rejected_without_ref_changes(self):
+        target = self.make_repo("target")
+        self.tag(target, "wine-11.21", "local moved tag")
+        git("remote", "add", "origin", self.upstream, cwd=target)
+        git("config", "remote.origin.fetch", "+refs/tags/*:refs/tags/*", cwd=target)
+        refs_before = git("show-ref", cwd=target).stdout
+        result = self.run_helper(target, "origin")
+        self.assertEqual(result.returncode, 2, result.stdout)
+        self.assertIn("configured remote names are refused", result.stdout)
+        self.assertEqual(git("show-ref", cwd=target).stdout, refs_before)
+        self.assertEqual(self.refs(target), "")
+
+    def test_url_path_ignores_configured_tag_refspec(self):
+        target = self.make_repo("target")
+        self.tag(target, "wine-11.21", "local moved tag")
+        git("remote", "add", "origin", self.upstream, cwd=target)
+        git("config", "remote.origin.fetch", "+refs/tags/*:refs/tags/*", cwd=target)
+        before = git("rev-parse", "refs/tags/wine-11.21", cwd=target).stdout.strip()
+        result = self.run_helper(target, self.upstream)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(git("rev-parse", "refs/tags/wine-11.21", cwd=target).stdout.strip(), before)
+
+    def test_unreachable_present_pin_is_retained_through_gc(self):
+        target = self.make_repo("target")
+        git("fetch", "--no-tags", self.upstream,
+            "refs/tags/wine-11.21:refs/w4am/test/import", cwd=target)
+        git("update-ref", "-d", "refs/w4am/test/import", cwd=target)
+        self.assertEqual(git("cat-file", "-t", self.expected, cwd=target).stdout.strip(), "tag")
+        result = self.run_helper(target, self.root / "missing.git")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(self.refs(target), "refs/w4am/recovery/wine-11.21")
+        self.assertEqual(git("for-each-ref", "--format=%(refname)", "refs/w4am/recovery-fetch", cwd=target).stdout.strip(), "")
+        git("gc", "--prune=now", cwd=target)
+        self.assertEqual(git("cat-file", "-t", self.expected, cwd=target).stdout.strip(), "tag")
+
+    def test_present_pin_avoids_fetch_even_with_moved_local_tag(self):
+        target = self.make_repo("target")
+        for remote in (self.upstream, self.root / "missing.git", self.root / "missing-again.git"):
+            result = self.run_helper(target, remote)
+            self.assertEqual(result.returncode, 0, result.stdout)
+            self.assertEqual(self.refs(target), "refs/w4am/recovery/wine-11.21")
+        self.tag(target, "wine-11.21", "local moved tag")
+        before = git("rev-parse", "refs/tags/wine-11.21", cwd=target).stdout.strip()
+        result = self.run_helper(target, self.root / "missing.git")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("already anchored", result.stdout)
+        self.assertEqual(git("rev-parse", "refs/tags/wine-11.21", cwd=target).stdout.strip(), before)
+
+    def test_existing_mismatched_stable_ref_is_not_overwritten(self):
+        target = self.make_repo("target")
+        git("update-ref", "refs/w4am/recovery/wine-11.21", "HEAD", cwd=target)
+        before = git("show-ref", cwd=target).stdout
+        result = self.run_helper(target, self.upstream)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Refusing to replace existing recovery ref", result.stdout)
+        self.assertEqual(git("show-ref", cwd=target).stdout, before)
+
+    def test_dangling_symbolic_stable_ref_is_preserved(self):
+        target = self.make_repo("target")
+        link = "refs/tags/user-local"
+        git("symbolic-ref", "refs/w4am/recovery/wine-11.21", link, cwd=target)
+        result = self.run_helper(target, self.upstream)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Refusing symbolic recovery ref", result.stdout)
+        self.assertEqual(git("symbolic-ref", "refs/w4am/recovery/wine-11.21", cwd=target).stdout.strip(), link)
+        self.assertNotEqual(git("show-ref", "--verify", "refs/tags/user-local", cwd=target, check=False).returncode, 0)
+
+    def test_valid_symbolic_stable_ref_preserves_user_tag(self):
+        target = self.make_repo("target")
+        self.tag(target, "user-local", "user tag")
+        user_tag = git("rev-parse", "refs/tags/user-local", cwd=target).stdout.strip()
+        link = "refs/tags/user-local"
+        git("symbolic-ref", "refs/w4am/recovery/wine-11.21", link, cwd=target)
+        result = self.run_helper(target, self.upstream)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Refusing symbolic recovery ref", result.stdout)
+        self.assertEqual(git("symbolic-ref", "refs/w4am/recovery/wine-11.21", cwd=target).stdout.strip(), link)
+        self.assertEqual(git("rev-parse", "refs/tags/user-local", cwd=target).stdout.strip(), user_tag)
+
+    def test_symbolic_stable_ref_race_at_create_is_preserved(self):
+        target = self.make_repo("target")
+        self.tag(target, "user-local", "user tag")
+        user_tag = git("rev-parse", "refs/tags/user-local", cwd=target).stdout.strip()
+        shim = self.root / "shim"
+        shim.mkdir()
+        real_git = shutil.which("git")
+        wrapper = shim / "git"
+        wrapper.write_text(
+            "#!/bin/sh\n"
+            "for arg do\n"
+            "  if [ \"$arg\" = fetch ]; then\n"
+            "    \"$REAL_GIT\" -C \"$INJECT_TARGET\" symbolic-ref "
+            "refs/w4am/recovery/wine-11.21 refs/tags/user-local\n"
+            "  fi\n"
+            "done\n"
+            "exec \"$REAL_GIT\" \"$@\"\n"
+        )
+        wrapper.chmod(0o755)
+        env = os.environ.copy()
+        env["PATH"] = str(shim) + os.pathsep + env["PATH"]
+        env["REAL_GIT"] = real_git
+        env["INJECT_TARGET"] = str(target)
+        result = self.run_helper(target, self.upstream, env=env)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Refusing symbolic recovery ref", result.stdout)
+        self.assertEqual(
+            git("symbolic-ref", "refs/w4am/recovery/wine-11.21", cwd=target).stdout.strip(),
+            "refs/tags/user-local",
+        )
+        self.assertEqual(git("rev-parse", "refs/tags/user-local", cwd=target).stdout.strip(), user_tag)
+
+    def test_replacement_symref_during_fetch_is_untouched(self):
+        target = self.make_repo("target")
+        self.tag(target, "user-local", "user tag")
+        user_tag = git("rev-parse", "refs/tags/user-local", cwd=target).stdout.strip()
+        shim = self.root / "shim"
+        shim.mkdir()
+        real_git = shutil.which("git")
+        wrapper = shim / "git"
+        wrapper.write_text(
+            "#!/bin/sh\n"
+            "for arg do\n"
+            "  if [ \"$arg\" = fetch ]; then\n"
+            "    \"$REAL_GIT\" -C \"$INJECT_TARGET\" symbolic-ref "
+            "refs/w4am/recovery-fetch/wine-11.21-99999 refs/tags/user-local\n"
+            "  fi\n"
+            "done\n"
+            "exec \"$REAL_GIT\" \"$@\"\n"
+        )
+        wrapper.chmod(0o755)
+        env = os.environ.copy()
+        env["PATH"] = str(shim) + os.pathsep + env["PATH"]
+        env["REAL_GIT"] = real_git
+        env["INJECT_TARGET"] = str(target)
+        result = self.run_helper(target, self.upstream, env=env)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(
+            git("symbolic-ref", "refs/w4am/recovery-fetch/wine-11.21-99999", cwd=target).stdout.strip(),
+            "refs/tags/user-local",
+        )
+        self.assertEqual(git("rev-parse", "refs/tags/user-local", cwd=target).stdout.strip(), user_tag)
+
+    def test_wrong_advertisement_is_irrelevant_for_unreachable_local_pin(self):
+        target = self.make_repo("target")
+        git("fetch", "--no-tags", self.upstream,
+            "refs/tags/wine-11.21:refs/w4am/seed/tag", cwd=target)
+        git("update-ref", "-d", "refs/w4am/seed/tag", cwd=target)
+        self.assertEqual(git("cat-file", "-t", self.expected, cwd=target).stdout.strip(), "tag")
+        self.tag(self.upstream, "moved-tag", "moved upstream tag")
+        moved = git("rev-parse", "refs/tags/moved-tag", cwd=self.upstream).stdout.strip()
+        git("update-ref", "refs/tags/wine-11.21", moved, cwd=self.upstream)
+        result = self.run_helper(target, self.upstream)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(self.refs(target), "refs/w4am/recovery/wine-11.21")
+        self.assertEqual(git("cat-file", "-t", self.expected, cwd=target).stdout.strip(), "tag")
+        git("gc", "--prune=now", cwd=target)
+        self.assertEqual(git("cat-file", "-t", self.expected, cwd=target).stdout.strip(), "tag")
+
+    def test_tag_move_during_fetch_is_detected(self):
+        target = self.make_repo("target")
+        shim = self.root / "shim"
+        shim.mkdir()
+        real_git = shutil.which("git")
+        wrong = git("rev-parse", "HEAD", cwd=self.upstream).stdout.strip()
+        wrapper = shim / "git"
+        wrapper.write_text(
+            "#!/bin/sh\n"
+            "for arg do\n"
+            "  if [ \"$arg\" = fetch ]; then\n"
+            "    \"$REAL_GIT\" -C \"$INJECT_UPSTREAM\" update-ref refs/tags/wine-11.21 \"$WRONG_OID\"\n"
+            "  fi\n"
+            "done\n"
+            "exec \"$REAL_GIT\" \"$@\"\n"
+        )
+        wrapper.chmod(0o755)
+        env = os.environ.copy()
+        env["PATH"] = str(shim) + os.pathsep + env["PATH"]
+        env["REAL_GIT"] = real_git
+        env["INJECT_UPSTREAM"] = str(self.upstream)
+        env["WRONG_OID"] = wrong
+        result = self.run_helper(target, self.upstream, env=env)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("object mismatch", result.stdout)
+        self.assertEqual(self.refs(target), "")
+
+    def test_fetch_failure_propagates_without_ref_changes(self):
+        target = self.make_repo("target")
+        shim = self.root / "shim"
+        shim.mkdir()
+        real_git = shutil.which("git")
+        wrapper = shim / "git"
+        wrapper.write_text(
+            "#!/bin/sh\n"
+            "for arg do [ \"$arg\" = fetch ] && exit 43; done\n"
+            "exec \"$REAL_GIT\" \"$@\"\n"
+        )
+        wrapper.chmod(0o755)
+        env = os.environ.copy()
+        env["PATH"] = str(shim) + os.pathsep + env["PATH"]
+        env["REAL_GIT"] = real_git
+        result = self.run_helper(target, self.upstream, env=env)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Could not fetch upstream", result.stdout)
+        self.assertEqual(self.refs(target), "")
+        self.assertFalse((target / ".git/FETCH_HEAD").exists())
+
+    def test_unrelated_legacy_refs_are_left_untouched(self):
+        target = self.make_repo("target")
+        git("fetch", "--no-tags", self.upstream,
+            "refs/tags/wine-11.21:refs/w4am/test/import", cwd=target)
+        tag_object = git("rev-parse", "refs/w4am/test/import", cwd=target).stdout.strip()
+        git("update-ref", "-d", "refs/w4am/test/import", cwd=target)
+        old_ref = "refs/w4am/recovery/wine-11.21-12345"
+        mismatch_ref = "refs/w4am/recovery/wine-11.21-12346"
+        git("update-ref", old_ref, tag_object, cwd=target)
+        git("update-ref", mismatch_ref, "HEAD", cwd=target)
+        before = git("show-ref", cwd=target).stdout
+        result = self.run_helper(target, self.upstream)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        after = git("show-ref", cwd=target).stdout
+        self.assertIn(f"{tag_object} {old_ref}", after)
+        mismatch_object = git("rev-parse", "HEAD", cwd=target).stdout.strip()
+        self.assertIn(f"{mismatch_object} {mismatch_ref}", after)
+        self.assertIn("refs/w4am/recovery/wine-11.21", after)
+        self.assertNotEqual(after, before)
+
+    def test_concurrent_invocations_share_one_stable_ref(self):
+        target = self.make_repo("target")
+        helper = self.install_helper(target)
+        processes = [
+            subprocess.Popen(
+                [str(helper), "--remote", str(self.upstream)],
+                text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            )
+            for _ in range(6)
+        ]
+        for process in processes:
+            output, _ = process.communicate(timeout=30)
+            self.assertEqual(process.returncode, 0, output)
+        self.assertEqual(self.refs(target), "refs/w4am/recovery/wine-11.21")
+        self.assertEqual(git("for-each-ref", "--format=%(refname)", "refs/w4am/recovery-fetch", cwd=target).stdout.strip(), "")
+
+    def test_lightweight_upstream_tag_is_rejected_without_local_mutation(self):
+        lightweight = self.make_repo("lightweight")
+        git("tag", "wine-11.21", cwd=lightweight)
+        target = self.make_repo("target")
+        git("tag", "wine-11.21", cwd=target)
+        before = git("rev-parse", "refs/tags/wine-11.21", cwd=target).stdout.strip()
+        result = self.run_helper(target, lightweight)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("object mismatch", result.stdout)
+        self.assertEqual(git("rev-parse", "refs/tags/wine-11.21", cwd=target).stdout.strip(), before)
+        self.assertEqual(self.refs(target), "")
+
+    def test_moved_annotated_upstream_tag_is_rejected_and_ref_removed(self):
+        moved = self.make_repo("moved")
+        self.tag(moved, "wine-11.21", "different release object")
+        target = self.make_repo("target")
+        result = self.run_helper(target, moved)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("object mismatch", result.stdout)
+        self.assertEqual(self.refs(target), "")
+
+    def test_missing_advertised_tag_fails_without_ref(self):
+        target = self.make_repo("target")
+        missing = self.make_repo("missing")
+        result = self.run_helper(target, missing)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Could not read upstream", result.stdout)
+        self.assertEqual(self.refs(target), "")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
