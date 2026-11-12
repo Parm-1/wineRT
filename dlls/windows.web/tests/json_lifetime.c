@@ -28,7 +28,7 @@ struct test_value
     HSTRING name;
     JsonValueType type;
     unsigned int replace_phase, type_calls, conversion_calls, replacements;
-    HRESULT conversion_result;
+    HRESULT type_result, conversion_result;
 };
 
 static struct test_value *impl_from_IJsonValue( IJsonValue *iface )
@@ -97,7 +97,7 @@ static HRESULT WINAPI value_get_ValueType( IJsonValue *iface, JsonValueType *typ
     ++value->type_calls;
     replace_value( value, 1 );
     *type = value->type;
-    return S_OK;
+    return value->type_result;
 }
 
 static HRESULT WINAPI value_Stringify( IJsonValue *iface, HSTRING *text )
@@ -179,8 +179,10 @@ static void test_lifetime( IJsonValueStatics *statics )
         if (!backing) continue;
         /* Replacement in either callback selects the dangerous interleaving
          * without a thread scheduler. Wrong type and failed conversion also
-         * verify that the lookup reference is released on error paths. */
-        for (mode = 0; mode < 4; ++mode)
+         * verify that the lookup reference is released on error paths.
+         * Modes 4-7 fail the type query after writing matching/mismatching
+         * enums, with and without replacement during that failed query. */
+        for (mode = 0; mode < 8; ++mode)
         {
             winetest_push_context( "type %u, mode %u", cases[i].type, mode );
             container = parse( statics, L"{}" );
@@ -197,13 +199,14 @@ static void test_lifetime( IJsonValueStatics *statics )
             value.replacement = replacement;
             value.object = object;
             value.name = name;
-            value.type = mode == 2 ? JsonValueType_Null : cases[i].type;
-            value.replace_phase = mode < 2 ? mode + 1 : 0;
+            value.type = mode == 2 || mode == 5 || mode == 7 ? JsonValueType_Null : cases[i].type;
+            value.replace_phase = mode < 2 ? mode + 1 : mode >= 6 ? 1 : 0;
+            value.type_result = mode >= 4 ? E_ABORT : S_OK;
             value.conversion_result = mode == 3 ? E_FAIL : S_OK;
             hr = IJsonObject_SetNamedValue( object, name, &value.IJsonValue_iface );
             ok( hr == S_OK, "SetNamedValue returned %#lx.\n", hr );
             IJsonValue_Release( &value.IJsonValue_iface ); /* The map is the sole owner. */
-            expected = mode == 2 ? E_ILLEGAL_METHOD_CALL : mode == 3 ? E_FAIL : S_OK;
+            expected = mode >= 4 ? E_ABORT : mode == 2 ? E_ILLEGAL_METHOD_CALL : mode == 3 ? E_FAIL : S_OK;
             result_object = NULL; result_array = NULL; text = NULL;
             number = 0; flag = FALSE;
             switch (cases[i].type)
@@ -235,9 +238,9 @@ static void test_lifetime( IJsonValueStatics *statics )
             }
             ok( hr == expected, "Getter returned %#lx, expected %#lx.\n", hr, expected );
             ok( value.type_calls == 1, "Type calls %u.\n", value.type_calls );
-            ok( value.conversion_calls == (mode != 2), "Conversion calls %u.\n", value.conversion_calls );
-            ok( value.replacements == (mode < 2), "Replacements %u.\n", value.replacements );
-            ok( value.ref == (mode >= 2), "References after getter %ld.\n", value.ref );
+            ok( value.conversion_calls == (mode != 2 && mode < 4), "Conversion calls %u.\n", value.conversion_calls );
+            ok( value.replacements == (mode < 2 || mode >= 6), "Replacements %u.\n", value.replacements );
+            ok( value.ref == (mode >= 2 && mode < 6), "References after getter %ld.\n", value.ref );
             IJsonObject_Release( object );
             ok( !value.ref, "Leaked %ld references.\n", value.ref );
             winetest_pop_context();
