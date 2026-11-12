@@ -4,4 +4,5 @@ IMPORTS = combase
 SOURCES = \
 	json_defaults.c \
 	json_lifetime.c \
+	json_parser.c \
 	web.c
