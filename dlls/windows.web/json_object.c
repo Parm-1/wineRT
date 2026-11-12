@@ -463,6 +463,54 @@ static const struct IJsonObjectVtbl json_object_vtbl =
     json_object_GetNamedBoolean,
 };
 
+/* HSTRINGs are duplicated before foreign callbacks, and remain owned until
+ * sorting/cleanup. Compare UTF-16 code units; only equality affects JSON. */
+static int json_compare_keys( HSTRING left, HSTRING right )
+{
+    UINT32 left_length, right_length, i;
+    const WCHAR *a = WindowsGetStringRawBuffer( left, &left_length );
+    const WCHAR *b = WindowsGetStringRawBuffer( right, &right_length );
+
+    for (i = 0; i < min( left_length, right_length ); ++i)
+        if (a[i] != b[i]) return a[i] < b[i] ? -1 : 1;
+    if (left_length == right_length) return 0;
+    return left_length < right_length ? -1 : 1;
+}
+
+static void json_sift_keys( HSTRING *keys, UINT32 root, UINT32 count )
+{
+    UINT32 child;
+    HSTRING swap;
+
+    /* root < count / 2 guarantees root * 2 + 1 does not overflow. */
+    while (root < count / 2)
+    {
+        child = root * 2 + 1;
+        if (child + 1 < count && json_compare_keys( keys[child], keys[child + 1] ) < 0) ++child;
+        if (json_compare_keys( keys[root], keys[child] ) >= 0) break;
+        swap = keys[root]; keys[root] = keys[child]; keys[child] = swap;
+        root = child;
+    }
+}
+
+static BOOL json_unique_keys( HSTRING *keys, UINT32 count )
+{
+    UINT32 start, end, i;
+    HSTRING swap;
+
+    /* Deterministic in-place heapsort: O(n log n) comparisons even for
+     * adversarial keys, no hashing or callback-dependent comparator. */
+    for (start = count / 2; start; ) json_sift_keys( keys, --start, count );
+    for (end = count; end > 1; )
+    {
+        --end;
+        swap = keys[0]; keys[0] = keys[end]; keys[end] = swap;
+        json_sift_keys( keys, 0, end );
+    }
+    for (i = 1; i < count; ++i) if (!json_compare_keys( keys[i - 1], keys[i] )) return FALSE;
+    return TRUE;
+}
+
 static HRESULT json_write_foreign_object( struct json_writer *writer, IJsonObject *object )
 {
     IMap_HSTRING_IJsonValue *map = NULL;
@@ -471,17 +519,12 @@ static HRESULT json_write_foreign_object( struct json_writer *writer, IJsonObjec
     IIterator_IKeyValuePair_HSTRING_IJsonValue *iterator = NULL;
     IKeyValuePair_HSTRING_IJsonValue *pair = NULL;
     IJsonValue *value = NULL;
-    HSTRING key = NULL;
-    HSTRING *keys = NULL;
-    BYTE *used = NULL;
+    HSTRING key = NULL, *keys = NULL;
     struct json_path path;
-    UINT32 size = ~0u, final_size = ~0u, i, capacity = 1, slot, hash, length, j;
-    const WCHAR *raw;
-    INT32 order;
+    UINT32 size = ~0u, final_size = ~0u, i, key_count = 0;
     boolean more = FALSE, current = FALSE;
     HRESULT hr;
 
-    if (FAILED(hr = json_write_foreign_step( writer ))) return hr;
     if (FAILED(hr = json_write_enter( writer, (IUnknown *)object, &path ))) return hr;
     hr = IJsonObject_QueryInterface( object, &IID_IMap_HSTRING_IJsonValue, (void **)&map );
     if (FAILED(hr)) { map = NULL; goto done; }
@@ -490,10 +533,13 @@ static HRESULT json_write_foreign_object( struct json_writer *writer, IJsonObjec
     if (FAILED(hr)) { view = NULL; goto done; }
     if (!view) { hr = E_FAIL; goto done; }
     if (FAILED(hr = IMapView_HSTRING_IJsonValue_get_Size( view, &size ))) goto done;
-    if (size > JSON_FOREIGN_WORK_LIMIT - writer->foreign_work) { hr = E_NOTIMPL; goto done; }
-    while (capacity < size * 2) capacity *= 2;
-    if (!(keys = calloc( capacity, sizeof(*keys) )) || !(used = calloc( capacity, sizeof(*used) )))
+    /* Each nonempty member requires at least 5 units including its separator
+     * (empty key, colon, one-digit value), plus one brace. No size ceiling
+     * beyond output representability and allocation arithmetic is imposed. */
+    if (writer->length > ~0u - 2 || (size && size > (~0u - writer->length - 1) / 5) ||
+            (SIZE_T)size > (SIZE_T)-1 / sizeof(*keys))
     { hr = E_OUTOFMEMORY; goto done; }
+    if (size && !(keys = calloc( size, sizeof(*keys) ))) { hr = E_OUTOFMEMORY; goto done; }
     hr = IMapView_HSTRING_IJsonValue_QueryInterface( view,
             &IID_IIterable_IKeyValuePair_HSTRING_IJsonValue, (void **)&iterable );
     if (FAILED(hr)) { iterable = NULL; goto done; }
@@ -506,34 +552,23 @@ static HRESULT json_write_foreign_object( struct json_writer *writer, IJsonObjec
     for (i = 0; i < size; ++i)
     {
         if (!more) { hr = E_FAIL; goto done; }
-        if (FAILED(hr = json_write_foreign_step( writer ))) goto done;
         hr = IIterator_IKeyValuePair_HSTRING_IJsonValue_get_Current( iterator, &pair );
         if (FAILED(hr)) { pair = NULL; goto done; }
         if (!pair) { hr = E_FAIL; goto done; }
         hr = IKeyValuePair_HSTRING_IJsonValue_get_Key( pair, &key );
         if (FAILED(hr)) { key = NULL; goto done; }
-        /* A map cannot enumerate the same key twice, including NULL/empty
-         * HSTRING. Bound collision probes with the shared work budget too. */
-        raw = WindowsGetStringRawBuffer( key, &length );
-        for (j = 0, hash = 2166136261u; j < length; ++j) hash = (hash ^ raw[j]) * 16777619u;
-        slot = hash & (capacity - 1);
-        for (;;)
-        {
-            if (FAILED(hr = json_write_foreign_step( writer ))) goto done;
-            if (!used[slot]) break;
-            if (FAILED(hr = WindowsCompareStringOrdinal( keys[slot], key, &order ))) goto done;
-            if (!order) { hr = E_FAIL; goto done; }
-            slot = (slot + 1) & (capacity - 1);
-        }
+        hr = WindowsDuplicateString( key, &keys[i] );
+        WindowsDeleteString( key ); key = NULL;
+        if (FAILED(hr)) { keys[i] = NULL; goto done; }
+        ++key_count;
         hr = IKeyValuePair_HSTRING_IJsonValue_get_Value( pair, &value );
         if (FAILED(hr)) { value = NULL; goto done; }
         if (!value) { hr = E_FAIL; goto done; }
         if (i && FAILED(hr = json_write( writer, L",", 1 ))) goto done;
-        if (FAILED(hr = json_write_string( writer, key ))) goto done;
+        if (FAILED(hr = json_write_string( writer, keys[i] ))) goto done;
         if (FAILED(hr = json_write( writer, L":", 1 ))) goto done;
         hr = json_write_value( writer, value );
         IJsonValue_Release( value ); value = NULL;
-        keys[slot] = key; used[slot] = 1; key = NULL;
         IKeyValuePair_HSTRING_IJsonValue_Release( pair ); pair = NULL;
         if (FAILED(hr)) goto done;
         more = current = FALSE;
@@ -545,14 +580,14 @@ static HRESULT json_write_foreign_object( struct json_writer *writer, IJsonObjec
      * report invalidation here; propagate it rather than retrying. Equal sizes
      * alone do not establish an arbitrary foreign implementation's atomicity. */
     if (more) { hr = E_FAIL; goto done; }
+    if (!json_unique_keys( keys, key_count )) { hr = E_FAIL; goto done; }
     if (FAILED(hr = IMapView_HSTRING_IJsonValue_get_Size( view, &final_size ))) goto done;
     if (final_size != size) { hr = E_FAIL; goto done; }
     hr = json_write( writer, L"}", 1 );
 done:
     if (value) IJsonValue_Release( value );
     WindowsDeleteString( key );
-    if (keys && used) for (i = 0; i < capacity; ++i) if (used[i]) WindowsDeleteString( keys[i] );
-    free( used );
+    for (i = 0; i < key_count; ++i) WindowsDeleteString( keys[i] );
     free( keys );
     if (pair) IKeyValuePair_HSTRING_IJsonValue_Release( pair );
     if (iterator) IIterator_IKeyValuePair_HSTRING_IJsonValue_Release( iterator );

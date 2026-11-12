@@ -582,10 +582,9 @@ static void test_nonfinite( IJsonValueStatics *statics )
 }
 
 
-/* Independent public ABI fixtures. Every interface has its own typed subobject
- * and vtable; IUnknown is a distinct controlling identity. These stack-owned
- * fixtures borrow graph edges, but every successful returned COM pointer owns
- * an AddRef. No Wine private layout, helper or serializer is reused. */
+/* Independent public ABI fixtures. Root, view, iterator and pair have distinct
+ * controlling identities, refcounts and allocations. Each child pins its
+ * parent; a pair also owns its captured key/value independent of iteration. */
 enum collection_stage
 {
     C_NONE, C_IDENTITY, C_COLLECTION_QI, C_VIEW, C_INITIAL_SIZE, C_ITERABLE,
@@ -600,25 +599,56 @@ struct public_collection
     IJsonObject object;
     IJsonArray array;
     IMap_HSTRING_IJsonValue map;
-    IMapView_HSTRING_IJsonValue map_view;
-    IIterable_IKeyValuePair_HSTRING_IJsonValue iterable;
-    IIterator_IKeyValuePair_HSTRING_IJsonValue iterator;
-    IKeyValuePair_HSTRING_IJsonValue pair;
+    IIterable_IKeyValuePair_HSTRING_IJsonValue map_iterable;
     IVector_IJsonValue vector;
-    IVectorView_IJsonValue vector_view;
+    IIterable_IJsonValue vector_iterable;
     LONG refs;
     JsonValueType type;
-    UINT32 size, count, position, size_calls, current_calls, next_calls, at_calls, stringify_calls;
+    UINT32 size, count, version, current_calls, next_calls, at_calls, stringify_calls;
+    UINT32 live_views, live_iterators, live_pairs, view_refs, iterator_refs, pair_refs;
+    UINT32 iterable_qis, iterable_firsts, release_mutations;
     HSTRING keys[4], string;
     IJsonValue *values[4];
     enum collection_stage fail, null_output;
     HRESULT failure;
-    BOOL endless, contradict, final_resize;
+    BOOL endless, contradict, final_resize, repeat, mutate_pair_release;
+};
+
+struct collection_view
+{
+    IUnknown identity;
+    IMapView_HSTRING_IJsonValue map;
+    IIterable_IKeyValuePair_HSTRING_IJsonValue iterable;
+    IVectorView_IJsonValue vector;
+    IIterable_IJsonValue vector_iterable;
+    LONG refs;
+    struct public_collection *owner;
+    UINT32 version, size_calls;
+};
+
+struct collection_iterator
+{
+    IUnknown identity;
+    IIterator_IKeyValuePair_HSTRING_IJsonValue pairs;
+    IIterator_IJsonValue values;
+    LONG refs;
+    struct collection_view *view;
+    UINT32 position;
+};
+
+struct collection_pair
+{
+    IUnknown identity;
+    IKeyValuePair_HSTRING_IJsonValue pair;
+    LONG refs;
+    struct collection_view *view;
+    HSTRING key;
+    IJsonValue *value;
 };
 
 static HRESULT collection_status( struct public_collection *c, enum collection_stage stage )
 {
-    ok( c->refs > 1, "Callback %u without a retained collection, refs %ld.\n", stage, c->refs );
+    ok( c->refs > 1, "Callback %u without retained root, refs %ld.\n", stage, c->refs );
     return c->fail == stage ? c->failure : S_OK;
 }
 
@@ -634,12 +664,10 @@ static HRESULT collection_query( struct public_collection *c, REFIID iid, void *
     { *out = &c->map; stage = C_COLLECTION_QI; }
     else if (IsEqualGUID(iid, &IID_IVector_IJsonValue) && c->type == JsonValueType_Array)
     { *out = &c->vector; stage = C_COLLECTION_QI; }
-    else if (IsEqualGUID(iid, &IID_IMapView_HSTRING_IJsonValue)) *out = &c->map_view;
-    else if (IsEqualGUID(iid, &IID_IIterable_IKeyValuePair_HSTRING_IJsonValue))
-    { *out = &c->iterable; stage = C_ITERABLE; }
-    else if (IsEqualGUID(iid, &IID_IIterator_IKeyValuePair_HSTRING_IJsonValue)) *out = &c->iterator;
-    else if (IsEqualGUID(iid, &IID_IKeyValuePair_HSTRING_IJsonValue)) *out = &c->pair;
-    else if (IsEqualGUID(iid, &IID_IVectorView_IJsonValue)) *out = &c->vector_view;
+    else if (IsEqualGUID(iid, &IID_IIterable_IKeyValuePair_HSTRING_IJsonValue) && c->type == JsonValueType_Object)
+        *out = &c->map_iterable;
+    else if (IsEqualGUID(iid, &IID_IIterable_IJsonValue) && c->type == JsonValueType_Array)
+    { *out = &c->vector_iterable; ++c->iterable_qis; }
     else return E_NOINTERFACE;
     if (stage && c->fail == stage) { *out = (void *)0xdeadbeef; return c->failure; }
     if (stage && c->null_output == stage) { *out = NULL; return S_OK; }
@@ -727,12 +755,183 @@ static HRESULT WINAPI ca_GetBooleanAt( IJsonArray *iface, UINT32 i, boolean *out
 static const IJsonArrayVtbl ca_vtbl = {COLLECTION_INSPECTABLE(ca), ca_GetObjectAt, ca_GetArrayAt,
     ca_GetStringAt, ca_GetNumberAt, ca_GetBooleanAt};
 
-static HRESULT collection_size( struct public_collection *c, UINT32 *out )
+
+static ULONG view_addref( struct collection_view *v )
+{ ++v->owner->view_refs; return InterlockedIncrement(&v->refs); }
+static ULONG view_release( struct collection_view *v )
 {
-    HRESULT hr = collection_status(c, c->size_calls++ ? C_FINAL_SIZE : C_INITIAL_SIZE);
-    if (SUCCEEDED(hr)) *out = c->size + (c->final_resize && c->size_calls > 1);
-    return hr;
+    struct public_collection *c = v->owner;
+    ULONG refs = InterlockedDecrement(&v->refs);
+    --c->view_refs;
+    if (!refs) { --c->live_views; free(v); IUnknown_Release(&c->identity); }
+    return refs;
 }
+static ULONG iterator_addref( struct collection_iterator *it )
+{ ++it->view->owner->iterator_refs; return InterlockedIncrement(&it->refs); }
+static ULONG iterator_release( struct collection_iterator *it )
+{
+    struct collection_view *v = it->view;
+    struct public_collection *c = v->owner;
+    ULONG refs = InterlockedDecrement(&it->refs);
+    --c->iterator_refs;
+    if (!refs) { --c->live_iterators; free(it); view_release(v); }
+    return refs;
+}
+static ULONG pair_addref( struct collection_pair *p )
+{ ++p->view->owner->pair_refs; return InterlockedIncrement(&p->refs); }
+static ULONG pair_release( struct collection_pair *p )
+{
+    struct collection_view *v = p->view;
+    struct public_collection *c = v->owner;
+    ULONG refs = InterlockedDecrement(&p->refs);
+    --c->pair_refs;
+    if (!refs)
+    {
+        --c->live_pairs;
+        if (p->value) IJsonValue_Release(p->value);
+        WindowsDeleteString(p->key);
+        /* Deterministic reentry while the owned view still pins the root. */
+        if (c->mutate_pair_release)
+        {
+            c->mutate_pair_release = FALSE;
+            c->size = c->count = 0;
+            ++c->version; ++c->release_mutations;
+        }
+        free(p);
+        view_release(v);
+    }
+    return refs;
+}
+
+static HRESULT view_query( struct collection_view *v, REFIID iid, void **out )
+{
+    struct public_collection *c = v->owner;
+    *out = NULL;
+    if (IsEqualGUID(iid, &IID_IUnknown)) *out = &v->identity;
+    else if (IsEqualGUID(iid, &IID_IInspectable))
+        *out = c->type == JsonValueType_Object ? (void *)&v->map : (void *)&v->vector;
+    else if (IsEqualGUID(iid, &IID_IMapView_HSTRING_IJsonValue) && c->type == JsonValueType_Object) *out = &v->map;
+    else if (IsEqualGUID(iid, &IID_IIterable_IKeyValuePair_HSTRING_IJsonValue) && c->type == JsonValueType_Object)
+    {
+        if (c->fail == C_ITERABLE) { *out = (void *)0xdeadbeef; return c->failure; }
+        if (c->null_output == C_ITERABLE) return S_OK;
+        *out = &v->iterable;
+    }
+    else if (IsEqualGUID(iid, &IID_IVectorView_IJsonValue) && c->type == JsonValueType_Array) *out = &v->vector;
+    else if (IsEqualGUID(iid, &IID_IIterable_IKeyValuePair_HSTRING_IJsonValue) && c->type == JsonValueType_Object)
+        *out = &c->map_iterable;
+    else if (IsEqualGUID(iid, &IID_IIterable_IJsonValue) && c->type == JsonValueType_Array)
+    { *out = &v->vector_iterable; ++c->iterable_qis; }
+    else return E_NOINTERFACE;
+    view_addref(v);
+    return S_OK;
+}
+static HRESULT iterator_query( struct collection_iterator *it, REFIID iid, void **out )
+{
+    *out = NULL;
+    if (IsEqualGUID(iid, &IID_IUnknown)) *out = &it->identity;
+    else if (IsEqualGUID(iid, &IID_IInspectable))
+        *out = it->view->owner->type == JsonValueType_Object ? (void *)&it->pairs : (void *)&it->values;
+    else if (IsEqualGUID(iid, &IID_IIterator_IKeyValuePair_HSTRING_IJsonValue) &&
+        it->view->owner->type == JsonValueType_Object) *out = &it->pairs;
+    else if (IsEqualGUID(iid, &IID_IIterator_IJsonValue) && it->view->owner->type == JsonValueType_Array) *out = &it->values;
+    else return E_NOINTERFACE;
+    iterator_addref(it);
+    return S_OK;
+}
+static HRESULT pair_query( struct collection_pair *p, REFIID iid, void **out )
+{
+    *out = NULL;
+    if (IsEqualGUID(iid, &IID_IUnknown)) *out = &p->identity;
+    else if (IsEqualGUID(iid, &IID_IInspectable) || IsEqualGUID(iid, &IID_IKeyValuePair_HSTRING_IJsonValue)) *out = &p->pair;
+    else return E_NOINTERFACE;
+    pair_addref(p);
+    return S_OK;
+}
+
+#define CHILD_COMMON(prefix, type, kind, member) \
+static struct collection_##kind *prefix##_impl( type *iface ) \
+{ return CONTAINING_RECORD(iface, struct collection_##kind, member); } \
+static HRESULT WINAPI prefix##_QueryInterface( type *iface, REFIID iid, void **out ) \
+{ return kind##_query(prefix##_impl(iface), iid, out); } \
+static ULONG WINAPI prefix##_AddRef( type *iface ) { return kind##_addref(prefix##_impl(iface)); } \
+static ULONG WINAPI prefix##_Release( type *iface ) { return kind##_release(prefix##_impl(iface)); } \
+static HRESULT WINAPI prefix##_GetIids( type *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; } \
+static HRESULT WINAPI prefix##_GetRuntimeClassName( type *iface, HSTRING *name ) { return E_NOTIMPL; } \
+static HRESULT WINAPI prefix##_GetTrustLevel( type *iface, TrustLevel *level ) { return E_NOTIMPL; }
+#define CHILD_IDENTITY(prefix, kind) \
+static HRESULT WINAPI prefix##_QueryInterface( IUnknown *iface, REFIID iid, void **out ) \
+{ return kind##_query(CONTAINING_RECORD(iface, struct collection_##kind, identity), iid, out); } \
+static ULONG WINAPI prefix##_AddRef( IUnknown *iface ) \
+{ return kind##_addref(CONTAINING_RECORD(iface, struct collection_##kind, identity)); } \
+static ULONG WINAPI prefix##_Release( IUnknown *iface ) \
+{ return kind##_release(CONTAINING_RECORD(iface, struct collection_##kind, identity)); } \
+static const IUnknownVtbl prefix##_vtbl = {prefix##_QueryInterface, prefix##_AddRef, prefix##_Release};
+CHILD_IDENTITY(cvi, view)
+CHILD_IDENTITY(cti, iterator)
+CHILD_IDENTITY(cpi, pair)
+
+static const IMapView_HSTRING_IJsonValueVtbl cmv_vtbl;
+static const IIterable_IKeyValuePair_HSTRING_IJsonValueVtbl ce_vtbl;
+static const IVectorView_IJsonValueVtbl cxv_vtbl;
+static const IIterable_IJsonValueVtbl cve_vtbl;
+static const IIterator_IKeyValuePair_HSTRING_IJsonValueVtbl ct_vtbl;
+static const IIterator_IJsonValueVtbl ctv_vtbl;
+static const IKeyValuePair_HSTRING_IJsonValueVtbl cp_vtbl;
+
+static HRESULT make_view( struct public_collection *c, struct collection_view **out )
+{
+    struct collection_view *v = calloc(1, sizeof(*v));
+    if (!v) return E_OUTOFMEMORY;
+    v->identity.lpVtbl = &cvi_vtbl; v->map.lpVtbl = &cmv_vtbl;
+    v->iterable.lpVtbl = &ce_vtbl; v->vector.lpVtbl = &cxv_vtbl; v->vector_iterable.lpVtbl = &cve_vtbl;
+    v->refs = 1; v->owner = c; v->version = c->version;
+    ++c->live_views; ++c->view_refs;
+    IUnknown_AddRef(&c->identity);
+    *out = v;
+    return S_OK;
+}
+static HRESULT make_iterator( struct collection_view *v, struct collection_iterator **out )
+{
+    struct collection_iterator *it = calloc(1, sizeof(*it));
+    if (!it) return E_OUTOFMEMORY;
+    it->identity.lpVtbl = &cti_vtbl; it->pairs.lpVtbl = &ct_vtbl; it->values.lpVtbl = &ctv_vtbl;
+    it->refs = 1; it->view = v;
+    ++v->owner->live_iterators; ++v->owner->iterator_refs;
+    view_addref(v);
+    *out = it;
+    return S_OK;
+}
+static HRESULT view_status( struct collection_view *v, enum collection_stage stage )
+{
+    ok( v->refs > 0 && v->owner->live_views, "View was not retained.\n" );
+    if (v->version != v->owner->version) return E_CHANGED_STATE;
+    return collection_status(v->owner, stage);
+}
+static HRESULT iterator_status( struct collection_iterator *it, enum collection_stage stage )
+{
+    ok( it->refs > 0 && it->view->owner->live_iterators, "Iterator was not retained.\n" );
+    return view_status(it->view, stage);
+}
+static HRESULT make_pair( struct collection_iterator *it, struct collection_pair **out )
+{
+    struct public_collection *c = it->view->owner;
+    struct collection_pair *p;
+    HRESULT hr;
+    if (it->position >= c->count || it->position >= ARRAY_SIZE(c->values)) return E_BOUNDS;
+    if (!(p = calloc(1, sizeof(*p)))) return E_OUTOFMEMORY;
+    hr = WindowsDuplicateString(c->keys[it->position], &p->key);
+    if (FAILED(hr)) { free(p); return hr; }
+    p->value = c->values[it->position];
+    if (p->value) IJsonValue_AddRef(p->value);
+    p->identity.lpVtbl = &cpi_vtbl; p->pair.lpVtbl = &cp_vtbl;
+    p->refs = 1; p->view = it->view;
+    ++c->live_pairs; ++c->pair_refs;
+    view_addref(p->view);
+    *out = p;
+    return S_OK;
+}
+
 COLLECTION_COMMON(cm, IMap_HSTRING_IJsonValue, map)
 static HRESULT WINAPI cm_Lookup( IMap_HSTRING_IJsonValue *iface, HSTRING key, IJsonValue **out ) { return E_UNEXPECTED; }
 static HRESULT WINAPI cm_get_Size( IMap_HSTRING_IJsonValue *iface, UINT32 *out ) { return E_UNEXPECTED; }
@@ -740,12 +939,13 @@ static HRESULT WINAPI cm_HasKey( IMap_HSTRING_IJsonValue *iface, HSTRING key, bo
 static HRESULT WINAPI cm_GetView( IMap_HSTRING_IJsonValue *iface, IMapView_HSTRING_IJsonValue **out )
 {
     struct public_collection *c = cm_impl(iface);
+    struct collection_view *v;
     HRESULT hr = collection_status(c, C_VIEW);
     if (FAILED(hr)) { *out = (IMapView_HSTRING_IJsonValue *)0xdeadbeef; return hr; }
     *out = NULL;
-    if (c->null_output != C_VIEW) { *out = &c->map_view; IMapView_HSTRING_IJsonValue_AddRef(*out); }
-    c->size_calls = 0;
-    return S_OK;
+    if (c->null_output == C_VIEW) return S_OK;
+    if (SUCCEEDED(hr = make_view(c, &v))) *out = &v->map;
+    return hr;
 }
 static HRESULT WINAPI cm_Insert( IMap_HSTRING_IJsonValue *iface, HSTRING k, IJsonValue *v, boolean *b ) { return E_UNEXPECTED; }
 static HRESULT WINAPI cm_Remove( IMap_HSTRING_IJsonValue *iface, HSTRING key ) { return E_UNEXPECTED; }
@@ -753,7 +953,13 @@ static HRESULT WINAPI cm_Clear( IMap_HSTRING_IJsonValue *iface ) { return E_UNEX
 static const IMap_HSTRING_IJsonValueVtbl cm_vtbl = {COLLECTION_INSPECTABLE(cm), cm_Lookup, cm_get_Size,
     cm_HasKey, cm_GetView, cm_Insert, cm_Remove, cm_Clear};
 
-COLLECTION_COMMON(cmv, IMapView_HSTRING_IJsonValue, map_view)
+static HRESULT collection_size( struct collection_view *v, UINT32 *out )
+{
+    HRESULT hr = view_status(v, v->size_calls++ ? C_FINAL_SIZE : C_INITIAL_SIZE);
+    if (SUCCEEDED(hr)) *out = v->owner->size + (v->owner->final_resize && v->size_calls > 1);
+    return hr;
+}
+CHILD_COMMON(cmv, IMapView_HSTRING_IJsonValue, view, map)
 static HRESULT WINAPI cmv_Lookup( IMapView_HSTRING_IJsonValue *iface, HSTRING k, IJsonValue **out ) { return E_UNEXPECTED; }
 static HRESULT WINAPI cmv_get_Size( IMapView_HSTRING_IJsonValue *iface, UINT32 *out ) { return collection_size(cmv_impl(iface), out); }
 static HRESULT WINAPI cmv_HasKey( IMapView_HSTRING_IJsonValue *iface, HSTRING k, boolean *out ) { return E_UNEXPECTED; }
@@ -762,67 +968,88 @@ static HRESULT WINAPI cmv_Split( IMapView_HSTRING_IJsonValue *iface, IMapView_HS
 static const IMapView_HSTRING_IJsonValueVtbl cmv_vtbl = {COLLECTION_INSPECTABLE(cmv), cmv_Lookup,
     cmv_get_Size, cmv_HasKey, cmv_Split};
 
-COLLECTION_COMMON(ce, IIterable_IKeyValuePair_HSTRING_IJsonValue, iterable)
+CHILD_COMMON(ce, IIterable_IKeyValuePair_HSTRING_IJsonValue, view, iterable)
 static HRESULT WINAPI ce_First( IIterable_IKeyValuePair_HSTRING_IJsonValue *iface,
         IIterator_IKeyValuePair_HSTRING_IJsonValue **out )
 {
-    struct public_collection *c = ce_impl(iface);
-    HRESULT hr = collection_status(c, C_FIRST);
+    struct collection_view *v = ce_impl(iface);
+    struct collection_iterator *it;
+    HRESULT hr = view_status(v, C_FIRST);
     if (FAILED(hr)) { *out = (IIterator_IKeyValuePair_HSTRING_IJsonValue *)0xdeadbeef; return hr; }
     *out = NULL;
-    if (c->null_output != C_FIRST) { *out = &c->iterator; IIterator_IKeyValuePair_HSTRING_IJsonValue_AddRef(*out); }
-    c->position = 0;
-    return S_OK;
+    if (v->owner->null_output == C_FIRST) return S_OK;
+    if (SUCCEEDED(hr = make_iterator(v, &it))) *out = &it->pairs;
+    return hr;
 }
 static const IIterable_IKeyValuePair_HSTRING_IJsonValueVtbl ce_vtbl = {COLLECTION_INSPECTABLE(ce), ce_First};
+COLLECTION_COMMON(cme, IIterable_IKeyValuePair_HSTRING_IJsonValue, map_iterable)
+static HRESULT WINAPI cme_First( IIterable_IKeyValuePair_HSTRING_IJsonValue *iface,
+        IIterator_IKeyValuePair_HSTRING_IJsonValue **out )
+{
+    struct collection_view *v;
+    HRESULT hr = make_view(cme_impl(iface), &v);
+    if (FAILED(hr)) { *out = NULL; return hr; }
+    hr = ce_First(&v->iterable, out);
+    view_release(v);
+    return hr;
+}
+static const IIterable_IKeyValuePair_HSTRING_IJsonValueVtbl cme_vtbl = {COLLECTION_INSPECTABLE(cme), cme_First};
 
-COLLECTION_COMMON(ct, IIterator_IKeyValuePair_HSTRING_IJsonValue, iterator)
+
+CHILD_COMMON(ct, IIterator_IKeyValuePair_HSTRING_IJsonValue, iterator, pairs)
 static HRESULT WINAPI ct_get_Current( IIterator_IKeyValuePair_HSTRING_IJsonValue *iface,
         IKeyValuePair_HSTRING_IJsonValue **out )
 {
-    struct public_collection *c = ct_impl(iface);
-    HRESULT hr = collection_status(c, C_CURRENT);
-    ++c->current_calls;
+    struct collection_iterator *it = ct_impl(iface);
+    struct collection_pair *p;
+    HRESULT hr = iterator_status(it, C_CURRENT);
+    ++it->view->owner->current_calls;
     if (FAILED(hr)) { *out = (IKeyValuePair_HSTRING_IJsonValue *)0xdeadbeef; return hr; }
-    if (c->position >= c->count) return E_BOUNDS;
     *out = NULL;
-    if (c->null_output != C_CURRENT) { *out = &c->pair; IKeyValuePair_HSTRING_IJsonValue_AddRef(*out); }
-    return S_OK;
+    if (it->view->owner->null_output == C_CURRENT) return S_OK;
+    if (SUCCEEDED(hr = make_pair(it, &p))) *out = &p->pair;
+    return hr;
+}
+static HRESULT iterator_has_current( struct collection_iterator *it, boolean *out )
+{
+    HRESULT hr = iterator_status(it, C_HAS_CURRENT);
+    if (SUCCEEDED(hr)) *out = it->view->owner->endless || it->position < it->view->owner->count;
+    return hr;
+}
+static HRESULT iterator_next( struct collection_iterator *it, boolean *out )
+{
+    struct public_collection *c = it->view->owner;
+    HRESULT hr = iterator_status(it, C_NEXT);
+    ++c->next_calls;
+    if (SUCCEEDED(hr)) { ++it->position; *out = (c->endless || it->position < c->count) ^ c->contradict; }
+    return hr;
 }
 static HRESULT WINAPI ct_get_HasCurrent( IIterator_IKeyValuePair_HSTRING_IJsonValue *iface, boolean *out )
-{
-    struct public_collection *c = ct_impl(iface);
-    HRESULT hr = collection_status(c, C_HAS_CURRENT);
-    if (SUCCEEDED(hr)) *out = c->endless || c->position < c->count;
-    return hr;
-}
+{ return iterator_has_current(ct_impl(iface), out); }
 static HRESULT WINAPI ct_MoveNext( IIterator_IKeyValuePair_HSTRING_IJsonValue *iface, boolean *out )
-{
-    struct public_collection *c = ct_impl(iface);
-    HRESULT hr = collection_status(c, C_NEXT);
-    ++c->next_calls;
-    if (SUCCEEDED(hr)) { ++c->position; *out = (c->endless || c->position < c->count) ^ c->contradict; }
-    return hr;
-}
+{ return iterator_next(ct_impl(iface), out); }
 static HRESULT WINAPI ct_GetMany( IIterator_IKeyValuePair_HSTRING_IJsonValue *iface, UINT32 n,
         IKeyValuePair_HSTRING_IJsonValue **out, UINT32 *count ) { return E_UNEXPECTED; }
 static const IIterator_IKeyValuePair_HSTRING_IJsonValueVtbl ct_vtbl = {COLLECTION_INSPECTABLE(ct),
     ct_get_Current, ct_get_HasCurrent, ct_MoveNext, ct_GetMany};
 
-COLLECTION_COMMON(cp, IKeyValuePair_HSTRING_IJsonValue, pair)
+CHILD_COMMON(cp, IKeyValuePair_HSTRING_IJsonValue, pair, pair)
 static HRESULT WINAPI cp_get_Key( IKeyValuePair_HSTRING_IJsonValue *iface, HSTRING *out )
 {
-    struct public_collection *c = cp_impl(iface);
-    HRESULT hr = collection_status(c, C_KEY);
+    struct collection_pair *p = cp_impl(iface);
+    HRESULT hr = collection_status(p->view->owner, C_KEY);
+    ok( p->refs > 0 && p->view->owner->live_pairs, "Pair not retained.\n" );
     if (FAILED(hr)) { *out = (HSTRING)0xdeadbeef; return hr; }
-    return WindowsDuplicateString(c->keys[c->position], out);
+    return WindowsDuplicateString(p->key, out);
 }
 static HRESULT WINAPI cp_get_Value( IKeyValuePair_HSTRING_IJsonValue *iface, IJsonValue **out )
 {
-    struct public_collection *c = cp_impl(iface);
+    struct collection_pair *p = cp_impl(iface);
+    struct public_collection *c = p->view->owner;
     HRESULT hr = collection_status(c, C_VALUE);
+    ok( p->refs > 0 && c->live_pairs, "Pair not retained.\n" );
     if (FAILED(hr)) { *out = (IJsonValue *)0xdeadbeef; return hr; }
-    *out = c->null_output == C_VALUE ? NULL : c->values[c->position];
+    *out = c->null_output == C_VALUE ? NULL : p->value;
     if (*out) IJsonValue_AddRef(*out);
     return S_OK;
 }
@@ -834,12 +1061,13 @@ static HRESULT WINAPI cx_get_Size( IVector_IJsonValue *iface, UINT32 *out ) { re
 static HRESULT WINAPI cx_GetView( IVector_IJsonValue *iface, IVectorView_IJsonValue **out )
 {
     struct public_collection *c = cx_impl(iface);
+    struct collection_view *v;
     HRESULT hr = collection_status(c, C_VIEW);
     if (FAILED(hr)) { *out = (IVectorView_IJsonValue *)0xdeadbeef; return hr; }
     *out = NULL;
-    if (c->null_output != C_VIEW) { *out = &c->vector_view; IVectorView_IJsonValue_AddRef(*out); }
-    c->size_calls = 0;
-    return S_OK;
+    if (c->null_output == C_VIEW) return S_OK;
+    if (SUCCEEDED(hr = make_view(c, &v))) *out = &v->vector;
+    return hr;
 }
 static HRESULT WINAPI cx_IndexOf( IVector_IJsonValue *iface, IJsonValue *v, UINT32 *i, BOOLEAN *b ) { return E_UNEXPECTED; }
 static HRESULT WINAPI cx_SetAt( IVector_IJsonValue *iface, UINT32 i, IJsonValue *v ) { return E_UNEXPECTED; }
@@ -853,40 +1081,199 @@ static HRESULT WINAPI cx_ReplaceAll( IVector_IJsonValue *iface, UINT32 n, IJsonV
 static const IVector_IJsonValueVtbl cx_vtbl = {COLLECTION_INSPECTABLE(cx), cx_GetAt, cx_get_Size, cx_GetView,
     cx_IndexOf, cx_SetAt, cx_InsertAt, cx_RemoveAt, cx_Append, cx_RemoveAtEnd, cx_Clear, cx_GetMany, cx_ReplaceAll};
 
-COLLECTION_COMMON(cxv, IVectorView_IJsonValue, vector_view)
-static HRESULT WINAPI cxv_GetAt( IVectorView_IJsonValue *iface, UINT32 i, IJsonValue **out )
+static HRESULT view_get_at( struct collection_view *v, UINT32 i, IJsonValue **out )
 {
-    struct public_collection *c = cxv_impl(iface);
-    HRESULT hr = collection_status(c, C_GET_AT);
+    struct public_collection *c = v->owner;
+    HRESULT hr = view_status(v, C_GET_AT);
     ++c->at_calls;
     if (FAILED(hr)) { *out = (IJsonValue *)0xdeadbeef; return hr; }
-    if (i >= c->count) return E_BOUNDS;
-    *out = c->null_output == C_GET_AT ? NULL : c->values[i];
+    if (i >= c->count || (!c->repeat && i >= ARRAY_SIZE(c->values))) return E_BOUNDS;
+    *out = c->null_output == C_GET_AT ? NULL : c->values[c->repeat ? 0 : i];
     if (*out) IJsonValue_AddRef(*out);
     return S_OK;
 }
+CHILD_COMMON(cxv, IVectorView_IJsonValue, view, vector)
+static HRESULT WINAPI cxv_GetAt( IVectorView_IJsonValue *iface, UINT32 i, IJsonValue **out )
+{ return view_get_at(cxv_impl(iface), i, out); }
 static HRESULT WINAPI cxv_get_Size( IVectorView_IJsonValue *iface, UINT32 *out ) { return collection_size(cxv_impl(iface), out); }
 static HRESULT WINAPI cxv_IndexOf( IVectorView_IJsonValue *iface, IJsonValue *v, UINT32 *i, BOOLEAN *b ) { return E_UNEXPECTED; }
 static HRESULT WINAPI cxv_GetMany( IVectorView_IJsonValue *iface, UINT32 i, UINT32 n, IJsonValue **out, UINT32 *count ) { return E_UNEXPECTED; }
 static const IVectorView_IJsonValueVtbl cxv_vtbl = {COLLECTION_INSPECTABLE(cxv), cxv_GetAt, cxv_get_Size, cxv_IndexOf, cxv_GetMany};
 
+/* The vector and view require this exact typed iterable ABI even though the
+ * serializer chooses indexed GetAt. Its root/view controlling identities differ. */
+static HRESULT value_first( struct collection_view *v, IIterator_IJsonValue **out )
+{
+    struct collection_iterator *it;
+    HRESULT hr;
+    ++v->owner->iterable_firsts;
+    *out = NULL;
+    if (SUCCEEDED(hr = make_iterator(v, &it))) *out = &it->values;
+    return hr;
+}
+COLLECTION_COMMON(cxe, IIterable_IJsonValue, vector_iterable)
+static HRESULT WINAPI cxe_First( IIterable_IJsonValue *iface, IIterator_IJsonValue **out )
+{
+    struct collection_view *v;
+    HRESULT hr = make_view(cxe_impl(iface), &v);
+    if (FAILED(hr)) { *out = NULL; return hr; }
+    hr = value_first(v, out);
+    view_release(v);
+    return hr;
+}
+static const IIterable_IJsonValueVtbl cxe_vtbl = {COLLECTION_INSPECTABLE(cxe), cxe_First};
+CHILD_COMMON(cve, IIterable_IJsonValue, view, vector_iterable)
+static HRESULT WINAPI cve_First( IIterable_IJsonValue *iface, IIterator_IJsonValue **out )
+{ return value_first(cve_impl(iface), out); }
+static const IIterable_IJsonValueVtbl cve_vtbl = {COLLECTION_INSPECTABLE(cve), cve_First};
+CHILD_COMMON(ctv, IIterator_IJsonValue, iterator, values)
+static HRESULT WINAPI ctv_get_Current( IIterator_IJsonValue *iface, IJsonValue **out )
+{ struct collection_iterator *it = ctv_impl(iface); return view_get_at(it->view, it->position, out); }
+static HRESULT WINAPI ctv_get_HasCurrent( IIterator_IJsonValue *iface, boolean *out )
+{ return iterator_has_current(ctv_impl(iface), out); }
+static HRESULT WINAPI ctv_MoveNext( IIterator_IJsonValue *iface, boolean *out )
+{ return iterator_next(ctv_impl(iface), out); }
+static HRESULT WINAPI ctv_GetMany( IIterator_IJsonValue *iface, UINT32 n, IJsonValue **out, UINT32 *count ) { return E_UNEXPECTED; }
+static const IIterator_IJsonValueVtbl ctv_vtbl = {COLLECTION_INSPECTABLE(ctv), ctv_get_Current,
+    ctv_get_HasCurrent, ctv_MoveNext, ctv_GetMany};
+
 static void init_collection( struct public_collection *c, JsonValueType type )
 {
     memset(c, 0, sizeof(*c));
-    c->identity.lpVtbl = &ci_vtbl;
-    c->value.lpVtbl = &cv_vtbl;
-    c->object.lpVtbl = &co_vtbl;
-    c->array.lpVtbl = &ca_vtbl;
-    c->map.lpVtbl = &cm_vtbl;
-    c->map_view.lpVtbl = &cmv_vtbl;
-    c->iterable.lpVtbl = &ce_vtbl;
-    c->iterator.lpVtbl = &ct_vtbl;
-    c->pair.lpVtbl = &cp_vtbl;
-    c->vector.lpVtbl = &cx_vtbl;
-    c->vector_view.lpVtbl = &cxv_vtbl;
-    c->refs = 1;
-    c->type = type;
-    c->failure = E_ABORT;
+    c->identity.lpVtbl = &ci_vtbl; c->value.lpVtbl = &cv_vtbl;
+    c->object.lpVtbl = &co_vtbl; c->array.lpVtbl = &ca_vtbl;
+    c->map.lpVtbl = &cm_vtbl; c->map_iterable.lpVtbl = &cme_vtbl; c->vector.lpVtbl = &cx_vtbl; c->vector_iterable.lpVtbl = &cxe_vtbl;
+    c->refs = 1; c->type = type; c->failure = E_ABORT;
+}
+static void check_collection_closed( struct public_collection *c )
+{
+    ok( c->refs == 1, "Root leaked %ld references, stage %u/%u.\n", c->refs, c->fail, c->null_output );
+    ok( !c->live_views && !c->live_iterators && !c->live_pairs,
+        "Live view/iterator/pair %u/%u/%u.\n", c->live_views, c->live_iterators, c->live_pairs );
+    ok( !c->view_refs && !c->iterator_refs && !c->pair_refs,
+        "Retained child refs %u/%u/%u.\n", c->view_refs, c->iterator_refs, c->pair_refs );
+    ok( !c->stringify_calls, "Called foreign Stringify %u times.\n", c->stringify_calls );
+}
+/* Retain a pair after discarding its iterator and explicit view interfaces;
+ * then retain a value iterator after discarding its view. This independently
+ * exercises each object's parent pin and controlling identity. */
+static void test_collection_lifetimes( struct public_collection *object, struct public_collection *array )
+{
+    IMapView_HSTRING_IJsonValue *map = NULL;
+    IIterable_IKeyValuePair_HSTRING_IJsonValue *pairs = NULL;
+    IIterator_IKeyValuePair_HSTRING_IJsonValue *it = NULL;
+    IKeyValuePair_HSTRING_IJsonValue *pair = NULL;
+    IVectorView_IJsonValue *vector = NULL;
+    IIterable_IJsonValue *values = NULL;
+    IIterator_IJsonValue *value_it = NULL;
+    IJsonValue *value = NULL;
+    IUnknown *view_id = NULL, *it_id = NULL, *pair_id = NULL, *id = NULL;
+    HSTRING key = NULL;
+    HRESULT hr;
+
+    IJsonValue_AddRef(&object->value); IJsonValue_AddRef(&array->value);
+    hr = IMap_HSTRING_IJsonValue_QueryInterface(&object->map,
+        &IID_IIterable_IKeyValuePair_HSTRING_IJsonValue, (void **)&pairs);
+    ok( hr == S_OK && pairs == &object->map_iterable, "Map requires typed iterable, %#lx.\n", hr );
+    if (FAILED(hr)) pairs = NULL;
+    if (pairs) IIterable_IKeyValuePair_HSTRING_IJsonValue_Release(pairs);
+    pairs = NULL;
+    hr = IMap_HSTRING_IJsonValue_GetView(&object->map, &map);
+    ok( hr == S_OK && map, "Independent map view failed %#lx.\n", hr );
+    if (FAILED(hr)) map = NULL;
+    if (!map) goto done;
+    hr = IMapView_HSTRING_IJsonValue_QueryInterface(map, &IID_IUnknown, (void **)&view_id);
+    if (FAILED(hr)) view_id = NULL;
+    hr = IMapView_HSTRING_IJsonValue_QueryInterface(map,
+        &IID_IIterable_IKeyValuePair_HSTRING_IJsonValue, (void **)&pairs);
+    ok( hr == S_OK && pairs, "View iterable failed %#lx.\n", hr );
+    if (FAILED(hr)) { pairs = NULL; goto done; }
+    hr = IIterable_IKeyValuePair_HSTRING_IJsonValue_First(pairs, &it);
+    ok( hr == S_OK && it, "Independent iterator failed %#lx.\n", hr );
+    if (FAILED(hr)) { it = NULL; goto done; }
+    hr = IIterator_IKeyValuePair_HSTRING_IJsonValue_QueryInterface(it, &IID_IUnknown, (void **)&it_id);
+    if (FAILED(hr)) it_id = NULL;
+    hr = IIterator_IKeyValuePair_HSTRING_IJsonValue_get_Current(it, &pair);
+    ok( hr == S_OK && pair, "Independent pair failed %#lx.\n", hr );
+    if (FAILED(hr)) { pair = NULL; goto done; }
+    hr = IKeyValuePair_HSTRING_IJsonValue_QueryInterface(pair, &IID_IUnknown, (void **)&pair_id);
+    if (FAILED(hr)) pair_id = NULL;
+    ok( view_id && it_id && pair_id && view_id != it_id && view_id != pair_id && it_id != pair_id &&
+        view_id != &object->identity && it_id != &object->identity && pair_id != &object->identity,
+        "View/iterator/pair identities were not independent.\n" );
+    if (view_id) IUnknown_Release(view_id);
+    view_id = NULL;
+    if (it_id) IUnknown_Release(it_id);
+    it_id = NULL;
+    if (pair_id) IUnknown_Release(pair_id);
+    pair_id = NULL;
+    IMapView_HSTRING_IJsonValue_Release(map); map = NULL;
+    IIterable_IKeyValuePair_HSTRING_IJsonValue_Release(pairs); pairs = NULL;
+    IIterator_IKeyValuePair_HSTRING_IJsonValue_Release(it); it = NULL;
+    ok( object->live_views == 1 && !object->live_iterators && object->live_pairs == 1 &&
+        object->view_refs == 1, "Pair did not independently retain its view.\n" );
+    hr = IKeyValuePair_HSTRING_IJsonValue_get_Key(pair, &key);
+    ok( hr == S_OK, "Retained pair key returned %#lx.\n", hr );
+    if (FAILED(hr)) key = NULL;
+    hr = IKeyValuePair_HSTRING_IJsonValue_get_Value(pair, &value);
+    ok( hr == S_OK && value == object->values[0], "Retained pair value failed %#lx.\n", hr );
+    if (FAILED(hr)) value = NULL;
+    if (value) IJsonValue_Release(value);
+    value = NULL;
+    WindowsDeleteString(key); key = NULL;
+    IKeyValuePair_HSTRING_IJsonValue_Release(pair); pair = NULL;
+
+    hr = IVector_IJsonValue_QueryInterface(&array->vector, &IID_IIterable_IJsonValue, (void **)&values);
+    ok( hr == S_OK && values == &array->vector_iterable, "Vector requires value iterable, %#lx.\n", hr );
+    if (FAILED(hr)) { values = NULL; goto done; }
+    hr = IIterable_IJsonValue_QueryInterface(values, &IID_IUnknown, (void **)&id);
+    ok( hr == S_OK && id == &array->identity, "Root iterable identity differs.\n" );
+    if (FAILED(hr)) id = NULL;
+    if (id) IUnknown_Release(id);
+    id = NULL;
+    IIterable_IJsonValue_Release(values); values = NULL;
+    hr = IVector_IJsonValue_GetView(&array->vector, &vector);
+    ok( hr == S_OK && vector, "Independent vector view failed %#lx.\n", hr );
+    if (FAILED(hr)) { vector = NULL; goto done; }
+    hr = IVectorView_IJsonValue_QueryInterface(vector, &IID_IUnknown, (void **)&view_id);
+    if (FAILED(hr)) view_id = NULL;
+    hr = IVectorView_IJsonValue_QueryInterface(vector, &IID_IIterable_IJsonValue, (void **)&values);
+    ok( hr == S_OK && values, "Vector view requires value iterable, %#lx.\n", hr );
+    if (FAILED(hr)) { values = NULL; goto done; }
+    hr = IIterable_IJsonValue_QueryInterface(values, &IID_IUnknown, (void **)&id);
+    ok( hr == S_OK && id == view_id && id != &array->identity, "View iterable identity differs.\n" );
+    if (FAILED(hr)) id = NULL;
+    if (id) IUnknown_Release(id);
+    id = NULL;
+    if (view_id) IUnknown_Release(view_id);
+    view_id = NULL;
+    hr = IIterable_IJsonValue_First(values, &value_it);
+    ok( hr == S_OK && value_it, "Typed value First failed %#lx.\n", hr );
+    if (FAILED(hr)) { value_it = NULL; goto done; }
+    IVectorView_IJsonValue_Release(vector); vector = NULL;
+    IIterable_IJsonValue_Release(values); values = NULL;
+    ok( array->live_views == 1 && array->live_iterators == 1 && array->view_refs == 1,
+        "Value iterator did not retain its view.\n" );
+    hr = IIterator_IJsonValue_get_Current(value_it, &value);
+    ok( hr == S_OK && value == array->values[0], "Retained value iterator failed %#lx.\n", hr );
+    if (FAILED(hr)) value = NULL;
+done:
+    WindowsDeleteString(key);
+    if (value) IJsonValue_Release(value);
+    if (id) IUnknown_Release(id);
+    if (view_id) IUnknown_Release(view_id);
+    if (it_id) IUnknown_Release(it_id);
+    if (pair_id) IUnknown_Release(pair_id);
+    if (value_it) IIterator_IJsonValue_Release(value_it);
+    if (values) IIterable_IJsonValue_Release(values);
+    if (vector) IVectorView_IJsonValue_Release(vector);
+    if (pair) IKeyValuePair_HSTRING_IJsonValue_Release(pair);
+    if (it) IIterator_IKeyValuePair_HSTRING_IJsonValue_Release(it);
+    if (pairs) IIterable_IKeyValuePair_HSTRING_IJsonValue_Release(pairs);
+    if (map) IMapView_HSTRING_IJsonValue_Release(map);
+    IJsonValue_Release(&array->value); IJsonValue_Release(&object->value);
+    check_collection_closed(object); check_collection_closed(array);
+    array->iterable_qis = array->iterable_firsts = array->at_calls = 0;
 }
 
 static void collection_case( IJsonValueStatics *statics, struct public_collection *c,
@@ -896,8 +1283,8 @@ static void collection_case( IJsonValueStatics *statics, struct public_collectio
     IJsonObject *object = NULL;
     HSTRING key = NULL;
     HRESULT hr;
-
     c->current_calls = c->next_calls = c->at_calls = 0;
+    c->iterable_qis = c->iterable_firsts = 0;
     if (!root) return;
     hr = IJsonValue_GetObject(root, &object);
     ok( hr == S_OK && object, "GetObject returned %#lx, %p.\n", hr, object );
@@ -912,8 +1299,55 @@ done:
     WindowsDeleteString(key);
     if (object) IJsonObject_Release(object);
     IJsonValue_Release(root);
-    ok( c->refs == 1, "Collection leaked %ld references, stage %u/%u.\n", c->refs, c->fail, c->null_output );
-    ok( !c->stringify_calls, "Called foreign Stringify %u times.\n", c->stringify_calls );
+    check_collection_closed(c);
+    ok( !c->iterable_qis && !c->iterable_firsts, "Serializer invoked value iterable %u/%u.\n",
+        c->iterable_qis, c->iterable_firsts );
+}
+
+static void collection_large_case( IJsonValueStatics *statics, struct public_collection *c )
+{
+    static const WCHAR prefix[] = L"{\"foreign\":[";
+    IJsonValue *root = parse(statics, L"{}");
+    IJsonObject *object = NULL;
+    HSTRING key = NULL, output = NULL;
+    const WCHAR *raw;
+    UINT32 length, i, offset;
+    BOOL valid = TRUE;
+    HRESULT hr;
+    c->at_calls = c->iterable_qis = c->iterable_firsts = 0;
+    if (!root) return;
+    hr = IJsonValue_GetObject(root, &object);
+    if (FAILED(hr)) object = NULL;
+    if (!object || !make_string(L"foreign", 7, &key)) goto done;
+    hr = IJsonObject_SetNamedValue(object, key, &c->value);
+    ok( hr == S_OK, "Large foreign insertion returned %#lx.\n", hr );
+    if (FAILED(hr)) goto done;
+    hr = IJsonValue_Stringify(root, &output);
+    ok( hr == S_OK && output, "65,536 item array returned %#lx, %p.\n", hr, output );
+    if (FAILED(hr)) { output = NULL; goto done; }
+    raw = WindowsGetStringRawBuffer(output, &length);
+    ok( length == (ARRAY_SIZE(prefix) - 1) + 65536 * 5 - 1 + 2,
+        "Large output length %u.\n", length );
+    if (length == (ARRAY_SIZE(prefix) - 1) + 65536 * 5 - 1 + 2)
+    {
+        ok( !memcmp(raw, prefix, (ARRAY_SIZE(prefix) - 1) * sizeof(*raw)), "Wrong large prefix.\n" );
+        offset = ARRAY_SIZE(prefix) - 1;
+        for (i = 0; i < 65536; ++i)
+        {
+            if (i && raw[offset++] != ',') { valid = FALSE; break; }
+            if (memcmp(raw + offset, L"true", 4 * sizeof(*raw))) { valid = FALSE; break; }
+            offset += 4;
+        }
+        ok( valid && raw[offset] == ']' && raw[offset + 1] == '}',
+            "Invalid large output at item %u.\n", i );
+    }
+    ok( c->at_calls == 65536, "GetAt called %u times.\n", c->at_calls );
+done:
+    WindowsDeleteString(output); WindowsDeleteString(key);
+    if (object) IJsonObject_Release(object);
+    IJsonValue_Release(root);
+    check_collection_closed(c);
+    ok( !c->iterable_qis && !c->iterable_firsts, "Indexed array unexpectedly used iterable.\n" );
 }
 
 static void test_public_collections( IJsonValueStatics *statics )
@@ -926,8 +1360,7 @@ static void test_public_collections( IJsonValueStatics *statics )
         C_INITIAL_SIZE, C_GET_AT, C_FINAL_SIZE, C_GET_CONTAINER};
     static const enum collection_stage array_nulls[] = {C_IDENTITY, C_COLLECTION_QI, C_VIEW, C_GET_AT};
     static const WCHAR escaped[] = {'k', 0, '"'};
-    struct public_collection object, array, primitive, empty, branching[17];
-    UINT32 calls;
+    struct public_collection object, array, primitive, empty;
     IUnknown *a = NULL, *b = NULL;
     HSTRING key = NULL, key2 = NULL, escaped_key = NULL;
     unsigned int i;
@@ -952,6 +1385,7 @@ static void test_public_collections( IJsonValueStatics *statics )
     if (FAILED(hr)) b = NULL;
     if (b) IUnknown_Release(b);
     if (a) IUnknown_Release(a);
+    test_collection_lifetimes(&object, &array);
     collection_case(statics, &object, L"{\"foreign\":{\"a\":[true]}}", S_OK);
     collection_case(statics, &array, L"{\"foreign\":[true]}", S_OK);
     array.values[0] = &object.value;
@@ -1028,7 +1462,15 @@ static void test_public_collections( IJsonValueStatics *statics )
     object.contradict = FALSE;
     object.size = object.count = 2; object.keys[1] = key;
     collection_case(statics, &object, NULL, E_FAIL); /* Duplicate map key. */
-    object.keys[1] = key2; object.size = object.count = 1;
+    object.keys[0] = key2; object.keys[1] = escaped_key; object.keys[2] = NULL; object.keys[3] = key;
+    object.size = object.count = 4;
+    object.values[0] = object.values[1] = object.values[2] = object.values[3] = &primitive.value;
+    collection_case(statics, &object, L"{\"foreign\":{\"b\":true,\"k\\u0000\\\"\":true,\"\":true,\"a\":true}}", S_OK);
+    object.keys[0] = object.keys[2] = key; object.keys[1] = key2;
+    object.size = object.count = 3;
+    collection_case(statics, &object, NULL, E_FAIL); /* Nonadjacent duplicate, odd count. */
+    object.keys[0] = key; object.keys[1] = key2; object.size = object.count = 1;
+    object.values[0] = &array.value;
     array.size = 2;
     collection_case(statics, &array, NULL, E_BOUNDS);
     array.size = 1;
@@ -1038,27 +1480,14 @@ static void test_public_collections( IJsonValueStatics *statics )
     primitive.type = (JsonValueType)99;
     collection_case(statics, &array, NULL, E_NOTIMPL);
     primitive.type = JsonValueType_Boolean;
-    /* An excessive advertised size must be refused before Current/GetAt. */
-    object.size = array.size = 65537;
-    collection_case(statics, &object, NULL, E_NOTIMPL);
-    collection_case(statics, &array, NULL, E_NOTIMPL);
-    ok( !object.current_calls && !array.at_calls, "Oversized collection was traversed.\n" );
-    object.size = array.size = 1;
-    for (i = 0; i < ARRAY_SIZE(branching); ++i)
-    {
-        init_collection(&branching[i], JsonValueType_Array);
-        branching[i].size = branching[i].count = 2;
-        branching[i].values[0] = branching[i].values[1] =
-            i + 1 < ARRAY_SIZE(branching) ? &branching[i + 1].value : &primitive.value;
-    }
-    /* Repeated shared children consume the same budget, not a per-view reset. */
-    collection_case(statics, &branching[0], NULL, E_NOTIMPL);
-    for (i = 0, calls = 0; i < ARRAY_SIZE(branching); ++i)
-    {
-        calls += branching[i].at_calls;
-        ok( branching[i].refs == 1, "Shared branch %u leaked %ld refs.\n", i, branching[i].refs );
-    }
-    ok( calls && calls <= 65536, "Shared work was not bounded: %u.\n", calls );
+    object.mutate_pair_release = TRUE;
+    collection_case(statics, &object, NULL, E_CHANGED_STATE);
+    ok( object.release_mutations == 1 && !object.size && !object.count,
+        "Release mutation count %u, size/count %u/%u.\n", object.release_mutations, object.size, object.count );
+    object.size = object.count = 1;
+    array.size = array.count = 65536; array.repeat = TRUE;
+    collection_large_case(statics, &array);
+    array.size = array.count = 1; array.repeat = FALSE;
     collection_case(statics, &object, L"{\"foreign\":{\"a\":[true]}}", S_OK); /* Recovery, no retained path. */
 done:
     WindowsDeleteString(escaped_key); WindowsDeleteString(key2); WindowsDeleteString(key);
@@ -1066,6 +1495,8 @@ done:
         "Fixture refs %ld/%ld/%ld/%ld.\n", object.refs, array.refs, primitive.refs, empty.refs );
     ok( !object.stringify_calls && !array.stringify_calls && !primitive.stringify_calls && !empty.stringify_calls,
         "Foreign Stringify was invoked.\n" );
+    check_collection_closed(&object); check_collection_closed(&array);
+    check_collection_closed(&primitive); check_collection_closed(&empty);
 }
 
 START_TEST(json_stringify)
