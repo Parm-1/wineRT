@@ -143,9 +143,9 @@ static HRESULT WINAPI json_object_GetNamedObject( IJsonObject *iface, HSTRING na
     if (FAILED(hr = IJsonObject_GetNamedValue( iface, name, &internal_value )))
         return hr;
 
-    IJsonValue_get_ValueType( internal_value, &value_type );
-    if (value_type != JsonValueType_Object) hr = E_ILLEGAL_METHOD_CALL;
-    else hr = IJsonValue_GetObject( internal_value, value );
+    hr = IJsonValue_get_ValueType( internal_value, &value_type );
+    if (SUCCEEDED(hr))
+        hr = value_type == JsonValueType_Object ? IJsonValue_GetObject( internal_value, value ) : E_ILLEGAL_METHOD_CALL;
     IJsonValue_Release( internal_value );
     return hr;
 }
@@ -162,9 +162,9 @@ static HRESULT WINAPI json_object_GetNamedArray( IJsonObject *iface, HSTRING nam
     if (FAILED(hr = IJsonObject_GetNamedValue( iface, name, &internal_value )))
         return hr;
 
-    IJsonValue_get_ValueType( internal_value, &value_type );
-    if (value_type != JsonValueType_Array) hr = E_ILLEGAL_METHOD_CALL;
-    else hr = IJsonValue_GetArray( internal_value, value );
+    hr = IJsonValue_get_ValueType( internal_value, &value_type );
+    if (SUCCEEDED(hr))
+        hr = value_type == JsonValueType_Array ? IJsonValue_GetArray( internal_value, value ) : E_ILLEGAL_METHOD_CALL;
     IJsonValue_Release( internal_value );
     return hr;
 }
@@ -181,9 +181,9 @@ static HRESULT WINAPI json_object_GetNamedString( IJsonObject *iface, HSTRING na
     if (FAILED(hr = IJsonObject_GetNamedValue( iface, name, &internal_value )))
         return hr;
 
-    IJsonValue_get_ValueType( internal_value, &value_type );
-    if (value_type != JsonValueType_String) hr = E_ILLEGAL_METHOD_CALL;
-    else hr = IJsonValue_GetString( internal_value, value );
+    hr = IJsonValue_get_ValueType( internal_value, &value_type );
+    if (SUCCEEDED(hr))
+        hr = value_type == JsonValueType_String ? IJsonValue_GetString( internal_value, value ) : E_ILLEGAL_METHOD_CALL;
     IJsonValue_Release( internal_value );
     return hr;
 }
@@ -200,9 +200,9 @@ static HRESULT WINAPI json_object_GetNamedNumber( IJsonObject *iface, HSTRING na
     if (FAILED(hr = IJsonObject_GetNamedValue( iface, name, &internal_value )))
         return hr;
 
-    IJsonValue_get_ValueType( internal_value, &value_type );
-    if (value_type != JsonValueType_Number) hr = E_ILLEGAL_METHOD_CALL;
-    else hr = IJsonValue_GetNumber( internal_value, value );
+    hr = IJsonValue_get_ValueType( internal_value, &value_type );
+    if (SUCCEEDED(hr))
+        hr = value_type == JsonValueType_Number ? IJsonValue_GetNumber( internal_value, value ) : E_ILLEGAL_METHOD_CALL;
     IJsonValue_Release( internal_value );
     return hr;
 }
@@ -219,9 +219,9 @@ static HRESULT WINAPI json_object_GetNamedBoolean( IJsonObject *iface, HSTRING n
     if (FAILED(hr = IJsonObject_GetNamedValue( iface, name, &internal_value )))
         return hr;
 
-    IJsonValue_get_ValueType( internal_value, &value_type );
-    if (value_type != JsonValueType_Boolean) hr = E_ILLEGAL_METHOD_CALL;
-    else hr = IJsonValue_GetBoolean( internal_value, value );
+    hr = IJsonValue_get_ValueType( internal_value, &value_type );
+    if (SUCCEEDED(hr))
+        hr = value_type == JsonValueType_Boolean ? IJsonValue_GetBoolean( internal_value, value ) : E_ILLEGAL_METHOD_CALL;
     IJsonValue_Release( internal_value );
     return hr;
 }
