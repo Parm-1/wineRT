@@ -1943,6 +1943,7 @@ static unsigned int check_map_split_view( IMapView_HSTRING_IInspectable *view, H
         hr = IInspectable_QueryInterface( inspectable, &IID_IPropertyValue, (void **)&property );
         IInspectable_Release( inspectable );
         ok( hr == S_OK, "QueryInterface failed, hr %#lx.\n", hr );
+        ok( !!property, "No property value for key %u.\n", i );
         if (FAILED(hr) || !property) continue;
         hr = IPropertyValue_GetUInt32( property, &value );
         ok( hr == S_OK, "GetUInt32 failed, hr %#lx.\n", hr );
@@ -2049,6 +2050,7 @@ static void test_map_split(void)
         }
         hr = IMap_HSTRING_IInspectable_GetView( map, &view );
         ok( hr == S_OK, "GetView failed, hr %#lx.\n", hr );
+        ok( !!view, "No root view.\n" );
         if (FAILED(hr) || !view) goto next;
         ok( check_map_split_view( view, keys, count ) == (1u << count) - 1,
             "Root view does not contain all entries.\n" );
