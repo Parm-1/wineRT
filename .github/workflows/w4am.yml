@@ -19,7 +19,8 @@ jobs:
           persist-credentials: false
       - name: Check build scripts and package boundaries
         run: |
-          sh -n tools/w4am-build tools/w4am-build-inner tools/w4am-sdk/install-packages
+          sh -n tools/w4am-build tools/w4am-build-inner tools/w4am-sdk/install-packages tools/w4am-fetch-wine-tag
+          python3 tools/w4am-fetch-wine-tag-tests
           python3 tools/w4am-package-tests
 
   candidate:
@@ -32,6 +33,8 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Recover the pinned Wine release tag object if needed
+        run: ./tools/w4am-fetch-wine-tag
       - name: Check runner prerequisites
         run: |
           command -v podman newuidmap newgidmap

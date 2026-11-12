@@ -1,0 +1,106 @@
+#!/bin/sh
+# Recover and pin the exact Wine 11.21 release tag object.
+# SPDX-License-Identifier: LGPL-2.1-or-later
+set -eu
+export LC_ALL=C
+
+usage()
+{
+    echo "Usage: $0 [--remote GIT_URL_OR_PATH]" >&2
+    exit 2
+}
+
+remote=https://gitlab.winehq.org/wine/wine.git
+case $# in
+    0) ;;
+    2) [ "$1" = --remote ] || usage; remote=$2 ;;
+    *) usage ;;
+esac
+
+source_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
+tag=wine-11.21
+tag_ref="refs/tags/$tag"
+expected=2cd98ff6b3df9fd43cbefec3ecde1f014c0dcd72
+stable_ref="refs/w4am/recovery/$tag"
+
+if git -C "$source_dir" symbolic-ref -q "$stable_ref" >/dev/null 2>&1; then
+    echo "Refusing symbolic recovery ref $stable_ref" >&2
+    exit 1
+fi
+stable_object=$(git -C "$source_dir" show-ref --hash --verify "$stable_ref" 2>/dev/null || true)
+if [ -n "$stable_object" ] && [ "$stable_object" != "$expected" ]; then
+    echo "Refusing to replace existing recovery ref $stable_ref ($stable_object)" >&2
+    exit 1
+fi
+if [ "$stable_object" = "$expected" ] &&
+   git -C "$source_dir" cat-file -e "$expected^{tag}" 2>/dev/null; then
+    echo "Pinned $tag tag object is already anchored at $stable_ref: $expected"
+    exit 0
+fi
+
+install_stable_ref()
+{
+    if git -C "$source_dir" update-ref --no-deref "$stable_ref" "$expected" \
+        0000000000000000000000000000000000000000; then
+        return 0
+    fi
+    if git -C "$source_dir" symbolic-ref -q "$stable_ref" >/dev/null 2>&1; then
+        echo "Refusing symbolic recovery ref $stable_ref" >&2
+        return 1
+    fi
+    stable_object=$(git -C "$source_dir" show-ref --hash --verify "$stable_ref" 2>/dev/null || true)
+    if [ "$stable_object" = "$expected" ] &&
+       git -C "$source_dir" cat-file -e "$expected^{tag}" 2>/dev/null; then
+        return 0
+    fi
+    echo "Could not install pinned $tag object at $stable_ref; leaving the existing ref untouched" >&2
+    return 1
+}
+
+# Exact local object identity is sufficient for this offline anchoring path;
+# it makes no upstream publisher-authentication claim.
+if git -C "$source_dir" cat-file -e "$expected^{tag}" 2>/dev/null; then
+    if ! install_stable_ref; then exit 1; fi
+    echo "Pinned $tag tag object is present and anchored at $stable_ref: $expected"
+    exit 0
+fi
+
+if git -C "$source_dir" remote get-url "$remote" >/dev/null 2>&1; then
+    echo "Pass a Git URL or path to --remote; configured remote names are refused" >&2
+    exit 2
+fi
+
+advertise_tag()
+{
+    advertised=$(git -C "$source_dir" ls-remote --refs --exit-code "$remote" "$tag_ref") || {
+        echo "Could not read upstream $tag_ref from $remote" >&2
+        return 1
+    }
+    set -- $advertised
+    if [ "$#" -ne 2 ] || [ "$2" != "$tag_ref" ]; then
+        echo "Unexpected upstream advertisement for $tag_ref" >&2
+        return 1
+    fi
+    advertised_object=$1
+    if [ "$advertised_object" != "$expected" ]; then
+        echo "Upstream $tag_ref object mismatch: expected $expected, got $advertised_object" >&2
+        return 1
+    fi
+}
+
+# With no local object, bind the source name before and after the source-only fetch.
+if ! advertise_tag; then exit 1; fi
+if ! git -C "$source_dir" fetch --no-tags --no-write-fetch-head "$remote" "$tag_ref"; then
+    echo "Could not fetch upstream $tag_ref" >&2
+    exit 1
+fi
+if ! advertise_tag; then exit 1; fi
+if ! git -C "$source_dir" cat-file -e "$expected^{tag}" 2>/dev/null; then
+    echo "Fetch did not provide the pinned annotated $tag object $expected" >&2
+    exit 1
+fi
+
+# Create-only CAS never follows a symbolic ref. A concurrent winner is accepted
+# only if it installed this exact direct object; any other ref is preserved.
+if ! install_stable_ref; then exit 1; fi
+echo "Verified and retained pinned $tag tag object at $stable_ref: $expected"
