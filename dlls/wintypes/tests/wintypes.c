@@ -28,6 +28,7 @@
 #include "winstring.h"
 
 #include "initguid.h"
+#include "weakreference.h"
 #include "roapi.h"
 #include "rometadataresolution.h"
 
