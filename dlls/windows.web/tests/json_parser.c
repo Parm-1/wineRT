@@ -8,6 +8,7 @@
  */
 #define COBJMACROS
 #include <stdarg.h>
+#include <string.h>
 #include "windef.h"
 #include "winbase.h"
 #include "winstring.h"
@@ -189,6 +190,112 @@ static void test_numbers_and_errors( IJsonValueStatics *statics )
     }
 }
 
+
+static void test_string_escapes( IJsonValueStatics *statics )
+{
+    static const struct { const WCHAR *text, *decoded; UINT32 length; } valid[] =
+    {
+        {L"\"\\\"\"", L"\"", 1},
+        {L"\"\\\\\"", L"\\", 1},
+        {L"\"\\/\"", L"/", 1},
+        {L"\"\\b\"", L"\b", 1},
+        {L"\"\\f\"", L"\f", 1},
+        {L"\"\\n\"", L"\n", 1},
+        {L"\"\\r\"", L"\r", 1},
+        {L"\"\\t\"", L"\t", 1},
+        {L"\"\\u005c\"", L"\\", 1},
+        {L"\"\\u0000A\\u00e9\\u4E2d\\uD834\\uDD1E\"", L"\0A\x00e9\x4e2d\xd834\xdd1e", 6},
+        {L"\"raw \x00e9\x4e2d\"", L"raw \x00e9\x4e2d", 6},
+    };
+    static const WCHAR *invalid[] =
+    {
+        L"\"\\q\"", L"\"\\x41\"", L"\"\\'\"", L"\"\\U0041\"",
+        L"{\"\\q\":1}", L"{\"\\x41\":1}", L"{\"\\'\":1}", L"{\"\\U0041\":1}",
+        L"\"trailing\\", L"{\"trailing\\",
+        L"\"trailing\\\"", L"{\"trailing\\\":1}",
+        L"\"\\u\"", L"\"\\u123\"", L"\"\\u12g4\"",
+        L"{\"\\u\":1}", L"{\"\\u123\":1}", L"{\"\\u12g4\":1}",
+        L"[\"owned\",\"\\q\"]", L"{\"owned\":\"value\",\"\\q\":1}",
+    };
+    WCHAR object_text[128];
+    const WCHAR *buffer;
+    IJsonValue *value;
+    IJsonObject *object;
+    HSTRING string, name;
+    UINT32 length;
+    DOUBLE number;
+    HRESULT hr;
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE(valid); ++i)
+    {
+        winetest_push_context( "valid escape %u", i );
+        value = NULL;
+        hr = parse( statics, valid[i].text, &value );
+        ok( hr == S_OK, "Parse returned %#lx.\n", hr );
+        if (SUCCEEDED(hr)) ok( !!value, "Parse returned NULL.\n" );
+        if (SUCCEEDED(hr) && value)
+        {
+            string = NULL;
+            hr = IJsonValue_GetString( value, &string );
+            ok( hr == S_OK, "GetString returned %#lx.\n", hr );
+            if (SUCCEEDED(hr))
+            {
+                buffer = WindowsGetStringRawBuffer( string, &length );
+                ok( length == valid[i].length && !memcmp( buffer, valid[i].decoded, length * sizeof(WCHAR) ),
+                    "Decoded string %s has length %u, expected %u.\n",
+                    wine_dbgstr_wn(buffer, length), length, valid[i].length );
+                WindowsDeleteString( string );
+            }
+            IJsonValue_Release( value );
+        }
+
+        /* Reuse the same JSON string as a key and look it up by decoded
+         * UTF-16 units, including any embedded NUL. */
+        wcscpy( object_text, L"{" );
+        wcscat( object_text, valid[i].text );
+        wcscat( object_text, L":42}" );
+        value = NULL;
+        hr = parse( statics, object_text, &value );
+        ok( hr == S_OK, "Key Parse returned %#lx.\n", hr );
+        if (SUCCEEDED(hr)) ok( !!value, "Key Parse returned NULL.\n" );
+        if (SUCCEEDED(hr) && value)
+        {
+            object = NULL;
+            hr = IJsonValue_GetObject( value, &object );
+            ok( hr == S_OK, "GetObject returned %#lx.\n", hr );
+            if (SUCCEEDED(hr)) ok( !!object, "GetObject returned NULL.\n" );
+            if (SUCCEEDED(hr) && object)
+            {
+                name = NULL;
+                hr = WindowsCreateString( valid[i].decoded, valid[i].length, &name );
+                ok( hr == S_OK, "WindowsCreateString returned %#lx.\n", hr );
+                if (SUCCEEDED(hr))
+                {
+                    number = -1;
+                    hr = IJsonObject_GetNamedNumber( object, name, &number );
+                    ok( hr == S_OK && number == 42, "GetNamedNumber returned %#lx, %g.\n", hr, number );
+                    WindowsDeleteString( name );
+                }
+                IJsonObject_Release( object );
+            }
+            IJsonValue_Release( value );
+        }
+        winetest_pop_context();
+    }
+    for (i = 0; i < ARRAY_SIZE(invalid); ++i)
+    {
+        winetest_push_context( "invalid escape %u", i );
+        value = NULL;
+        hr = parse( statics, invalid[i], &value );
+        ok( hr == WEB_E_INVALID_JSON_STRING, "Parse returned %#lx.\n", hr );
+        /* Failure does not establish output ownership. Native failure-output
+         * behavior is unmeasured, so do not inspect or release that output. */
+        if (SUCCEEDED(hr) && value) IJsonValue_Release( value );
+        winetest_pop_context();
+    }
+}
+
 START_TEST(json_parser)
 {
     IJsonValueStatics *statics = NULL;
@@ -207,6 +314,7 @@ START_TEST(json_parser)
         win_skip( "Windows.Data.Json.JsonValue runtimeclass not registered.\n" );
     if (SUCCEEDED(hr) && statics)
     {
+        test_string_escapes( statics );
         test_containers( statics );
         test_numbers_and_errors( statics );
         IJsonValueStatics_Release( statics );
