@@ -152,6 +152,60 @@ static void test_strtod(void)
     test_strtod_str_errno("2.47e-324", 0, 9, ERANGE);
 }
 
+static void test_strtod_exponent(void)
+{
+    static const struct {
+        const char *str;
+        const wchar_t *wstr;
+        double value;
+        BOOL test_float;
+    } tests[] = {
+        { "1e2147483647!", L"1e2147483647!", INFINITY, TRUE },
+        { "-1e2147483647!", L"-1e2147483647!", -INFINITY, TRUE },
+        { "1e2147483648!", L"1e2147483648!", INFINITY, TRUE },
+        { "0.01e-2147483647!", L"0.01e-2147483647!", 0.0, TRUE },
+        { "-0.01e-2147483647!", L"-0.01e-2147483647!", -0.0, TRUE },
+        { "1e-2147483648!", L"1e-2147483648!", 0.0, TRUE },
+        { "0e2147483647!", L"0e2147483647!", 0.0, TRUE },
+        { "-0e2147483647!", L"-0e2147483647!", -0.0, TRUE },
+        { "0e-2147483648!", L"0e-2147483648!", 0.0, TRUE },
+        { "-0e-2147483648!", L"-0e-2147483648!", -0.0, TRUE },
+        { "0x1p2147483647!", L"0x1p2147483647!", INFINITY, TRUE },
+        { "-0x1p2147483648!", L"-0x1p2147483648!", -INFINITY, TRUE },
+        { "0x1p-2147483647!", L"0x1p-2147483647!", 0.0, TRUE },
+        { "-0x1p-2147483648!", L"-0x1p-2147483648!", -0.0, TRUE },
+        { "0x0p2147483647!", L"0x0p2147483647!", 0.0, TRUE },
+        { "-0x0p-2147483648!", L"-0x0p-2147483648!", -0.0, TRUE },
+        { "0x1p-1022!", L"0x1p-1022!", 2.2250738585072014e-308 },
+        { "0x1.fffffffffffffp1023!", L"0x1.fffffffffffffp1023!", 1.7976931348623158e308 },
+    };
+    wchar_t *wend;
+    char *end;
+    double d;
+    float f, expected;
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE(tests); ++i)
+    {
+        d = strtod(tests[i].str, &end);
+        ok(!memcmp(&d, &tests[i].value, sizeof(d)), "%u: strtod returned %.17g\n", i, d);
+        ok(end == tests[i].str + strlen(tests[i].str) - 1, "%u: wrong strtod end\n", i);
+        d = wcstod(tests[i].wstr, &wend);
+        ok(!memcmp(&d, &tests[i].value, sizeof(d)), "%u: wcstod returned %.17g\n", i, d);
+        ok(wend == tests[i].wstr + wcslen(tests[i].wstr) - 1, "%u: wrong wcstod end\n", i);
+        if (tests[i].test_float)
+        {
+            expected = tests[i].value;
+            f = strtof(tests[i].str, &end);
+            ok(!memcmp(&f, &expected, sizeof(f)), "%u: strtof returned %.9g\n", i, f);
+            ok(end == tests[i].str + strlen(tests[i].str) - 1, "%u: wrong strtof end\n", i);
+            f = wcstof(tests[i].wstr, &wend);
+            ok(!memcmp(&f, &expected, sizeof(f)), "%u: wcstof returned %.9g\n", i, f);
+            ok(wend == tests[i].wstr + wcslen(tests[i].wstr) - 1, "%u: wrong wcstof end\n", i);
+        }
+    }
+}
+
 static void test_strtof(void)
 {
     static const struct {
@@ -843,6 +897,7 @@ START_TEST(string)
             "Invalid parameter handler was already set\n");
 
     test_strtod();
+    test_strtod_exponent();
     test_strtof();
     test__memicmp();
     test__memicmp_l();

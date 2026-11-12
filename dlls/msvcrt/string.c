@@ -702,10 +702,12 @@ static struct fpnum fpnum_parse16(wchar_t get(void *ctx), void unget(void *ctx),
         }
         if(nch>='0' && nch<='9') {
             while(nch>='0' && nch<='9') {
-                if(e>INT_MAX/10 || e*10>INT_MAX-nch+'0')
+                int digit = nch - '0';
+
+                if(e > (INT_MAX - digit) / 10)
                     e = INT_MAX;
                 else
-                    e = e*10+nch-'0';
+                    e = e * 10 + digit;
                 nch = get(ctx);
             }
             if((nch!=WEOF) && (nch < '0' || nch > '9')) unget(ctx);
@@ -891,10 +893,12 @@ static struct fpnum fpnum_parse_bnum(wchar_t (*get)(void *ctx), void (*unget)(vo
 
         if(nch>='0' && nch<='9') {
             while(nch>='0' && nch<='9') {
-                if(e>INT_MAX/10 || e*10>INT_MAX-nch+'0')
+                int digit = nch - '0';
+
+                if(e > (INT_MAX - digit) / 10)
                     e = INT_MAX;
                 else
-                    e = e*10+nch-'0';
+                    e = e * 10 + digit;
                 nch = get(ctx);
             }
             if(nch != WEOF) unget(ctx);
@@ -927,16 +931,17 @@ static struct fpnum fpnum_parse_bnum(wchar_t (*get)(void *ctx), void (*unget)(vo
     /* move decimal point to limb boundary */
     if(limb_digits==dp && b->b==b->e-1)
         return fpnum(sign, 0, b->data[bnum_idx(b, b->e-1)], FP_ROUND_ZERO);
-    off = (dp - limb_digits) % LIMB_DIGITS;
-    if(off < 0) off += LIMB_DIGITS;
-    if(off) bnum_mult(b, p10s[off]);
-
-    if(dp-1 > (ldouble ? DBL80_MAX_10_EXP : DBL_MAX_10_EXP))
+    /* Check the exponent before subtracting from a possibly saturated dp. */
+    if(dp > (ldouble ? DBL80_MAX_10_EXP : DBL_MAX_10_EXP) + 1)
         return fpnum(sign, INT_MAX, 1, FP_ROUND_ZERO);
     /* Count part of exponent stored in denormalized mantissa. */
     /* Increase exponent range to handle subnormals. */
-    if(dp-1 < (ldouble ? DBL80_MIN_10_EXP : DBL_MIN_10_EXP-DBL_DIG-18))
+    if(dp < (ldouble ? DBL80_MIN_10_EXP : DBL_MIN_10_EXP-DBL_DIG-18) + 1)
         return fpnum(sign, INT_MIN, 1, FP_ROUND_ZERO);
+
+    off = (dp - limb_digits) % LIMB_DIGITS;
+    if(off < 0) off += LIMB_DIGITS;
+    if(off) bnum_mult(b, p10s[off]);
 
     while(dp > 3*LIMB_DIGITS) {
         if(bnum_rshift(b, 9)) dp -= LIMB_DIGITS;
