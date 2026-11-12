@@ -1,7 +1,8 @@
 /*
  * Copyright 2025 Rémi Bernon for CodeWeavers
  *
- * Modified for W4AM, 2026-11-12: release retained map view entries.
+ * Modified for W4AM, 2026-11-12: release retained map view entries and fix
+ * map iterator GetMany count and advancement.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -339,22 +340,24 @@ static HRESULT WINAPI iterator_GetMany( IIterator_IKeyValuePair_HSTRING_IInspect
                                         IKeyValuePair_HSTRING_IInspectable **items, UINT *count )
 {
     struct iterator *impl = impl_from_IIterator_IKeyValuePair_HSTRING_IInspectable( iface );
+    UINT32 index, len;
     HRESULT hr;
-    int len;
 
     TRACE( "iface %p, items_size %u, items %p, count %p\n", iface, items_size, items, count );
 
     if (FAILED(hr = map_view_check_serial( impl->view ))) return hr;
-    if ((len = impl->view->size - impl->index) < 0) return E_BOUNDS;
+    index = impl->index;
+    if (index > impl->view->size) return E_BOUNDS;
+    len = min( items_size, impl->view->size - index );
     for (UINT32 i = 0; i < len; ++i)
     {
-        if (i >= items_size) break;
-        if (FAILED(hr = pair_create( impl->view->map->iids.pair, impl->view->entries + impl->index + i, items + i )))
+        if (FAILED(hr = pair_create( impl->view->map->iids.pair, impl->view->entries + index + i, items + i )))
         {
             while (i) IKeyValuePair_HSTRING_IInspectable_Release( items[--i] );
             return hr;
         }
     }
+    impl->index = index + len;
     *count = len;
     return S_OK;
 }
