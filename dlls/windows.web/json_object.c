@@ -463,6 +463,106 @@ static const struct IJsonObjectVtbl json_object_vtbl =
     json_object_GetNamedBoolean,
 };
 
+static HRESULT json_write_foreign_object( struct json_writer *writer, IJsonObject *object )
+{
+    IMap_HSTRING_IJsonValue *map = NULL;
+    IMapView_HSTRING_IJsonValue *view = NULL;
+    IIterable_IKeyValuePair_HSTRING_IJsonValue *iterable = NULL;
+    IIterator_IKeyValuePair_HSTRING_IJsonValue *iterator = NULL;
+    IKeyValuePair_HSTRING_IJsonValue *pair = NULL;
+    IJsonValue *value = NULL;
+    HSTRING key = NULL;
+    HSTRING *keys = NULL;
+    BYTE *used = NULL;
+    struct json_path path;
+    UINT32 size = ~0u, final_size = ~0u, i, capacity = 1, slot, hash, length, j;
+    const WCHAR *raw;
+    INT32 order;
+    boolean more = FALSE, current = FALSE;
+    HRESULT hr;
+
+    if (FAILED(hr = json_write_foreign_step( writer ))) return hr;
+    if (FAILED(hr = json_write_enter( writer, (IUnknown *)object, &path ))) return hr;
+    hr = IJsonObject_QueryInterface( object, &IID_IMap_HSTRING_IJsonValue, (void **)&map );
+    if (FAILED(hr)) { map = NULL; goto done; }
+    if (!map) { hr = E_FAIL; goto done; }
+    hr = IMap_HSTRING_IJsonValue_GetView( map, &view );
+    if (FAILED(hr)) { view = NULL; goto done; }
+    if (!view) { hr = E_FAIL; goto done; }
+    if (FAILED(hr = IMapView_HSTRING_IJsonValue_get_Size( view, &size ))) goto done;
+    if (size > JSON_FOREIGN_WORK_LIMIT - writer->foreign_work) { hr = E_NOTIMPL; goto done; }
+    while (capacity < size * 2) capacity *= 2;
+    if (!(keys = calloc( capacity, sizeof(*keys) )) || !(used = calloc( capacity, sizeof(*used) )))
+    { hr = E_OUTOFMEMORY; goto done; }
+    hr = IMapView_HSTRING_IJsonValue_QueryInterface( view,
+            &IID_IIterable_IKeyValuePair_HSTRING_IJsonValue, (void **)&iterable );
+    if (FAILED(hr)) { iterable = NULL; goto done; }
+    if (!iterable) { hr = E_FAIL; goto done; }
+    hr = IIterable_IKeyValuePair_HSTRING_IJsonValue_First( iterable, &iterator );
+    if (FAILED(hr)) { iterator = NULL; goto done; }
+    if (!iterator) { hr = E_FAIL; goto done; }
+    if (FAILED(hr = IIterator_IKeyValuePair_HSTRING_IJsonValue_get_HasCurrent( iterator, &more ))) goto done;
+    if (FAILED(hr = json_write( writer, L"{", 1 ))) goto done;
+    for (i = 0; i < size; ++i)
+    {
+        if (!more) { hr = E_FAIL; goto done; }
+        if (FAILED(hr = json_write_foreign_step( writer ))) goto done;
+        hr = IIterator_IKeyValuePair_HSTRING_IJsonValue_get_Current( iterator, &pair );
+        if (FAILED(hr)) { pair = NULL; goto done; }
+        if (!pair) { hr = E_FAIL; goto done; }
+        hr = IKeyValuePair_HSTRING_IJsonValue_get_Key( pair, &key );
+        if (FAILED(hr)) { key = NULL; goto done; }
+        /* A map cannot enumerate the same key twice, including NULL/empty
+         * HSTRING. Bound collision probes with the shared work budget too. */
+        raw = WindowsGetStringRawBuffer( key, &length );
+        for (j = 0, hash = 2166136261u; j < length; ++j) hash = (hash ^ raw[j]) * 16777619u;
+        slot = hash & (capacity - 1);
+        for (;;)
+        {
+            if (FAILED(hr = json_write_foreign_step( writer ))) goto done;
+            if (!used[slot]) break;
+            if (FAILED(hr = WindowsCompareStringOrdinal( keys[slot], key, &order ))) goto done;
+            if (!order) { hr = E_FAIL; goto done; }
+            slot = (slot + 1) & (capacity - 1);
+        }
+        hr = IKeyValuePair_HSTRING_IJsonValue_get_Value( pair, &value );
+        if (FAILED(hr)) { value = NULL; goto done; }
+        if (!value) { hr = E_FAIL; goto done; }
+        if (i && FAILED(hr = json_write( writer, L",", 1 ))) goto done;
+        if (FAILED(hr = json_write_string( writer, key ))) goto done;
+        if (FAILED(hr = json_write( writer, L":", 1 ))) goto done;
+        hr = json_write_value( writer, value );
+        IJsonValue_Release( value ); value = NULL;
+        keys[slot] = key; used[slot] = 1; key = NULL;
+        IKeyValuePair_HSTRING_IJsonValue_Release( pair ); pair = NULL;
+        if (FAILED(hr)) goto done;
+        more = current = FALSE;
+        if (FAILED(hr = IIterator_IKeyValuePair_HSTRING_IJsonValue_MoveNext( iterator, &more ))) goto done;
+        if (FAILED(hr = IIterator_IKeyValuePair_HSTRING_IJsonValue_get_HasCurrent( iterator, &current ))) goto done;
+        if (!!current != !!more) { hr = E_FAIL; goto done; }
+    }
+    /* An endless iterator cannot extend the captured size. A mutable view may
+     * report invalidation here; propagate it rather than retrying. Equal sizes
+     * alone do not establish an arbitrary foreign implementation's atomicity. */
+    if (more) { hr = E_FAIL; goto done; }
+    if (FAILED(hr = IMapView_HSTRING_IJsonValue_get_Size( view, &final_size ))) goto done;
+    if (final_size != size) { hr = E_FAIL; goto done; }
+    hr = json_write( writer, L"}", 1 );
+done:
+    if (value) IJsonValue_Release( value );
+    WindowsDeleteString( key );
+    if (keys && used) for (i = 0; i < capacity; ++i) if (used[i]) WindowsDeleteString( keys[i] );
+    free( used );
+    free( keys );
+    if (pair) IKeyValuePair_HSTRING_IJsonValue_Release( pair );
+    if (iterator) IIterator_IKeyValuePair_HSTRING_IJsonValue_Release( iterator );
+    if (iterable) IIterable_IKeyValuePair_HSTRING_IJsonValue_Release( iterable );
+    if (view) IMapView_HSTRING_IJsonValue_Release( view );
+    if (map) IMap_HSTRING_IJsonValue_Release( map );
+    json_write_leave( writer, &path );
+    return hr;
+}
+
 HRESULT json_write_object( struct json_writer *writer, IJsonObject *object )
 {
     IIterable_IKeyValuePair_HSTRING_IInspectable *iterable = NULL;
@@ -480,7 +580,7 @@ HRESULT json_write_object( struct json_writer *writer, IJsonObject *object )
     BOOL first = TRUE;
 
     /* Never interpret a foreign object's storage as our private struct. */
-    if (object->lpVtbl != &json_object_vtbl) return E_NOTIMPL;
+    if (object->lpVtbl != &json_object_vtbl) return json_write_foreign_object( writer, object );
     impl = impl_from_IJsonObject( object );
     if (FAILED(hr = json_write_enter( writer, (IUnknown *)object, &path ))) return hr;
     if (FAILED(hr = IMap_HSTRING_IInspectable_GetView( impl->members, &view ))) goto done;

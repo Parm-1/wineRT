@@ -16,6 +16,7 @@
 #include "winstring.h"
 #include "roapi.h"
 #define WIDL_using_Windows_Foundation
+#define WIDL_using_Windows_Foundation_Collections
 #include "windows.foundation.h"
 #define WIDL_using_Windows_Data_Json
 #include "windows.data.json.h"
@@ -378,7 +379,7 @@ static void test_object( IJsonValueStatics *statics )
     check_refusal( object_value, E_ABORT );
     foreign.getter_hr = S_OK;
     foreign.type = JsonValueType_Array;
-    check_refusal( object_value, E_NOTIMPL );
+    check_refusal( object_value, E_NOINTERFACE );
     ok( array_ref == 1, "Foreign array retained %ld references.\n", array_ref );
     foreign.type = JsonValueType_Boolean;
     foreign.mutate = object; foreign.key = key2; foreign.replacement = replacement;
@@ -580,6 +581,493 @@ static void test_nonfinite( IJsonValueStatics *statics )
     }
 }
 
+
+/* Independent public ABI fixtures. Every interface has its own typed subobject
+ * and vtable; IUnknown is a distinct controlling identity. These stack-owned
+ * fixtures borrow graph edges, but every successful returned COM pointer owns
+ * an AddRef. No Wine private layout, helper or serializer is reused. */
+enum collection_stage
+{
+    C_NONE, C_IDENTITY, C_COLLECTION_QI, C_VIEW, C_INITIAL_SIZE, C_ITERABLE,
+    C_FIRST, C_HAS_CURRENT, C_CURRENT, C_KEY, C_VALUE, C_NEXT, C_FINAL_SIZE,
+    C_GET_AT, C_GET_CONTAINER, C_PRIMITIVE
+};
+
+struct public_collection
+{
+    IUnknown identity;
+    IJsonValue value;
+    IJsonObject object;
+    IJsonArray array;
+    IMap_HSTRING_IJsonValue map;
+    IMapView_HSTRING_IJsonValue map_view;
+    IIterable_IKeyValuePair_HSTRING_IJsonValue iterable;
+    IIterator_IKeyValuePair_HSTRING_IJsonValue iterator;
+    IKeyValuePair_HSTRING_IJsonValue pair;
+    IVector_IJsonValue vector;
+    IVectorView_IJsonValue vector_view;
+    LONG refs;
+    JsonValueType type;
+    UINT32 size, count, position, size_calls, current_calls, next_calls, at_calls, stringify_calls;
+    HSTRING keys[4], string;
+    IJsonValue *values[4];
+    enum collection_stage fail, null_output;
+    HRESULT failure;
+    BOOL endless, contradict, final_resize;
+};
+
+static HRESULT collection_status( struct public_collection *c, enum collection_stage stage )
+{
+    ok( c->refs > 1, "Callback %u without a retained collection, refs %ld.\n", stage, c->refs );
+    return c->fail == stage ? c->failure : S_OK;
+}
+
+static HRESULT collection_query( struct public_collection *c, REFIID iid, void **out )
+{
+    enum collection_stage stage = C_NONE;
+    *out = NULL;
+    if (IsEqualGUID(iid, &IID_IUnknown)) { *out = &c->identity; stage = C_IDENTITY; }
+    else if (IsEqualGUID(iid, &IID_IInspectable) || IsEqualGUID(iid, &IID_IJsonValue)) *out = &c->value;
+    else if (IsEqualGUID(iid, &IID_IJsonObject) && c->type == JsonValueType_Object) *out = &c->object;
+    else if (IsEqualGUID(iid, &IID_IJsonArray) && c->type == JsonValueType_Array) *out = &c->array;
+    else if (IsEqualGUID(iid, &IID_IMap_HSTRING_IJsonValue) && c->type == JsonValueType_Object)
+    { *out = &c->map; stage = C_COLLECTION_QI; }
+    else if (IsEqualGUID(iid, &IID_IVector_IJsonValue) && c->type == JsonValueType_Array)
+    { *out = &c->vector; stage = C_COLLECTION_QI; }
+    else if (IsEqualGUID(iid, &IID_IMapView_HSTRING_IJsonValue)) *out = &c->map_view;
+    else if (IsEqualGUID(iid, &IID_IIterable_IKeyValuePair_HSTRING_IJsonValue))
+    { *out = &c->iterable; stage = C_ITERABLE; }
+    else if (IsEqualGUID(iid, &IID_IIterator_IKeyValuePair_HSTRING_IJsonValue)) *out = &c->iterator;
+    else if (IsEqualGUID(iid, &IID_IKeyValuePair_HSTRING_IJsonValue)) *out = &c->pair;
+    else if (IsEqualGUID(iid, &IID_IVectorView_IJsonValue)) *out = &c->vector_view;
+    else return E_NOINTERFACE;
+    if (stage && c->fail == stage) { *out = (void *)0xdeadbeef; return c->failure; }
+    if (stage && c->null_output == stage) { *out = NULL; return S_OK; }
+    InterlockedIncrement( &c->refs );
+    return S_OK;
+}
+
+#define COLLECTION_COMMON(prefix, type, member) \
+static struct public_collection *prefix##_impl( type *iface ) \
+{ return CONTAINING_RECORD(iface, struct public_collection, member); } \
+static HRESULT WINAPI prefix##_QueryInterface( type *iface, REFIID iid, void **out ) \
+{ return collection_query(prefix##_impl(iface), iid, out); } \
+static ULONG WINAPI prefix##_AddRef( type *iface ) \
+{ return InterlockedIncrement(&prefix##_impl(iface)->refs); } \
+static ULONG WINAPI prefix##_Release( type *iface ) \
+{ return InterlockedDecrement(&prefix##_impl(iface)->refs); } \
+static HRESULT WINAPI prefix##_GetIids( type *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; } \
+static HRESULT WINAPI prefix##_GetRuntimeClassName( type *iface, HSTRING *name ) { return E_NOTIMPL; } \
+static HRESULT WINAPI prefix##_GetTrustLevel( type *iface, TrustLevel *level ) { return E_NOTIMPL; }
+#define COLLECTION_INSPECTABLE(prefix) prefix##_QueryInterface, prefix##_AddRef, prefix##_Release, \
+    prefix##_GetIids, prefix##_GetRuntimeClassName, prefix##_GetTrustLevel
+
+static HRESULT WINAPI ci_QueryInterface( IUnknown *iface, REFIID iid, void **out )
+{ return collection_query(CONTAINING_RECORD(iface, struct public_collection, identity), iid, out); }
+static ULONG WINAPI ci_AddRef( IUnknown *iface )
+{ return InterlockedIncrement(&CONTAINING_RECORD(iface, struct public_collection, identity)->refs); }
+static ULONG WINAPI ci_Release( IUnknown *iface )
+{ return InterlockedDecrement(&CONTAINING_RECORD(iface, struct public_collection, identity)->refs); }
+static const IUnknownVtbl ci_vtbl = {ci_QueryInterface, ci_AddRef, ci_Release};
+
+COLLECTION_COMMON(cv, IJsonValue, value)
+static HRESULT WINAPI cv_get_ValueType( IJsonValue *iface, JsonValueType *out )
+{ *out = cv_impl(iface)->type; return S_OK; }
+static HRESULT WINAPI cv_Stringify( IJsonValue *iface, HSTRING *out )
+{ ++cv_impl(iface)->stringify_calls; return E_UNEXPECTED; }
+static HRESULT WINAPI cv_GetString( IJsonValue *iface, HSTRING *out )
+{
+    struct public_collection *c = cv_impl(iface);
+    HRESULT hr = collection_status(c, C_PRIMITIVE);
+    if (FAILED(hr)) { *out = (HSTRING)0xdeadbeef; return hr; }
+    return WindowsDuplicateString(c->string, out);
+}
+static HRESULT WINAPI cv_GetNumber( IJsonValue *iface, DOUBLE *out )
+{ HRESULT hr = collection_status(cv_impl(iface), C_PRIMITIVE); if (SUCCEEDED(hr)) *out = 0.5; return hr; }
+static HRESULT WINAPI cv_GetBoolean( IJsonValue *iface, boolean *out )
+{ HRESULT hr = collection_status(cv_impl(iface), C_PRIMITIVE); if (SUCCEEDED(hr)) *out = TRUE; return hr; }
+static HRESULT WINAPI cv_GetArray( IJsonValue *iface, IJsonArray **out )
+{
+    struct public_collection *c = cv_impl(iface);
+    HRESULT hr = collection_status(c, C_GET_CONTAINER);
+    if (FAILED(hr)) { *out = (IJsonArray *)0xdeadbeef; return hr; }
+    *out = NULL;
+    if (c->null_output != C_GET_CONTAINER) { *out = &c->array; IJsonArray_AddRef(*out); }
+    return S_OK;
+}
+static HRESULT WINAPI cv_GetObject( IJsonValue *iface, IJsonObject **out )
+{
+    struct public_collection *c = cv_impl(iface);
+    HRESULT hr = collection_status(c, C_GET_CONTAINER);
+    if (FAILED(hr)) { *out = (IJsonObject *)0xdeadbeef; return hr; }
+    *out = NULL;
+    if (c->null_output != C_GET_CONTAINER) { *out = &c->object; IJsonObject_AddRef(*out); }
+    return S_OK;
+}
+static const IJsonValueVtbl cv_vtbl = {COLLECTION_INSPECTABLE(cv), cv_get_ValueType, cv_Stringify,
+    cv_GetString, cv_GetNumber, cv_GetBoolean, cv_GetArray, cv_GetObject};
+
+COLLECTION_COMMON(co, IJsonObject, object)
+static HRESULT WINAPI co_GetNamedValue( IJsonObject *iface, HSTRING key, IJsonValue **out ) { return E_UNEXPECTED; }
+static HRESULT WINAPI co_SetNamedValue( IJsonObject *iface, HSTRING key, IJsonValue *value ) { return E_UNEXPECTED; }
+static HRESULT WINAPI co_GetNamedObject( IJsonObject *iface, HSTRING key, IJsonObject **out ) { return E_UNEXPECTED; }
+static HRESULT WINAPI co_GetNamedArray( IJsonObject *iface, HSTRING key, IJsonArray **out ) { return E_UNEXPECTED; }
+static HRESULT WINAPI co_GetNamedString( IJsonObject *iface, HSTRING key, HSTRING *out ) { return E_UNEXPECTED; }
+static HRESULT WINAPI co_GetNamedNumber( IJsonObject *iface, HSTRING key, DOUBLE *out ) { return E_UNEXPECTED; }
+static HRESULT WINAPI co_GetNamedBoolean( IJsonObject *iface, HSTRING key, boolean *out ) { return E_UNEXPECTED; }
+static const IJsonObjectVtbl co_vtbl = {COLLECTION_INSPECTABLE(co), co_GetNamedValue, co_SetNamedValue,
+    co_GetNamedObject, co_GetNamedArray, co_GetNamedString, co_GetNamedNumber, co_GetNamedBoolean};
+
+COLLECTION_COMMON(ca, IJsonArray, array)
+static HRESULT WINAPI ca_GetObjectAt( IJsonArray *iface, UINT32 i, IJsonObject **out ) { return E_UNEXPECTED; }
+static HRESULT WINAPI ca_GetArrayAt( IJsonArray *iface, UINT32 i, IJsonArray **out ) { return E_UNEXPECTED; }
+static HRESULT WINAPI ca_GetStringAt( IJsonArray *iface, UINT32 i, HSTRING *out ) { return E_UNEXPECTED; }
+static HRESULT WINAPI ca_GetNumberAt( IJsonArray *iface, UINT32 i, DOUBLE *out ) { return E_UNEXPECTED; }
+static HRESULT WINAPI ca_GetBooleanAt( IJsonArray *iface, UINT32 i, boolean *out ) { return E_UNEXPECTED; }
+static const IJsonArrayVtbl ca_vtbl = {COLLECTION_INSPECTABLE(ca), ca_GetObjectAt, ca_GetArrayAt,
+    ca_GetStringAt, ca_GetNumberAt, ca_GetBooleanAt};
+
+static HRESULT collection_size( struct public_collection *c, UINT32 *out )
+{
+    HRESULT hr = collection_status(c, c->size_calls++ ? C_FINAL_SIZE : C_INITIAL_SIZE);
+    if (SUCCEEDED(hr)) *out = c->size + (c->final_resize && c->size_calls > 1);
+    return hr;
+}
+COLLECTION_COMMON(cm, IMap_HSTRING_IJsonValue, map)
+static HRESULT WINAPI cm_Lookup( IMap_HSTRING_IJsonValue *iface, HSTRING key, IJsonValue **out ) { return E_UNEXPECTED; }
+static HRESULT WINAPI cm_get_Size( IMap_HSTRING_IJsonValue *iface, UINT32 *out ) { return E_UNEXPECTED; }
+static HRESULT WINAPI cm_HasKey( IMap_HSTRING_IJsonValue *iface, HSTRING key, boolean *out ) { return E_UNEXPECTED; }
+static HRESULT WINAPI cm_GetView( IMap_HSTRING_IJsonValue *iface, IMapView_HSTRING_IJsonValue **out )
+{
+    struct public_collection *c = cm_impl(iface);
+    HRESULT hr = collection_status(c, C_VIEW);
+    if (FAILED(hr)) { *out = (IMapView_HSTRING_IJsonValue *)0xdeadbeef; return hr; }
+    *out = NULL;
+    if (c->null_output != C_VIEW) { *out = &c->map_view; IMapView_HSTRING_IJsonValue_AddRef(*out); }
+    c->size_calls = 0;
+    return S_OK;
+}
+static HRESULT WINAPI cm_Insert( IMap_HSTRING_IJsonValue *iface, HSTRING k, IJsonValue *v, boolean *b ) { return E_UNEXPECTED; }
+static HRESULT WINAPI cm_Remove( IMap_HSTRING_IJsonValue *iface, HSTRING key ) { return E_UNEXPECTED; }
+static HRESULT WINAPI cm_Clear( IMap_HSTRING_IJsonValue *iface ) { return E_UNEXPECTED; }
+static const IMap_HSTRING_IJsonValueVtbl cm_vtbl = {COLLECTION_INSPECTABLE(cm), cm_Lookup, cm_get_Size,
+    cm_HasKey, cm_GetView, cm_Insert, cm_Remove, cm_Clear};
+
+COLLECTION_COMMON(cmv, IMapView_HSTRING_IJsonValue, map_view)
+static HRESULT WINAPI cmv_Lookup( IMapView_HSTRING_IJsonValue *iface, HSTRING k, IJsonValue **out ) { return E_UNEXPECTED; }
+static HRESULT WINAPI cmv_get_Size( IMapView_HSTRING_IJsonValue *iface, UINT32 *out ) { return collection_size(cmv_impl(iface), out); }
+static HRESULT WINAPI cmv_HasKey( IMapView_HSTRING_IJsonValue *iface, HSTRING k, boolean *out ) { return E_UNEXPECTED; }
+static HRESULT WINAPI cmv_Split( IMapView_HSTRING_IJsonValue *iface, IMapView_HSTRING_IJsonValue **a,
+        IMapView_HSTRING_IJsonValue **b ) { return E_UNEXPECTED; }
+static const IMapView_HSTRING_IJsonValueVtbl cmv_vtbl = {COLLECTION_INSPECTABLE(cmv), cmv_Lookup,
+    cmv_get_Size, cmv_HasKey, cmv_Split};
+
+COLLECTION_COMMON(ce, IIterable_IKeyValuePair_HSTRING_IJsonValue, iterable)
+static HRESULT WINAPI ce_First( IIterable_IKeyValuePair_HSTRING_IJsonValue *iface,
+        IIterator_IKeyValuePair_HSTRING_IJsonValue **out )
+{
+    struct public_collection *c = ce_impl(iface);
+    HRESULT hr = collection_status(c, C_FIRST);
+    if (FAILED(hr)) { *out = (IIterator_IKeyValuePair_HSTRING_IJsonValue *)0xdeadbeef; return hr; }
+    *out = NULL;
+    if (c->null_output != C_FIRST) { *out = &c->iterator; IIterator_IKeyValuePair_HSTRING_IJsonValue_AddRef(*out); }
+    c->position = 0;
+    return S_OK;
+}
+static const IIterable_IKeyValuePair_HSTRING_IJsonValueVtbl ce_vtbl = {COLLECTION_INSPECTABLE(ce), ce_First};
+
+COLLECTION_COMMON(ct, IIterator_IKeyValuePair_HSTRING_IJsonValue, iterator)
+static HRESULT WINAPI ct_get_Current( IIterator_IKeyValuePair_HSTRING_IJsonValue *iface,
+        IKeyValuePair_HSTRING_IJsonValue **out )
+{
+    struct public_collection *c = ct_impl(iface);
+    HRESULT hr = collection_status(c, C_CURRENT);
+    ++c->current_calls;
+    if (FAILED(hr)) { *out = (IKeyValuePair_HSTRING_IJsonValue *)0xdeadbeef; return hr; }
+    if (c->position >= c->count) return E_BOUNDS;
+    *out = NULL;
+    if (c->null_output != C_CURRENT) { *out = &c->pair; IKeyValuePair_HSTRING_IJsonValue_AddRef(*out); }
+    return S_OK;
+}
+static HRESULT WINAPI ct_get_HasCurrent( IIterator_IKeyValuePair_HSTRING_IJsonValue *iface, boolean *out )
+{
+    struct public_collection *c = ct_impl(iface);
+    HRESULT hr = collection_status(c, C_HAS_CURRENT);
+    if (SUCCEEDED(hr)) *out = c->endless || c->position < c->count;
+    return hr;
+}
+static HRESULT WINAPI ct_MoveNext( IIterator_IKeyValuePair_HSTRING_IJsonValue *iface, boolean *out )
+{
+    struct public_collection *c = ct_impl(iface);
+    HRESULT hr = collection_status(c, C_NEXT);
+    ++c->next_calls;
+    if (SUCCEEDED(hr)) { ++c->position; *out = (c->endless || c->position < c->count) ^ c->contradict; }
+    return hr;
+}
+static HRESULT WINAPI ct_GetMany( IIterator_IKeyValuePair_HSTRING_IJsonValue *iface, UINT32 n,
+        IKeyValuePair_HSTRING_IJsonValue **out, UINT32 *count ) { return E_UNEXPECTED; }
+static const IIterator_IKeyValuePair_HSTRING_IJsonValueVtbl ct_vtbl = {COLLECTION_INSPECTABLE(ct),
+    ct_get_Current, ct_get_HasCurrent, ct_MoveNext, ct_GetMany};
+
+COLLECTION_COMMON(cp, IKeyValuePair_HSTRING_IJsonValue, pair)
+static HRESULT WINAPI cp_get_Key( IKeyValuePair_HSTRING_IJsonValue *iface, HSTRING *out )
+{
+    struct public_collection *c = cp_impl(iface);
+    HRESULT hr = collection_status(c, C_KEY);
+    if (FAILED(hr)) { *out = (HSTRING)0xdeadbeef; return hr; }
+    return WindowsDuplicateString(c->keys[c->position], out);
+}
+static HRESULT WINAPI cp_get_Value( IKeyValuePair_HSTRING_IJsonValue *iface, IJsonValue **out )
+{
+    struct public_collection *c = cp_impl(iface);
+    HRESULT hr = collection_status(c, C_VALUE);
+    if (FAILED(hr)) { *out = (IJsonValue *)0xdeadbeef; return hr; }
+    *out = c->null_output == C_VALUE ? NULL : c->values[c->position];
+    if (*out) IJsonValue_AddRef(*out);
+    return S_OK;
+}
+static const IKeyValuePair_HSTRING_IJsonValueVtbl cp_vtbl = {COLLECTION_INSPECTABLE(cp), cp_get_Key, cp_get_Value};
+
+COLLECTION_COMMON(cx, IVector_IJsonValue, vector)
+static HRESULT WINAPI cx_GetAt( IVector_IJsonValue *iface, UINT32 i, IJsonValue **out ) { return E_UNEXPECTED; }
+static HRESULT WINAPI cx_get_Size( IVector_IJsonValue *iface, UINT32 *out ) { return E_UNEXPECTED; }
+static HRESULT WINAPI cx_GetView( IVector_IJsonValue *iface, IVectorView_IJsonValue **out )
+{
+    struct public_collection *c = cx_impl(iface);
+    HRESULT hr = collection_status(c, C_VIEW);
+    if (FAILED(hr)) { *out = (IVectorView_IJsonValue *)0xdeadbeef; return hr; }
+    *out = NULL;
+    if (c->null_output != C_VIEW) { *out = &c->vector_view; IVectorView_IJsonValue_AddRef(*out); }
+    c->size_calls = 0;
+    return S_OK;
+}
+static HRESULT WINAPI cx_IndexOf( IVector_IJsonValue *iface, IJsonValue *v, UINT32 *i, BOOLEAN *b ) { return E_UNEXPECTED; }
+static HRESULT WINAPI cx_SetAt( IVector_IJsonValue *iface, UINT32 i, IJsonValue *v ) { return E_UNEXPECTED; }
+static HRESULT WINAPI cx_InsertAt( IVector_IJsonValue *iface, UINT32 i, IJsonValue *v ) { return E_UNEXPECTED; }
+static HRESULT WINAPI cx_RemoveAt( IVector_IJsonValue *iface, UINT32 i ) { return E_UNEXPECTED; }
+static HRESULT WINAPI cx_Append( IVector_IJsonValue *iface, IJsonValue *v ) { return E_UNEXPECTED; }
+static HRESULT WINAPI cx_RemoveAtEnd( IVector_IJsonValue *iface ) { return E_UNEXPECTED; }
+static HRESULT WINAPI cx_Clear( IVector_IJsonValue *iface ) { return E_UNEXPECTED; }
+static HRESULT WINAPI cx_GetMany( IVector_IJsonValue *iface, UINT32 i, UINT32 n, IJsonValue **out, UINT32 *count ) { return E_UNEXPECTED; }
+static HRESULT WINAPI cx_ReplaceAll( IVector_IJsonValue *iface, UINT32 n, IJsonValue **out ) { return E_UNEXPECTED; }
+static const IVector_IJsonValueVtbl cx_vtbl = {COLLECTION_INSPECTABLE(cx), cx_GetAt, cx_get_Size, cx_GetView,
+    cx_IndexOf, cx_SetAt, cx_InsertAt, cx_RemoveAt, cx_Append, cx_RemoveAtEnd, cx_Clear, cx_GetMany, cx_ReplaceAll};
+
+COLLECTION_COMMON(cxv, IVectorView_IJsonValue, vector_view)
+static HRESULT WINAPI cxv_GetAt( IVectorView_IJsonValue *iface, UINT32 i, IJsonValue **out )
+{
+    struct public_collection *c = cxv_impl(iface);
+    HRESULT hr = collection_status(c, C_GET_AT);
+    ++c->at_calls;
+    if (FAILED(hr)) { *out = (IJsonValue *)0xdeadbeef; return hr; }
+    if (i >= c->count) return E_BOUNDS;
+    *out = c->null_output == C_GET_AT ? NULL : c->values[i];
+    if (*out) IJsonValue_AddRef(*out);
+    return S_OK;
+}
+static HRESULT WINAPI cxv_get_Size( IVectorView_IJsonValue *iface, UINT32 *out ) { return collection_size(cxv_impl(iface), out); }
+static HRESULT WINAPI cxv_IndexOf( IVectorView_IJsonValue *iface, IJsonValue *v, UINT32 *i, BOOLEAN *b ) { return E_UNEXPECTED; }
+static HRESULT WINAPI cxv_GetMany( IVectorView_IJsonValue *iface, UINT32 i, UINT32 n, IJsonValue **out, UINT32 *count ) { return E_UNEXPECTED; }
+static const IVectorView_IJsonValueVtbl cxv_vtbl = {COLLECTION_INSPECTABLE(cxv), cxv_GetAt, cxv_get_Size, cxv_IndexOf, cxv_GetMany};
+
+static void init_collection( struct public_collection *c, JsonValueType type )
+{
+    memset(c, 0, sizeof(*c));
+    c->identity.lpVtbl = &ci_vtbl;
+    c->value.lpVtbl = &cv_vtbl;
+    c->object.lpVtbl = &co_vtbl;
+    c->array.lpVtbl = &ca_vtbl;
+    c->map.lpVtbl = &cm_vtbl;
+    c->map_view.lpVtbl = &cmv_vtbl;
+    c->iterable.lpVtbl = &ce_vtbl;
+    c->iterator.lpVtbl = &ct_vtbl;
+    c->pair.lpVtbl = &cp_vtbl;
+    c->vector.lpVtbl = &cx_vtbl;
+    c->vector_view.lpVtbl = &cxv_vtbl;
+    c->refs = 1;
+    c->type = type;
+    c->failure = E_ABORT;
+}
+
+static void collection_case( IJsonValueStatics *statics, struct public_collection *c,
+        const WCHAR *expected, HRESULT failure )
+{
+    IJsonValue *root = parse(statics, L"{}");
+    IJsonObject *object = NULL;
+    HSTRING key = NULL;
+    HRESULT hr;
+
+    c->current_calls = c->next_calls = c->at_calls = 0;
+    if (!root) return;
+    hr = IJsonValue_GetObject(root, &object);
+    ok( hr == S_OK && object, "GetObject returned %#lx, %p.\n", hr, object );
+    if (FAILED(hr)) object = NULL;
+    if (!object || !make_string(L"foreign", 7, &key)) goto done;
+    hr = IJsonObject_SetNamedValue(object, key, &c->value);
+    ok( hr == S_OK, "Foreign insertion returned %#lx.\n", hr );
+    if (FAILED(hr)) goto done;
+    if (expected) check_text(root, expected);
+    else check_refusal(root, failure);
+done:
+    WindowsDeleteString(key);
+    if (object) IJsonObject_Release(object);
+    IJsonValue_Release(root);
+    ok( c->refs == 1, "Collection leaked %ld references, stage %u/%u.\n", c->refs, c->fail, c->null_output );
+    ok( !c->stringify_calls, "Called foreign Stringify %u times.\n", c->stringify_calls );
+}
+
+static void test_public_collections( IJsonValueStatics *statics )
+{
+    static const enum collection_stage object_failures[] = {C_IDENTITY, C_COLLECTION_QI, C_VIEW,
+        C_INITIAL_SIZE, C_ITERABLE, C_FIRST, C_HAS_CURRENT, C_CURRENT, C_KEY, C_VALUE, C_NEXT, C_FINAL_SIZE};
+    static const enum collection_stage object_nulls[] = {C_IDENTITY, C_COLLECTION_QI, C_VIEW, C_ITERABLE,
+        C_FIRST, C_CURRENT, C_VALUE};
+    static const enum collection_stage array_failures[] = {C_IDENTITY, C_COLLECTION_QI, C_VIEW,
+        C_INITIAL_SIZE, C_GET_AT, C_FINAL_SIZE, C_GET_CONTAINER};
+    static const enum collection_stage array_nulls[] = {C_IDENTITY, C_COLLECTION_QI, C_VIEW, C_GET_AT};
+    static const WCHAR escaped[] = {'k', 0, '"'};
+    struct public_collection object, array, primitive, empty, branching[17];
+    UINT32 calls;
+    IUnknown *a = NULL, *b = NULL;
+    HSTRING key = NULL, key2 = NULL, escaped_key = NULL;
+    unsigned int i;
+    HRESULT hr;
+
+    /* Native handling of caller-provided containers/errors is unmeasured. */
+    if (strcmp(winetest_platform, "wine")) return;
+    init_collection(&object, JsonValueType_Object);
+    init_collection(&array, JsonValueType_Array);
+    init_collection(&empty, JsonValueType_Array);
+    init_collection(&primitive, JsonValueType_Boolean);
+    if (!make_string(L"a", 1, &key) || !make_string(L"b", 1, &key2) ||
+        !make_string(escaped, ARRAY_SIZE(escaped), &escaped_key)) goto done;
+    object.keys[0] = key; object.keys[1] = key2;
+    object.size = object.count = 1; object.values[0] = &array.value;
+    array.size = array.count = 1; array.values[0] = &primitive.value;
+    hr = IJsonObject_QueryInterface(&object.object, &IID_IUnknown, (void **)&a);
+    ok( hr == S_OK && a == &object.identity, "Object identity failed %#lx, %p.\n", hr, a );
+    if (FAILED(hr)) a = NULL;
+    hr = IMap_HSTRING_IJsonValue_QueryInterface(&object.map, &IID_IUnknown, (void **)&b);
+    ok( hr == S_OK && b == a, "Typed map controlling identity differs.\n" );
+    if (FAILED(hr)) b = NULL;
+    if (b) IUnknown_Release(b);
+    if (a) IUnknown_Release(a);
+    collection_case(statics, &object, L"{\"foreign\":{\"a\":[true]}}", S_OK);
+    collection_case(statics, &array, L"{\"foreign\":[true]}", S_OK);
+    array.values[0] = &object.value;
+    object.values[0] = &primitive.value;
+    collection_case(statics, &array, L"{\"foreign\":[{\"a\":true}]}", S_OK);
+    object.values[0] = &array.value; array.values[0] = &primitive.value;
+    primitive.type = JsonValueType_String; /* NULL HSTRING is a valid empty string. */
+    object.keys[0] = escaped_key;
+    collection_case(statics, &object, L"{\"foreign\":{\"k\\u0000\\\"\":[\"\"]}}", S_OK);
+    primitive.string = escaped_key; object.keys[0] = key;
+    collection_case(statics, &object, L"{\"foreign\":{\"a\":[\"k\\u0000\\\"\"]}}", S_OK);
+    primitive.string = NULL;
+    object.keys[0] = NULL; primitive.type = JsonValueType_Number;
+    collection_case(statics, &object, L"{\"foreign\":{\"\":[0.5]}}", S_OK);
+    primitive.type = JsonValueType_Null;
+    collection_case(statics, &array, L"{\"foreign\":[null]}", S_OK);
+    primitive.type = JsonValueType_Boolean; object.keys[0] = key;
+    collection_case(statics, &empty, L"{\"foreign\":[]}", S_OK);
+    object.size = object.count = 0;
+    collection_case(statics, &object, L"{\"foreign\":{}}", S_OK);
+    object.size = object.count = 2;
+    object.values[0] = object.values[1] = &empty.value;
+    collection_case(statics, &object, L"{\"foreign\":{\"a\":[],\"b\":[]}}", S_OK);
+    object.size = object.count = 1; object.values[0] = &array.value;
+    array.values[0] = &object.value;
+    collection_case(statics, &object, NULL, E_NOTIMPL); /* Explicit object-array cycle. */
+    array.values[0] = &array.value;
+    collection_case(statics, &array, NULL, E_NOTIMPL); /* Same identity, different subobject. */
+    array.values[0] = &primitive.value;
+
+    for (i = 0; i < ARRAY_SIZE(object_failures); ++i)
+    {
+        object.fail = object_failures[i];
+        collection_case(statics, &object, NULL, E_ABORT);
+    }
+    object.fail = C_NONE;
+    for (i = 0; i < ARRAY_SIZE(object_nulls); ++i)
+    {
+        object.null_output = object_nulls[i];
+        collection_case(statics, &object, NULL, E_FAIL);
+    }
+    object.null_output = C_NONE;
+    for (i = 0; i < ARRAY_SIZE(array_failures); ++i)
+    {
+        array.fail = array_failures[i];
+        collection_case(statics, &array, NULL, E_ABORT);
+    }
+    array.fail = C_NONE;
+    for (i = 0; i < ARRAY_SIZE(array_nulls); ++i)
+    {
+        array.null_output = array_nulls[i];
+        collection_case(statics, &array, NULL, E_FAIL);
+    }
+    array.null_output = C_NONE;
+    object.failure = array.failure = E_CHANGED_STATE;
+    object.fail = C_FINAL_SIZE;
+    collection_case(statics, &object, NULL, E_CHANGED_STATE);
+    object.fail = C_NONE; array.fail = C_FINAL_SIZE;
+    collection_case(statics, &array, NULL, E_CHANGED_STATE);
+    array.fail = C_NONE;
+    object.final_resize = TRUE;
+    collection_case(statics, &object, NULL, E_FAIL);
+    object.final_resize = FALSE; array.final_resize = TRUE;
+    collection_case(statics, &array, NULL, E_FAIL);
+    array.final_resize = FALSE;
+    object.size = 2; /* Iterator exhausts before captured size. */
+    collection_case(statics, &object, NULL, E_FAIL);
+    object.size = 1; object.endless = TRUE;
+    collection_case(statics, &object, NULL, E_FAIL);
+    ok( object.current_calls == 1 && object.next_calls == 1,
+        "Endless iterator was not bounded: %u/%u.\n", object.current_calls, object.next_calls );
+    object.endless = FALSE; object.contradict = TRUE;
+    collection_case(statics, &object, NULL, E_FAIL);
+    object.contradict = FALSE;
+    object.size = object.count = 2; object.keys[1] = key;
+    collection_case(statics, &object, NULL, E_FAIL); /* Duplicate map key. */
+    object.keys[1] = key2; object.size = object.count = 1;
+    array.size = 2;
+    collection_case(statics, &array, NULL, E_BOUNDS);
+    array.size = 1;
+    primitive.fail = C_PRIMITIVE;
+    collection_case(statics, &object, NULL, E_ABORT);
+    primitive.fail = C_NONE;
+    primitive.type = (JsonValueType)99;
+    collection_case(statics, &array, NULL, E_NOTIMPL);
+    primitive.type = JsonValueType_Boolean;
+    /* An excessive advertised size must be refused before Current/GetAt. */
+    object.size = array.size = 65537;
+    collection_case(statics, &object, NULL, E_NOTIMPL);
+    collection_case(statics, &array, NULL, E_NOTIMPL);
+    ok( !object.current_calls && !array.at_calls, "Oversized collection was traversed.\n" );
+    object.size = array.size = 1;
+    for (i = 0; i < ARRAY_SIZE(branching); ++i)
+    {
+        init_collection(&branching[i], JsonValueType_Array);
+        branching[i].size = branching[i].count = 2;
+        branching[i].values[0] = branching[i].values[1] =
+            i + 1 < ARRAY_SIZE(branching) ? &branching[i + 1].value : &primitive.value;
+    }
+    /* Repeated shared children consume the same budget, not a per-view reset. */
+    collection_case(statics, &branching[0], NULL, E_NOTIMPL);
+    for (i = 0, calls = 0; i < ARRAY_SIZE(branching); ++i)
+    {
+        calls += branching[i].at_calls;
+        ok( branching[i].refs == 1, "Shared branch %u leaked %ld refs.\n", i, branching[i].refs );
+    }
+    ok( calls && calls <= 65536, "Shared work was not bounded: %u.\n", calls );
+    collection_case(statics, &object, L"{\"foreign\":{\"a\":[true]}}", S_OK); /* Recovery, no retained path. */
+done:
+    WindowsDeleteString(escaped_key); WindowsDeleteString(key2); WindowsDeleteString(key);
+    ok( object.refs == 1 && array.refs == 1 && primitive.refs == 1 && empty.refs == 1,
+        "Fixture refs %ld/%ld/%ld/%ld.\n", object.refs, array.refs, primitive.refs, empty.refs );
+    ok( !object.stringify_calls && !array.stringify_calls && !primitive.stringify_calls && !empty.stringify_calls,
+        "Foreign Stringify was invoked.\n" );
+}
+
 START_TEST(json_stringify)
 {
     IJsonValueStatics *statics = NULL;
@@ -602,6 +1090,7 @@ START_TEST(json_stringify)
             test_array( statics );
             test_array_policy( statics );
             test_nonfinite( statics );
+            test_public_collections( statics );
             IJsonValueStatics_Release( statics );
         }
         else win_skip("JsonValue statics unavailable: %#lx.\n", hr);

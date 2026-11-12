@@ -378,7 +378,9 @@ HRESULT json_write_enter( struct json_writer *writer, IUnknown *object, struct j
 
     /* A safety refusal, not a native depth or cycle HRESULT contract. */
     if (writer->depth == 256) return E_NOTIMPL;
+    path->identity = NULL;
     if (FAILED(hr = IUnknown_QueryInterface( object, &IID_IUnknown, (void **)&path->identity ))) return hr;
+    if (!path->identity) return E_FAIL;
     for (ancestor = writer->path; ancestor; ancestor = ancestor->parent)
     {
         if (ancestor->identity != path->identity) continue;
@@ -388,6 +390,13 @@ HRESULT json_write_enter( struct json_writer *writer, IUnknown *object, struct j
     path->parent = writer->path;
     writer->path = path;
     ++writer->depth;
+    return S_OK;
+}
+
+HRESULT json_write_foreign_step( struct json_writer *writer )
+{
+    if (writer->foreign_work == JSON_FOREIGN_WORK_LIMIT) return E_NOTIMPL;
+    ++writer->foreign_work;
     return S_OK;
 }
 
@@ -434,10 +443,10 @@ HRESULT json_write_value( struct json_writer *writer, IJsonValue *value )
 {
     IJsonObject *object = NULL;
     IJsonArray *array = NULL;
-    JsonValueType type;
+    JsonValueType type = -1;
     HSTRING string = NULL;
-    double number;
-    boolean boolean_value;
+    double number = NAN;
+    boolean boolean_value = FALSE;
     HRESULT hr;
 
     /* A null COM pointer is not evidence of a JsonValueType_Null value. */
