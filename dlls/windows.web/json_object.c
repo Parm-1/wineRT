@@ -395,6 +395,7 @@ static const struct IJsonObjectVtbl json_object_vtbl =
 struct json_object_statics
 {
     IActivationFactory IActivationFactory_iface;
+    IJsonObjectStatics IJsonObjectStatics_iface;
     LONG ref;
 };
 
@@ -416,6 +417,13 @@ static HRESULT WINAPI factory_QueryInterface( IActivationFactory *iface, REFIID 
     {
         *out = &impl->IActivationFactory_iface;
         IInspectable_AddRef( *out );
+        return S_OK;
+    }
+
+    if (IsEqualGUID( iid, &IID_IJsonObjectStatics ))
+    {
+        *out = &impl->IJsonObjectStatics_iface;
+        IJsonObjectStatics_AddRef( &impl->IJsonObjectStatics_iface );
         return S_OK;
     }
 
@@ -504,9 +512,58 @@ static const struct IActivationFactoryVtbl factory_vtbl =
     factory_ActivateInstance,
 };
 
+DEFINE_IINSPECTABLE( json_object_statics, IJsonObjectStatics, struct json_object_statics, IActivationFactory_iface )
+
+static HRESULT WINAPI json_object_statics_Parse( IJsonObjectStatics *iface, HSTRING input, IJsonObject **value )
+{
+    IJsonValueStatics *statics;
+    IJsonValue *parsed = NULL;
+    JsonValueType type;
+    HRESULT hr;
+
+    TRACE( "iface %p, input %s, value %p.\n", iface, debugstr_hstring( input ), value );
+
+    /* Safe Wine failure policy; native output mutation is not yet qualified. */
+    if (!value) return E_POINTER;
+    *value = NULL;
+    hr = IActivationFactory_QueryInterface( json_value_factory, &IID_IJsonValueStatics, (void **)&statics );
+    if (FAILED(hr)) return hr;
+    hr = IJsonValueStatics_Parse( statics, input, &parsed );
+    IJsonValueStatics_Release( statics );
+    if (FAILED(hr)) return hr;
+
+    hr = IJsonValue_get_ValueType( parsed, &type );
+    if (SUCCEEDED(hr))
+        hr = type == JsonValueType_Object ? IJsonValue_GetObject( parsed, value ) : WEB_E_INVALID_JSON_STRING;
+    /* GetObject acquires the returned object's reference before this release. */
+    IJsonValue_Release( parsed );
+    return hr;
+}
+
+static HRESULT WINAPI json_object_statics_TryParse( IJsonObjectStatics *iface, HSTRING input,
+        IJsonObject **result, boolean *succeeded )
+{
+    FIXME( "iface %p, input %s, result %p, succeeded %p stub!\n", iface, debugstr_hstring( input ), result, succeeded );
+    /* Failure-result object semantics remain unqualified. */
+    return E_NOTIMPL;
+}
+
+static const struct IJsonObjectStaticsVtbl json_object_statics_vtbl =
+{
+    json_object_statics_QueryInterface,
+    json_object_statics_AddRef,
+    json_object_statics_Release,
+    json_object_statics_GetIids,
+    json_object_statics_GetRuntimeClassName,
+    json_object_statics_GetTrustLevel,
+    json_object_statics_Parse,
+    json_object_statics_TryParse,
+};
+
 static struct json_object_statics json_object_statics =
 {
     {&factory_vtbl},
+    {&json_object_statics_vtbl},
     1,
 };
 

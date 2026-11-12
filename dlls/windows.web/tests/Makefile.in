@@ -5,4 +5,5 @@ SOURCES = \
 	json_defaults.c \
 	json_lifetime.c \
 	json_parser.c \
+	json_statics.c \
 	web.c
