@@ -1,6 +1,8 @@
 /*
  * Copyright 2025 Rémi Bernon for CodeWeavers
  *
+ * Modified for W4AM, 2026-11-12: release retained map view entries.
+ *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
  * License as published by the Free Software Foundation; either
@@ -421,6 +423,7 @@ static ULONG WINAPI map_view_Release( IMapView_HSTRING_IInspectable *iface )
 
     if (!ref)
     {
+        while (impl->size) map_entry_clear( impl->entries + --impl->size );
         IMap_HSTRING_IInspectable_Release( &impl->map->IMap_HSTRING_IInspectable_iface );
         free( impl );
     }
