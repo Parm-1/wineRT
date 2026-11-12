@@ -4,7 +4,7 @@
  *
  * Modified for W4AM, 2026-10-22 and 2026-10-23: check returned array ownership
  * and identify the distribution changes.
- * Modified for W4AM, 2026-11-12: cover map view value cleanup.
+ * Modified for W4AM, 2026-11-12: cover map view value cleanup and iterator GetMany.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1703,6 +1703,217 @@ done:
 }
 
 
+static void check_map_getmany_pair( IKeyValuePair_HSTRING_IInspectable *pair, HSTRING *keys,
+                                   unsigned int *seen )
+{
+    IInspectable *inspectable = NULL;
+    IPropertyValue *property = NULL;
+    HSTRING key = NULL;
+    UINT32 value = 0;
+    unsigned int i;
+    HRESULT hr;
+    INT32 order;
+
+    hr = IKeyValuePair_HSTRING_IInspectable_get_Key( pair, &key );
+    ok( hr == S_OK, "get_Key failed, hr %#lx.\n", hr );
+    if (FAILED(hr)) return;
+    for (i = 0; i < 3; ++i)
+    {
+        hr = WindowsCompareStringOrdinal( key, keys[i], &order );
+        ok( hr == S_OK, "WindowsCompareStringOrdinal failed, hr %#lx.\n", hr );
+        if (SUCCEEDED(hr) && !order) break;
+    }
+    WindowsDeleteString( key );
+    ok( i < 3, "Unexpected pair key.\n" );
+    if (i == 3) return;
+    ok( !(*seen & (1u << i)), "Duplicate entry %u.\n", i );
+    *seen |= 1u << i;
+
+    hr = IKeyValuePair_HSTRING_IInspectable_get_Value( pair, &inspectable );
+    ok( hr == S_OK, "get_Value failed, hr %#lx.\n", hr );
+    ok( !!inspectable, "No pair value.\n" );
+    if (FAILED(hr) || !inspectable) return;
+    hr = IInspectable_QueryInterface( inspectable, &IID_IPropertyValue, (void **)&property );
+    IInspectable_Release( inspectable );
+    ok( hr == S_OK, "QueryInterface failed, hr %#lx.\n", hr );
+    if (FAILED(hr)) return;
+    hr = IPropertyValue_GetUInt32( property, &value );
+    ok( hr == S_OK, "GetUInt32 failed, hr %#lx.\n", hr );
+    ok( value == 1000 + i, "Entry %u has value %u.\n", i, value );
+    IPropertyValue_Release( property );
+}
+
+static void test_map_getmany(void)
+{
+    static const struct
+    {
+        UINT32 capacities[7];
+        unsigned int calls;
+    }
+    tests[] =
+    {
+        {{0, 1, 0, 1, 1, 4, 0}, 7},
+        {{0, 4, 4, 0}, 4},
+        {{0, 3, 4, 0}, 4},
+    };
+    IActivationFactory *factory = NULL;
+    IPropertyValueStatics *statics = NULL;
+    IMap_HSTRING_IInspectable *map = NULL;
+    IIterable_IKeyValuePair_HSTRING_IInspectable *iterable = NULL;
+    IIterator_IKeyValuePair_HSTRING_IInspectable *iterator = NULL;
+    IInspectable *inspectable;
+    HSTRING name, keys[3] = {0};
+    unsigned int mode, call, i, seen, consumed;
+    boolean replaced, has_current;
+    HRESULT hr;
+
+    hr = RoInitialize( RO_INIT_MULTITHREADED );
+    ok( hr == S_OK, "RoInitialize failed, hr %#lx.\n", hr );
+    if (FAILED(hr)) return;
+    hr = get_activation_factory( RuntimeClass_Windows_Foundation_Collections_PropertySet, &factory );
+    if (FAILED(hr)) goto done;
+    hr = WindowsCreateString( RuntimeClass_Windows_Foundation_PropertyValue,
+                             wcslen( RuntimeClass_Windows_Foundation_PropertyValue ), &name );
+    ok( hr == S_OK, "WindowsCreateString failed, hr %#lx.\n", hr );
+    if (FAILED(hr)) goto done;
+    hr = RoGetActivationFactory( name, &IID_IPropertyValueStatics, (void **)&statics );
+    WindowsDeleteString( name );
+    ok( hr == S_OK, "RoGetActivationFactory failed, hr %#lx.\n", hr );
+    if (FAILED(hr)) goto done;
+    hr = IActivationFactory_ActivateInstance( factory, &inspectable );
+    ok( hr == S_OK, "ActivateInstance failed, hr %#lx.\n", hr );
+    if (FAILED(hr)) goto done;
+    hr = IInspectable_QueryInterface( inspectable, &IID_IMap_HSTRING_IInspectable, (void **)&map );
+    IInspectable_Release( inspectable );
+    ok( hr == S_OK, "QueryInterface failed, hr %#lx.\n", hr );
+    if (FAILED(hr)) goto done;
+    for (i = 0; i < ARRAY_SIZE(keys); ++i)
+    {
+        WCHAR key[] = L"a";
+
+        key[0] += i;
+        hr = WindowsCreateString( key, 1, &keys[i] );
+        ok( hr == S_OK, "WindowsCreateString failed, hr %#lx.\n", hr );
+        if (FAILED(hr)) goto done;
+        hr = IPropertyValueStatics_CreateUInt32( statics, 1000 + i, &inspectable );
+        ok( hr == S_OK, "CreateUInt32 failed, hr %#lx.\n", hr );
+        if (FAILED(hr)) goto done;
+        hr = IMap_HSTRING_IInspectable_Insert( map, keys[i], inspectable, &replaced );
+        IInspectable_Release( inspectable );
+        ok( hr == S_OK, "Insert failed, hr %#lx.\n", hr );
+        if (FAILED(hr)) goto done;
+        ok( !replaced, "Unexpected replacement.\n" );
+    }
+    hr = IMap_HSTRING_IInspectable_QueryInterface( map,
+            &IID_IIterable_IKeyValuePair_HSTRING_IInspectable, (void **)&iterable );
+    ok( hr == S_OK, "QueryInterface failed, hr %#lx.\n", hr );
+    if (FAILED(hr)) goto done;
+
+    for (mode = 0; mode < ARRAY_SIZE(tests); ++mode)
+    {
+        winetest_push_context( "mode %u", mode );
+        hr = IIterable_IKeyValuePair_HSTRING_IInspectable_First( iterable, &iterator );
+        ok( hr == S_OK, "First failed, hr %#lx.\n", hr );
+        if (FAILED(hr))
+        {
+            winetest_pop_context();
+            goto done;
+        }
+        seen = consumed = 0;
+        for (call = 0; call < tests[mode].calls; ++call)
+        {
+            IKeyValuePair_HSTRING_IInspectable *items[4] = {0}, *current = NULL;
+            HSTRING current_key = NULL, key = NULL;
+            UINT32 capacity = tests[mode].capacities[call], expected = min( capacity, 3 - consumed );
+            UINT count = 0xdeadbeef;
+            INT32 order;
+            HRESULT many_hr;
+
+            winetest_push_context( "call %u, capacity %u", call, capacity );
+            hr = IIterator_IKeyValuePair_HSTRING_IInspectable_get_HasCurrent( iterator, &has_current );
+            ok( hr == S_OK, "get_HasCurrent failed, hr %#lx.\n", hr );
+            ok( has_current == (consumed < 3), "Unexpected HasCurrent %u.\n", has_current );
+            if (consumed < 3)
+            {
+                hr = IIterator_IKeyValuePair_HSTRING_IInspectable_get_Current( iterator, &current );
+                ok( hr == S_OK, "get_Current failed, hr %#lx.\n", hr );
+                if (SUCCEEDED(hr) && current)
+                {
+                    hr = IKeyValuePair_HSTRING_IInspectable_get_Key( current, &current_key );
+                    ok( hr == S_OK, "get_Key failed, hr %#lx.\n", hr );
+                    IKeyValuePair_HSTRING_IInspectable_Release( current );
+                    current = NULL;
+                }
+            }
+            hr = many_hr = IIterator_IKeyValuePair_HSTRING_IInspectable_GetMany( iterator, capacity, items, &count );
+            ok( hr == S_OK, "GetMany failed, hr %#lx.\n", hr );
+            if (SUCCEEDED(hr))
+            {
+                ok( count <= capacity, "Count %u exceeds capacity %u.\n", count, capacity );
+                ok( count == expected, "Got count %u, expected %u.\n", count, expected );
+                /* Keep a faulty count from making the regression read beyond its buffer. */
+                for (i = 0; i < min( count, capacity ); ++i)
+                {
+                    ok( !!items[i], "Uninitialized pair %u.\n", i );
+                    if (items[i]) check_map_getmany_pair( items[i], keys, &seen );
+                }
+                if (count && capacity && items[0] && current_key)
+                {
+                    hr = IKeyValuePair_HSTRING_IInspectable_get_Key( items[0], &key );
+                    ok( hr == S_OK, "get_Key failed, hr %#lx.\n", hr );
+                    if (SUCCEEDED(hr))
+                    {
+                        hr = WindowsCompareStringOrdinal( current_key, key, &order );
+                        ok( hr == S_OK, "WindowsCompareStringOrdinal failed, hr %#lx.\n", hr );
+                        ok( !order, "GetMany did not start at Current.\n" );
+                    }
+                    WindowsDeleteString( key );
+                }
+                if (!capacity && consumed < 3 && current_key)
+                {
+                    hr = IIterator_IKeyValuePair_HSTRING_IInspectable_get_Current( iterator, &current );
+                    ok( hr == S_OK, "get_Current failed, hr %#lx.\n", hr );
+                    if (SUCCEEDED(hr) && current)
+                    {
+                        hr = IKeyValuePair_HSTRING_IInspectable_get_Key( current, &key );
+                        ok( hr == S_OK, "get_Key failed, hr %#lx.\n", hr );
+                        if (SUCCEEDED(hr))
+                        {
+                            hr = WindowsCompareStringOrdinal( current_key, key, &order );
+                            ok( hr == S_OK, "WindowsCompareStringOrdinal failed, hr %#lx.\n", hr );
+                            ok( !order, "Zero capacity advanced Current.\n" );
+                        }
+                        WindowsDeleteString( key );
+                        IKeyValuePair_HSTRING_IInspectable_Release( current );
+                    }
+                }
+            }
+            WindowsDeleteString( current_key );
+            /* Release every returned reference without asserting unused-slot behavior. */
+            if (SUCCEEDED(many_hr))
+                for (i = 0; i < capacity; ++i)
+                    if (items[i]) IKeyValuePair_HSTRING_IInspectable_Release( items[i] );
+            consumed += expected;
+            hr = IIterator_IKeyValuePair_HSTRING_IInspectable_get_HasCurrent( iterator, &has_current );
+            ok( hr == S_OK, "get_HasCurrent failed, hr %#lx.\n", hr );
+            ok( has_current == (consumed < 3), "Unexpected HasCurrent %u.\n", has_current );
+            winetest_pop_context();
+        }
+        ok( seen == 7, "Got entries mask %#x.\n", seen );
+        IIterator_IKeyValuePair_HSTRING_IInspectable_Release( iterator );
+        iterator = NULL;
+        winetest_pop_context();
+    }
+done:
+    if (iterator) IIterator_IKeyValuePair_HSTRING_IInspectable_Release( iterator );
+    if (iterable) IIterable_IKeyValuePair_HSTRING_IInspectable_Release( iterable );
+    if (map) IMap_HSTRING_IInspectable_Release( map );
+    if (statics) IPropertyValueStatics_Release( statics );
+    if (factory) IActivationFactory_Release( factory );
+    for (i = 0; i < ARRAY_SIZE(keys); ++i) WindowsDeleteString( keys[i] );
+    RoUninitialize();
+}
+
 static void test_IPropertySet(void)
 {
     static const WCHAR *class_name = RuntimeClass_Windows_Foundation_Collections_PropertySet;
@@ -2174,5 +2385,6 @@ START_TEST(wintypes)
     test_RoResolveNamespace();
     test_IPropertySet();
     test_map_view_release();
+    test_map_getmany();
     test_DataWriter();
 }
