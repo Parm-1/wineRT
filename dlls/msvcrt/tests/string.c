@@ -110,6 +110,7 @@ static size_t (__cdecl *p_mbrtowc)(wchar_t*, const char*, size_t, mbstate_t*);
 static int (__cdecl *p__atodbl_l)(_CRT_DOUBLE*,char*,_locale_t);
 static double (__cdecl *p__atof_l)(const char*,_locale_t);
 static double (__cdecl *p__strtod_l)(const char *,char**,_locale_t);
+static double (__cdecl *p__wcstod_l)(const wchar_t *,wchar_t**,_locale_t);
 static int (__cdecl *p__strnset_s)(char*,size_t,int,size_t);
 static int (__cdecl *p__wcsnset_s)(wchar_t*,size_t,wchar_t,size_t);
 static int (__cdecl *p__wcsset_s)(wchar_t*,size_t,wchar_t);
@@ -2164,6 +2165,54 @@ static void test__strtod(void)
     errno = 0xdeadbeef;
     strtod("-1d309", NULL);
     ok(errno == ERANGE, "errno = %x\n", errno);
+}
+
+static void test_strtod_exponent(void)
+{
+    static const struct {
+        const char *str;
+        const wchar_t *wstr;
+        double value;
+    } tests[] = {
+        { "1e2147483647!", L"1e2147483647!", INFINITY },
+        { "-1e2147483647!", L"-1e2147483647!", -INFINITY },
+        { "1e2147483648!", L"1e2147483648!", INFINITY },
+        { "0.01e-2147483647!", L"0.01e-2147483647!", 0.0 },
+        { "-0.01e-2147483647!", L"-0.01e-2147483647!", -0.0 },
+        { "1e-2147483648!", L"1e-2147483648!", 0.0 },
+        { "0e2147483647!", L"0e2147483647!", 0.0 },
+        { "-0e2147483647!", L"-0e2147483647!", -0.0 },
+        { "0e-2147483648!", L"0e-2147483648!", 0.0 },
+        { "-0e-2147483648!", L"-0e-2147483648!", -0.0 },
+        { "1.7976931348623158e308!", L"1.7976931348623158e308!", DBL_MAX },
+        { "2.2250738585072014e-308!", L"2.2250738585072014e-308!", DBL_MIN },
+    };
+    wchar_t *wend;
+    char *end;
+    double d;
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE(tests); ++i)
+    {
+        d = strtod(tests[i].str, &end);
+        ok(!memcmp(&d, &tests[i].value, sizeof(d)), "%u: strtod returned %.17g\n", i, d);
+        ok(end == tests[i].str + strlen(tests[i].str) - 1, "%u: wrong strtod end\n", i);
+        d = wcstod(tests[i].wstr, &wend);
+        ok(!memcmp(&d, &tests[i].value, sizeof(d)), "%u: wcstod returned %.17g\n", i, d);
+        ok(wend == tests[i].wstr + wcslen(tests[i].wstr) - 1, "%u: wrong wcstod end\n", i);
+        if (p__strtod_l)
+        {
+            d = p__strtod_l(tests[i].str, &end, NULL);
+            ok(!memcmp(&d, &tests[i].value, sizeof(d)), "%u: _strtod_l returned %.17g\n", i, d);
+            ok(end == tests[i].str + strlen(tests[i].str) - 1, "%u: wrong _strtod_l end\n", i);
+        }
+        if (p__wcstod_l)
+        {
+            d = p__wcstod_l(tests[i].wstr, &wend, NULL);
+            ok(!memcmp(&d, &tests[i].value, sizeof(d)), "%u: _wcstod_l returned %.17g\n", i, d);
+            ok(wend == tests[i].wstr + wcslen(tests[i].wstr) - 1, "%u: wrong _wcstod_l end\n", i);
+        }
+    }
 }
 
 static void test_mbstowcs(void)
@@ -5087,6 +5136,7 @@ START_TEST(string)
     p__atodbl_l = (void*)GetProcAddress(hMsvcrt, "_atodbl_l");
     p__atof_l = (void*)GetProcAddress(hMsvcrt, "_atof_l");
     p__strtod_l = (void*)GetProcAddress(hMsvcrt, "_strtod_l");
+    p__wcstod_l = (void*)GetProcAddress(hMsvcrt, "_wcstod_l");
     p__strnset_s = (void*)GetProcAddress(hMsvcrt, "_strnset_s");
     p__wcsnset_s = (void*)GetProcAddress(hMsvcrt, "_wcsnset_s");
     p__wcsset_s = (void*)GetProcAddress(hMsvcrt, "_wcsset_s");
@@ -5142,6 +5192,7 @@ START_TEST(string)
     test_strnlen();
     test__strtoi64();
     test__strtod();
+    test_strtod_exponent();
     test_mbstowcs();
     test__wcstombs_s_l();
     test_gcvt();
