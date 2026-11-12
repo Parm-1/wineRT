@@ -1914,6 +1914,182 @@ done:
     RoUninitialize();
 }
 
+/* Test only the documented partition contract, without assuming native split
+ * availability, partition sizes/order, or behavior after map mutation. */
+static unsigned int check_map_split_view( IMapView_HSTRING_IInspectable *view, HSTRING *keys, UINT32 count )
+{
+    unsigned int mask = 0;
+    UINT32 i, size = 0, found_count = 0;
+    HRESULT hr;
+
+    hr = IMapView_HSTRING_IInspectable_get_Size( view, &size );
+    ok( hr == S_OK, "get_Size failed, hr %#lx.\n", hr );
+    for (i = 0; i < count; ++i)
+    {
+        IInspectable *inspectable = NULL;
+        IPropertyValue *property = NULL;
+        UINT32 value = 0;
+        boolean found = FALSE;
+
+        hr = IMapView_HSTRING_IInspectable_HasKey( view, keys[i], &found );
+        ok( hr == S_OK, "HasKey failed, hr %#lx.\n", hr );
+        if (FAILED(hr) || !found) continue;
+        mask |= 1u << i;
+        ++found_count;
+        hr = IMapView_HSTRING_IInspectable_Lookup( view, keys[i], &inspectable );
+        ok( hr == S_OK, "Lookup failed, hr %#lx.\n", hr );
+        ok( !!inspectable, "No value for key %u.\n", i );
+        if (FAILED(hr) || !inspectable) continue;
+        hr = IInspectable_QueryInterface( inspectable, &IID_IPropertyValue, (void **)&property );
+        IInspectable_Release( inspectable );
+        ok( hr == S_OK, "QueryInterface failed, hr %#lx.\n", hr );
+        if (FAILED(hr) || !property) continue;
+        hr = IPropertyValue_GetUInt32( property, &value );
+        ok( hr == S_OK, "GetUInt32 failed, hr %#lx.\n", hr );
+        ok( value == 2000 + i, "Key %u has value %u.\n", i, value );
+        IPropertyValue_Release( property );
+    }
+    ok( size == found_count, "Size %u, found %u known keys.\n", size, found_count );
+    return mask;
+}
+
+static BOOL get_map_split( IMapView_HSTRING_IInspectable *view, IMapView_HSTRING_IInspectable **first,
+                          IMapView_HSTRING_IInspectable **second )
+{
+    IMapView_HSTRING_IInspectable *a = NULL, *b = NULL;
+    UINT32 size = 0;
+    HRESULT hr;
+
+    *first = *second = NULL;
+    hr = IMapView_HSTRING_IInspectable_get_Size( view, &size );
+    ok( hr == S_OK, "get_Size failed, hr %#lx.\n", hr );
+    if (FAILED(hr)) return FALSE;
+    hr = IMapView_HSTRING_IInspectable_Split( view, &a, &b );
+    ok( hr == S_OK, "Split failed, hr %#lx.\n", hr );
+    /* Failed-call output ownership is not established. Do not dereference or
+     * release outputs that may be uninitialized or dangling on failure. */
+    if (FAILED(hr)) return FALSE;
+    /* This is Wine's chosen policy, not a requirement on native maps. */
+    if (!strcmp( winetest_platform, "wine" ))
+    {
+        if (size >= 2) ok( a && b, "Wine did not split a view of size %u.\n", size );
+        else ok( !a && !b, "Wine split a view of size %u.\n", size );
+    }
+    ok( !!a == !!b, "Only one split view returned, %p, %p.\n", a, b );
+    if (!a || !b)
+    {
+        if (a) IMapView_HSTRING_IInspectable_Release( a );
+        if (b) IMapView_HSTRING_IInspectable_Release( b );
+        return FALSE;
+    }
+    *first = a;
+    *second = b;
+    return TRUE;
+}
+
+static void test_map_split(void)
+{
+    static const UINT32 counts[] = {0, 1, 2, 3, 5};
+    IPropertyValueStatics *statics = NULL;
+    IActivationFactory *factory = NULL;
+    HSTRING name, keys[5] = {0};
+    unsigned int test, i;
+    HRESULT hr;
+
+    hr = RoInitialize( RO_INIT_MULTITHREADED );
+    ok( hr == S_OK, "RoInitialize failed, hr %#lx.\n", hr );
+    if (FAILED(hr)) return;
+    hr = get_activation_factory( RuntimeClass_Windows_Foundation_Collections_PropertySet, &factory );
+    if (FAILED(hr)) goto done;
+    hr = WindowsCreateString( RuntimeClass_Windows_Foundation_PropertyValue,
+                             wcslen( RuntimeClass_Windows_Foundation_PropertyValue ), &name );
+    ok( hr == S_OK, "WindowsCreateString failed, hr %#lx.\n", hr );
+    if (FAILED(hr)) goto done;
+    hr = RoGetActivationFactory( name, &IID_IPropertyValueStatics, (void **)&statics );
+    WindowsDeleteString( name );
+    ok( hr == S_OK, "RoGetActivationFactory failed, hr %#lx.\n", hr );
+    if (FAILED(hr)) goto done;
+    for (i = 0; i < ARRAY_SIZE(keys); ++i)
+    {
+        WCHAR key[] = L"a";
+
+        key[0] += i;
+        hr = WindowsCreateString( key, 1, &keys[i] );
+        ok( hr == S_OK, "WindowsCreateString failed, hr %#lx.\n", hr );
+        if (FAILED(hr)) goto done;
+    }
+    for (test = 0; test < ARRAY_SIZE(counts); ++test)
+    {
+        IMapView_HSTRING_IInspectable *view = NULL, *first = NULL, *second = NULL;
+        IMapView_HSTRING_IInspectable *third = NULL, *fourth = NULL;
+        IMap_HSTRING_IInspectable *map = NULL;
+        IInspectable *inspectable = NULL;
+        unsigned int first_mask, second_mask, third_mask, fourth_mask;
+        UINT32 count = counts[test];
+        boolean replaced;
+
+        winetest_push_context( "count %u", count );
+        hr = IActivationFactory_ActivateInstance( factory, &inspectable );
+        ok( hr == S_OK, "ActivateInstance failed, hr %#lx.\n", hr );
+        if (FAILED(hr)) goto next;
+        hr = IInspectable_QueryInterface( inspectable, &IID_IMap_HSTRING_IInspectable, (void **)&map );
+        IInspectable_Release( inspectable );
+        ok( hr == S_OK, "QueryInterface failed, hr %#lx.\n", hr );
+        if (FAILED(hr)) goto next;
+        for (i = 0; i < count; ++i)
+        {
+            hr = IPropertyValueStatics_CreateUInt32( statics, 2000 + i, &inspectable );
+            ok( hr == S_OK, "CreateUInt32 failed, hr %#lx.\n", hr );
+            if (FAILED(hr)) goto next;
+            hr = IMap_HSTRING_IInspectable_Insert( map, keys[i], inspectable, &replaced );
+            IInspectable_Release( inspectable );
+            ok( hr == S_OK, "Insert failed, hr %#lx.\n", hr );
+            if (FAILED(hr)) goto next;
+            ok( !replaced, "Unexpected replacement.\n" );
+        }
+        hr = IMap_HSTRING_IInspectable_GetView( map, &view );
+        ok( hr == S_OK, "GetView failed, hr %#lx.\n", hr );
+        if (FAILED(hr) || !view) goto next;
+        ok( check_map_split_view( view, keys, count ) == (1u << count) - 1,
+            "Root view does not contain all entries.\n" );
+        /* Views retain their owner; this is release, not mutation. */
+        IMap_HSTRING_IInspectable_Release( map );
+        map = NULL;
+        if (!get_map_split( view, &first, &second )) goto next;
+        IMapView_HSTRING_IInspectable_Release( view );
+        view = NULL;
+        first_mask = check_map_split_view( first, keys, count );
+        second_mask = check_map_split_view( second, keys, count );
+        ok( !(first_mask & second_mask), "Split views overlap, %#x, %#x.\n", first_mask, second_mask );
+        ok( (first_mask | second_mask) == (1u << count) - 1,
+            "Split union %#x does not cover root.\n", first_mask | second_mask );
+        /* In particular, the second view must split its own entries, not a
+         * prefix of the original map. Implementations may decline to split. */
+        if (!get_map_split( second, &third, &fourth )) goto next;
+        IMapView_HSTRING_IInspectable_Release( first );
+        IMapView_HSTRING_IInspectable_Release( second );
+        first = second = NULL;
+        third_mask = check_map_split_view( third, keys, count );
+        fourth_mask = check_map_split_view( fourth, keys, count );
+        ok( !(third_mask & fourth_mask), "Recursive views overlap, %#x, %#x.\n", third_mask, fourth_mask );
+        ok( (third_mask | fourth_mask) == second_mask,
+            "Recursive union %#x does not cover second view %#x.\n", third_mask | fourth_mask, second_mask );
+next:
+        if (fourth) IMapView_HSTRING_IInspectable_Release( fourth );
+        if (third) IMapView_HSTRING_IInspectable_Release( third );
+        if (second) IMapView_HSTRING_IInspectable_Release( second );
+        if (first) IMapView_HSTRING_IInspectable_Release( first );
+        if (view) IMapView_HSTRING_IInspectable_Release( view );
+        if (map) IMap_HSTRING_IInspectable_Release( map );
+        winetest_pop_context();
+    }
+done:
+    for (i = 0; i < ARRAY_SIZE(keys); ++i) WindowsDeleteString( keys[i] );
+    if (statics) IPropertyValueStatics_Release( statics );
+    if (factory) IActivationFactory_Release( factory );
+    RoUninitialize();
+}
+
 static void test_IPropertySet(void)
 {
     static const WCHAR *class_name = RuntimeClass_Windows_Foundation_Collections_PropertySet;
@@ -2386,5 +2562,6 @@ START_TEST(wintypes)
     test_IPropertySet();
     test_map_view_release();
     test_map_getmany();
+    test_map_split();
     test_DataWriter();
 }

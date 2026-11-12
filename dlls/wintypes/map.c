@@ -2,7 +2,7 @@
  * Copyright 2025 Rémi Bernon for CodeWeavers
  *
  * Modified for W4AM, 2026-11-12: release retained map view entries and fix
- * map iterator GetMany count and advancement.
+ * map iterator GetMany count and advancement, and partition map view snapshots.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -492,22 +492,37 @@ static HRESULT WINAPI map_view_HasKey( IMapView_HSTRING_IInspectable *iface, HST
     return S_OK;
 }
 
-static HRESULT map_view_create( struct map *map, UINT first, UINT count, IMapView_HSTRING_IInspectable **out );
+static HRESULT map_view_create( struct map *map, const struct map_entry *entries, UINT count, LONG64 serial,
+                                IMapView_HSTRING_IInspectable **out );
 
 static HRESULT WINAPI map_view_Split( IMapView_HSTRING_IInspectable *iface, IMapView_HSTRING_IInspectable **first,
                                       IMapView_HSTRING_IInspectable **second )
 {
     struct map_view *impl = impl_from_IMapView_HSTRING_IInspectable( iface );
+    IMapView_HSTRING_IInspectable *first_view, *second_view;
+    UINT32 count = impl->size / 2;
     HRESULT hr;
 
     TRACE( "iface %p, first %p, second %p\n", iface, first, second );
 
     if (FAILED(hr = map_view_check_serial( impl ))) return hr;
-    if (FAILED(hr = map_view_create( impl->map, 0, impl->size / 2, first ))) return hr;
-    if (FAILED(hr = map_view_create( impl->map, impl->size / 2, impl->size - impl->size / 2, second )))
-        IMapView_HSTRING_IInspectable_Release( *first );
+    /* Wine does not split empty or singleton views. */
+    if (impl->size < 2)
+    {
+        *first = *second = NULL;
+        return S_OK;
+    }
+    if (FAILED(hr = map_view_create( impl->map, impl->entries, count, impl->serial, &first_view ))) return hr;
+    if (FAILED(hr = map_view_create( impl->map, impl->entries + count, impl->size - count,
+                                    impl->serial, &second_view )))
+    {
+        IMapView_HSTRING_IInspectable_Release( first_view );
+        return hr;
+    }
 
-    return hr;
+    *first = first_view;
+    *second = second_view;
+    return S_OK;
 }
 
 static const struct IMapView_HSTRING_IInspectableVtbl map_view_vtbl =
@@ -563,7 +578,8 @@ static const struct IIterable_IKeyValuePair_HSTRING_IInspectableVtbl iterable_vi
     iterable_view_First,
 };
 
-static HRESULT map_view_create( struct map *map, UINT first, UINT count, IMapView_HSTRING_IInspectable **out )
+static HRESULT map_view_create( struct map *map, const struct map_entry *entries, UINT count, LONG64 serial,
+                                IMapView_HSTRING_IInspectable **out )
 {
     struct map_view *view;
 
@@ -574,9 +590,9 @@ static HRESULT map_view_create( struct map *map, UINT first, UINT count, IMapVie
 
     IMap_HSTRING_IInspectable_AddRef( &map->IMap_HSTRING_IInspectable_iface );
     view->map = map;
-    view->serial = map->serial;
+    view->serial = serial;
 
-    for (UINT32 i = 0; i < count; ++i) map_entry_copy( view->entries + view->size++, map->entries + i );
+    for (UINT32 i = 0; i < count; ++i) map_entry_copy( view->entries + view->size++, entries + i );
 
     *out = &view->IMapView_HSTRING_IInspectable_iface;
     return S_OK;
@@ -713,7 +729,7 @@ static HRESULT WINAPI map_GetView( IMap_HSTRING_IInspectable *iface, IMapView_HS
 
     TRACE( "iface %p, value %p.\n", iface, value );
 
-    return map_view_create( impl, 0, impl->size, value );
+    return map_view_create( impl, impl->entries, impl->size, impl->serial, value );
 }
 
 static HRESULT WINAPI map_Insert( IMap_HSTRING_IInspectable *iface, HSTRING key, IInspectable *value, boolean *replaced )
