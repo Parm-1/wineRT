@@ -54,8 +54,15 @@ struct json_writer
 {
     WCHAR *buffer;
     UINT32 length, capacity, depth;
+    UINT32 foreign_work;
     struct json_path *path;
 };
+
+/* Provisional safety bound, not a measured Windows collection limit. This is
+ * shared across the complete traversal, including repeated shared children. */
+#define JSON_FOREIGN_WORK_LIMIT 65536
+
+HRESULT json_write_foreign_step( struct json_writer *writer );
 
 HRESULT json_write( struct json_writer *writer, const WCHAR *str, UINT32 length );
 HRESULT json_write_string( struct json_writer *writer, HSTRING value );

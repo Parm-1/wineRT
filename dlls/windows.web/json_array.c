@@ -271,6 +271,50 @@ static const struct IJsonValueVtbl json_array_value_vtbl =
     json_array_value_GetObject,
 };
 
+static HRESULT json_write_foreign_array( struct json_writer *writer, IJsonArray *array )
+{
+    IVector_IJsonValue *vector = NULL;
+    IVectorView_IJsonValue *view = NULL;
+    IJsonValue *value = NULL;
+    struct json_path path;
+    UINT32 size = ~0u, final_size = ~0u, i;
+    HRESULT hr;
+
+    if (FAILED(hr = json_write_foreign_step( writer ))) return hr;
+    if (FAILED(hr = json_write_enter( writer, (IUnknown *)array, &path ))) return hr;
+    hr = IJsonArray_QueryInterface( array, &IID_IVector_IJsonValue, (void **)&vector );
+    if (FAILED(hr)) { vector = NULL; goto done; }
+    if (!vector) { hr = E_FAIL; goto done; }
+    hr = IVector_IJsonValue_GetView( vector, &view );
+    if (FAILED(hr)) { view = NULL; goto done; }
+    if (!view) { hr = E_FAIL; goto done; }
+    if (FAILED(hr = IVectorView_IJsonValue_get_Size( view, &size ))) goto done;
+    if (size > JSON_FOREIGN_WORK_LIMIT - writer->foreign_work) { hr = E_NOTIMPL; goto done; }
+    if (FAILED(hr = json_write( writer, L"[", 1 ))) goto done;
+    for (i = 0; i < size; ++i)
+    {
+        if (FAILED(hr = json_write_foreign_step( writer ))) goto done;
+        hr = IVectorView_IJsonValue_GetAt( view, i, &value );
+        if (FAILED(hr)) { value = NULL; goto done; }
+        if (!value) { hr = E_FAIL; goto done; }
+        if (i) hr = json_write( writer, L",", 1 );
+        if (SUCCEEDED(hr)) hr = json_write_value( writer, value );
+        IJsonValue_Release( value ); value = NULL;
+        if (FAILED(hr)) goto done;
+    }
+    /* GetAt is bounded by the captured size. GetView/Size errors, including
+     * E_CHANGED_STATE, are retained; equal sizes do not prove atomicity. */
+    if (FAILED(hr = IVectorView_IJsonValue_get_Size( view, &final_size ))) goto done;
+    if (final_size != size) { hr = E_FAIL; goto done; }
+    hr = json_write( writer, L"]", 1 );
+done:
+    if (value) IJsonValue_Release( value );
+    if (view) IVectorView_IJsonValue_Release( view );
+    if (vector) IVector_IJsonValue_Release( vector );
+    json_write_leave( writer, &path );
+    return hr;
+}
+
 HRESULT json_write_array( struct json_writer *writer, IJsonArray *array )
 {
     struct json_array *impl;
@@ -278,9 +322,9 @@ HRESULT json_write_array( struct json_writer *writer, IJsonArray *array )
     UINT32 i;
     HRESULT hr;
 
-    /* There is no public vector implementation here. Parsed arrays are only
-     * populated before publication; foreign arrays remain unsupported. */
-    if (array->lpVtbl != &json_array_vtbl) return E_NOTIMPL;
+    /* Parsed arrays are only populated before publication. Foreign arrays
+     * expose their elements through their typed public vector view. */
+    if (array->lpVtbl != &json_array_vtbl) return json_write_foreign_array( writer, array );
     impl = impl_from_IJsonArray( array );
     if (FAILED(hr = json_write_enter( writer, (IUnknown *)array, &path ))) return hr;
     hr = json_write( writer, L"[", 1 );
