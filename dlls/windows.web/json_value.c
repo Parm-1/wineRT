@@ -406,6 +406,7 @@ static HRESULT parse_json_array( struct json_buffer *json, IJsonArray **value )
 
     if (FAILED(hr = IActivationFactory_ActivateInstance( json_array_factory, (IInspectable **)&array ))) return hr;
 
+    json_buffer_take( json, L"", TRUE );
     while (json->len && *json->str != ']')
     {
         if (FAILED(hr = parse_json_value( json, &child ))) break;
@@ -448,6 +449,7 @@ static HRESULT parse_json_object( struct json_buffer *json, IJsonObject **value 
 
     if (FAILED(hr = IActivationFactory_ActivateInstance( json_object_factory, (IInspectable**)&object ))) return hr;
 
+    json_buffer_take( json, L"", TRUE );
     while (json->len && *json->str != '}')
     {
         IJsonValue *value;
@@ -524,6 +526,7 @@ static HRESULT parse_json_value( struct json_buffer *json, IJsonValue **value )
 
         errno = 0;
         result = wcstold( json->str, &end );
+        if (end == json->str) hr = WEB_E_INVALID_JSON_STRING;
 
         json->len -= end - json->str;
         json->str = end;
@@ -541,12 +544,18 @@ static HRESULT parse_json_value( struct json_buffer *json, IJsonValue **value )
 
 static HRESULT parse_json( HSTRING string, IJsonValue **value )
 {
+    IJsonValue *parsed;
     HRESULT hr;
     struct json_buffer json;
     json.str = WindowsGetStringRawBuffer( string, &json.len );
 
-    if (FAILED(hr = parse_json_value( &json, value ))) return hr;
-    if (!json_buffer_take( &json, L"", TRUE ) || json.len) return WEB_E_INVALID_JSON_STRING;
+    if (FAILED(hr = parse_json_value( &json, &parsed ))) return hr;
+    if (!json_buffer_take( &json, L"", TRUE ) || json.len)
+    {
+        IJsonValue_Release( parsed );
+        return WEB_E_INVALID_JSON_STRING;
+    }
+    *value = parsed;
     return S_OK;
 }
 
