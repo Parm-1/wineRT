@@ -2,4 +2,5 @@ TESTDLL = windows.web.dll
 IMPORTS = combase
 
 SOURCES = \
+	json_defaults.c \
 	web.c
