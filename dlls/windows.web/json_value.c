@@ -19,6 +19,9 @@
  */
 
 #include "private.h"
+#include <float.h>
+#include <locale.h>
+#include <math.h>
 #include "wine/debug.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(web);
@@ -219,8 +222,7 @@ static HRESULT WINAPI json_value_get_ValueType( IJsonValue *iface, JsonValueType
 
 static HRESULT WINAPI json_value_Stringify( IJsonValue *iface, HSTRING *value )
 {
-    FIXME( "iface %p, value %p stub!\n", iface, value );
-    return E_NOTIMPL;
+    return json_stringify( iface, value );
 }
 
 static HRESULT WINAPI json_value_GetString( IJsonValue *iface, HSTRING *value )
@@ -309,6 +311,185 @@ static const struct IJsonValueVtbl json_value_vtbl =
 };
 
 DEFINE_IINSPECTABLE( json_value_statics, IJsonValueStatics, struct json_value_statics, IActivationFactory_iface )
+
+HRESULT json_write( struct json_writer *writer, const WCHAR *str, UINT32 length )
+{
+    UINT32 needed, capacity;
+    WCHAR *buffer;
+
+    if (length > ~(UINT32)0 - writer->length) return E_OUTOFMEMORY;
+    needed = writer->length + length;
+    if ((SIZE_T)needed > (SIZE_T)-1 / sizeof(*buffer)) return E_OUTOFMEMORY;
+    if (needed > writer->capacity)
+    {
+        capacity = max( 64, writer->capacity );
+        while (capacity < needed)
+        {
+            if (capacity > ~(UINT32)0 / 2) { capacity = needed; break; }
+            capacity *= 2;
+        }
+        if ((SIZE_T)capacity > (SIZE_T)-1 / sizeof(*buffer)) capacity = needed;
+        if (!(buffer = realloc( writer->buffer, (SIZE_T)capacity * sizeof(*buffer) ))) return E_OUTOFMEMORY;
+        writer->buffer = buffer;
+        writer->capacity = capacity;
+    }
+    if (length) memcpy( writer->buffer + writer->length, str, (SIZE_T)length * sizeof(*str) );
+    writer->length = needed;
+    return S_OK;
+}
+
+HRESULT json_write_string( struct json_writer *writer, HSTRING value )
+{
+    static const WCHAR hex[] = L"0123456789abcdef";
+    const WCHAR *str;
+    WCHAR escape[6];
+    UINT32 length, i;
+    HRESULT hr;
+
+    str = WindowsGetStringRawBuffer( value, &length );
+    if (FAILED(hr = json_write( writer, L"\"", 1 ))) return hr;
+    for (i = 0; i < length; ++i)
+    {
+        WCHAR ch = str[i];
+        if (ch == '"' || ch == '\\')
+        {
+            escape[0] = '\\';
+            escape[1] = ch;
+            hr = json_write( writer, escape, 2 );
+        }
+        else if (ch < 0x20 || (ch >= 0xd800 && ch <= 0xdfff))
+        {
+            /* Escape UTF-16 surrogate code units, including isolated ones. */
+            escape[0] = '\\'; escape[1] = 'u';
+            escape[2] = hex[ch >> 12]; escape[3] = hex[(ch >> 8) & 15];
+            escape[4] = hex[(ch >> 4) & 15]; escape[5] = hex[ch & 15];
+            hr = json_write( writer, escape, 6 );
+        }
+        else hr = json_write( writer, str + i, 1 );
+        if (FAILED(hr)) return hr;
+    }
+    return json_write( writer, L"\"", 1 );
+}
+
+HRESULT json_write_enter( struct json_writer *writer, IUnknown *object, struct json_path *path )
+{
+    struct json_path *ancestor;
+    HRESULT hr;
+
+    /* A safety refusal, not a native depth or cycle HRESULT contract. */
+    if (writer->depth == 256) return E_NOTIMPL;
+    if (FAILED(hr = IUnknown_QueryInterface( object, &IID_IUnknown, (void **)&path->identity ))) return hr;
+    for (ancestor = writer->path; ancestor; ancestor = ancestor->parent)
+    {
+        if (ancestor->identity != path->identity) continue;
+        IUnknown_Release( path->identity );
+        return E_NOTIMPL;
+    }
+    path->parent = writer->path;
+    writer->path = path;
+    ++writer->depth;
+    return S_OK;
+}
+
+void json_write_leave( struct json_writer *writer, struct json_path *path )
+{
+    writer->path = path->parent;
+    --writer->depth;
+    IUnknown_Release( path->identity );
+}
+
+static HRESULT json_write_number( struct json_writer *writer, double value )
+{
+    _locale_t locale;
+    char *str;
+    int length, actual, i;
+    HRESULT hr = S_OK;
+    WCHAR ch;
+
+    C_ASSERT( DBL_MANT_DIG == 53 && DBL_MAX_EXP == 1024 );
+
+    /* JSON has no nonfinite literals. Their native policy is unqualified. */
+    if (!isfinite(value)) return E_NOTIMPL;
+    if (!(locale = _create_locale( LC_NUMERIC, "C" ))) return E_OUTOFMEMORY;
+    /* Binary64 needs at most 17 significant decimal digits to round trip.
+     * This is valid JSON, not a claim about native's shortest formatting. */
+    length = _scprintf_l( "%.17g", locale, value );
+    if (length < 1) { _free_locale( locale ); return E_NOTIMPL; }
+    if (!(str = malloc( (SIZE_T)length + 1 ))) { _free_locale( locale ); return E_OUTOFMEMORY; }
+    actual = _snprintf_l( str, (SIZE_T)length + 1, "%.17g", locale, value );
+    _free_locale( locale );
+    if (actual != length) hr = E_NOTIMPL;
+    for (i = 0; SUCCEEDED(hr) && i < length; ++i)
+    {
+        /* Refuse unexpected CRT output rather than emitting a non-JSON token. */
+        if (!(str[i] >= '0' && str[i] <= '9') && str[i] != '-' && str[i] != '+' &&
+            str[i] != '.' && str[i] != 'e' && str[i] != 'E') hr = E_NOTIMPL;
+        else { ch = str[i]; hr = json_write( writer, &ch, 1 ); }
+    }
+    free( str );
+    return hr;
+}
+
+HRESULT json_write_value( struct json_writer *writer, IJsonValue *value )
+{
+    IJsonObject *object = NULL;
+    IJsonArray *array = NULL;
+    JsonValueType type;
+    HSTRING string = NULL;
+    double number;
+    boolean boolean_value;
+    HRESULT hr;
+
+    /* A null COM pointer is not evidence of a JsonValueType_Null value. */
+    if (!value) return E_NOTIMPL;
+    if (FAILED(hr = IJsonValue_get_ValueType( value, &type ))) return hr;
+    switch (type)
+    {
+    case JsonValueType_Null:
+        return json_write( writer, L"null", 4 );
+    case JsonValueType_Boolean:
+        if (FAILED(hr = IJsonValue_GetBoolean( value, &boolean_value ))) return hr;
+        return boolean_value ? json_write( writer, L"true", 4 ) : json_write( writer, L"false", 5 );
+    case JsonValueType_Number:
+        if (FAILED(hr = IJsonValue_GetNumber( value, &number ))) return hr;
+        return json_write_number( writer, number );
+    case JsonValueType_String:
+        if (FAILED(hr = IJsonValue_GetString( value, &string ))) return hr;
+        hr = json_write_string( writer, string );
+        WindowsDeleteString( string );
+        return hr;
+    case JsonValueType_Array:
+        if (FAILED(hr = IJsonValue_GetArray( value, &array ))) return hr;
+        hr = array ? json_write_array( writer, array ) : E_NOTIMPL;
+        if (array) IJsonArray_Release( array );
+        return hr;
+    case JsonValueType_Object:
+        if (FAILED(hr = IJsonValue_GetObject( value, &object ))) return hr;
+        hr = object ? json_write_object( writer, object ) : E_NOTIMPL;
+        if (object) IJsonObject_Release( object );
+        return hr;
+    default:
+        return E_NOTIMPL;
+    }
+}
+
+HRESULT json_stringify( IJsonValue *value, HSTRING *output )
+{
+    struct json_writer writer = {0};
+    HSTRING result = NULL;
+    HRESULT hr;
+
+    if (!output) return E_POINTER;
+    /* Safe Wine failure policy; native output mutation is not qualified. */
+    *output = NULL;
+    IJsonValue_AddRef( value );
+    hr = json_write_value( &writer, value );
+    if (SUCCEEDED(hr)) hr = WindowsCreateString( writer.buffer, writer.length, &result );
+    free( writer.buffer );
+    IJsonValue_Release( value );
+    if (SUCCEEDED(hr)) *output = result;
+    return hr;
+}
 
 struct json_buffer
 {

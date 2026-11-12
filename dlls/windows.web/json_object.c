@@ -26,6 +26,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(web);
 struct json_object
 {
     IJsonObject IJsonObject_iface;
+    IJsonValue IJsonValue_iface;
     IJsonObjectWithDefaultValues IJsonObjectWithDefaultValues_iface;
     LONG ref;
     IMap_HSTRING_IInspectable *members;
@@ -55,6 +56,13 @@ static HRESULT WINAPI json_object_QueryInterface( IJsonObject *iface, REFIID iid
     if (IsEqualGUID( iid, &IID_IJsonObjectWithDefaultValues ))
     {
         *out = &impl->IJsonObjectWithDefaultValues_iface;
+        IJsonObject_AddRef( iface );
+        return S_OK;
+    }
+
+    if (IsEqualGUID( iid, &IID_IJsonValue ))
+    {
+        *out = &impl->IJsonValue_iface;
         IJsonObject_AddRef( iface );
         return S_OK;
     }
@@ -228,6 +236,69 @@ static HRESULT WINAPI json_object_GetNamedBoolean( IJsonObject *iface, HSTRING n
 
 DEFINE_IINSPECTABLE( json_object_defaults, IJsonObjectWithDefaultValues, struct json_object, IJsonObject_iface )
 
+DEFINE_IINSPECTABLE_( json_object_value, IJsonValue, struct json_object, object_impl_from_IJsonValue,
+        IJsonValue_iface, &impl->IJsonObject_iface )
+
+static HRESULT WINAPI json_object_value_get_ValueType( IJsonValue *iface, JsonValueType *value )
+{
+    if (!value) return E_POINTER;
+    *value = JsonValueType_Object;
+    return S_OK;
+}
+
+static HRESULT WINAPI json_object_value_Stringify( IJsonValue *iface, HSTRING *value )
+{
+    return json_stringify( iface, value );
+}
+
+static HRESULT WINAPI json_object_value_GetString( IJsonValue *iface, HSTRING *value )
+{
+    return E_ILLEGAL_METHOD_CALL;
+}
+
+static HRESULT WINAPI json_object_value_GetNumber( IJsonValue *iface, DOUBLE *value )
+{
+    return E_ILLEGAL_METHOD_CALL;
+}
+
+static HRESULT WINAPI json_object_value_GetBoolean( IJsonValue *iface, boolean *value )
+{
+    return E_ILLEGAL_METHOD_CALL;
+}
+
+static HRESULT WINAPI json_object_value_GetArray( IJsonValue *iface, IJsonArray **value )
+{
+    if (!value) return E_POINTER;
+    return E_ILLEGAL_METHOD_CALL;
+}
+
+static HRESULT WINAPI json_object_value_GetObject( IJsonValue *iface, IJsonObject **value )
+{
+    struct json_object *impl = object_impl_from_IJsonValue( iface );
+
+    if (!value) return E_POINTER;
+    IJsonObject_AddRef( &impl->IJsonObject_iface );
+    *value = &impl->IJsonObject_iface;
+    return S_OK;
+}
+
+static const struct IJsonValueVtbl json_object_value_vtbl =
+{
+    json_object_value_QueryInterface,
+    json_object_value_AddRef,
+    json_object_value_Release,
+    json_object_value_GetIids,
+    json_object_value_GetRuntimeClassName,
+    json_object_value_GetTrustLevel,
+    json_object_value_get_ValueType,
+    json_object_value_Stringify,
+    json_object_value_GetString,
+    json_object_value_GetNumber,
+    json_object_value_GetBoolean,
+    json_object_value_GetArray,
+    json_object_value_GetObject,
+};
+
 /* Lookup holds the map lock until it has acquired the value reference. Do not
  * split this into HasKey/Lookup, or release the value before converting it. */
 static HRESULT json_object_defaults_lookup( IJsonObjectWithDefaultValues *iface, HSTRING name, IJsonValue **value )
@@ -392,6 +463,64 @@ static const struct IJsonObjectVtbl json_object_vtbl =
     json_object_GetNamedBoolean,
 };
 
+HRESULT json_write_object( struct json_writer *writer, IJsonObject *object )
+{
+    IIterable_IKeyValuePair_HSTRING_IInspectable *iterable = NULL;
+    IIterator_IKeyValuePair_HSTRING_IInspectable *iterator = NULL;
+    IMapView_HSTRING_IInspectable *view = NULL;
+    IKeyValuePair_HSTRING_IInspectable *pair;
+    struct json_object *impl;
+    struct json_path path;
+    IInspectable *inspectable;
+    IJsonValue *value;
+    HSTRING key;
+    boolean more;
+    UINT32 size;
+    HRESULT hr;
+    BOOL first = TRUE;
+
+    /* Never interpret a foreign object's storage as our private struct. */
+    if (object->lpVtbl != &json_object_vtbl) return E_NOTIMPL;
+    impl = impl_from_IJsonObject( object );
+    if (FAILED(hr = json_write_enter( writer, (IUnknown *)object, &path ))) return hr;
+    if (FAILED(hr = IMap_HSTRING_IInspectable_GetView( impl->members, &view ))) goto done;
+    if (FAILED(hr = IMapView_HSTRING_IInspectable_QueryInterface( view,
+            &IID_IIterable_IKeyValuePair_HSTRING_IInspectable, (void **)&iterable ))) goto done;
+    if (FAILED(hr = IIterable_IKeyValuePair_HSTRING_IInspectable_First( iterable, &iterator ))) goto done;
+    if (FAILED(hr = json_write( writer, L"{", 1 ))) goto done;
+    if (FAILED(hr = IIterator_IKeyValuePair_HSTRING_IInspectable_get_HasCurrent( iterator, &more ))) goto done;
+    while (more)
+    {
+        pair = NULL; inspectable = NULL; value = NULL; key = NULL;
+        hr = IIterator_IKeyValuePair_HSTRING_IInspectable_get_Current( iterator, &pair );
+        if (SUCCEEDED(hr)) hr = IKeyValuePair_HSTRING_IInspectable_get_Key( pair, &key );
+        if (SUCCEEDED(hr)) hr = IKeyValuePair_HSTRING_IInspectable_get_Value( pair, &inspectable );
+        if (SUCCEEDED(hr)) hr = inspectable ? IInspectable_QueryInterface( inspectable,
+                &IID_IJsonValue, (void **)&value ) : E_NOTIMPL;
+        if (SUCCEEDED(hr) && !first) hr = json_write( writer, L",", 1 );
+        if (SUCCEEDED(hr)) hr = json_write_string( writer, key );
+        if (SUCCEEDED(hr)) hr = json_write( writer, L":", 1 );
+        if (SUCCEEDED(hr)) hr = json_write_value( writer, value );
+        if (value) IJsonValue_Release( value );
+        if (inspectable) IInspectable_Release( inspectable );
+        WindowsDeleteString( key );
+        if (pair) IKeyValuePair_HSTRING_IInspectable_Release( pair );
+        if (FAILED(hr)) goto done;
+        first = FALSE;
+        /* Includes changes made by value getters and reference callbacks. */
+        if (FAILED(hr = IIterator_IKeyValuePair_HSTRING_IInspectable_MoveNext( iterator, &more ))) goto done;
+    }
+    /* The snapshot serial is authoritative even for an empty object. */
+    hr = IMapView_HSTRING_IInspectable_get_Size( view, &size );
+    if (SUCCEEDED(hr)) hr = json_write( writer, L"}", 1 );
+done:
+    if (iterator) IIterator_IKeyValuePair_HSTRING_IInspectable_Release( iterator );
+    if (iterable) IIterable_IKeyValuePair_HSTRING_IInspectable_Release( iterable );
+    if (view) IMapView_HSTRING_IInspectable_Release( view );
+    json_write_leave( writer, &path );
+    return hr;
+}
+
 struct json_object_statics
 {
     IActivationFactory IActivationFactory_iface;
@@ -480,6 +609,7 @@ static HRESULT WINAPI factory_ActivateInstance( IActivationFactory *iface, IInsp
     if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
 
     impl->IJsonObject_iface.lpVtbl = &json_object_vtbl;
+    impl->IJsonValue_iface.lpVtbl = &json_object_value_vtbl;
     impl->IJsonObjectWithDefaultValues_iface.lpVtbl = &json_object_defaults_vtbl;
     impl->ref = 1;
 
