@@ -399,6 +399,167 @@ done:
     ok( foreign.ref == 1, "Foreign value leaked %ld references.\n", foreign.ref );
 }
 
+/* Takes ownership of array. Test both directions of the shared lifetime,
+ * rather than relying on implementation-specific intermediate refcounts. */
+static void check_array_value( IJsonArray *array, const WCHAR *expected )
+{
+    IJsonValue *value = NULL;
+    IJsonArray *returned = NULL;
+    IUnknown *a = NULL, *b = NULL;
+    JsonValueType type = -1;
+    HRESULT hr;
+
+    hr = IJsonArray_QueryInterface( array, &IID_IJsonValue, (void **)&value );
+    ok( hr == S_OK && value, "Array QI IJsonValue returned %#lx, %p.\n", hr, value );
+    if (FAILED(hr) || !value) { IJsonArray_Release( array ); return; }
+    hr = IJsonArray_QueryInterface( array, &IID_IUnknown, (void **)&a );
+    ok( hr == S_OK && a, "Array identity returned %#lx, %p.\n", hr, a );
+    if (FAILED(hr)) a = NULL;
+    hr = IJsonValue_QueryInterface( value, &IID_IUnknown, (void **)&b );
+    ok( hr == S_OK && b, "Value identity returned %#lx, %p.\n", hr, b );
+    if (FAILED(hr)) b = NULL;
+    if (a && b) ok( a == b, "Array controlling identities differ.\n" );
+    if (b) IUnknown_Release( b );
+    if (a) IUnknown_Release( a );
+    hr = IJsonValue_QueryInterface( value, &IID_IJsonArray, (void **)&returned );
+    ok( hr == S_OK && returned == array, "Reverse QI returned %#lx, %p != %p.\n", hr, returned, array );
+    if (SUCCEEDED(hr) && returned) IJsonArray_Release( returned );
+    returned = NULL;
+    IJsonArray_Release( array ); /* value must retain the actual array. */
+    hr = IJsonValue_get_ValueType( value, &type );
+    ok( hr == S_OK && type == JsonValueType_Array, "Array type returned %#lx, %d.\n", hr, type );
+    check_text( value, expected );
+    hr = IJsonValue_GetArray( value, &returned );
+    ok( hr == S_OK && returned == array, "GetArray returned %#lx, %p != %p.\n", hr, returned, array );
+    if (FAILED(hr)) returned = NULL;
+    IJsonValue_Release( value );
+    if (!returned) return;
+    value = NULL;
+    hr = IJsonArray_QueryInterface( returned, &IID_IJsonValue, (void **)&value );
+    ok( hr == S_OK && value, "Retained array QI returned %#lx, %p.\n", hr, value );
+    if (SUCCEEDED(hr) && value)
+    {
+        type = -1;
+        hr = IJsonValue_get_ValueType( value, &type );
+        ok( hr == S_OK && type == JsonValueType_Array, "Retained array type returned %#lx, %d.\n", hr, type );
+        check_text( value, expected );
+        IJsonValue_Release( value );
+    }
+    IJsonArray_Release( returned );
+}
+
+static void test_array( IJsonValueStatics *statics )
+{
+    IInspectable *instance = NULL;
+    IJsonArray *array = NULL, *nested = NULL;
+    IJsonValue *root;
+    HSTRING name;
+    HRESULT hr;
+
+    if (make_string( RuntimeClass_Windows_Data_Json_JsonArray,
+            wcslen(RuntimeClass_Windows_Data_Json_JsonArray), &name ))
+    {
+        hr = RoActivateInstance( name, &instance );
+        WindowsDeleteString( name );
+        ok( hr == S_OK && instance, "Array activation returned %#lx, %p.\n", hr, instance );
+        if (SUCCEEDED(hr) && instance)
+        {
+            hr = IInspectable_QueryInterface( instance, &IID_IJsonArray, (void **)&array );
+            ok( hr == S_OK && array, "Activated array QI returned %#lx, %p.\n", hr, array );
+            IInspectable_Release( instance );
+            if (SUCCEEDED(hr) && array) check_array_value( array, L"[]" );
+        }
+    }
+
+    root = parse( statics, L"[true,[],{\"n\":1}]" );
+    if (!root) return;
+    array = NULL;
+    hr = IJsonValue_GetArray( root, &array );
+    ok( hr == S_OK && array, "Parsed GetArray returned %#lx, %p.\n", hr, array );
+    IJsonValue_Release( root );
+    if (FAILED(hr) || !array) return;
+    hr = IJsonArray_GetArrayAt( array, 1, &nested );
+    ok( hr == S_OK && nested, "Nested GetArrayAt returned %#lx, %p.\n", hr, nested );
+    if (SUCCEEDED(hr) && nested) check_array_value( nested, L"[]" );
+    check_array_value( array, L"[true,[],{\"n\":1}]" );
+}
+
+static void test_array_policy( IJsonValueStatics *statics )
+{
+    IJsonValue *root, *value = NULL, *replacement = NULL;
+    IJsonArray *array = NULL;
+    IJsonObject *object = NULL, *wrong_object;
+    HSTRING key = NULL, string;
+    DOUBLE number;
+    boolean flag;
+    HRESULT hr;
+
+    /* These null/wrong-type/output and cycle policies follow existing Wine
+     * object-value behavior. Native behavior has not been qualified. */
+    if (strcmp(winetest_platform, "wine")) return;
+    root = parse( statics, L"[{\"back\":false}]" );
+    if (!root) return;
+    hr = IJsonValue_GetArray( root, &array );
+    ok( hr == S_OK && array, "Policy GetArray returned %#lx, %p.\n", hr, array );
+    if (FAILED(hr)) array = NULL;
+    IJsonValue_Release( root );
+    if (!array) return;
+    hr = IJsonArray_QueryInterface( array, &IID_IJsonValue, (void **)&value );
+    ok( hr == S_OK && value, "Policy array QI returned %#lx, %p.\n", hr, value );
+    if (FAILED(hr)) value = NULL;
+    if (!value) goto done;
+
+    string = (HSTRING)0xdeadbeef;
+    hr = IJsonValue_GetString( value, &string );
+    ok( hr == E_ILLEGAL_METHOD_CALL && string == (HSTRING)0xdeadbeef,
+            "Wrong GetString returned %#lx, %p.\n", hr, string );
+    number = 42;
+    hr = IJsonValue_GetNumber( value, &number );
+    ok( hr == E_ILLEGAL_METHOD_CALL && number == 42, "Wrong GetNumber returned %#lx, %g.\n", hr, number );
+    flag = 0x7f;
+    hr = IJsonValue_GetBoolean( value, &flag );
+    ok( hr == E_ILLEGAL_METHOD_CALL && flag == 0x7f, "Wrong GetBoolean returned %#lx, %u.\n", hr, flag );
+    wrong_object = (IJsonObject *)0xdeadbeef;
+    hr = IJsonValue_GetObject( value, &wrong_object );
+    ok( hr == E_ILLEGAL_METHOD_CALL && wrong_object == (IJsonObject *)0xdeadbeef,
+            "Wrong GetObject returned %#lx, %p.\n", hr, wrong_object );
+    hr = IJsonValue_get_ValueType( value, NULL );
+    ok( hr == E_POINTER, "Null ValueType returned %#lx.\n", hr );
+    hr = IJsonValue_Stringify( value, NULL );
+    ok( hr == E_POINTER, "Null Stringify returned %#lx.\n", hr );
+    hr = IJsonValue_GetArray( value, NULL );
+    ok( hr == E_POINTER, "Null GetArray returned %#lx.\n", hr );
+    hr = IJsonValue_GetObject( value, NULL );
+    ok( hr == E_POINTER, "Null GetObject returned %#lx.\n", hr );
+    hr = IJsonValue_GetString( value, NULL );
+    ok( hr == E_ILLEGAL_METHOD_CALL, "Null wrong GetString returned %#lx.\n", hr );
+    hr = IJsonValue_GetNumber( value, NULL );
+    ok( hr == E_ILLEGAL_METHOD_CALL, "Null wrong GetNumber returned %#lx.\n", hr );
+    hr = IJsonValue_GetBoolean( value, NULL );
+    ok( hr == E_ILLEGAL_METHOD_CALL, "Null wrong GetBoolean returned %#lx.\n", hr );
+
+    replacement = parse( statics, L"false" );
+    if (!replacement || !make_string( L"back", 4, &key )) goto done;
+    hr = IJsonArray_GetObjectAt( array, 0, &object );
+    ok( hr == S_OK && object, "Cycle GetObjectAt returned %#lx, %p.\n", hr, object );
+    if (FAILED(hr)) object = NULL;
+    if (!object) goto done;
+    /* The existing member can be replaced during teardown without vector
+     * mutation. This exercises the direct array identity, not a wrapper. */
+    hr = IJsonObject_SetNamedValue( object, key, value );
+    ok( hr == S_OK, "Array/object cycle insertion returned %#lx.\n", hr );
+    if (SUCCEEDED(hr)) check_refusal( value, E_NOTIMPL );
+    hr = IJsonObject_SetNamedValue( object, key, replacement );
+    ok( hr == S_OK, "Array/object cycle teardown returned %#lx.\n", hr );
+    if (SUCCEEDED(hr)) check_text( value, L"[{\"back\":false}]" );
+done:
+    if (object) IJsonObject_Release( object );
+    WindowsDeleteString( key );
+    if (replacement) IJsonValue_Release( replacement );
+    if (value) IJsonValue_Release( value );
+    IJsonArray_Release( array );
+}
+
 static void test_nonfinite( IJsonValueStatics *statics )
 {
     const double numbers[] = {INFINITY, NAN};
@@ -438,6 +599,8 @@ START_TEST(json_stringify)
             test_json( statics );
             test_numbers( statics );
             test_object( statics );
+            test_array( statics );
+            test_array_policy( statics );
             test_nonfinite( statics );
             IJsonValueStatics_Release( statics );
         }
