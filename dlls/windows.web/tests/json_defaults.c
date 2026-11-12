@@ -33,6 +33,7 @@ static IJsonValue *parse( IJsonValueStatics *statics, const WCHAR *text )
     HSTRING input = string( text );
     HRESULT hr = IJsonValueStatics_Parse( statics, input, &value );
     ok( hr == S_OK, "Parse returned %#lx for %s.\n", hr, wine_dbgstr_w(text) );
+    if (SUCCEEDED(hr)) ok( !!value, "Parse returned a NULL value for %s.\n", wine_dbgstr_w(text) );
     WindowsDeleteString( input );
     return SUCCEEDED(hr) ? value : NULL;
 }
@@ -45,6 +46,7 @@ static IJsonObject *parse_object( IJsonValueStatics *statics, const WCHAR *text 
     if (!value) return NULL;
     hr = IJsonValue_GetObject( value, &object );
     ok( hr == S_OK, "GetObject returned %#lx.\n", hr );
+    if (SUCCEEDED(hr)) ok( !!object, "GetObject returned a NULL object.\n" );
     IJsonValue_Release( value );
     return SUCCEEDED(hr) ? object : NULL;
 }
@@ -73,12 +75,15 @@ static void test_defaults( IJsonValueStatics *statics )
     if (!object) goto done;
     hr = IJsonObject_QueryInterface( object, &IID_IJsonObjectWithDefaultValues, (void **)&defaults );
     ok( hr == S_OK, "defaults QI returned %#lx.\n", hr );
+    if (SUCCEEDED(hr)) ok( !!defaults, "defaults QI returned a NULL interface.\n" );
     if (FAILED(hr) || !defaults) { IJsonObject_Release( object ); goto done; }
     hr_a = IJsonObject_QueryInterface( object, &IID_IUnknown, (void **)&a );
     ok( hr_a == S_OK, "IUnknown QI returned %#lx.\n", hr_a );
+    if (SUCCEEDED(hr_a)) ok( !!a, "IUnknown QI returned a NULL interface.\n" );
     hr_b = IJsonObjectWithDefaultValues_QueryInterface( defaults, &IID_IUnknown, (void **)&b );
     ok( hr_b == S_OK, "defaults IUnknown QI returned %#lx.\n", hr_b );
-    if (SUCCEEDED(hr_a) && SUCCEEDED(hr_b)) ok( a == b, "noncanonical IUnknown identity.\n" );
+    if (SUCCEEDED(hr_b)) ok( !!b, "defaults IUnknown QI returned a NULL interface.\n" );
+    if (SUCCEEDED(hr_a) && a && SUCCEEDED(hr_b) && b) ok( a == b, "noncanonical IUnknown identity.\n" );
     if (SUCCEEDED(hr_a) && a) IUnknown_Release( a );
     if (SUCCEEDED(hr_b) && b) IUnknown_Release( b );
     obj = NULL;
@@ -96,6 +101,7 @@ static void test_defaults( IJsonValueStatics *statics )
         ok( hr == S_OK && !!value == !!i, "value hr %#lx, value %p.\n", hr, value );
         if (SUCCEEDED(hr) && value)
         {
+            type = -1;
             hr = IJsonValue_get_ValueType( value, &type );
             ok( hr == S_OK && type == keys[i].type, "type hr %#lx, type %d.\n", hr, type );
             IJsonValue_Release( value );
@@ -153,6 +159,7 @@ static void test_ownership( IJsonValueStatics *statics )
     if (!object) goto done;
     hr = IJsonObject_QueryInterface( object, &IID_IJsonObjectWithDefaultValues, (void **)&defaults );
     ok( hr == S_OK, "defaults QI returned %#lx.\n", hr );
+    if (SUCCEEDED(hr)) ok( !!defaults, "defaults QI returned a NULL interface.\n" );
     IJsonObject_Release( object );
     if (FAILED(hr) || !defaults) goto done;
 
@@ -189,6 +196,7 @@ static void test_ownership( IJsonValueStatics *statics )
         fallback_array = NULL;
         hr = IJsonValue_GetArray( array_value, &fallback_array );
         ok( hr == S_OK, "GetArray hr %#lx.\n", hr );
+        if (SUCCEEDED(hr)) ok( !!fallback_array, "GetArray returned a NULL array.\n" );
         IJsonValue_Release( array_value );
         if (SUCCEEDED(hr) && fallback_array)
         {
@@ -245,7 +253,8 @@ START_TEST(json_defaults)
     hr = RoGetActivationFactory( name, &IID_IJsonValueStatics, (void **)&statics );
     WindowsDeleteString( name );
     ok( hr == S_OK, "statics activation returned %#lx.\n", hr );
-    if (SUCCEEDED(hr))
+    if (SUCCEEDED(hr)) ok( !!statics, "statics activation returned a NULL interface.\n" );
+    if (SUCCEEDED(hr) && statics)
     {
         test_defaults( statics );
         test_ownership( statics );
