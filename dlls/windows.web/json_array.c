@@ -25,6 +25,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(web);
 struct json_array
 {
     IJsonArray IJsonArray_iface;
+    IJsonValue IJsonValue_iface;
     LONG ref;
     IJsonValue **elements;
     ULONG capacity;
@@ -69,6 +70,13 @@ static HRESULT WINAPI json_array_QueryInterface( IJsonArray *iface, REFIID iid, 
     {
         *out = &impl->IJsonArray_iface;
         IInspectable_AddRef( *out );
+        return S_OK;
+    }
+
+    if (IsEqualGUID( iid, &IID_IJsonValue ))
+    {
+        *out = &impl->IJsonValue_iface;
+        IJsonArray_AddRef( iface );
         return S_OK;
     }
 
@@ -198,6 +206,71 @@ static const struct IJsonArrayVtbl json_array_vtbl =
     json_array_GetBooleanAt,
 };
 
+/* Match the existing object value interface. Native wrong-type/null-output
+ * semantics have not been qualified. */
+DEFINE_IINSPECTABLE_( json_array_value, IJsonValue, struct json_array, array_impl_from_IJsonValue,
+        IJsonValue_iface, &impl->IJsonArray_iface )
+
+static HRESULT WINAPI json_array_value_get_ValueType( IJsonValue *iface, JsonValueType *value )
+{
+    if (!value) return E_POINTER;
+    *value = JsonValueType_Array;
+    return S_OK;
+}
+
+static HRESULT WINAPI json_array_value_Stringify( IJsonValue *iface, HSTRING *value )
+{
+    return json_stringify( iface, value );
+}
+
+static HRESULT WINAPI json_array_value_GetString( IJsonValue *iface, HSTRING *value )
+{
+    return E_ILLEGAL_METHOD_CALL;
+}
+
+static HRESULT WINAPI json_array_value_GetNumber( IJsonValue *iface, DOUBLE *value )
+{
+    return E_ILLEGAL_METHOD_CALL;
+}
+
+static HRESULT WINAPI json_array_value_GetBoolean( IJsonValue *iface, boolean *value )
+{
+    return E_ILLEGAL_METHOD_CALL;
+}
+
+static HRESULT WINAPI json_array_value_GetArray( IJsonValue *iface, IJsonArray **value )
+{
+    struct json_array *impl = array_impl_from_IJsonValue( iface );
+
+    if (!value) return E_POINTER;
+    IJsonArray_AddRef( &impl->IJsonArray_iface );
+    *value = &impl->IJsonArray_iface;
+    return S_OK;
+}
+
+static HRESULT WINAPI json_array_value_GetObject( IJsonValue *iface, IJsonObject **value )
+{
+    if (!value) return E_POINTER;
+    return E_ILLEGAL_METHOD_CALL;
+}
+
+static const struct IJsonValueVtbl json_array_value_vtbl =
+{
+    json_array_value_QueryInterface,
+    json_array_value_AddRef,
+    json_array_value_Release,
+    json_array_value_GetIids,
+    json_array_value_GetRuntimeClassName,
+    json_array_value_GetTrustLevel,
+    json_array_value_get_ValueType,
+    json_array_value_Stringify,
+    json_array_value_GetString,
+    json_array_value_GetNumber,
+    json_array_value_GetBoolean,
+    json_array_value_GetArray,
+    json_array_value_GetObject,
+};
+
 HRESULT json_write_array( struct json_writer *writer, IJsonArray *array )
 {
     struct json_array *impl;
@@ -297,6 +370,7 @@ static HRESULT WINAPI factory_ActivateInstance( IActivationFactory *iface, IInsp
     if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
 
     impl->IJsonArray_iface.lpVtbl = &json_array_vtbl;
+    impl->IJsonValue_iface.lpVtbl = &json_array_value_vtbl;
     impl->ref = 1;
 
     *instance = (IInspectable *)&impl->IJsonArray_iface;
