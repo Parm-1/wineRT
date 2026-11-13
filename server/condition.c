@@ -268,7 +268,12 @@ static int compare_values( const struct condition_context *context,
             compare = context->compare( context->data, a, b, size / sizeof(WCHAR) );
         }
         else for (i = 0; i < size / sizeof(WCHAR); i++)
-            if ((compare = a[i] - b[i])) break;
+        {
+            /* Strings are compared byte by byte in UTF-16LE order, regardless
+             * of the host byte order used to store WCHARs. */
+            if ((compare = (a[i] & 0xff) - (b[i] & 0xff))) break;
+            if ((compare = (a[i] >> 8) - (b[i] >> 8))) break;
+        }
     }
     else if (left->type == CONDITION_OCTETS || left->type == CONDITION_SID)
         compare = size ? memcmp( left->u.bytes.data, right->u.bytes.data, size ) : 0;
