@@ -4,7 +4,7 @@
  * Modified for W4AM, 2026-10-22, 2026-10-23 and 2026-11-13: return caller-owned arrays
  * and handle property-value allocation, string-copy and failure-output cleanup.
  * Modified for W4AM, 2026-11-13: classify numeric scalars, return owned inspectable
- * pass-through references and handle null outputs.
+ * pass-through references and sanitize unsupported inspectable-array outputs.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -908,6 +908,12 @@ static HRESULT STDMETHODCALLTYPE property_value_GetStringArray(IPropertyValue *i
 static HRESULT STDMETHODCALLTYPE property_value_GetInspectableArray(IPropertyValue *iface, UINT32 *value_size, IInspectable ***value)
 {
     FIXME("iface %p, value_size %p, value %p stub!\n", iface, value_size, value);
+
+    if (value_size) *value_size = 0;
+    if (value) *value = NULL;
+    if (!value_size || !value)
+        return E_POINTER;
+
     return E_NOTIMPL;
 }
 
@@ -1756,6 +1762,11 @@ static HRESULT STDMETHODCALLTYPE property_value_statics_CreateInspectableArray(I
         UINT32 value_size, IInspectable **value, IInspectable **property_value)
 {
     FIXME("iface %p, value_size %u, value %p, property_value %p stub!\n", iface, value_size, value, property_value);
+
+    if (!property_value)
+        return E_POINTER;
+
+    *property_value = NULL;
     return E_NOTIMPL;
 }
 
