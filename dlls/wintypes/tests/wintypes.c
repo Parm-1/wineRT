@@ -5,6 +5,8 @@
  * Modified for W4AM, 2026-10-22 and 2026-10-23: check returned array ownership
  * and identify the distribution changes.
  * Modified for W4AM, 2026-11-12: cover map view value cleanup and iterator GetMany.
+ * Modified for W4AM, 2026-11-13: correct numeric-scalar expectations and check
+ * the implemented IReference path. Compare canonical IUnknown identities.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -214,6 +216,24 @@ static void check_interface_(unsigned int line, void *obj, const IID *iid, BOOL 
     ok_(__FILE__, line)(hr == expected_hr, "Got hr %#lx.\n", hr);
     if (SUCCEEDED(hr))
         IUnknown_Release(unk);
+}
+
+#define check_identity(obj1, obj2) check_identity_(__LINE__, obj1, obj2)
+static void check_identity_(unsigned int line, void *obj1, void *obj2)
+{
+    IUnknown *iface1 = obj1, *iface2 = obj2;
+    IUnknown *identity1 = NULL, *identity2 = NULL;
+    HRESULT hr1, hr2;
+
+    hr1 = IUnknown_QueryInterface(iface1, &IID_IUnknown, (void **)&identity1);
+    ok_(__FILE__, line)(hr1 == S_OK && identity1, "First identity query returned %#lx, %p.\n", hr1, identity1);
+    hr2 = IUnknown_QueryInterface(iface2, &IID_IUnknown, (void **)&identity2);
+    ok_(__FILE__, line)(hr2 == S_OK && identity2, "Second identity query returned %#lx, %p.\n", hr2, identity2);
+    if (SUCCEEDED(hr1) && SUCCEEDED(hr2) && identity1 && identity2)
+        ok_(__FILE__, line)(identity1 == identity2, "Got different object identities %p, %p.\n", identity1, identity2);
+
+    if (SUCCEEDED(hr2) && identity2) IUnknown_Release(identity2);
+    if (SUCCEEDED(hr1) && identity1) IUnknown_Release(identity1);
 }
 
 static void test_interfaces(void)
@@ -1050,7 +1070,7 @@ static void test_IPropertyValueStatics(void)
     ok(inspectable == NULL, "Got unexpected inspectable.\n");
 
     /* Test a single property value */
-#define TEST_PROPERTY_VALUE(PROPERTY_TYPE, TYPE, VALUE)                                      \
+#define TEST_PROPERTY_VALUE(PROPERTY_TYPE, TYPE, VALUE, NUMERIC)                             \
     do                                                                                       \
     {                                                                                        \
         TYPE expected_value;                                                                 \
@@ -1069,10 +1089,10 @@ static void test_IPropertyValueStatics(void)
         ok(type == PropertyType_##PROPERTY_TYPE, "Got unexpected type %d.\n",                \
            PropertyType_##PROPERTY_TYPE);                                                    \
                                                                                              \
-        ret = TRUE;                                                                          \
+        ret = !(NUMERIC);                                                                    \
         hr = IPropertyValue_get_IsNumericScalar(value, &ret);                                \
         ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);                                     \
-        ok(ret == FALSE, "Expected not numeric scalar.\n");                                  \
+        ok(ret == (NUMERIC), "Got unexpected numeric scalar %u.\n", ret);                    \
                                                                                              \
         hr = IPropertyValue_Get##PROPERTY_TYPE(value, &expected_value);                      \
         ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);                                     \
@@ -1081,24 +1101,24 @@ static void test_IPropertyValueStatics(void)
         IPropertyValue_Release(value);                                                       \
     } while (0);
 
-    TEST_PROPERTY_VALUE(UInt8, BYTE, byte_value)
-    TEST_PROPERTY_VALUE(Int16, INT16, int16_value)
-    TEST_PROPERTY_VALUE(UInt16, UINT16, uint16_value)
-    TEST_PROPERTY_VALUE(Int32, INT32, int32_value)
-    TEST_PROPERTY_VALUE(UInt32, UINT32, uint32_value)
-    TEST_PROPERTY_VALUE(Int64, INT64, int64_value)
-    TEST_PROPERTY_VALUE(UInt64, UINT64, uint64_value)
-    TEST_PROPERTY_VALUE(Single, FLOAT, float_value)
-    TEST_PROPERTY_VALUE(Double, DOUBLE, double_value)
-    TEST_PROPERTY_VALUE(Char16, WCHAR, wchar_value)
-    TEST_PROPERTY_VALUE(Boolean, boolean, boolean_value)
-    TEST_PROPERTY_VALUE(String, HSTRING, str)
-    TEST_PROPERTY_VALUE(DateTime, DateTime, datetime_value)
-    TEST_PROPERTY_VALUE(TimeSpan, TimeSpan, timespan_value)
-    TEST_PROPERTY_VALUE(Guid, GUID, IID_IPropertyValue)
-    TEST_PROPERTY_VALUE(Point, Point, point_value)
-    TEST_PROPERTY_VALUE(Size, Size, size_value)
-    TEST_PROPERTY_VALUE(Rect, Rect, rect_value)
+    TEST_PROPERTY_VALUE(UInt8, BYTE, byte_value, TRUE)
+    TEST_PROPERTY_VALUE(Int16, INT16, int16_value, TRUE)
+    TEST_PROPERTY_VALUE(UInt16, UINT16, uint16_value, TRUE)
+    TEST_PROPERTY_VALUE(Int32, INT32, int32_value, TRUE)
+    TEST_PROPERTY_VALUE(UInt32, UINT32, uint32_value, TRUE)
+    TEST_PROPERTY_VALUE(Int64, INT64, int64_value, TRUE)
+    TEST_PROPERTY_VALUE(UInt64, UINT64, uint64_value, TRUE)
+    TEST_PROPERTY_VALUE(Single, FLOAT, float_value, TRUE)
+    TEST_PROPERTY_VALUE(Double, DOUBLE, double_value, TRUE)
+    TEST_PROPERTY_VALUE(Char16, WCHAR, wchar_value, FALSE)
+    TEST_PROPERTY_VALUE(Boolean, boolean, boolean_value, FALSE)
+    TEST_PROPERTY_VALUE(String, HSTRING, str, FALSE)
+    TEST_PROPERTY_VALUE(DateTime, DateTime, datetime_value, FALSE)
+    TEST_PROPERTY_VALUE(TimeSpan, TimeSpan, timespan_value, FALSE)
+    TEST_PROPERTY_VALUE(Guid, GUID, IID_IPropertyValue, FALSE)
+    TEST_PROPERTY_VALUE(Point, Point, point_value, FALSE)
+    TEST_PROPERTY_VALUE(Size, Size, size_value, FALSE)
+    TEST_PROPERTY_VALUE(Rect, Rect, rect_value, FALSE)
 
 #undef TEST_PROPERTY_VALUE
 
@@ -1198,13 +1218,21 @@ static void test_IPropertyValueStatics(void)
     {                                                                                        \
         hr = IPropertyValueStatics_Create##TYPE(statics, VALUE, &inspectable);               \
         ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);                                     \
+        if (FAILED(hr)) break;                                                               \
                                                                                              \
         hr = IInspectable_QueryInterface(inspectable, &IID_IPropertyValue, (void **)&value); \
         ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);                                     \
-        ok(value == (IPropertyValue *)inspectable, "Expected the same pointer.\n");          \
+        if (FAILED(hr)) { IInspectable_Release(inspectable); break; }                        \
+        check_identity(inspectable, value);                                                  \
                                                                                              \
         hr = IPropertyValue_QueryInterface(value, &IID_##IFACE_TYPE, (void **)&RET_OBJ);     \
         ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);                                     \
+        if (FAILED(hr))                                                                      \
+        {                                                                                    \
+            IPropertyValue_Release(value);                                                   \
+            IInspectable_Release(inspectable);                                               \
+            break;                                                                           \
+        }                                                                                    \
                                                                                              \
         hr = IFACE_TYPE##_get_Value(RET_OBJ, &RET_VALUE);                                    \
         ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);                                     \
@@ -1233,6 +1261,31 @@ static void test_IPropertyValueStatics(void)
     TEST_PROPERTY_VALUE_IREFERENCE(Rect, IReference_Rect, rect_value, iref_rect, ret_rect)
 
 #undef TEST_PROPERTY_VALUE_IREFERENCE
+
+    /* IReference<Int32> must lead back to the same numeric property value. */
+    hr = IPropertyValueStatics_CreateInt32(statics, int32_value, &inspectable);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    if (SUCCEEDED(hr))
+    {
+        hr = IInspectable_QueryInterface(inspectable, &IID_IReference_INT32, (void **)&iref_int32);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        if (SUCCEEDED(hr))
+        {
+            hr = IReference_INT32_QueryInterface(iref_int32, &IID_IPropertyValue, (void **)&value);
+            ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+            if (SUCCEEDED(hr))
+            {
+                check_identity(inspectable, value);
+                ret = FALSE;
+                hr = IPropertyValue_get_IsNumericScalar(value, &ret);
+                ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+                ok(ret == TRUE, "Expected a numeric scalar.\n");
+                IPropertyValue_Release(value);
+            }
+            IReference_INT32_Release(iref_int32);
+        }
+        IInspectable_Release(inspectable);
+    }
 
     IPropertyValueStatics_Release(statics);
     IActivationFactory_Release(factory);

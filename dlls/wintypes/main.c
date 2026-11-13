@@ -3,6 +3,7 @@
  *
  * Modified for W4AM, 2026-10-22, 2026-10-23 and 2026-11-13: return caller-owned arrays
  * and handle property-value allocation, string-copy and failure-output cleanup.
+ * Modified for W4AM, 2026-11-13: classify numeric scalars and handle null outputs.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -669,9 +670,30 @@ static HRESULT STDMETHODCALLTYPE property_value_get_Type(IPropertyValue *iface, 
 
 static HRESULT STDMETHODCALLTYPE property_value_get_IsNumericScalar(IPropertyValue *iface, boolean *value)
 {
+    struct property_value *impl = impl_from_IPropertyValue(iface);
+
     TRACE("iface %p, value %p.\n", iface, value);
 
-    *value = FALSE;
+    if (!value)
+        return E_POINTER;
+
+    switch (impl->type)
+    {
+    case PropertyType_UInt8:
+    case PropertyType_Int16:
+    case PropertyType_UInt16:
+    case PropertyType_Int32:
+    case PropertyType_UInt32:
+    case PropertyType_Int64:
+    case PropertyType_UInt64:
+    case PropertyType_Single:
+    case PropertyType_Double:
+        *value = TRUE;
+        break;
+    default:
+        *value = FALSE;
+        break;
+    }
     return S_OK;
 }
 
