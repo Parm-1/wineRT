@@ -463,6 +463,8 @@ static HRESULT _property_value_get_primitive_array(IPropertyValue *iface, Proper
     if (!value_size || !value)
         return E_POINTER;
 
+    *value_size = 0;
+    *value = NULL;
     if (impl->type != type)
         return TYPE_E_TYPEMISMATCH;
 
@@ -981,10 +983,12 @@ static HRESULT _create_primitive_property_value(PropertyType type, void *value,
     struct property_value *impl;
     size_t size;
 
-    if (!value || !property_value)
+    if (!property_value)
         return E_POINTER;
 
     *property_value = NULL;
+    if (!value)
+        return E_POINTER;
     if (unit_size && count > (size_t)-1 / unit_size)
         return E_OUTOFMEMORY;
     size = unit_size * count;
@@ -1677,10 +1681,12 @@ static HRESULT STDMETHODCALLTYPE property_value_statics_CreateStringArray(IPrope
 
     TRACE("iface %p, value_size %u, value %p, property_value %p.\n", iface, value_size, value, property_value);
 
-    if (!value || !property_value)
+    if (!property_value)
         return E_POINTER;
 
     *property_value = NULL;
+    if (!value)
+        return E_POINTER;
     impl = calloc(1, sizeof(*impl));
     if (!impl)
         return E_OUTOFMEMORY;
