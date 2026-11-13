@@ -1,8 +1,8 @@
 /*
  * Copyright 2022-2025 Zhiyi Zhang for CodeWeavers
  *
- * Modified for W4AM, 2026-10-22 and 2026-10-23: return caller-owned arrays
- * and handle property-value allocation and string-copy failures.
+ * Modified for W4AM, 2026-10-22, 2026-10-23 and 2026-11-13: return caller-owned arrays
+ * and handle property-value allocation, string-copy and failure-output cleanup.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
