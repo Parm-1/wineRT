@@ -12,6 +12,8 @@
  * Copyright 2002 Alexandre Julliard
  *
  * Modified for W4AM, 2026-10-23: separate pointer wheel data from state flags.
+ * Modified for W4AM, 2026-11-13: preserve signed packed pointer coordinates.
+ * Modified for W4AM, 2026-11-13: retain signed HIMETRIC coordinate arithmetic.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -3004,7 +3006,7 @@ static struct pointer *find_pointer( UINT32 id )
 
 static POINTER_INFO pointer_info_from_msg( const MSG *msg, WORD flags )
 {
-    POINT location = { LOWORD( msg->lParam ), HIWORD( msg->lParam ) };
+    POINT location = { (SHORT)LOWORD( msg->lParam ), (SHORT)HIWORD( msg->lParam ) };
     LARGE_INTEGER counter;
     POINTER_INFO info =
     {
@@ -3030,8 +3032,8 @@ static POINTER_INFO pointer_info_from_msg( const MSG *msg, WORD flags )
     }
     info.ptPixelLocation = info.ptPixelLocationRaw = location;
 
-    info.ptHimetricLocation.x = location.x * HIMETRIC_PER_INCH / system_dpi;
-    info.ptHimetricLocation.y = location.y * HIMETRIC_PER_INCH / system_dpi;
+    info.ptHimetricLocation.x = (LONGLONG)location.x * HIMETRIC_PER_INCH / system_dpi;
+    info.ptHimetricLocation.y = (LONGLONG)location.y * HIMETRIC_PER_INCH / system_dpi;
     info.ptHimetricLocationRaw = info.ptHimetricLocation;
 
     NtQueryPerformanceCounter( &counter, NULL );
