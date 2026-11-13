@@ -225,7 +225,7 @@ static enum condition_result invert_result( enum condition_result result )
 
 static int compare_values( const struct condition_context *context,
                            const struct condition_value *left, const struct condition_value *right,
-                           unsigned int code, int case_sensitive, int *result )
+                           unsigned int code, unsigned int right_source, int case_sensitive, int *result )
 {
     size_t size, i;
     const WCHAR *a, *b;
@@ -234,6 +234,10 @@ static int compare_values( const struct condition_context *context,
     if (left->type == CONDITION_INTEGER || left->type == CONDITION_BOOLEAN)
     {
         if (right->type != CONDITION_INTEGER && right->type != CONDITION_BOOLEAN) return 0;
+        /* The LHS is an attribute. The cross-type Boolean exception applies
+         * only to integer literals, never to integer attributes. */
+        if (left->type != right->type &&
+            (left->type != CONDITION_BOOLEAN || right_source != SOURCE_LITERAL)) return 0;
         if (left->type == CONDITION_BOOLEAN || right->type == CONDITION_BOOLEAN)
         {
             if (code != OP_EQUAL && code != OP_NOT_EQUAL) return 0;
@@ -295,7 +299,7 @@ static int relational( const struct condition_context *context, unsigned int cod
     if (code >= OP_LESS && code <= OP_GREATER_EQUAL)
     {
         if (!compare_values( context, left->attribute.values, right->attribute.values,
-                             code, case_sensitive, &compare )) return 0;
+                             code, right->source, case_sensitive, &compare )) return 0;
         switch (code)
         {
         case OP_LESS:          *result = compare < 0; break;
@@ -314,7 +318,7 @@ static int relational( const struct condition_context *context, unsigned int cod
         for (i = 0; i < left->attribute.count; i++)
         {
             if (!compare_values( context, left->attribute.values + i, right->attribute.values + j,
-                                 code, case_sensitive, &compare )) return 0;
+                                 code, right->source, case_sensitive, &compare )) return 0;
             if (!compare) found = 1;
         }
         all &= found;
@@ -328,7 +332,7 @@ static int relational( const struct condition_context *context, unsigned int cod
             for (j = 0; j < right->attribute.count; j++)
             {
                 if (!compare_values( context, left->attribute.values + i, right->attribute.values + j,
-                                     code, case_sensitive, &compare )) return 0;
+                                     code, right->source, case_sensitive, &compare )) return 0;
                 if (!compare) found = 1;
             }
             reverse_all &= found;
