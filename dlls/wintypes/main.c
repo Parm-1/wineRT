@@ -3,7 +3,8 @@
  *
  * Modified for W4AM, 2026-10-22, 2026-10-23 and 2026-11-13: return caller-owned arrays
  * and handle property-value allocation, string-copy and failure-output cleanup.
- * Modified for W4AM, 2026-11-13: classify numeric scalars and handle null outputs.
+ * Modified for W4AM, 2026-11-13: classify numeric scalars, return owned inspectable
+ * pass-through references and handle null outputs.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1569,8 +1570,18 @@ static HRESULT STDMETHODCALLTYPE property_value_statics_CreateString(IPropertyVa
 static HRESULT STDMETHODCALLTYPE property_value_statics_CreateInspectable(IPropertyValueStatics *iface,
         IInspectable *value, IInspectable **property_value)
 {
-    FIXME("iface %p, value %p, property_value %p stub!\n", iface, value, property_value);
-    return E_NOTIMPL;
+    TRACE("iface %p, value %p, property_value %p.\n", iface, value, property_value);
+
+    if (!property_value)
+        return E_POINTER;
+
+    *property_value = NULL;
+    if (!value)
+        return E_INVALIDARG;
+
+    IInspectable_AddRef(value);
+    *property_value = value;
+    return S_OK;
 }
 
 static HRESULT STDMETHODCALLTYPE property_value_statics_CreateGuid(IPropertyValueStatics *iface,

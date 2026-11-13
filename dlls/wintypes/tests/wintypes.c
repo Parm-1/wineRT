@@ -6,7 +6,8 @@
  * and identify the distribution changes.
  * Modified for W4AM, 2026-11-12: cover map view value cleanup and iterator GetMany.
  * Modified for W4AM, 2026-11-13: correct numeric-scalar expectations and check
- * the implemented IReference path. Compare canonical IUnknown identities.
+ * the implemented IReference path and inspectable pass-through ownership.
+ * Compare canonical IUnknown identities.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1068,6 +1069,37 @@ static void test_IPropertyValueStatics(void)
     hr = IPropertyValueStatics_CreateEmpty(statics, &inspectable);
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
     ok(inspectable == NULL, "Got unexpected inspectable.\n");
+
+    /* Inspectables pass through unchanged with an owned output reference. */
+    inspectable = (IInspectable *)0xdeadbeef;
+    hr = IPropertyValueStatics_CreateInspectable(statics, NULL, &inspectable);
+    ok(hr == E_INVALIDARG, "Got unexpected hr %#lx.\n", hr);
+    ok(inspectable == NULL, "Got unexpected inspectable %p.\n", inspectable);
+
+    hr = IPropertyValueStatics_CreateInt32(statics, int32_value, &inspectable);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    if (SUCCEEDED(hr))
+    {
+        tmp_inspectable = NULL;
+        hr = IPropertyValueStatics_CreateInspectable(statics, inspectable, &tmp_inspectable);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        ok(tmp_inspectable == inspectable, "Expected the same inspectable.\n");
+        if (SUCCEEDED(hr) && tmp_inspectable)
+        {
+            IInspectable_Release(inspectable);
+            hr = IInspectable_QueryInterface(tmp_inspectable, &IID_IPropertyValue, (void **)&value);
+            ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+            if (SUCCEEDED(hr))
+            {
+                hr = IPropertyValue_GetInt32(value, &ret_int32);
+                ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+                ok(ret_int32 == int32_value, "Got unexpected value %d.\n", ret_int32);
+                IPropertyValue_Release(value);
+            }
+            IInspectable_Release(tmp_inspectable);
+        }
+        else IInspectable_Release(inspectable);
+    }
 
     /* Test a single property value */
 #define TEST_PROPERTY_VALUE(PROPERTY_TYPE, TYPE, VALUE, NUMERIC)                             \
