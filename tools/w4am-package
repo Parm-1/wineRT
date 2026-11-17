@@ -232,7 +232,7 @@ def package_inside():
             "#!/bin/sh\n# SPDX-License-Identifier: LGPL-2.1-or-later\n"
             + prefix + f'exec /opt/wine-w4am/bin/{command} "$@"\n')
     (work / "source.sha256").write_text(f'{spec["source_sha256"]}  source.tar.gz\n')
-    sources = ["binary.tar.gz", "build-info.txt", "sdk-packages.lock"]
+    sources = ["binary.tar.gz", "source.tar.gz", "build-info.txt", "sdk-packages.lock"]
     for name in sources:
         (work / name).symlink_to(root / name)
     sources += ["wine-w4am", "wineserver-w4am", "source.sha256"]
@@ -248,7 +248,7 @@ license=('LGPL-2.1-or-later' 'BSD-3-Clause' 'MIT' 'Zlib' 'libpng-2.0' 'SGI-B-2.0
 depends=({quoted(dependencies)})
 options=('!strip' 'staticlibs' '!debug' '!zipman' '!purge')
 source=({quoted(sources)})
-noextract=('binary.tar.gz')
+noextract=('binary.tar.gz' 'source.tar.gz')
 sha256sums=({quoted([digest(work / name) for name in sources])})
 
 package()
@@ -256,7 +256,7 @@ package()
     tar -xzf "$srcdir/binary.tar.gz" -C "$pkgdir"
     install -Dm755 "$srcdir/wine-w4am" "$pkgdir/usr/bin/wine-w4am"
     install -Dm755 "$srcdir/wineserver-w4am" "$pkgdir/usr/bin/wineserver-w4am"
-    install -m644 "$srcdir/build-info.txt" "$srcdir/sdk-packages.lock" "$srcdir/source.sha256" \\
+    install -m644 "$srcdir/build-info.txt" "$srcdir/sdk-packages.lock" "$srcdir/source.tar.gz" "$srcdir/source.sha256" \\
         "$pkgdir/opt/wine-w4am/share/doc/wine-w4am/"
 }}
 """)

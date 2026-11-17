@@ -2,12 +2,15 @@
 """Regression checks for package archive admission and ABI dependencies."""
 # SPDX-License-Identifier: LGPL-2.1-or-later
 import io
+import json
 from pathlib import Path
 import runpy
+import subprocess
 import sys
 import tarfile
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 sys.dont_write_bytecode = True
@@ -357,6 +360,111 @@ class SealedConfigBoundary(unittest.TestCase):
         validate_archived_packager(current, Path(__file__).with_name("w4am-package"))
         with self.assertRaisesRegex(ValueError, "does not match"):
             validate_archived_packager(current + b"\n", Path(__file__).with_name("w4am-package"))
+
+    def test_generated_package_embeds_exact_source_archive(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            root, work = base / "input", base / "work"
+            root.mkdir()
+            work.mkdir()
+            source_stream = io.BytesIO()
+            with tarfile.open(fileobj=source_stream, mode="w:gz") as archive:
+                member = tarfile.TarInfo("fixture-source.txt")
+                fixture = b"fixture corresponding source archive\n"
+                member.size = len(fixture)
+                archive.addfile(member, io.BytesIO(fixture))
+            source_bytes = source_stream.getvalue()
+            (root / "source.tar.gz").write_bytes(source_bytes)
+            (root / "binary.tar.gz").touch()
+            with tarfile.open(root / "binary.tar.gz", "w:gz") as archive:
+                for name in ("opt", "opt/wine-w4am", "opt/wine-w4am/share",
+                             "opt/wine-w4am/share/doc",
+                             "opt/wine-w4am/share/doc/wine-w4am"):
+                    member = tarfile.TarInfo(name)
+                    member.type = tarfile.DIRTYPE
+                    member.mode = 0o755
+                    archive.addfile(member)
+            lock = b"fixture SDK lock\n"
+            (root / "sdk-packages.lock").write_bytes(lock)
+            (base / "sdk-packages.lock").write_bytes(lock)
+            (base / "makepkg.conf").write_text("# fixture\n")
+            (root / "build-info.txt").write_text("fixture build info\n")
+            (root / "config.h").write_text("/* fixture */\n")
+            source_hash = digest(root / "source.tar.gz")
+            (root / "package-input.json").write_text(json.dumps({
+                "revision": "a" * 40, "source_sha256": source_hash,
+                "version": "11.21.fixture", "pkgrel": 1,
+            }))
+
+            original_path = Path
+
+            def mapped_path(value, *args, **kwargs):
+                mapped = {"/input": root, "/work": work,
+                          "/usr/share/w4am-sdk/packages.lock": base / "sdk-packages.lock",
+                          "/etc/makepkg.conf": base / "makepkg.conf"}
+                if str(value) in mapped:
+                    return mapped[str(value)]
+                return original_path(value, *args, **kwargs)
+
+            def fake_run(*args, **kwargs):
+                calls = [
+                    (("ldconfig", "-p"), {"capture_output": True}, ""),
+                    (("pacman", "-Q", "bash"), {"capture_output": True}, "bash 5.2\n"),
+                    (("pacman", "-Q", "coreutils"), {"capture_output": True}, "coreutils 9.5\n"),
+                    (("pacman", "-T", "bash>=5.2", "coreutils>=9.5"),
+                     {"capture_output": True}, ""),
+                    (("makepkg", "--noconfirm", "--nocolor", "--config",
+                      str(work / "makepkg.conf")), {"cwd": work}, ""),
+                ]
+                for expected_args, expected_kwargs, stdout in calls:
+                    if args == expected_args and kwargs == expected_kwargs:
+                        return SimpleNamespace(stdout=stdout)
+                raise AssertionError(f"Unexpected package_inside command: {args!r}, {kwargs!r}")
+
+            with mock.patch.dict(package["package_inside"].__globals__,
+                                 {"Path": mapped_path, "run": fake_run}):
+                package["package_inside"]()
+
+            pkgbuild = work / "PKGBUILD"
+            pkgdir = base / "pkgdir"
+            pkgdir.mkdir()
+            env = {"PATH": "/usr/bin", "LC_ALL": "C",
+                   "srcdir": str(work), "pkgdir": str(pkgdir)}
+            inspect_and_package = r'''source "$1"
+printf 'source\0'; printf '%s\0' "${source[@]}"
+printf 'noextract\0'; printf '%s\0' "${noextract[@]}"
+printf 'sha256sums\0'; printf '%s\0' "${sha256sums[@]}"
+package'''
+            bash_argv = ["/usr/bin/bash", "--noprofile", "--norc", "-c",
+                         inspect_and_package, "w4am-fixture", str(pkgbuild)]
+            result = subprocess.run(
+                bash_argv, capture_output=True, env=env)
+            print("BASH_FIXTURE_EVIDENCE " + json.dumps({
+                "argv": bash_argv, "env": env, "status": result.returncode,
+                "stdout": result.stdout.decode("utf-8", errors="backslashreplace"),
+                "stderr": result.stderr.decode("utf-8", errors="backslashreplace"),
+            }, sort_keys=True))
+            self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
+            fields = result.stdout.decode().split("\0")
+            markers = {name: fields.index(name) for name in ("source", "noextract", "sha256sums")}
+
+            def values_after(name, next_name=None):
+                start = markers[name] + 1
+                end = markers[next_name] if next_name else len(fields)
+                return [value for value in fields[start:end] if value]
+
+            source_names = values_after("source", "noextract")
+            noextract = values_after("noextract", "sha256sums")
+            checksums = values_after("sha256sums")
+            self.assertIn("source.tar.gz", source_names)
+            self.assertIn("source.tar.gz", noextract)
+            self.assertEqual(len(source_names), len(checksums))
+            source_index = source_names.index("source.tar.gz")
+            self.assertEqual(checksums[source_index], source_hash)
+            installed = pkgdir / "opt/wine-w4am/share/doc/wine-w4am"
+            self.assertEqual((installed / "source.tar.gz").read_bytes(), source_bytes)
+            self.assertEqual((installed / "source.sha256").read_text(),
+                             f"{source_hash}  source.tar.gz\n")
 
     def test_output_checksums_list_each_sealed_input_once(self):
         names = package_checksum_names({name: "0" * 64 for name in self.names}, "candidate.pkg.tar.zst")
