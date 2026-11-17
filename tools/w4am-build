@@ -48,11 +48,11 @@ if [ -n "$(git -C "$source_dir" status --porcelain --untracked-files=normal)" ];
     exit 2
 fi
 revision=$(git -C "$source_dir" rev-parse HEAD)
-wine_release=11.21
-wine_tag=wine-11.21
-wine_tag_object=2cd98ff6b3df9fd43cbefec3ecde1f014c0dcd72
-base=2528aff26208257fdbf980666a4f0e66d47563ce
-base_tree=db03e4c9d9d2c973fbe7e73ee88a13b459a92ae5
+wine_release=11.22
+wine_tag=wine-11.22
+wine_tag_object=6b40ffab5e4648d72e536ea9b2d4c36d48c0a18e
+base=9f8c4ae4d35c7ff4153267aba9618c026f5f5583
+base_tree=b30fda2f62b794502111ecc4ea346e51c1d03ed8
 if ! git -C "$source_dir" cat-file -e "$wine_tag_object^{tag}" 2>/dev/null; then
     echo "Missing pinned $wine_tag tag object $wine_tag_object" >&2
     exit 1
