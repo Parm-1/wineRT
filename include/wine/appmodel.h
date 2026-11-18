@@ -37,8 +37,15 @@
 #define WINE_PACKAGE_DATA_VERSION 1
 #define WINE_PACKAGE_DATA_VERSION_2 2
 #define WINE_PACKAGE_DATA_VERSION_3 3
+#define WINE_PACKAGE_DATA_VERSION_4 4
 #define WINE_PACKAGE_FLAG_FRAMEWORK 0x1
 #define WINE_PACKAGE_FLAG_IMPLICIT  0x2
+
+/* The Windows 10 foundation Applications schema allows 1 to 100 Application
+ * elements. Apply its upper bound to the private V4 application table.
+ * https://learn.microsoft.com/en-us/uwp/schemas/appxpackage/uapmanifestschema/element-f-applications
+ */
+#define WINE_PACKAGE_V4_MAX_APPLICATIONS 100
 
 struct wine_package_application
 {
@@ -55,6 +62,22 @@ struct wine_package_dependency
     UINT32 minimum_version_high;
 };
 
+#define WINE_PACKAGE_EXTENSION_COM_EXE_SERVER 1
+
+struct wine_package_extension
+{
+    UINT32 type;
+    UINT32 application_index;
+    UINT32 application_id;
+    GUID clsid;
+    UINT32 executable;
+    UINT32 arguments;
+    UINT32 server_display_name;
+    UINT32 class_display_name;
+};
+
+C_ASSERT(sizeof(struct wine_package_extension) == 44);
+
 struct wine_package_data
 {
     unsigned int format;
@@ -70,6 +93,11 @@ struct wine_package_data
     struct wine_package_application applications[1];
 };
 
+static inline BOOL wine_package_has_dependency_table( const struct wine_package_data *data )
+{
+    return data->format == WINE_PACKAGE_DATA_VERSION_3 || data->format == WINE_PACKAGE_DATA_VERSION_4;
+}
+
 static inline const struct wine_package_dependency *wine_package_dependencies( const struct wine_package_data *data,
                                                                                UINT32 *count )
 {
@@ -78,15 +106,38 @@ static inline const struct wine_package_dependency *wine_package_dependencies( c
     UINT32 entries;
 
     *count = 0;
-    if (data->format != WINE_PACKAGE_DATA_VERSION_3 || data->size < offset + sizeof(entries) ||
+    if (!wine_package_has_dependency_table( data ) || data->size < offset + sizeof(entries) ||
         !data->application_count || data->application_count > (data->size - offset - sizeof(entries)) /
         sizeof(data->applications[0])) return NULL;
     offset += data->application_count * sizeof(data->applications[0]);
     memcpy( &entries, bytes + offset, sizeof(entries) );
     offset += sizeof(entries);
-    if (!entries || entries > (data->size - offset) / sizeof(struct wine_package_dependency)) return NULL;
+    if ((!entries && data->format == WINE_PACKAGE_DATA_VERSION_3) ||
+        entries > (data->size - offset) / sizeof(struct wine_package_dependency)) return NULL;
     *count = entries;
     return (const struct wine_package_dependency *)(bytes + offset);
+}
+
+/* A V4 package may contain zero dependencies. V1 and V2 have no table. */
+static inline BOOL wine_package_has_dependencies( const struct wine_package_data *data )
+{
+    UINT32 count;
+
+    wine_package_dependencies( data, &count );
+    return count != 0;
+}
+
+static inline const struct wine_package_extension *wine_package_extension( const struct wine_package_data *data )
+{
+    const struct wine_package_dependency *dependencies;
+    SIZE_T offset;
+    UINT32 count;
+
+    if (data->format != WINE_PACKAGE_DATA_VERSION_4 ||
+        !(dependencies = wine_package_dependencies( data, &count ))) return NULL;
+    offset = (const BYTE *)(dependencies + count) - (const BYTE *)data;
+    if (sizeof(struct wine_package_extension) > data->size - offset) return NULL;
+    return (const struct wine_package_extension *)((const BYTE *)data + offset);
 }
 
 /* The V2 flags word follows the fixed data header. */
@@ -99,10 +150,14 @@ static inline UINT32 wine_package_framework_flags( const struct wine_package_dat
 
 /* V1 has an application table followed by strings. V2 stores only a flags word
  * before the strings. V3 keeps the v1 application table and appends a UINT32
- * dependency count and its four-byte-aligned entries before the strings. */
+ * dependency count and its four-byte-aligned entries before the strings.
+ * V4 permits a zero dependency count and adds one typed extension before its
+ * strings. All extension string offsets are required except the three optional
+ * fields, for which zero means absent. */
 static inline SIZE_T wine_package_strings_start( const struct wine_package_data *data )
 {
     const struct wine_package_dependency *dependencies;
+    const struct wine_package_extension *extension;
     SIZE_T start = offsetof(struct wine_package_data, applications);
     UINT32 count;
     UINT32 flags;
@@ -122,6 +177,9 @@ static inline SIZE_T wine_package_strings_start( const struct wine_package_data 
     case WINE_PACKAGE_DATA_VERSION_3:
         if (!(dependencies = wine_package_dependencies( data, &count ))) return 0;
         return (const BYTE *)(dependencies + count) - (const BYTE *)data;
+    case WINE_PACKAGE_DATA_VERSION_4:
+        if (!(extension = wine_package_extension( data ))) return 0;
+        return (const BYTE *)(extension + 1) - (const BYTE *)data;
     default:
         return 0;
     }
@@ -312,15 +370,56 @@ static inline BOOL wine_package_entry_point( const WCHAR *str )
     return !*str && !*expected;
 }
 
+static inline BOOL wine_package_valid_com_display_name( const WCHAR *str )
+{
+    SIZE_T len = wine_package_strlen( str );
+
+    return len >= 1 && len <= 256;
+}
+
+static inline BOOL wine_package_valid_com_arguments( const WCHAR *str )
+{
+    SIZE_T len = wine_package_strlen( str );
+
+    return len >= 1 && len <= 32767 && !(str[0] < 128 && strchr( " \t\r\n", str[0] )) &&
+           !(str[len - 1] < 128 && strchr( " \t\r\n", str[len - 1] ));
+}
+
+static inline BOOL wine_package_validate_extension( const struct wine_package_data *data )
+{
+    const struct wine_package_extension *extension = wine_package_extension( data );
+    const WCHAR *str;
+
+    if (!extension || extension->type != WINE_PACKAGE_EXTENSION_COM_EXE_SERVER ||
+        data->architecture != PROCESSOR_ARCHITECTURE_AMD64 ||
+        extension->application_index >= data->application_count ||
+        extension->application_id != data->applications[extension->application_index].id ||
+        !(str = wine_package_string( data, extension->executable )) || !wine_package_valid_executable( str ))
+        return FALSE;
+    if (extension->arguments &&
+        (!(str = wine_package_string( data, extension->arguments )) || !wine_package_valid_com_arguments( str )))
+        return FALSE;
+    if (extension->server_display_name &&
+        (!(str = wine_package_string( data, extension->server_display_name )) || !wine_package_valid_com_display_name( str )))
+        return FALSE;
+    if (extension->class_display_name &&
+        (!(str = wine_package_string( data, extension->class_display_name )) || !wine_package_valid_com_display_name( str )))
+        return FALSE;
+    return TRUE;
+}
+
 static inline BOOL wine_package_validate( const struct wine_package_data *data, SIZE_T size )
 {
     const struct wine_package_dependency *dependencies;
+    const WCHAR *application_ids[WINE_PACKAGE_V4_MAX_APPLICATIONS];
     const WCHAR *name, *publisher, *publisher_id, *resource_id, *path;
     const WCHAR *id, *executable, *entry_point;
     UINT32 dependency_count, i, j;
 
-    if (size < offsetof(struct wine_package_data, applications) || data->size != size ||
-        !(name = wine_package_string( data, data->name )) ||
+    if (size < offsetof(struct wine_package_data, applications) || data->size != size) return FALSE;
+    if (data->format == WINE_PACKAGE_DATA_VERSION_4 && data->application_count > WINE_PACKAGE_V4_MAX_APPLICATIONS)
+        return FALSE;
+    if (!(name = wine_package_string( data, data->name )) ||
         !(publisher = wine_package_string( data, data->publisher )) ||
         !(publisher_id = wine_package_string( data, data->publisher_id )) ||
         !(resource_id = wine_package_string( data, data->resource_id )) ||
@@ -355,7 +454,14 @@ static inline BOOL wine_package_validate( const struct wine_package_data *data, 
             !wine_package_valid_name( id, 1, PACKAGE_RELATIVE_APPLICATION_ID_MAX_LENGTH - 1 ) ||
             !wine_package_valid_executable( executable ) ||
             !wine_package_entry_point( entry_point )) return FALSE;
+        if (data->format == WINE_PACKAGE_DATA_VERSION_4)
+        {
+            for (j = 0; j < i; ++j)
+                if (wine_package_names_equal( id, application_ids[j] )) return FALSE;
+            application_ids[i] = id;
+        }
     }
+    if (data->format == WINE_PACKAGE_DATA_VERSION_4 && !wine_package_validate_extension( data )) return FALSE;
     dependencies = wine_package_dependencies( data, &dependency_count );
     for (i = 0; i < dependency_count; ++i)
     {
@@ -537,7 +643,8 @@ static inline LONG wine_package_resolve_dependencies( HKEY key, const struct win
     *out = NULL;
     *count = 0;
     if (!(dependencies = wine_package_dependencies( package, &entries )))
-        return package->format == WINE_PACKAGE_DATA_VERSION_3 ? ERROR_INVALID_DATA : ERROR_SUCCESS;
+        return wine_package_has_dependency_table( package ) ? ERROR_INVALID_DATA : ERROR_SUCCESS;
+    if (!entries) return ERROR_SUCCESS;
     if (package->architecture == PROCESSOR_ARCHITECTURE_NEUTRAL) return ERROR_NOT_SUPPORTED;
     if (!(packages = HeapAlloc( heap, HEAP_ZERO_MEMORY, entries * sizeof(*packages) )))
         return ERROR_OUTOFMEMORY;

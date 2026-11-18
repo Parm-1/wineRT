@@ -1446,7 +1446,7 @@ static HRESULT check_package_registration( HKEY key, const WCHAR *name, const st
     UINT32 count;
     HRESULT hr;
 
-    if (data->format == WINE_PACKAGE_DATA_VERSION_3)
+    if (wine_package_has_dependencies( data ))
     {
         if (FAILED(hr = resolve_package_graph( key, data, &dependencies, &count ))) return hr;
         wine_package_release_dependencies( dependencies, count );
@@ -1456,7 +1456,7 @@ static HRESULT check_package_registration( HKEY key, const WCHAR *name, const st
     while ((hr = next_package_registration( key, &index, registered_name, &registered )) == S_OK)
     {
         /* Shell activation needs one head record for the app family. */
-        if ((data->format == WINE_PACKAGE_DATA_VERSION_3 || registered->format == WINE_PACKAGE_DATA_VERSION_3) &&
+        if ((wine_package_has_dependency_table( data ) || wine_package_has_dependency_table( registered )) &&
             !wine_package_names_equal( name, registered_name ) && same_package_family( data, registered ))
             hr = E_NOTIMPL;
         else if (package_may_depend_on( registered, data ) || (old && package_may_depend_on( registered, old )))
@@ -1501,7 +1501,7 @@ static HRESULT register_package( HKEY user, const WCHAR *name, const struct wine
             goto done;
         }
         if (old->format != data->format ||
-            (data->format == WINE_PACKAGE_DATA_VERSION_3 && !same_package_record( data, old )))
+            (wine_package_has_dependency_table( data ) && !same_package_record( data, old )))
         {
             hr = E_NOTIMPL;
             goto done;
@@ -1690,7 +1690,7 @@ static HRESULT remove_package( HKEY user, const WCHAR *name )
         goto done;
     }
 
-    if (data->format == WINE_PACKAGE_DATA_VERSION_3 &&
+    if (wine_package_has_dependencies( data ) &&
         FAILED(hr = resolve_package_graph( key, data, &dependencies, &dependency_count ))) goto done;
     if (!(removals = calloc( dependency_count + 1, sizeof(*removals) )))
     {
@@ -1774,7 +1774,13 @@ static void CALLBACK deployment_callback( TP_CALLBACK_INSTANCE *instance, void *
         EnterCriticalSection( &impl->cs );
         canceled = impl->cancel_requested;
         LeaveCriticalSection( &impl->cs );
-        if (!impl->remove && !canceled) hr = package_manifest_read( impl->path, &name, &data, &extended_error );
+        if (!impl->remove && !canceled)
+        {
+            hr = package_manifest_read( impl->path, &name, &data, &extended_error );
+            /* A decoded declaration cannot be published until activation
+             * and executable admission can honor its package ownership. */
+            if (SUCCEEDED(hr) && data->format == WINE_PACKAGE_DATA_VERSION_4) hr = E_NOTIMPL;
+        }
     }
     EnterCriticalSection( &impl->cs );
     if (impl->cancel_requested)

@@ -3465,7 +3465,9 @@ static NTSTATUS get_appx_file_target( const struct wine_appx_recovery_view *view
 
     if (!add && (!size || view->header.before_type != REG_BINARY)) return STATUS_INVALID_PARAMETER;
     if (!(value = memdup( add ? view->after : view->before, size ))) return STATUS_NO_MEMORY;
-    if (!wine_package_validate( value, size ) ||
+    /* An extension snapshot is readable, but has no checked executable
+     * admission or activation consumer. Keep it out of the published catalog. */
+    if (!wine_package_validate( value, size ) || (add && value->format == WINE_PACKAGE_DATA_VERSION_4) ||
         !wine_package_value_identity( view->name, value ))
     {
         free( value );
