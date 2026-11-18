@@ -142,6 +142,25 @@ static void set_periodic_save_timer(void);
 static int stat_registry_target( const char *name, struct stat *st );
 static struct key_value *find_value( const struct key *key, struct unicode_str name, int *index );
 
+#define APPX_HIVE_PREFIX  ";; Wine-AppX-"
+#define APPX_HIVE_COMMENT APPX_HIVE_PREFIX "Recovery"
+
+enum appx_hive_state
+{
+    APPX_HIVE_LEGACY,
+    APPX_HIVE_ADOPTED,
+    APPX_HIVE_MALFORMED,
+};
+
+/* Only the registered user hive can load this record. It is never a key or
+ * value. The server owns data, and transitions replace the whole record. */
+struct appx_hive_record
+{
+    enum appx_hive_state state;
+    data_size_t size;
+    unsigned char *data;
+};
+
 /* information about where to save a registry branch */
 struct save_branch_info
 {
@@ -151,6 +170,7 @@ struct save_branch_info
     bool         checked_admitted;
     bool         checked_adopted;
     bool         sync_pending;
+    struct appx_hive_record appx_record;
 };
 
 #define MAX_SAVE_BRANCH_INFO 3
@@ -1361,10 +1381,14 @@ static int get_file_tmp_space( struct file_load_info *info, size_t size )
 /* report an error while loading an input file */
 static void file_read_error( const char *err, struct file_load_info *info )
 {
+    const char *line = info->buffer, *start = line;
+
+    while (isspace( (unsigned char)*start )) ++start;
+    if (!strncmp( start, APPX_HIVE_PREFIX, sizeof(APPX_HIVE_PREFIX) - 1 )) line = "(private AppX metadata)";
     if (info->filename)
-        fprintf( stderr, "%s:%d: %s '%s'\n", info->filename, info->line, err, info->buffer );
+        fprintf( stderr, "%s:%d: %s '%s'\n", info->filename, info->line, err, line );
     else
-        fprintf( stderr, "<fd>:%d: %s '%s'\n", info->line, err, info->buffer );
+        fprintf( stderr, "<fd>:%d: %s '%s'\n", info->line, err, line );
 }
 
 /* convert a data type tag to a value type */
@@ -1670,9 +1694,105 @@ static int get_prefix_len( struct key *key, const char *name, struct file_load_i
     return res;
 }
 
+/* The checked snapshot emits this envelope immediately after the signature.
+ * Comments keep it out of registry import. Read it with exact byte counts so
+ * NUL, short reads and overlong lines cannot be mistaken for a complete record. */
+#define APPX_HIVE_HEADER  " 1 "
+#define APPX_HIVE_DATA    APPX_HIVE_COMMENT " + "
+#define APPX_HIVE_END     APPX_HIVE_COMMENT " end\n"
+#define APPX_HIVE_CHUNK   64
+
+static int appx_hive_hex_digit( char digit )
+{
+    if (digit >= '0' && digit <= '9') return digit - '0';
+    if (digit >= 'a' && digit <= 'f') return digit - 'a' + 10;
+    return -1;
+}
+
+static bool load_appx_hive_record( FILE *file, struct appx_hive_record *record )
+{
+    char line[sizeof(APPX_HIVE_DATA) + APPX_HIVE_CHUNK * 2];
+    const size_t prefix = sizeof(APPX_HIVE_COMMENT) - 1, header = sizeof(APPX_HIVE_HEADER) - 1;
+    const size_t data_prefix = sizeof(APPX_HIVE_DATA) - 1;
+    data_size_t size = 0, offset, count, i;
+    unsigned char *data = NULL;
+    fpos_t pos;
+    size_t len;
+    int high, low;
+
+    if (fgetpos( file, &pos )) return false;
+    len = fread( line, 1, prefix, file );
+    if (ferror( file )) return false;
+    if (len < sizeof(APPX_HIVE_PREFIX) - 1 || memcmp( line, APPX_HIVE_PREFIX, sizeof(APPX_HIVE_PREFIX) - 1 ))
+        return !fsetpos( file, &pos );
+
+    record->state = APPX_HIVE_MALFORMED;
+    if (len != prefix || memcmp( line, APPX_HIVE_COMMENT, prefix )) return false;
+    len = header + 8 + 1;
+    if (fread( line, 1, len, file ) != len ||
+        memcmp( line, APPX_HIVE_HEADER, header ) || line[len - 1] != '\n') return false;
+    for (i = 0; i < 8; ++i)
+    {
+        if ((low = appx_hive_hex_digit( line[header + i] )) < 0) return false;
+        size = (size << 4) | low;
+    }
+    if (size > APPX_RECOVERY_MAX_BYTES) return false;
+    if (size && !(data = mem_alloc( size ))) return false;
+
+    for (offset = 0; offset < size; offset += count)
+    {
+        count = min( APPX_HIVE_CHUNK, size - offset );
+        len = data_prefix + count * 2 + 1;
+        if (fread( line, 1, len, file ) != len ||
+            memcmp( line, APPX_HIVE_DATA, data_prefix ) || line[len - 1] != '\n') goto malformed;
+        for (i = 0; i < count; ++i)
+        {
+            high = appx_hive_hex_digit( line[data_prefix + i * 2] );
+            low = appx_hive_hex_digit( line[data_prefix + i * 2 + 1] );
+            if (high < 0 || low < 0) goto malformed;
+            data[offset + i] = (high << 4) | low;
+        }
+    }
+    len = sizeof(APPX_HIVE_END) - 1;
+    if (fread( line, 1, len, file ) != len || memcmp( line, APPX_HIVE_END, len )) goto malformed;
+
+    record->state = APPX_HIVE_ADOPTED;
+    record->size = size;
+    record->data = data;
+    return true;
+
+malformed:
+    free( data );
+    return false;
+}
+
+static void save_appx_hive_record( FILE *file, const struct appx_hive_record *record )
+{
+    static const char hex[] = "0123456789abcdef";
+    char line[APPX_HIVE_CHUNK * 2 + 1];
+    data_size_t offset, count, i;
+
+    if (!record || record->state != APPX_HIVE_ADOPTED) return;
+    fprintf( file, APPX_HIVE_COMMENT APPX_HIVE_HEADER "%08x\n", record->size );
+    for (offset = 0; offset < record->size && !ferror( file ); offset += count)
+    {
+        count = min( APPX_HIVE_CHUNK, record->size - offset );
+        for (i = 0; i < count; ++i)
+        {
+            line[i * 2] = hex[record->data[offset + i] >> 4];
+            line[i * 2 + 1] = hex[record->data[offset + i] & 15];
+        }
+        line[count * 2] = '\n';
+        fputs( APPX_HIVE_DATA, file );
+        fwrite( line, 1, count * 2 + 1, file );
+    }
+    fputs( APPX_HIVE_END, file );
+}
+
 /* load all the keys from the input file */
 /* prefix_len is the number of key name prefixes to skip, or -1 for autodetection */
-static bool load_keys( struct key *key, const char *filename, FILE *f, int prefix_len )
+static bool load_keys( struct key *key, const char *filename, FILE *f, int prefix_len,
+                       struct appx_hive_record *appx_record )
 {
     struct key *subkey = NULL;
     struct file_load_info info;
@@ -1700,6 +1820,12 @@ static bool load_keys( struct key *key, const char *filename, FILE *f, int prefi
         goto done;
     }
 
+    if (appx_record)
+    {
+        if (!load_appx_hive_record( f, appx_record )) goto done;
+        if (appx_record->state == APPX_HIVE_ADOPTED)
+            info.line += 2 + (appx_record->size + APPX_HIVE_CHUNK - 1) / APPX_HIVE_CHUNK;
+    }
     while ((ret = read_next_line( &info )) == 1)
     {
         p = info.buffer;
@@ -1739,6 +1865,12 @@ static bool load_keys( struct key *key, const char *filename, FILE *f, int prefi
             else if (!load_global_option( p, &info )) goto done;
             break;
         case ';':   /* comment */
+            if (appx_record && !strncmp( p, APPX_HIVE_PREFIX, sizeof(APPX_HIVE_PREFIX) - 1 ))
+            {
+                appx_record->state = APPX_HIVE_MALFORMED;
+                goto done;
+            }
+            break;
         case 0:     /* empty line */
             break;
         default:
@@ -1757,6 +1889,11 @@ static bool load_keys( struct key *key, const char *filename, FILE *f, int prefi
     }
     free( info.buffer );
     free( info.tmp );
+    if (appx_record && !(valid && complete) && appx_record->state != APPX_HIVE_LEGACY)
+    {
+        free( appx_record->data );
+        *appx_record = (struct appx_hive_record){.state = APPX_HIVE_MALFORMED};
+    }
     return valid && complete;
 }
 
@@ -1774,7 +1911,7 @@ static void load_registry( struct key *key, obj_handle_t handle )
         FILE *f = fdopen( fd, "r" );
         if (f)
         {
-            load_keys( key, NULL, f, -1 );
+            load_keys( key, NULL, f, -1, NULL );
             fclose( f );
         }
         else file_set_error();
@@ -1786,6 +1923,7 @@ static int load_init_registry_from_file( const char *filename, struct key *key )
 {
     bool user_hive = !strcmp( filename, "user.reg" ), admitted = false, loaded = false;
     struct save_branch_info *branch;
+    struct appx_hive_record appx_record = {0};
     struct stat before, opened, after;
     struct key *recovery;
     int target = -1, index;
@@ -1796,12 +1934,13 @@ static int load_init_registry_from_file( const char *filename, struct key *key )
     {
         bool ordinary = target == 1 && !fstat( fileno(f), &opened ) && S_ISREG(opened.st_mode) &&
                         opened.st_nlink == 1 && before.st_dev == opened.st_dev && before.st_ino == opened.st_ino;
-        bool valid = load_keys( key, filename, f, 0 );
+        bool valid = load_keys( key, filename, f, 0, user_hive ? &appx_record : NULL );
 
         if (fclose( f )) valid = false;
         if (get_error() == STATUS_NOT_REGISTRY_FILE)
         {
             fprintf( stderr, "%s is not a valid registry file\n", filename );
+            free( appx_record.data );
             return 1;
         }
         loaded = valid;
@@ -1824,9 +1963,15 @@ static int load_init_registry_from_file( const char *filename, struct key *key )
         /* A partial load may have failed before reaching the adoption key.
          * Never replace the unreadable prior user hive with that partial image. */
         branch->load_incomplete = !loaded;
-        branch->checked_adopted = recovery != NULL;
-        branch->checked_admitted = admitted &&
-            (!recovery || !(recovery->flags & (KEY_VOLATILE | KEY_DELETED | KEY_SYMLINK | KEY_PREDEF)));
+        if (!loaded && appx_record.state != APPX_HIVE_LEGACY)
+        {
+            free( appx_record.data );
+            appx_record = (struct appx_hive_record){.state = APPX_HIVE_MALFORMED};
+        }
+        branch->appx_record = appx_record;
+        branch->checked_adopted = recovery || appx_record.state != APPX_HIVE_LEGACY;
+        branch->checked_admitted = admitted && (appx_record.state == APPX_HIVE_ADOPTED ||
+            (!recovery || !(recovery->flags & (KEY_VOLATILE | KEY_DELETED | KEY_SYMLINK | KEY_PREDEF))));
     }
     return (f != NULL);
 }
@@ -2026,9 +2171,11 @@ void init_registry(void)
 }
 
 /* save a registry branch to a file */
-static void save_all_subkeys( struct key *key, FILE *f, bool exact_keys )
+static void save_all_subkeys( struct key *key, FILE *f, bool exact_keys,
+                              const struct appx_hive_record *appx_record )
 {
     fprintf( f, "WINE REGISTRY Version 2\n" );
+    save_appx_hive_record( f, appx_record );
     fprintf( f, ";; All keys relative to " );
     dump_path( key, NULL, f );
     fprintf( f, "\n" );
@@ -2080,14 +2227,24 @@ static int sync_registry_fd( int fd )
 /* Publish a resolved persistent branch. The caller owns in-memory state and
  * interprets errno on either failure result. A successful rename is the
  * publication point, even if the following directory sync fails. */
-static enum registry_publication save_branch_checked( struct key *key, const char *name )
+static enum registry_publication save_branch_checked( const struct save_branch_info *branch )
 {
     struct stat before, after;
+    const struct appx_hive_record *record = &branch->appx_record;
+    const char *name = branch->filename;
     unsigned int count;
     char tmp[48];
     int fd = -1, exists, current, error;
     FILE *file;
 
+    if (record->state == APPX_HIVE_MALFORMED || record->size > APPX_RECOVERY_MAX_BYTES ||
+        (record->state == APPX_HIVE_ADOPTED ? strcmp( name, "user.reg" )
+                                          : record->state != APPX_HIVE_LEGACY || record->size) ||
+        (!!record->size != !!record->data))
+    {
+        errno = EINVAL;
+        return REGISTRY_UNPUBLISHED;
+    }
     if (!name[0] || strchr( name, '/' ) || !strcmp( name, "." ) || !strcmp( name, ".." ))
     {
         errno = EINVAL;
@@ -2119,7 +2276,7 @@ static enum registry_publication save_branch_checked( struct key *key, const cha
     }
 
     errno = 0;
-    save_all_subkeys( key, file, true );
+    save_all_subkeys( branch->key, file, true, record );
     error = ferror( file ) ? (errno ? errno : EIO) : 0;
     if (!error && fflush( file ) == EOF) error = errno;
     if (!error && sync_registry_fd( fd ) == -1) error = errno;
@@ -2174,7 +2331,7 @@ static enum registry_publication publish_checked_branch( struct save_branch_info
     }
     if (!sync_registered_branch( branch )) return REGISTRY_UNPUBLISHED;
 
-    publication = save_branch_checked( branch->key, branch->filename );
+    publication = save_branch_checked( branch );
     if (publication != REGISTRY_UNPUBLISHED)
     {
         branch->checked_adopted = true;
@@ -2380,7 +2537,7 @@ static void save_registry( struct key *key, obj_handle_t handle )
         FILE *f = fdopen( fd, "w" );
         if (f)
         {
-            save_all_subkeys( key, f, false );
+            save_all_subkeys( key, f, false, NULL );
             if (fclose( f )) file_set_error();
         }
         else
@@ -2446,7 +2603,7 @@ static int save_branch( struct key *key, const char *filename )
         dump_operation( key, NULL, "saving" );
     }
 
-    save_all_subkeys( key, f, false );
+    save_all_subkeys( key, f, false, NULL );
     ret = !fclose(f);
 
     if (tmp[0])
@@ -3036,8 +3193,15 @@ DECL_HANDLER(package_registry_transaction)
         goto done;
     }
 
-    status = find_appx_child( user, appx_recovery_key_name, &recovery );
-    if (status) goto done;
+    recovery = NULL;
+    if (branch->appx_record.state == APPX_HIVE_MALFORMED ||
+        (branch->appx_record.state == APPX_HIVE_ADOPTED && !query))
+    {
+        status = STATUS_NOT_SUPPORTED;
+        goto done;
+    }
+    if (branch->appx_record.state == APPX_HIVE_LEGACY &&
+        (status = find_appx_child( user, appx_recovery_key_name, &recovery ))) goto done;
     if (query)
     {
         struct key *catalog;
@@ -3054,8 +3218,12 @@ DECL_HANDLER(package_registry_transaction)
     {
         /* Staged creations can change the object link. Refresh, and gate on
          * any value named Prepared even if its type or layout is unknown. */
-        if (!(find_appx_child( user, appx_recovery_key_name, &recovery )) &&
-            recovery && find_value( recovery, appx_prepared, &index )) reply->state |= APPX_REGISTRY_HAS_INTENT;
+        if (branch->appx_record.state == APPX_HIVE_ADOPTED)
+        {
+            if (branch->appx_record.size) reply->state |= APPX_REGISTRY_HAS_INTENT;
+        }
+        else if (!find_appx_child( user, appx_recovery_key_name, &recovery ) &&
+                 recovery && find_value( recovery, appx_prepared, &index )) reply->state |= APPX_REGISTRY_HAS_INTENT;
     }
     if (branch->sync_pending) reply->state |= APPX_REGISTRY_NEEDS_SYNC;
     if (publication == REGISTRY_PUBLISHED_UNSYNCED) reply->publication = APPX_REGISTRY_PUBLISHED_UNSYNCED;
