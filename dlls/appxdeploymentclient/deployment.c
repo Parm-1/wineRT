@@ -1300,6 +1300,26 @@ static HRESULT apply_package_dacl( const struct package_dacl_change *change, HAN
     return HRESULT_FROM_WIN32( error );
 }
 
+static HRESULT check_package_dependencies( HKEY user, const struct wine_package_data *data )
+{
+    struct wine_package_data **dependencies;
+    UINT32 count;
+    LONG status;
+    HKEY key;
+
+    status = RegOpenKeyExW( user, WINE_PACKAGE_REGISTRY_KEY, 0, KEY_QUERY_VALUE, &key );
+    if (status == ERROR_FILE_NOT_FOUND) status = ERROR_INSTALL_RESOLVE_DEPENDENCY_FAILED;
+    if (status) return HRESULT_FROM_WIN32( status );
+
+    status = wine_package_resolve_dependencies( key, data, &dependencies, &count );
+    RegCloseKey( key );
+    if (status && status != ERROR_NOT_SUPPORTED) return HRESULT_FROM_WIN32( status );
+    if (!status) wine_package_release_dependencies( dependencies, count );
+
+    /* Registration still requires graph consumers and dependency servicing. */
+    return E_NOTIMPL;
+}
+
 static HRESULT register_package( HKEY user, const WCHAR *name, const struct wine_package_data *data )
 {
     struct package_registry_value before = {0};
@@ -1310,9 +1330,7 @@ static HRESULT register_package( HKEY user, const WCHAR *name, const struct wine
     HKEY key;
     HRESULT hr;
 
-    /* A declaration is not a resolved graph. Do not publish it until the
-     * resolver and graph consumers can use these records. */
-    if (data->format == WINE_PACKAGE_DATA_VERSION_3) return E_NOTIMPL;
+    if (data->format == WINE_PACKAGE_DATA_VERSION_3) return check_package_dependencies( user, data );
 
     if (FAILED(hr = prepare_package_dacl( data, TRUE, NULL, &dacl ))) return hr;
     status = RegCreateKeyExW( user, WINE_PACKAGE_REGISTRY_KEY, 0, NULL, 0,
