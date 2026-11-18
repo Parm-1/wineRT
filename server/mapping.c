@@ -500,6 +500,7 @@ static int add_process_view( struct thread *thread, struct memory_view *view, st
             process->image = image;
             process->imagelen = image_len;
             process->image_info = view->image;
+            if (!process->package_associated) capture_process_package( process );
             process->package_associated = 1;
             list_add_head( &process->views, &view->entry );
             return 1;

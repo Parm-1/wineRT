@@ -6284,8 +6284,8 @@ struct create_package_token_request
     unsigned int        access;
     data_size_t         full_name_size;
     data_size_t         app_id_size;
-    /* VARARG(names,unicode_str); */
-    char __pad_28[4];
+    data_size_t         graph_size;
+    /* VARARG(data,bytes); */
 };
 struct create_package_token_reply
 {
@@ -6315,6 +6315,7 @@ struct get_token_package_reply
 
 #define TOKEN_PACKAGE_INFO_IDENTITY 0
 #define TOKEN_PACKAGE_INFO_PATH     1
+#define WINE_PACKAGE_GRAPH_MAX_BYTES (16u * 1024u * 1024u)
 
 
 struct set_fd_readonly_request
@@ -6327,6 +6328,20 @@ struct set_fd_readonly_request
 struct set_fd_readonly_reply
 {
     struct reply_header __header;
+};
+
+
+struct get_process_package_graph_request
+{
+    struct request_header __header;
+    char __pad_12[4];
+};
+struct get_process_package_graph_reply
+{
+    struct reply_header __header;
+    data_size_t         size;
+    /* VARARG(graph,bytes); */
+    char __pad_12[4];
 };
 
 
@@ -6644,6 +6659,7 @@ enum request
     REQ_create_package_token,
     REQ_get_token_package,
     REQ_set_fd_readonly,
+    REQ_get_process_package_graph,
     REQ_NB_REQUESTS
 };
 
@@ -6963,6 +6979,7 @@ union generic_request
     struct create_package_token_request create_package_token_request;
     struct get_token_package_request get_token_package_request;
     struct set_fd_readonly_request set_fd_readonly_request;
+    struct get_process_package_graph_request get_process_package_graph_request;
 };
 union generic_reply
 {
@@ -7280,8 +7297,9 @@ union generic_reply
     struct create_package_token_reply create_package_token_reply;
     struct get_token_package_reply get_token_package_reply;
     struct set_fd_readonly_reply set_fd_readonly_reply;
+    struct get_process_package_graph_reply get_process_package_graph_reply;
 };
 
-#define SERVER_PROTOCOL_VERSION 982
+#define SERVER_PROTOCOL_VERSION 983
 
 #endif /* __WINE_WINE_SERVER_PROTOCOL_H */

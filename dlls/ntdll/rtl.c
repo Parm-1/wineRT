@@ -32,6 +32,7 @@
 #include "winternl.h"
 #include "ntuser.h"
 #include "appmodel.h"
+#include "wine/appmodel.h"
 #include "zlib.h"
 #include "wine/debug.h"
 #include "wine/exception.h"
@@ -1671,6 +1672,43 @@ NTSTATUS WINAPI RtlQueryPackageIdentity(HANDLE token, WCHAR *fullname, SIZE_T *f
         return status;
     if (packaged) *packaged = TRUE;
     return STATUS_SUCCESS;
+}
+
+static const struct wine_package_graph *process_package_graph;
+
+NTSTATUS init_process_package_graph(void)
+{
+    struct wine_package_graph *graph;
+    data_size_t size = 0, received = 0;
+    NTSTATUS status;
+
+    SERVER_START_REQ( get_process_package_graph )
+    {
+        status = wine_server_call( req );
+        size = reply->size;
+    }
+    SERVER_END_REQ;
+    if (status == STATUS_NOT_FOUND) return STATUS_SUCCESS;
+    if (status != STATUS_BUFFER_TOO_SMALL) return status ? status : STATUS_DATA_ERROR;
+    if (size < sizeof(*graph) || size > WINE_PACKAGE_GRAPH_MAX_BYTES) return STATUS_DATA_ERROR;
+    if (!(graph = RtlAllocateHeap( GetProcessHeap(), 0, size ))) return STATUS_NO_MEMORY;
+
+    SERVER_START_REQ( get_process_package_graph )
+    {
+        wine_server_set_reply( req, graph, size );
+        status = wine_server_call( req );
+        received = wine_server_reply_size( reply );
+    }
+    SERVER_END_REQ;
+    if (!status && (received != size || !wine_package_graph_valid( graph, size ))) status = STATUS_DATA_ERROR;
+    if (!status) process_package_graph = graph;
+    else RtlFreeHeap( GetProcessHeap(), 0, graph );
+    return status;
+}
+
+const struct wine_package_graph *WINAPI __wine_get_process_package_graph(void)
+{
+    return process_package_graph;
 }
 
 /*********************************************************************

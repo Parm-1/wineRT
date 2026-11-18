@@ -85,6 +85,7 @@ extern void version_init(void);
 extern void actctx_init(void);
 extern void locale_init(void);
 extern void init_user_process_params(void);
+extern NTSTATUS init_process_package_graph(void);
 extern ULONG get_resource_lcids( LANGID *langs, ULONG size, LCID lcid );
 
 /* module handling */
