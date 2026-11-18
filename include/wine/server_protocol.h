@@ -6413,6 +6413,22 @@ struct rollback_appx_file_transaction_reply
 };
 
 
+struct describe_appx_file_transaction_request
+{
+    struct request_header __header;
+    obj_handle_t        user;
+};
+struct describe_appx_file_transaction_reply
+{
+    struct reply_header __header;
+    unsigned int        cookie;
+    unsigned int        state;
+    unsigned int        count;
+    unsigned int        has_outside;
+    /* VARARG(path,appx_recovery); */
+};
+
+
 enum request
 {
     REQ_new_process,
@@ -6731,6 +6747,7 @@ enum request
     REQ_package_registry_transaction,
     REQ_execute_appx_file_transaction,
     REQ_rollback_appx_file_transaction,
+    REQ_describe_appx_file_transaction,
     REQ_NB_REQUESTS
 };
 
@@ -7054,6 +7071,7 @@ union generic_request
     struct package_registry_transaction_request package_registry_transaction_request;
     struct execute_appx_file_transaction_request execute_appx_file_transaction_request;
     struct rollback_appx_file_transaction_request rollback_appx_file_transaction_request;
+    struct describe_appx_file_transaction_request describe_appx_file_transaction_request;
 };
 union generic_reply
 {
@@ -7375,8 +7393,9 @@ union generic_reply
     struct package_registry_transaction_reply package_registry_transaction_reply;
     struct execute_appx_file_transaction_reply execute_appx_file_transaction_reply;
     struct rollback_appx_file_transaction_reply rollback_appx_file_transaction_reply;
+    struct describe_appx_file_transaction_reply describe_appx_file_transaction_reply;
 };
 
-#define SERVER_PROTOCOL_VERSION 986
+#define SERVER_PROTOCOL_VERSION 987
 
 #endif /* __WINE_WINE_SERVER_PROTOCOL_H */

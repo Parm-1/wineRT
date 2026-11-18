@@ -4459,3 +4459,14 @@ enum inproc_sync_type
     unsigned int        publication;    /* intent retirement publication */
     unsigned int        state;
 @END
+
+/* Describe the current checked AppX intent without exposing file snapshots. */
+@REQ(describe_appx_file_transaction)
+    obj_handle_t        user;           /* handle to the real user hive root */
+@REPLY
+    unsigned int        cookie;
+    unsigned int        state;
+    unsigned int        count;          /* number of handles needed for rollback */
+    unsigned int        has_outside;    /* whether the outside parent is needed */
+    VARARG(path,appx_recovery);         /* validated DOS root, UTF-16 without NUL */
+@END

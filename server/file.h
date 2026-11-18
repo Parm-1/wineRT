@@ -216,6 +216,8 @@ extern void release_package_file_tree( struct package_file_tree *tree );
 extern unsigned char *serialize_package_file_tree( const struct package_file_tree *tree, data_size_t maximum,
                                                    data_size_t *size );
 extern bool apply_package_file_tree( struct package_file_tree *tree );
+extern bool describe_package_file_record( const void *record, data_size_t size, const WCHAR *catalog_path,
+                                         size_t path_length, unsigned int *count, unsigned int *has_outside );
 extern bool restore_package_file_tree( const void *record, data_size_t size, const WCHAR *catalog_path,
                                       size_t path_length, obj_handle_t outside, const obj_handle_t *handles,
                                       unsigned int count );

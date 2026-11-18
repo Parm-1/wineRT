@@ -3642,6 +3642,20 @@ static void dump_rollback_appx_file_transaction_reply( const struct rollback_app
     fprintf( stderr, ", state=%08x", req->state );
 }
 
+static void dump_describe_appx_file_transaction_request( const struct describe_appx_file_transaction_request *req )
+{
+    fprintf( stderr, " user=%04x", req->user );
+}
+
+static void dump_describe_appx_file_transaction_reply( const struct describe_appx_file_transaction_reply *req )
+{
+    fprintf( stderr, " cookie=%08x", req->cookie );
+    fprintf( stderr, ", state=%08x", req->state );
+    fprintf( stderr, ", count=%08x", req->count );
+    fprintf( stderr, ", has_outside=%08x", req->has_outside );
+    dump_varargs_appx_recovery( ", path=", cur_size );
+}
+
 typedef void (*dump_func)( const void *req );
 
 static const dump_func req_dumpers[REQ_NB_REQUESTS] =
@@ -3962,6 +3976,7 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_package_registry_transaction_request,
     (dump_func)dump_execute_appx_file_transaction_request,
     (dump_func)dump_rollback_appx_file_transaction_request,
+    (dump_func)dump_describe_appx_file_transaction_request,
 };
 
 static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
@@ -4282,6 +4297,7 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_package_registry_transaction_reply,
     (dump_func)dump_execute_appx_file_transaction_reply,
     (dump_func)dump_rollback_appx_file_transaction_reply,
+    (dump_func)dump_describe_appx_file_transaction_reply,
 };
 
 static const char * const req_names[REQ_NB_REQUESTS] =
@@ -4602,6 +4618,7 @@ static const char * const req_names[REQ_NB_REQUESTS] =
     "package_registry_transaction",
     "execute_appx_file_transaction",
     "rollback_appx_file_transaction",
+    "describe_appx_file_transaction",
 };
 
 static const struct

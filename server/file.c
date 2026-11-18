@@ -2444,6 +2444,38 @@ static bool read_package_file_record( const void *data, data_size_t size, struct
     return true;
 }
 
+static bool match_package_file_record_path( const struct package_file_record_view *record,
+                                            const WCHAR *path, size_t length,
+                                            struct package_drive_binding *drive )
+{
+    if (!set_package_drive_path( drive, path, length )) return false;
+    if ((unsigned int)drive->drive[0] != record->header.drive || drive->length != record->header.path_size ||
+        memcmp( drive->path, record->path, drive->length ))
+    {
+        set_error( STATUS_FILE_LOCK_CONFLICT );
+        return false;
+    }
+    drive->identity = record->header.anchor;
+    return true;
+}
+
+bool describe_package_file_record( const void *record, data_size_t size, const WCHAR *catalog_path,
+                                   size_t path_length, unsigned int *count, unsigned int *has_outside )
+{
+    struct package_file_record_view decoded;
+    struct package_drive_binding drive;
+
+    if (!read_package_file_record( record, size, &decoded ))
+    {
+        set_error( STATUS_DATA_ERROR );
+        return false;
+    }
+    if (!match_package_file_record_path( &decoded, catalog_path, path_length, &drive )) return false;
+    *count = decoded.header.count;
+    *has_outside = decoded.header.has_outside;
+    return true;
+}
+
 struct package_file_restore
 {
     struct package_file_image original;
@@ -2548,14 +2580,7 @@ bool restore_package_file_tree( const void *record, data_size_t size, const WCHA
     }
     if (!(tree = alloc_package_file_tree( count ))) return false;
     if (!(restore = mem_alloc( count * sizeof(*restore) ))) goto done;
-    if (!set_package_drive_path( &tree->drive, catalog_path, path_length )) goto done;
-    if ((unsigned int)tree->drive.drive[0] != decoded.header.drive || tree->drive.length != decoded.header.path_size ||
-        memcmp( tree->drive.path, decoded.path, tree->drive.length ))
-    {
-        set_error( STATUS_FILE_LOCK_CONFLICT );
-        goto done;
-    }
-    tree->drive.identity = decoded.header.anchor;
+    if (!match_package_file_record_path( &decoded, catalog_path, path_length, &tree->drive )) goto done;
     if (outside && (!prepare_package_file_restore( &decoded.outside, outside, &tree->outside, &outside_image ) ||
                     !retain_package_tree_image( &tree->outside, &remaining ))) goto done;
     for (i = 0; i < count; ++i)
