@@ -3614,6 +3614,20 @@ static void dump_package_registry_transaction_reply( const struct package_regist
     fprintf( stderr, ", state=%08x", req->state );
 }
 
+static void dump_execute_appx_file_transaction_request( const struct execute_appx_file_transaction_request *req )
+{
+    fprintf( stderr, " user=%04x", req->user );
+    fprintf( stderr, ", plan_size=%u", req->plan_size );
+    dump_varargs_appx_recovery( ", data=", cur_size );
+}
+
+static void dump_execute_appx_file_transaction_reply( const struct execute_appx_file_transaction_reply *req )
+{
+    fprintf( stderr, " cookie=%08x", req->cookie );
+    fprintf( stderr, ", publication=%08x", req->publication );
+    fprintf( stderr, ", state=%08x", req->state );
+}
+
 typedef void (*dump_func)( const void *req );
 
 static const dump_func req_dumpers[REQ_NB_REQUESTS] =
@@ -3932,6 +3946,7 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_set_fd_readonly_request,
     (dump_func)dump_get_process_package_graph_request,
     (dump_func)dump_package_registry_transaction_request,
+    (dump_func)dump_execute_appx_file_transaction_request,
 };
 
 static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
@@ -4250,6 +4265,7 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
     NULL,
     (dump_func)dump_get_process_package_graph_reply,
     (dump_func)dump_package_registry_transaction_reply,
+    (dump_func)dump_execute_appx_file_transaction_reply,
 };
 
 static const char * const req_names[REQ_NB_REQUESTS] =
@@ -4568,6 +4584,7 @@ static const char * const req_names[REQ_NB_REQUESTS] =
     "set_fd_readonly",
     "get_process_package_graph",
     "package_registry_transaction",
+    "execute_appx_file_transaction",
 };
 
 static const struct
@@ -4708,6 +4725,7 @@ static const struct
     { "QUOTA_EXCEEDED",              STATUS_QUOTA_EXCEEDED },
     { "RANGE_NOT_LOCKED",            STATUS_RANGE_NOT_LOCKED },
     { "REPARSE_POINT_NOT_RESOLVED",  STATUS_REPARSE_POINT_NOT_RESOLVED },
+    { "RETRY",                       STATUS_RETRY },
     { "REVISION_MISMATCH",           STATUS_REVISION_MISMATCH },
     { "SECTION_TOO_BIG",             STATUS_SECTION_TOO_BIG },
     { "SEMAPHORE_LIMIT_EXCEEDED",    STATUS_SEMAPHORE_LIMIT_EXCEEDED },
