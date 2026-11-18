@@ -431,11 +431,6 @@ struct package_file_image
     unsigned char *xattr;
 };
 
-#if defined(__linux__) && defined(SYS_name_to_handle_at) && defined(AT_EMPTY_PATH) && \
-    defined(HAVE_SYS_VFS_H) && defined(HAVE_FSTATFS) && defined(HAVE_SYS_XATTR_H) && defined(HAVE_STRUCT_STAT_ST_CTIM)
-#ifndef AT_HANDLE_FID
-#define AT_HANDLE_FID 0x200
-#endif
 #define PACKAGE_BTRFS_MAGIC  0x9123683e
 #define BTRFS_FID_TYPE       0x4d /* FILEID_BTRFS_WITHOUT_PARENT */
 #define BTRFS_FID_SIZE       20   /* object id, subvolume id and generation */
@@ -443,6 +438,40 @@ struct package_file_image
 #define EXT4_FID_TYPE        1    /* FILEID_INO32_GEN */
 #define EXT4_FID_SIZE        8    /* inode number and generation */
 
+static bool package_file_handle_format( unsigned int fs_type, int *type, unsigned int *size )
+{
+    switch (fs_type)
+    {
+    case PACKAGE_BTRFS_MAGIC:
+        *type = BTRFS_FID_TYPE;
+        *size = BTRFS_FID_SIZE;
+        return true;
+    case PACKAGE_EXT4_MAGIC:
+        *type = EXT4_FID_TYPE;
+        *size = EXT4_FID_SIZE;
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool valid_package_file_drive_anchor( const struct package_file_identity *anchor )
+{
+    unsigned int i, size;
+    int type;
+
+    if (!package_file_handle_format( anchor->fs_type, &type, &size ) ||
+        anchor->handle_type != (unsigned int)type || anchor->handle_size != size) return false;
+    for (i = size; i < sizeof(anchor->handle); ++i)
+        if (anchor->handle[i]) return false;
+    return true;
+}
+
+#if defined(__linux__) && defined(SYS_name_to_handle_at) && defined(AT_EMPTY_PATH) && \
+    defined(HAVE_SYS_VFS_H) && defined(HAVE_FSTATFS) && defined(HAVE_SYS_XATTR_H) && defined(HAVE_STRUCT_STAT_ST_CTIM)
+#ifndef AT_HANDLE_FID
+#define AT_HANDLE_FID 0x200
+#endif
 static bool capture_package_file_identity( int fd, struct package_file_image *image )
 {
     struct
@@ -462,17 +491,8 @@ static bool capture_package_file_identity( int fd, struct package_file_image *im
         file_set_error();
         return false;
     }
-    switch ((unsigned int)fs.f_type)
+    if (!package_file_handle_format( fs.f_type, &expected_type, &expected_size ))
     {
-    case PACKAGE_BTRFS_MAGIC:
-        expected_type = BTRFS_FID_TYPE;
-        expected_size = BTRFS_FID_SIZE;
-        break;
-    case PACKAGE_EXT4_MAGIC:
-        expected_type = EXT4_FID_TYPE;
-        expected_size = EXT4_FID_SIZE;
-        break;
-    default:
         set_error( STATUS_NOT_SUPPORTED );
         return false;
     }
@@ -505,6 +525,7 @@ static bool capture_package_file_identity( int fd, struct package_file_image *im
     image->identity.handle_type = handle.handle_type;
     image->identity.handle_size = handle.handle_bytes;
     memcpy( image->identity.handle, handle.bytes, handle.handle_bytes );
+    memset( image->identity.handle + handle.handle_bytes, 0, sizeof(image->identity.handle) - handle.handle_bytes );
     return true;
 }
 
@@ -1958,7 +1979,7 @@ bool verify_package_file_tree_locator( const struct package_file_tree *tree, uns
     const struct package_file_tree_entry *entry;
     struct package_drive_binding drive;
 
-    if (!tree || index >= tree->count)
+    if (!tree || index >= tree->count || (saved_anchor && !valid_package_file_drive_anchor( saved_anchor )))
     {
         set_error( STATUS_INVALID_PARAMETER );
         return false;

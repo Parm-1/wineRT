@@ -225,6 +225,9 @@ struct package_file_identity
     unsigned char fsid[8], handle[PACKAGE_FILE_HANDLE_MAX];
 };
 
+/* Check the canonical shape accepted for a persisted V3 drive anchor. */
+extern bool valid_package_file_drive_anchor( const struct package_file_identity *anchor );
+
 /* Bind an independent catalog path to a directory in a prepared tree.
  * Persist its captured anchor with the path and node index. During recovery,
  * pass that saved anchor and the same binding against the reopened tree.
