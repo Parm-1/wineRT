@@ -3911,6 +3911,115 @@ failed:
     return status;
 }
 
+/* Check every catalog row and physical record before describing any tree.
+ * Only designated targets are needed after this read-only pass. */
+static NTSTATUS read_appx_contained_file_intent( struct save_branch_info *branch,
+                                                struct appx_file_recovery_tree **out, unsigned int *tree_count )
+{
+    const struct appx_hive_record *intent = &branch->appx_record;
+    struct appx_file_contained_intent_header header;
+    struct appx_file_contained_view view;
+    struct appx_file_plan_cursor cursor;
+    struct appx_file_contained_tree frame;
+    struct appx_file_contained_binding binding;
+    struct wine_appx_recovery_view comparison, previous;
+    struct appx_file_recovery_tree *trees = NULL;
+    struct { unsigned int offset, count; } *nodes = NULL;
+    UINT16 *roots = NULL;
+    unsigned char *directories = NULL;
+    unsigned int i, depth, entries = 0;
+    struct key *parent;
+    NTSTATUS status = STATUS_NO_MEMORY;
+
+    if (!appx_file_contained_read_header( intent->data, intent->size, &header )) return STATUS_DATA_ERROR;
+    if (!(roots = mem_alloc( header.tree_count * sizeof(*roots) ))) goto done;
+    status = STATUS_DATA_ERROR;
+    if (!appx_file_contained_begin( intent->data, intent->size, APPX_FILE_CONTAINED_UNDO, roots,
+                                    header.tree_count, &view )) goto done;
+    status = STATUS_NO_MEMORY;
+    if (!(trees = calloc( header.tree_count, sizeof(*trees) )) ||
+        !(nodes = mem_alloc( header.tree_count * sizeof(*nodes) )) ||
+        !(directories = mem_alloc( APPX_FILE_PLAN_MAX_ENTRIES ))) goto done;
+
+    cursor = view.bindings;
+    for (i = 0; i < header.retirement_count; ++i)
+    {
+        struct registry_value_change catalog = {0};
+        struct wine_package_data *target;
+        struct package_file_identity anchor;
+        unsigned int tree_index;
+
+        status = STATUS_DATA_ERROR;
+        if (!appx_file_contained_next_binding( &cursor, &binding ) ||
+            !wine_appx_recovery_decode( binding.comparison, binding.header.comparison_size, &comparison ) ||
+            comparison.header.flags != (WINE_APPX_RECOVERY_BEFORE_KEY | WINE_APPX_RECOVERY_BEFORE_VALUE) ||
+            comparison.header.before_type != REG_BINARY || !comparison.header.before_size ||
+            comparison.header.plan_size) goto done;
+        if (i && compare_registry_value_names( (struct unicode_str){previous.name, previous.header.name_size},
+                                               (struct unicode_str){comparison.name, comparison.header.name_size} ) >= 0)
+            goto done;
+        previous = comparison;
+        tree_index = binding.header.tree_index;
+        if (i != roots[tree_index])
+        {
+            C_ASSERT( sizeof(anchor) == APPX_FILE_CONTAINED_ANCHOR_SIZE );
+            memcpy( &anchor, binding.anchor, sizeof(anchor) );
+            if (!valid_package_file_drive_anchor( &anchor )) goto done;
+        }
+        if ((status = compare_appx_file_catalog( branch->key, &comparison, &catalog, &parent, &depth ))) goto done;
+        if ((status = get_appx_file_target( &comparison, &target ))) goto done;
+        if (i == roots[tree_index]) trees[tree_index].target = target;
+        else free( target );
+    }
+
+    for (i = 0; i < header.tree_count; ++i)
+    {
+        struct appx_file_recovery_tree *tree = &trees[i];
+        const WCHAR *path = wine_package_string( tree->target, tree->target->path );
+
+        status = STATUS_DATA_ERROR;
+        if (!appx_file_contained_next_tree( &view.trees, &frame )) goto done;
+        tree->file = frame.file;
+        tree->file_size = frame.header.file_size;
+        nodes[i].offset = entries;
+        if (!inspect_contained_package_file_record( tree->file, tree->file_size, path, wine_package_strlen( path ),
+                                                    directories + entries, APPX_FILE_PLAN_MAX_ENTRIES - entries,
+                                                    &nodes[i].count ))
+        {
+            status = get_error();
+            goto done;
+        }
+        entries += nodes[i].count;
+    }
+
+    /* Use the indexed directory bytes for all rows without re-reading a
+     * physical record for each nested binding. */
+    cursor = view.bindings;
+    status = STATUS_DATA_ERROR;
+    for (i = 0; i < header.retirement_count; ++i)
+    {
+        unsigned int tree_index, node_index;
+
+        if (!appx_file_contained_next_binding( &cursor, &binding )) goto done;
+        tree_index = binding.header.tree_index;
+        node_index = binding.header.node_index;
+        if (node_index >= nodes[tree_index].count || !directories[nodes[tree_index].offset + node_index])
+            goto done;
+    }
+
+    *out = trees;
+    *tree_count = header.tree_count;
+    trees = NULL;
+    status = STATUS_SUCCESS;
+
+done:
+    if (trees) release_appx_file_intent( trees, header.tree_count );
+    free( directories );
+    free( nodes );
+    free( roots );
+    return status;
+}
+
 /* The same walk validates the entire wire framing before actor admission,
  * and later borrows each verified handle slice for the restore call. */
 static bool read_appx_reopen_groups( const void *data, data_size_t size, unsigned int count,
@@ -4043,7 +4152,7 @@ static NTSTATUS describe_appx_file_plan( struct save_branch_info *branch, unsign
     struct key *legacy, *catalog;
     size_t path_length;
     NTSTATUS status;
-    unsigned int depth;
+    unsigned int depth, version = 0;
     int index;
 
     if (branch->sync_pending) reply->state |= APPX_REGISTRY_NEEDS_SYNC;
@@ -4064,7 +4173,13 @@ static NTSTATUS describe_appx_file_plan( struct save_branch_info *branch, unsign
     if (!branch->appx_record.size) return open_appx_catalog( branch->key, &catalog, &depth );
 
     reply->state |= APPX_REGISTRY_HAS_INTENT;
-    if ((status = read_appx_file_intent( branch, &trees, &tree_count ))) return status;
+    if (branch->appx_record.data && branch->appx_record.size >= sizeof(version))
+        memcpy( &version, branch->appx_record.data, sizeof(version) );
+    if (version == APPX_FILE_CONTAINED_INTENT_VERSION)
+        status = read_appx_contained_file_intent( branch, &trees, &tree_count );
+    else
+        status = read_appx_file_intent( branch, &trees, &tree_count );
+    if (status) return status;
     if (tree_index >= tree_count)
     {
         status = STATUS_INVALID_PARAMETER;
