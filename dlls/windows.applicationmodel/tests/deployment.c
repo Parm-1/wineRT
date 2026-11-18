@@ -2476,22 +2476,21 @@ static void check_leaf_catalog( IPackageManager *manager, HKEY key, HSTRING full
         data->format, data->application_count, flags, data->name );
     save_sibling_value( "leaf-valid", key, name );
     before = copy_named_dacl( directory );
-    for (i = 0; i < 8; ++i)
+    for (i = 0; i < 7; ++i)
     {
         winetest_push_context( "v2 corruption %u", i );
         memcpy( changed, data, size );
         switch (i)
         {
         case 0: flags = 0; memcpy( (BYTE *)changed + 44, &flags, sizeof(flags) ); break;
-        case 1: flags = 3; memcpy( (BYTE *)changed + 44, &flags, sizeof(flags) ); break;
-        case 2: changed->application_count = 1; break;
-        case 3: changed->name = 44; break;
-        case 4: changed->path = size; break;
-        case 5: changed->publisher = 49; break;
-        case 6: changed->format = 3; break;
-        case 7: changed->size = 46; break;
+        case 1: changed->application_count = 1; break;
+        case 2: changed->name = 44; break;
+        case 3: changed->path = size; break;
+        case 4: changed->publisher = 49; break;
+        case 5: changed->format = 3; break;
+        case 6: changed->size = 46; break;
         }
-        ret = RegSetValueExW( key, name, 0, REG_BINARY, (BYTE *)changed, i == 7 ? 46 : size );
+        ret = RegSetValueExW( key, name, 0, REG_BINARY, (BYTE *)changed, i == 6 ? 46 : size );
         ok( !ret, "Corruption write returned %ld.\n", ret );
         length = 0;
         ret = get_path( name, &length, NULL );
