@@ -419,14 +419,7 @@ static void file_set_xattr_error(void)
     }
 }
 
-#define PACKAGE_FILE_HANDLE_MAX 128
 #define PACKAGE_FILE_XATTR_MAX  (64u * 1024u) /* Linux VFS XATTR_SIZE_MAX */
-
-struct package_file_identity
-{
-    unsigned int fs_type, handle_type, handle_size;
-    unsigned char fsid[8], handle[PACKAGE_FILE_HANDLE_MAX];
-};
 
 struct package_file_image
 {
@@ -1890,12 +1883,14 @@ unsupported:
     return false;
 }
 
-static bool verify_package_tree_drive( struct package_file_tree *tree, bool initial )
+static bool verify_package_drive_locator( const struct package_drive_binding *drive,
+                                          const struct package_file_preparation *leaf,
+                                          const struct package_file_preparation *parent,
+                                          const struct package_file_identity *saved_anchor,
+                                          struct package_file_identity *captured_anchor )
 {
 #if defined(__linux__) && defined(SYS_name_to_handle_at) && defined(AT_EMPTY_PATH) && defined(O_PATH) && \
     defined(HAVE_SYS_VFS_H) && defined(HAVE_FSTATFS) && defined(HAVE_SYS_XATTR_H) && defined(HAVE_STRUCT_STAT_ST_CTIM)
-    struct package_drive_binding *drive = &tree->drive;
-    const struct package_file_preparation *root = &tree->entries[0].file, *outside = &tree->outside;
     struct package_file_image anchor = {0};
     int dosdevices, fd, error;
     bool ok = false;
@@ -1923,17 +1918,17 @@ static bool verify_package_tree_drive( struct package_file_tree *tree, bool init
         goto done;
     }
     if (!capture_package_file_identity( fd, &anchor )) goto done;
-    if (!initial && !package_file_identity_matches( &drive->identity, &anchor.identity ))
+    if (saved_anchor && !package_file_identity_matches( saved_anchor, &anchor.identity ))
     {
         set_error( STATUS_FILE_LOCK_CONFLICT );
         goto done;
     }
-    if (!verify_package_file_locator( fd, &anchor, root->unix_fd, &root->before,
+    if (!verify_package_file_locator( fd, &anchor, leaf->unix_fd, &leaf->before,
                                       drive->path, drive->length )) goto done;
-    if (outside->object &&
-        !verify_package_file_locator( fd, &anchor, outside->unix_fd, &outside->before,
+    if (parent &&
+        !verify_package_file_locator( fd, &anchor, parent->unix_fd, &parent->before,
                                       drive->path, drive->parent_length )) goto done;
-    if (initial) drive->identity = anchor.identity;
+    if (captured_anchor) *captured_anchor = anchor.identity;
     ok = true;
 
 done:
@@ -1943,6 +1938,42 @@ done:
     set_error( STATUS_NOT_SUPPORTED );
     return false;
 #endif
+}
+
+static bool verify_package_tree_drive( struct package_file_tree *tree, bool initial )
+{
+    const struct package_file_preparation *parent = tree->outside.object ? &tree->outside : NULL;
+
+    return verify_package_drive_locator( &tree->drive, &tree->entries[0].file, parent,
+                                         initial ? NULL : &tree->drive.identity,
+                                         initial ? &tree->drive.identity : NULL );
+}
+
+bool verify_package_file_tree_locator( const struct package_file_tree *tree, unsigned int index,
+                                       const WCHAR *catalog_path, size_t path_length,
+                                       const struct package_file_identity *saved_anchor,
+                                       struct package_file_identity *captured_anchor )
+{
+    const struct package_file_preparation *parent = NULL;
+    const struct package_file_tree_entry *entry;
+    struct package_drive_binding drive;
+
+    if (!tree || index >= tree->count)
+    {
+        set_error( STATUS_INVALID_PARAMETER );
+        return false;
+    }
+    entry = &tree->entries[index];
+    if (!(entry->flags & APPX_FILE_PLAN_DIRECTORY))
+    {
+        set_error( STATUS_NOT_A_DIRECTORY );
+        return false;
+    }
+    if (index) parent = &tree->entries[entry->parent].file;
+    else if (tree->outside.object) parent = &tree->outside;
+
+    if (!set_package_drive_path( &drive, catalog_path, path_length )) return false;
+    return verify_package_drive_locator( &drive, &entry->file, parent, saved_anchor, captured_anchor );
 }
 
 void release_package_file_tree( struct package_file_tree *tree )
