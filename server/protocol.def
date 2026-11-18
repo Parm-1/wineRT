@@ -4461,12 +4461,23 @@ enum inproc_sync_type
 @END
 
 /* Describe the current checked AppX intent without exposing file snapshots. */
+struct appx_reopen_entry
+{
+    unsigned int index;     /* slot in the saved rollback handle array */
+    unsigned int parent;
+    unsigned int flags;     /* APPX_FILE_PLAN_* */
+    unsigned int access;    /* exact Windows reopen access */
+};
+
 @REQ(describe_appx_file_transaction)
     obj_handle_t        user;           /* handle to the real user hive root */
+    obj_handle_t        root;           /* optional reopened package directory */
 @REPLY
     unsigned int        cookie;
     unsigned int        state;
     unsigned int        count;          /* number of handles needed for rollback */
     unsigned int        has_outside;    /* whether the outside parent is needed */
-    VARARG(path,appx_recovery);         /* validated DOS root, UTF-16 without NUL */
+    data_size_t         path_size;      /* unpadded UTF-16 path bytes, without NUL */
+    unsigned int        root_access;    /* exact Windows access for root */
+    VARARG(data,appx_recovery);         /* path, then with root: DWORD padding and nameless entries */
 @END

@@ -3592,14 +3592,16 @@ DECL_HANDLER(rollback_appx_file_transaction)
     set_error( status );
 }
 
-static NTSTATUS describe_appx_file_plan( struct save_branch_info *branch,
+static NTSTATUS describe_appx_file_plan( struct save_branch_info *branch, obj_handle_t root,
                                          struct describe_appx_file_transaction_reply *reply )
 {
     struct wine_package_data *target;
+    struct appx_reopen_entry *entries;
     const unsigned char *file;
     const WCHAR *path;
-    data_size_t file_size, path_size;
-    unsigned int count, has_outside, access = KEY_QUERY_VALUE;
+    unsigned char *data;
+    data_size_t file_size, path_size, entries_offset, size;
+    unsigned int count, has_outside, root_access, access = KEY_QUERY_VALUE;
     struct key *legacy;
     size_t path_length;
     NTSTATUS status;
@@ -3623,19 +3625,31 @@ static NTSTATUS describe_appx_file_plan( struct save_branch_info *branch,
     if ((status = read_appx_file_intent( branch, &file, &file_size, &target ))) return status;
     path = wine_package_string( target, target->path );
     path_length = wine_package_strlen( path );
-    if (!describe_package_file_record( file, file_size, path, path_length, &count, &has_outside ))
+    if (!describe_package_file_record( file, file_size, path, path_length, root, &count, &has_outside,
+                                       &root_access, &entries ))
         status = get_error();
     else
     {
         /* File-side validation has bounded the DOS root length. */
         path_size = path_length * sizeof(WCHAR);
-        if (path_size > get_reply_max_size()) status = STATUS_BUFFER_TOO_SMALL;
-        else if (!set_reply_data( path, path_size )) status = STATUS_NO_MEMORY;
+        entries_offset = (path_size + 3) & ~3u;
+        size = entries ? entries_offset + count * sizeof(*entries) : path_size;
+        if (size > get_reply_max_size()) status = STATUS_BUFFER_TOO_SMALL;
+        else if (!(data = set_reply_data_size( size ))) status = STATUS_NO_MEMORY;
         else
         {
+            memcpy( data, path, path_size );
+            if (entries)
+            {
+                memset( data + path_size, 0, entries_offset - path_size );
+                memcpy( data + entries_offset, entries, count * sizeof(*entries) );
+            }
             reply->count = count;
             reply->has_outside = has_outside;
+            reply->path_size = path_size;
+            reply->root_access = root_access;
         }
+        free( entries );
     }
     free( target );
     return status;
@@ -3647,11 +3661,12 @@ DECL_HANDLER(describe_appx_file_transaction)
 
     reply->cookie = APPX_REGISTRY_REPLY_COOKIE;
     reply->state = reply->count = reply->has_outside = 0;
+    reply->path_size = reply->root_access = 0;
     if (get_req_data_size())
     {
         set_error( STATUS_INVALID_PARAMETER );
         return;
     }
     if (!(branch = get_appx_file_branch( req->user ))) return;
-    set_error( describe_appx_file_plan( branch, reply ) );
+    set_error( describe_appx_file_plan( branch, req->root, reply ) );
 }
