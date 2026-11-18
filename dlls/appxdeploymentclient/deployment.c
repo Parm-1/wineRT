@@ -1454,7 +1454,7 @@ static void CALLBACK deployment_callback( TP_CALLBACK_INSTANCE *instance, void *
             hr = HRESULT_FROM_WIN32( wine_appx_lock_catalog( &deployment_mutex ) );
             if (SUCCEEDED(hr))
             {
-                hr = HRESULT_FROM_WIN32( wine_appx_check_catalog_recovery( impl->user ) );
+                hr = recover_package_files( impl->user );
                 if (SUCCEEDED(hr))
                 {
                     if (impl->remove) hr = remove_package( impl->user, impl->path );

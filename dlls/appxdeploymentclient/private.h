@@ -45,6 +45,7 @@ extern HRESULT package_registration_acl( const struct wine_package_data *data, B
                                          PACL *replacement, BOOL *changed );
 extern HRESULT execute_package_file_plan( HKEY user, const struct wine_package_data *data, HANDLE directory,
                                          BOOL add, BOOL edit_acl, const void *catalog, UINT32 catalog_size );
+extern HRESULT recover_package_files( HKEY user );
 extern HRESULT package_manifest_read( const WCHAR *filename, WCHAR **full_name, struct wine_package_data **data,
                                       HRESULT *extended_error );
 extern HRESULT deployment_operation_create( const WCHAR *path, BOOL remove,
