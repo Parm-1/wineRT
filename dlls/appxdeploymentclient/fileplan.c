@@ -103,26 +103,73 @@ static NTSTATUS open_plan_root( const WCHAR *path, HANDLE retained, ACCESS_MASK 
     return open_package_directory_path( path, access, TRUE, handle );
 }
 
+static NTSTATUS get_plan_dacl( PSECURITY_DESCRIPTOR sd, PACL *acl )
+{
+    BOOL present, defaulted;
+
+    if (!GetSecurityDescriptorDacl( sd, &present, acl, &defaulted )) return STATUS_INVALID_SECURITY_DESCR;
+    if (!present) *acl = NULL;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS get_plan_dacl_protection( PSECURITY_DESCRIPTOR sd, BOOL *protected )
+{
+    SECURITY_DESCRIPTOR_CONTROL control;
+    DWORD revision;
+
+    if (!GetSecurityDescriptorControl( sd, &control, &revision )) return STATUS_INVALID_SECURITY_DESCR;
+    *protected = !!(control & SE_DACL_PROTECTED);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS get_plan_dacl_cut( PSECURITY_DESCRIPTOR sd, BOOL *cut )
+{
+    BOOL protected;
+    NTSTATUS status;
+    PACL acl;
+
+    if ((status = get_plan_dacl_protection( sd, &protected )) || (status = get_plan_dacl( sd, &acl )))
+        return status;
+    *cut = protected || !acl;
+    return STATUS_SUCCESS;
+}
+
+static HRESULT get_plan_root_acl( const struct wine_package_data *data, enum package_file_acl action,
+                                  PSECURITY_DESCRIPTOR sd, PACL *replacement, BOOL *change )
+{
+    PACL acl, updated = NULL;
+    BOOL changed = FALSE;
+    HRESULT hr;
+
+    if (action != PACKAGE_FILE_ACL_OBSERVE)
+    {
+        if (get_plan_dacl( sd, &acl )) return HRESULT_FROM_WIN32( ERROR_INVALID_SECURITY_DESCR );
+        if (FAILED(hr = package_registration_acl( data, action != PACKAGE_FILE_ACL_REMOVE, acl,
+                                                 &updated, &changed ))) return hr;
+        if (action == PACKAGE_FILE_ACL_RETAIN && changed)
+        {
+            /* Require the ACE on the descriptor sent as the server witness. */
+            free( updated );
+            return HRESULT_FROM_WIN32( ERROR_INVALID_ACL );
+        }
+    }
+    *replacement = updated;
+    *change = changed;
+    return S_OK;
+}
+
 static NTSTATUS query_plan_security( HANDLE handle, PSECURITY_DESCRIPTOR *result, BOOL *cut )
 {
     const SECURITY_INFORMATION info = OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
     PSECURITY_DESCRIPTOR sd;
-    SECURITY_DESCRIPTOR_CONTROL control;
-    BOOL present, defaulted;
-    DWORD size, revision;
+    DWORD size;
     NTSTATUS status;
-    PACL acl;
 
     status = NtQuerySecurityObject( handle, info, NULL, 0, &size );
     if (status != STATUS_BUFFER_TOO_SMALL) return status ? status : STATUS_INVALID_SECURITY_DESCR;
     if (!(sd = malloc( size ))) return STATUS_NO_MEMORY;
     status = NtQuerySecurityObject( handle, info, sd, size, &size );
-    if (!status && cut)
-    {
-        if (!GetSecurityDescriptorControl( sd, &control, &revision ) ||
-            !GetSecurityDescriptorDacl( sd, &present, &acl, &defaulted )) status = STATUS_INVALID_SECURITY_DESCR;
-        else *cut = (control & SE_DACL_PROTECTED) || !present || !acl;
-    }
+    if (!status && cut) status = get_plan_dacl_cut( sd, cut );
     if (status) free( sd );
     else *result = sd;
     return status;
@@ -281,14 +328,12 @@ static HRESULT collect_package_plan( const struct wine_package_data *data, HANDL
     const WCHAR *path = wine_package_string( data, data->path );
     struct package_plan_entry root = {.parent = APPX_FILE_PLAN_NO_PARENT, .flags = APPX_FILE_PLAN_DIRECTORY};
     FILE_DIRECTORY_INFORMATION *info;
-    SECURITY_DESCRIPTOR_CONTROL control;
-    PACL original, replacement = NULL;
-    BOOL change = FALSE, present, defaulted;
+    PACL replacement = NULL;
+    BOOL change, protected;
     BOOL edit = action == PACKAGE_FILE_ACL_ADD || action == PACKAGE_FILE_ACL_REMOVE;
     unsigned int i, first;
     NTSTATUS status, update_status = STATUS_SUCCESS;
     HRESULT hr = S_OK;
-    DWORD revision;
     HANDLE handle;
 
     if (!path) return HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
@@ -302,32 +347,13 @@ static HRESULT collect_package_plan( const struct wine_package_data *data, HANDL
     if (!root.handle && (status = open_plan_root( path, directory, READ_CONTROL, &root.handle )))
         return HRESULT_FROM_WIN32( RtlNtStatusToDosError( status ) );
     if ((status = query_plan_security( root.handle, &root.original, NULL ))) goto failed;
-    if (action != PACKAGE_FILE_ACL_OBSERVE)
-    {
-        if (!GetSecurityDescriptorDacl( root.original, &present, &original, &defaulted ))
-        {
-            status = STATUS_INVALID_SECURITY_DESCR;
-            goto failed;
-        }
-        if (FAILED(hr = package_registration_acl( data, action != PACKAGE_FILE_ACL_REMOVE, original,
-                                                 &replacement, &change ))) goto failed;
-        if (action == PACKAGE_FILE_ACL_RETAIN && change)
-        {
-            /* Require the ACE on the descriptor sent as the server witness. */
-            hr = HRESULT_FROM_WIN32( ERROR_INVALID_ACL );
-            goto failed;
-        }
-    }
+    if (FAILED(hr = get_plan_root_acl( data, action, root.original, &replacement, &change ))) goto failed;
     if (change)
     {
         if ((status = update_status)) goto failed;
         root.flags |= APPX_FILE_PLAN_ENUMERATED;
-        if (!GetSecurityDescriptorControl( root.original, &control, &revision ))
-        {
-            status = STATUS_INVALID_SECURITY_DESCR;
-            goto failed;
-        }
-        if (replacement && !(control & SE_DACL_PROTECTED) && (status = acquire_outside_parent( plan, path )))
+        if ((status = get_plan_dacl_protection( root.original, &protected ))) goto failed;
+        if (replacement && !protected && (status = acquire_outside_parent( plan, path )))
             goto failed;
         if ((status = __wine_derive_file_dacl( plan->outside_sd, root.original, replacement, TRUE, &root.projected )))
             goto failed;
