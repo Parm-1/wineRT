@@ -148,28 +148,58 @@ static inline LONG wine_appx_open_user( REGSAM access, HKEY *user )
     return RtlNtStatusToDosError( status );
 }
 
-/* Hold the catalog mutex from the query through the final registry access.
- * WAIT_ABANDONED alone says nothing about an intent surviving a restart. */
-static inline LONG wine_appx_check_catalog_recovery( HKEY user )
+#define WINE_APPX_PUBLICATION_UNKNOWN (~0u)
+
+struct wine_appx_registry_result
+{
+    unsigned int publication, state;
+};
+
+/* An IPC failure without the handler's cookie cannot establish whether a
+ * mutation reached its publication point. Preserve the two result channels. */
+static inline LONG wine_appx_registry_call( HKEY user, unsigned int operation, const void *record,
+                                           SIZE_T size, struct wine_appx_registry_result *result )
 {
     LONG error;
 
+    result->publication = APPX_REGISTRY_UNPUBLISHED;
+    result->state = 0;
+    if (operation > APPX_REGISTRY_RETIRE || size > APPX_RECOVERY_MAX_BYTES ||
+        (operation == APPX_REGISTRY_QUERY ? size != 0 : !record || !size)) return ERROR_INVALID_PARAMETER;
+
+    result->publication = WINE_APPX_PUBLICATION_UNKNOWN;
     SERVER_START_REQ( package_registry_transaction )
     {
         NTSTATUS status;
 
         req->user = wine_server_obj_handle( user );
-        req->operation = APPX_REGISTRY_QUERY;
+        req->operation = operation;
+        if (size) wine_server_add_data( req, record, size );
         status = wine_server_call( req );
-        if (status) error = RtlNtStatusToDosError( status );
-        else if (reply->cookie != APPX_REGISTRY_REPLY_COOKIE ||
-                 reply->publication != APPX_REGISTRY_UNPUBLISHED ||
-                 (reply->state & ~(APPX_REGISTRY_HAS_INTENT | APPX_REGISTRY_NEEDS_SYNC)))
-            error = ERROR_RECOVERY_FAILURE;
-        else error = reply->state ? ERROR_RETRY : ERROR_SUCCESS;
+        error = RtlNtStatusToDosError( status );
+        if (reply->cookie == APPX_REGISTRY_REPLY_COOKIE &&
+            reply->publication <= APPX_REGISTRY_PUBLISHED_SYNCED &&
+            !(reply->state & ~(APPX_REGISTRY_HAS_INTENT | APPX_REGISTRY_NEEDS_SYNC)))
+        {
+            result->publication = reply->publication;
+            result->state = reply->state;
+        }
+        else if (!status) error = ERROR_RECOVERY_FAILURE;
     }
     SERVER_END_REQ;
     return error;
+}
+
+/* Hold the catalog mutex from the query through the final registry access.
+ * WAIT_ABANDONED alone says nothing about an intent surviving a restart. */
+static inline LONG wine_appx_check_catalog_recovery( HKEY user )
+{
+    struct wine_appx_registry_result result;
+    LONG error;
+
+    if ((error = wine_appx_registry_call( user, APPX_REGISTRY_QUERY, NULL, 0, &result ))) return error;
+    if (result.publication != APPX_REGISTRY_UNPUBLISHED) return ERROR_RECOVERY_FAILURE;
+    return result.state ? ERROR_RETRY : ERROR_SUCCESS;
 }
 
 static inline LONG wine_appx_open_catalog_key( HKEY user, HKEY *key )
