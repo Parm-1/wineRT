@@ -3602,9 +3602,10 @@ static NTSTATUS describe_appx_file_plan( struct save_branch_info *branch, obj_ha
     unsigned char *data;
     data_size_t file_size, path_size, entries_offset, size;
     unsigned int count, has_outside, root_access, access = KEY_QUERY_VALUE;
-    struct key *legacy;
+    struct key *legacy, *catalog;
     size_t path_length;
     NTSTATUS status;
+    unsigned int depth;
     int index;
 
     if (branch->sync_pending) reply->state |= APPX_REGISTRY_NEEDS_SYNC;
@@ -3621,10 +3622,11 @@ static NTSTATUS describe_appx_file_plan( struct save_branch_info *branch, obj_ha
                 return STATUS_NOT_SUPPORTED;
             }
         }
+        if ((status = open_appx_catalog( branch->key, &catalog, &depth ))) return status;
         return branch->sync_pending ? STATUS_RETRY : STATUS_SUCCESS;
     }
     if (branch->appx_record.state != APPX_HIVE_ADOPTED) return STATUS_NOT_SUPPORTED;
-    if (!branch->appx_record.size) return STATUS_SUCCESS;
+    if (!branch->appx_record.size) return open_appx_catalog( branch->key, &catalog, &depth );
 
     reply->state |= APPX_REGISTRY_HAS_INTENT;
     if ((status = read_appx_file_intent( branch, &file, &file_size, &target ))) return status;
