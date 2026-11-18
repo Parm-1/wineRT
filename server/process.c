@@ -732,6 +732,7 @@ struct process *create_process( int fd, struct process *parent, unsigned int fla
     process->desktop_policy  = 0;
     process->package_override = 0;
     process->package_associated = 0;
+    process->package_snapshot = NULL;
     process->trace_data      = 0;
     process->rawinput_devices = NULL;
     process->rawinput_device_count = 0;
@@ -843,6 +844,7 @@ static void process_destroy( struct object *obj )
     if (process->msg_fd) release_object( process->msg_fd );
     if (process->idle_event) release_object( process->idle_event );
     if (process->id) free_ptid( process->id );
+    release_process_package( process );
     if (process->token) release_object( process->token );
     if (process->sync) release_object( process->sync );
     if (process->sigkill_user) remove_timeout_user( process->sigkill_user );
@@ -1036,6 +1038,7 @@ static void process_killed( struct process *process )
 {
     assert( list_empty( &process->thread_list ));
     process->end_time = current_time;
+    release_process_package( process );
     close_process_desktop( process );
     process->winstation = 0;
     process->desktop = 0;

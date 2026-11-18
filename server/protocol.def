@@ -4377,7 +4377,8 @@ enum inproc_sync_type
     unsigned int        access;         /* requested access to the new token */
     data_size_t         full_name_size; /* bytes including terminator */
     data_size_t         app_id_size;    /* bytes including terminator */
-    VARARG(names,unicode_str);          /* full name, relative app id, path; each terminated */
+    data_size_t         graph_size;     /* serialized graph bytes after the terminated names */
+    VARARG(data,bytes);                 /* full name, relative app id, path, and graph */
 @REPLY
     obj_handle_t        handle;         /* new primary token */
 @END
@@ -4396,10 +4397,18 @@ enum inproc_sync_type
 
 #define TOKEN_PACKAGE_INFO_IDENTITY 0
 #define TOKEN_PACKAGE_INFO_PATH     1
+#define WINE_PACKAGE_GRAPH_MAX_BYTES (16u * 1024u * 1024u)
 
 /* Update the DOS read-only mode without discarding stored file security. */
 @REQ(set_fd_readonly)
     obj_handle_t handle;       /* file handle with FILE_WRITE_ATTRIBUTES */
     int readonly;              /* requested read-only state */
     unsigned int mask;         /* caller's Unix creation mask */
+@END
+
+/* Get the package graph captured when the current process mapped its image. */
+@REQ(get_process_package_graph)
+@REPLY
+    data_size_t         size;
+    VARARG(graph,bytes);
 @END

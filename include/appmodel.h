@@ -172,6 +172,7 @@ LONG WINAPI ClosePackageInfo(PACKAGE_INFO_REFERENCE reference);
 LONG WINAPI GetCurrentApplicationUserModelId(UINT32 *length, WCHAR *id);
 LONG WINAPI GetCurrentPackageFamilyName(UINT32 *length, WCHAR *name);
 LONG WINAPI GetCurrentPackageFullName(UINT32 *length, WCHAR *name);
+LONG WINAPI GetCurrentPackageInfo(UINT32 flags, UINT32 *length, BYTE *buffer, UINT32 *count);
 LONG WINAPI GetCurrentPackagePath(UINT32 *length, WCHAR *path);
 LONG WINAPI GetPackageFamilyName(HANDLE process, UINT32 *length, WCHAR *name);
 LONG WINAPI GetPackageFullName(HANDLE process, UINT32 *length, WCHAR *name);

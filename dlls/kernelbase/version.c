@@ -1636,15 +1636,6 @@ LONG WINAPI /* DECLSPEC_HOTPATCH */ GetCurrentPackageId( UINT32 *len, BYTE *buff
 }
 
 /***********************************************************************
- *         GetCurrentPackageInfo   (kernelbase.@)
- */
-LONG WINAPI GetCurrentPackageInfo( const UINT32 flags, UINT32 *buffer_size, BYTE *buffer, UINT32 *count )
-{
-    FIXME( "(%#x %p %p %p): stub\n", flags, buffer_size, buffer, count );
-    return APPMODEL_ERROR_NO_PACKAGE;
-}
-
-/***********************************************************************
  *         GetCurrentPackagePath   (kernelbase.@)
  */
 LONG WINAPI /* DECLSPEC_HOTPATCH */ GetCurrentPackagePath( UINT32 *length, WCHAR *path )
@@ -2022,8 +2013,8 @@ LONG WINAPI ClosePackageInfo( PACKAGE_INFO_REFERENCE reference )
     return ERROR_SUCCESS;
 }
 
-static LONG pack_package_info( const struct package_info_reference *reference, BOOL head, UINT32 count,
-                               BYTE *buffer, SIZE_T *size )
+static LONG pack_package_info( const struct package_info_reference *reference, const struct wine_package_graph *graph,
+                               BOOL head, UINT32 count, BYTE *buffer, SIZE_T *size )
 {
     WCHAR full_name[PACKAGE_FULL_NAME_MAX_LENGTH + 1], family[PACKAGE_FAMILY_NAME_MAX_LENGTH + 1];
     const struct wine_package_data *data;
@@ -2037,7 +2028,8 @@ static LONG pack_package_info( const struct package_info_reference *reference, B
     for (i = 0; i < count; ++i)
     {
         BOOL main = head && !i;
-        data = main ? reference->package : reference->dependencies[i - head];
+        if (graph) data = wine_package_graph_entry( graph, main ? 0 : i - head + 1 );
+        else data = main ? reference->package : reference->dependencies[i - head];
         memset( &info, 0, sizeof(info) );
         if (wine_package_is_framework( data ))
             info.flags = PACKAGE_PROPERTY_FRAMEWORK | (main ? PACKAGE_FILTER_HEAD : PACKAGE_FILTER_DIRECT);
@@ -2087,44 +2079,74 @@ static LONG pack_package_info( const struct package_info_reference *reference, B
     return ERROR_SUCCESS;
 }
 
-/***********************************************************************
- *         GetPackageInfo   (kernelbase.@)
- */
-LONG WINAPI GetPackageInfo( PACKAGE_INFO_REFERENCE reference, UINT32 flags, UINT32 *length, BYTE *buffer, UINT32 *count )
+static const UINT32 package_info_filters = PACKAGE_FILTER_HEAD | PACKAGE_FILTER_DIRECT | PACKAGE_FILTER_RESOURCE;
+
+static LONG validate_package_info_query( UINT32 flags, UINT32 *length, BYTE *buffer, UINT32 *count )
 {
-    const UINT32 filters = PACKAGE_FILTER_HEAD | PACKAGE_FILTER_DIRECT | PACKAGE_FILTER_RESOURCE;
-    struct package_info_reference *entry;
+    if (!length || (!buffer && *length) || (buffer && !count)) return ERROR_INVALID_PARAMETER;
+    if (flags & ~(package_info_filters | PACKAGE_FILTER_STATIC | PACKAGE_INFORMATION_FULL)) return ERROR_NOT_SUPPORTED;
+    return ERROR_SUCCESS;
+}
+
+static LONG query_package_info( const struct package_info_reference *reference, const struct wine_package_graph *graph,
+                                UINT32 flags, UINT32 *length, BYTE *buffer, UINT32 *count )
+{
+    const struct wine_package_data *package;
     UINT32 selected, entries, capacity;
     SIZE_T start, size;
     BOOL head;
     LONG status;
 
-    TRACE( "(%p %#x %p %p %p)\n", reference, flags, length, buffer, count );
-    if (!length || (!buffer && *length) || (buffer && !count)) return ERROR_INVALID_PARAMETER;
-    if (flags & ~(filters | PACKAGE_FILTER_STATIC | PACKAGE_INFORMATION_FULL)) return ERROR_NOT_SUPPORTED;
     capacity = *length;
-    if (!(selected = flags & filters)) selected = PACKAGE_FILTER_HEAD | PACKAGE_FILTER_DIRECT;
+    if (!(selected = flags & package_info_filters)) selected = PACKAGE_FILTER_HEAD | PACKAGE_FILTER_DIRECT;
 
-    RtlAcquireSRWLockShared( &package_info_lock );
-    if (!(entry = find_package_info_reference( reference ))) status = ERROR_INVALID_HANDLE;
-    else
+    package = graph ? wine_package_graph_entry( graph, 0 ) : reference->package;
+    head = !!(selected & (wine_package_is_framework( package ) ? PACKAGE_FILTER_DIRECT : PACKAGE_FILTER_HEAD));
+    entries = head;
+    if (selected & PACKAGE_FILTER_DIRECT) entries += graph ? graph->count - 1 : reference->dependency_count;
+    if (entries > (UINT_MAX - 1) / sizeof(PACKAGE_INFO)) return ERROR_ARITHMETIC_OVERFLOW;
+    start = (SIZE_T)entries * sizeof(PACKAGE_INFO);
+    if (entries) start += (ULONG_PTR)buffer % sizeof(WCHAR);
+    size = start;
+    if (!(status = pack_package_info( reference, graph, head, entries, NULL, &size )))
     {
-        head = !!(selected & (wine_package_is_framework( entry->package ) ? PACKAGE_FILTER_DIRECT : PACKAGE_FILTER_HEAD));
-        entries = head + ((selected & PACKAGE_FILTER_DIRECT) ? entry->dependency_count : 0);
-        start = (SIZE_T)entries * sizeof(PACKAGE_INFO);
-        if (entries) start += (ULONG_PTR)buffer % sizeof(WCHAR);
-        size = start;
-        if (entries > (UINT_MAX - 1) / sizeof(PACKAGE_INFO)) status = ERROR_ARITHMETIC_OVERFLOW;
-        else if (!(status = pack_package_info( entry, head, entries, NULL, &size )))
-        {
-            *length = size;
-            if (count) *count = entries;
-            if (capacity < size) status = ERROR_INSUFFICIENT_BUFFER;
-            else if (size) status = pack_package_info( entry, head, entries, buffer, &start );
-        }
+        *length = size;
+        if (count) *count = entries;
+        if (capacity < size) status = ERROR_INSUFFICIENT_BUFFER;
+        else if (size) status = pack_package_info( reference, graph, head, entries, buffer, &start );
     }
+    return status;
+}
+
+/***********************************************************************
+ *         GetPackageInfo   (kernelbase.@)
+ */
+LONG WINAPI GetPackageInfo( PACKAGE_INFO_REFERENCE reference, UINT32 flags, UINT32 *length, BYTE *buffer, UINT32 *count )
+{
+    struct package_info_reference *entry;
+    LONG status;
+
+    TRACE( "(%p %#x %p %p %p)\n", reference, flags, length, buffer, count );
+    if ((status = validate_package_info_query( flags, length, buffer, count ))) return status;
+    RtlAcquireSRWLockShared( &package_info_lock );
+    if ((entry = find_package_info_reference( reference ))) status = query_package_info( entry, NULL, flags, length, buffer, count );
+    else status = ERROR_INVALID_HANDLE;
     RtlReleaseSRWLockShared( &package_info_lock );
     return status;
+}
+
+/***********************************************************************
+ *         GetCurrentPackageInfo   (kernelbase.@)
+ */
+LONG WINAPI GetCurrentPackageInfo( UINT32 flags, UINT32 *length, BYTE *buffer, UINT32 *count )
+{
+    const struct wine_package_graph *graph = __wine_get_process_package_graph();
+    LONG status;
+
+    TRACE( "(%#x %p %p %p)\n", flags, length, buffer, count );
+    if (!graph) return APPMODEL_ERROR_NO_PACKAGE;
+    if ((status = validate_package_info_query( flags, length, buffer, count ))) return status;
+    return query_package_info( NULL, graph, flags, length, buffer, count );
 }
 
 static LONG package_id_from_development_full_name( const WCHAR *full_name, UINT32 *length, BYTE *buffer )

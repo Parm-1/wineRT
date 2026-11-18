@@ -99,6 +99,7 @@ struct process
     unsigned int         desktop_policy;  /* inherited desktop app policy */
     int                  package_override; /* retain package for this creation */
     int                  package_associated; /* main image association is fixed */
+    struct token_package *package_snapshot; /* immutable package graph for this image */
 };
 
 /* process functions */

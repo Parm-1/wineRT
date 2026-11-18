@@ -3559,7 +3559,8 @@ static void dump_create_package_token_request( const struct create_package_token
     fprintf( stderr, ", access=%08x", req->access );
     fprintf( stderr, ", full_name_size=%u", req->full_name_size );
     fprintf( stderr, ", app_id_size=%u", req->app_id_size );
-    dump_varargs_unicode_str( ", names=", cur_size );
+    fprintf( stderr, ", graph_size=%u", req->graph_size );
+    dump_varargs_bytes( ", data=", cur_size );
 }
 
 static void dump_create_package_token_reply( const struct create_package_token_reply *req )
@@ -3586,6 +3587,16 @@ static void dump_set_fd_readonly_request( const struct set_fd_readonly_request *
     fprintf( stderr, " handle=%04x", req->handle );
     fprintf( stderr, ", readonly=%d", req->readonly );
     fprintf( stderr, ", mask=%08x", req->mask );
+}
+
+static void dump_get_process_package_graph_request( const struct get_process_package_graph_request *req )
+{
+}
+
+static void dump_get_process_package_graph_reply( const struct get_process_package_graph_reply *req )
+{
+    fprintf( stderr, " size=%u", req->size );
+    dump_varargs_bytes( ", graph=", cur_size );
 }
 
 typedef void (*dump_func)( const void *req );
@@ -3904,6 +3915,7 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_create_package_token_request,
     (dump_func)dump_get_token_package_request,
     (dump_func)dump_set_fd_readonly_request,
+    (dump_func)dump_get_process_package_graph_request,
 };
 
 static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
@@ -4220,6 +4232,7 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_create_package_token_reply,
     (dump_func)dump_get_token_package_reply,
     NULL,
+    (dump_func)dump_get_process_package_graph_reply,
 };
 
 static const char * const req_names[REQ_NB_REQUESTS] =
@@ -4536,6 +4549,7 @@ static const char * const req_names[REQ_NB_REQUESTS] =
     "create_package_token",
     "get_token_package",
     "set_fd_readonly",
+    "get_process_package_graph",
 };
 
 static const struct

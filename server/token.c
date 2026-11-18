@@ -35,6 +35,7 @@
 /* The autoconf version string conflicts with the Windows PACKAGE_VERSION type. */
 #undef PACKAGE_VERSION
 #include "appmodel.h"
+#include "wine/appmodel.h"
 
 #include "handle.h"
 #include "thread.h"
@@ -115,8 +116,19 @@ struct token_package
     data_size_t app_id_size;
     data_size_t size;
     data_size_t family_size;
+    data_size_t graph_size;
+    struct wine_package_graph *graph;
     WCHAR data[];
 };
+
+static void release_package( struct token_package *package )
+{
+    if (package && !--package->refs)
+    {
+        free( package->graph );
+        free( package );
+    }
+}
 
 struct token
 {
@@ -476,7 +488,7 @@ static void token_destroy( struct object *obj )
     }
 
     free( token->default_dacl );
-    if (token->package && !--token->package->refs) free( token->package );
+    release_package( token->package );
 }
 
 /* creates a new token.
@@ -878,7 +890,7 @@ int token_filter_package( struct token *token, const struct security_descriptor 
             if (status == CONDITION_SUCCESS && result == CONDITION_TRUE) return 1;
         }
     }
-    if (!--token->package->refs) free( token->package );
+    release_package( token->package );
     token->package = NULL;
     allocate_luid( &token->modified_id );
     return 1;
@@ -888,12 +900,18 @@ DECL_HANDLER(create_package_token)
 {
     const WCHAR *names = get_req_data();
     data_size_t size = get_req_data_size(), path_size;
+    struct wine_package_graph *graph = NULL;
+    const struct wine_package_data *head;
+    const WCHAR *app_id, *path, *record_path, *id;
+    unsigned int i;
     WCHAR family[PACKAGE_FAMILY_NAME_MAX_LENGTH + 1];
     data_size_t family_size;
     struct token *source, *token;
     struct token_package *package;
 
     if (!(source = get_token_obj( current->process, req->token, TOKEN_DUPLICATE ))) return;
+    if (req->graph_size > size || req->graph_size > WINE_PACKAGE_GRAPH_MAX_BYTES) goto invalid;
+    size -= req->graph_size;
     if (req->full_name_size > size || req->app_id_size > size - req->full_name_size)
         goto invalid;
     path_size = size - req->full_name_size - req->app_id_size;
@@ -904,29 +922,83 @@ DECL_HANDLER(create_package_token)
         !package_string_valid( names + (req->full_name_size + req->app_id_size) / sizeof(WCHAR),
                                path_size, 32767 )) goto invalid;
     if (!(family_size = package_family_name( names, req->full_name_size, family ))) goto invalid;
+    if (req->graph_size)
+    {
+        /* The names in the request need not leave the graph aligned. */
+        if (!(graph = memdup( (const char *)names + size, req->graph_size ))) goto done;
+        if (!wine_package_graph_valid( graph, req->graph_size )) goto invalid;
+        head = wine_package_graph_entry( graph, 0 );
+        if (!wine_package_value_identity( names, head )) goto invalid;
+        app_id = names + req->full_name_size / sizeof(WCHAR);
+        path = app_id + req->app_id_size / sizeof(WCHAR);
+        record_path = wine_package_string( head, head->path );
+        if (wine_package_strlen( record_path ) != path_size / sizeof(WCHAR) - 1 ||
+            memcmp( path, record_path, path_size )) goto invalid;
+        for (i = 0; i < head->application_count; ++i)
+        {
+            id = wine_package_string( head, head->applications[i].id );
+            if (wine_package_strlen( id ) == req->app_id_size / sizeof(WCHAR) - 1 &&
+                !memicmp_strW( id, app_id, req->app_id_size )) break;
+        }
+        if (i == head->application_count) goto invalid;
+    }
     if (!(package = mem_alloc( sizeof(*package) + size + family_size ))) goto done;
     package->refs = 1;
     package->full_name_size = req->full_name_size;
     package->app_id_size = req->app_id_size;
     package->size = size;
     package->family_size = family_size;
+    package->graph_size = req->graph_size;
+    package->graph = graph;
+    graph = NULL;
     memcpy( package->data, names, size );
     memcpy( (char *)package->data + size, family, family_size );
     if ((token = token_duplicate( source, 1, -1, NULL, NULL, 0, NULL, 0 )))
     {
-        if (token->package && !--token->package->refs) free( token->package );
+        release_package( token->package );
         token->package = package;
         allocate_luid( &token->modified_id );
         reply->handle = alloc_handle( current->process, token, req->access, 0 );
         release_object( token );
     }
-    else free( package );
+    else release_package( package );
 done:
+    free( graph );
     release_object( source );
     return;
 invalid:
     set_error( STATUS_INVALID_PARAMETER );
     goto done;
+}
+
+void capture_process_package( struct process *process )
+{
+    struct token_package *package = process->token->package;
+
+    if (!package || !package->graph_size) return;
+    package->refs++;
+    process->package_snapshot = package;
+}
+
+void release_process_package( struct process *process )
+{
+    struct token_package *package = process->package_snapshot;
+
+    process->package_snapshot = NULL;
+    release_package( package );
+}
+
+DECL_HANDLER(get_process_package_graph)
+{
+    const struct token_package *package = current->process->package_snapshot;
+
+    if (!package) set_error( STATUS_NOT_FOUND );
+    else
+    {
+        reply->size = package->graph_size;
+        if (package->graph_size > get_reply_max_size()) set_error( STATUS_BUFFER_TOO_SMALL );
+        else set_reply_data( package->graph, package->graph_size );
+    }
 }
 
 DECL_HANDLER(get_token_package)

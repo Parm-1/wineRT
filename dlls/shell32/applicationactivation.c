@@ -70,19 +70,15 @@ static ULONG WINAPI manager_Release( IApplicationActivationManager *iface )
     return ref;
 }
 
-static HRESULT find_package( const WCHAR *family, WCHAR *full_name, struct wine_package_data **out )
+static HRESULT find_package( HKEY key, const WCHAR *family, WCHAR *full_name, struct wine_package_data **out )
 {
     WCHAR name[PACKAGE_FULL_NAME_MAX_LENGTH + 1], family_name[PACKAGE_FAMILY_NAME_MAX_LENGTH + 1];
     struct wine_package_data *data;
     DWORD index, length;
-    HKEY key;
     LONG status;
     HRESULT hr = HRESULT_FROM_WIN32( ERROR_INSTALL_PACKAGE_NOT_FOUND );
 
     *out = NULL;
-    status = RegOpenKeyExW( HKEY_CURRENT_USER, WINE_PACKAGE_REGISTRY_KEY, 0, KEY_QUERY_VALUE, &key );
-    if (status == ERROR_FILE_NOT_FOUND) return hr;
-    if (status) return HRESULT_FROM_WIN32( status );
     for (index = 0;; ++index)
     {
         length = ARRAY_SIZE(name);
@@ -118,7 +114,6 @@ static HRESULT find_package( const WCHAR *family, WCHAR *full_name, struct wine_
         wcscpy( full_name, name );
         hr = S_OK;
     }
-    RegCloseKey( key );
     if (FAILED(hr))
     {
         HeapFree( GetProcessHeap(), 0, *out );
@@ -127,7 +122,87 @@ static HRESULT find_package( const WCHAR *family, WCHAR *full_name, struct wine_
     return hr;
 }
 
-static HRESULT create_package_token( const WCHAR *full_name, const WCHAR *app_id, const WCHAR *path, HANDLE *token )
+static HRESULT read_activation_graph( const WCHAR *family, WCHAR *name, struct wine_package_data **package,
+                                      struct wine_package_graph **graph, DWORD *graph_size )
+{
+    struct wine_package_data **dependencies = NULL, *data;
+    UINT32 count = 0, i;
+    SIZE_T size, offset;
+    HKEY user, key;
+    HANDLE mutex;
+    DWORD wait;
+    LONG status;
+    HRESULT hr;
+
+    *package = NULL;
+    *graph = NULL;
+    if (!(mutex = CreateMutexW( NULL, FALSE, WINE_PACKAGE_DEPLOYMENT_MUTEX ))) return HRESULT_FROM_WIN32( GetLastError() );
+    wait = WaitForSingleObject( mutex, INFINITE );
+    if (wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED)
+    {
+        status = wait == WAIT_FAILED ? GetLastError() : ERROR_GEN_FAILURE;
+        CloseHandle( mutex );
+        return HRESULT_FROM_WIN32( status );
+    }
+    hr = HRESULT_FROM_WIN32( status = RegOpenCurrentUser( KEY_READ, &user ) );
+    if (!status)
+    {
+        status = RegOpenKeyExW( user, WINE_PACKAGE_REGISTRY_KEY, 0, KEY_QUERY_VALUE, &key );
+        hr = HRESULT_FROM_WIN32( status == ERROR_FILE_NOT_FOUND ? ERROR_INSTALL_PACKAGE_NOT_FOUND : status );
+        if (!status)
+        {
+            if (SUCCEEDED(hr = find_package( key, family, name, package )))
+                hr = HRESULT_FROM_WIN32( wine_package_resolve_dependencies( key, *package, &dependencies, &count ) );
+            RegCloseKey( key );
+        }
+        RegCloseKey( user );
+    }
+    ReleaseMutex( mutex );
+    CloseHandle( mutex );
+    if (FAILED(hr)) goto done;
+    if (count >= WINE_PACKAGE_GRAPH_MAX_COUNT)
+    {
+        hr = HRESULT_FROM_WIN32( ERROR_BUFFER_OVERFLOW );
+        goto done;
+    }
+    offset = size = wine_package_graph_align( offsetof(struct wine_package_graph, offsets) + (count + 1) * sizeof(UINT32) );
+    for (i = 0; i <= count; ++i)
+    {
+        data = i ? dependencies[i - 1] : *package;
+        if (data->size > WINE_PACKAGE_GRAPH_MAX_BYTES - size)
+        {
+            hr = HRESULT_FROM_WIN32( ERROR_BUFFER_OVERFLOW );
+            goto done;
+        }
+        size = wine_package_graph_align( size + data->size );
+    }
+    if (!(*graph = HeapAlloc( GetProcessHeap(), HEAP_ZERO_MEMORY, size )))
+    {
+        hr = E_OUTOFMEMORY;
+        goto done;
+    }
+    (*graph)->version = WINE_PACKAGE_GRAPH_VERSION;
+    (*graph)->count = count + 1;
+    for (i = 0; i <= count; ++i)
+    {
+        data = i ? dependencies[i - 1] : *package;
+        (*graph)->offsets[i] = offset;
+        memcpy( (BYTE *)*graph + offset, data, data->size );
+        offset = wine_package_graph_align( offset + data->size );
+    }
+    *graph_size = size;
+done:
+    if (dependencies) wine_package_release_dependencies( dependencies, count );
+    if (FAILED(hr))
+    {
+        HeapFree( GetProcessHeap(), 0, *package );
+        *package = NULL;
+    }
+    return hr;
+}
+
+static HRESULT create_package_token( const WCHAR *full_name, const WCHAR *app_id, const WCHAR *path,
+                                     const struct wine_package_graph *graph, DWORD graph_size, HANDLE *token )
 {
     HANDLE source;
     NTSTATUS status;
@@ -144,9 +219,11 @@ static HRESULT create_package_token( const WCHAR *full_name, const WCHAR *app_id
         req->access = TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY;
         req->full_name_size = (wcslen( full_name ) + 1) * sizeof(WCHAR);
         req->app_id_size = (wcslen( app_id ) + 1) * sizeof(WCHAR);
+        req->graph_size = graph_size;
         wine_server_add_data( req, full_name, req->full_name_size );
         wine_server_add_data( req, app_id, req->app_id_size );
         wine_server_add_data( req, path, (wcslen( path ) + 1) * sizeof(WCHAR) );
+        wine_server_add_data( req, graph, graph_size );
         status = wine_server_call( req );
         if (!status) *token = wine_server_ptr_handle( reply->handle );
     }
@@ -162,11 +239,12 @@ static HRESULT WINAPI manager_ActivateApplication( IApplicationActivationManager
     WCHAR directory[MAX_PATH], *executable = NULL, *command_line = NULL;
     const WCHAR *relative_id, *path, *relative_exe;
     struct wine_package_data *data;
+    struct wine_package_graph *graph;
     STARTUPINFOEXW startup = {{sizeof(startup)}};
     PROCESS_INFORMATION info;
     SIZE_T path_len, exe_len, args_len, length;
     SIZE_T attribute_size = 0;
-    DWORD policy = PROCESS_CREATION_DESKTOP_APP_BREAKAWAY_OVERRIDE;
+    DWORD graph_size, policy = PROCESS_CREATION_DESKTOP_APP_BREAKAWAY_OVERRIDE;
     BOOL attributes_initialized = FALSE;
     HANDLE token = NULL;
     unsigned int i, directory_len;
@@ -188,7 +266,7 @@ static HRESULT WINAPI manager_ActivateApplication( IApplicationActivationManager
     }
     memcpy( family, app_id, (relative_id - app_id - 1) * sizeof(WCHAR) );
     family[relative_id - app_id - 1] = 0;
-    if (FAILED(hr = find_package( family, full_name, &data ))) return hr;
+    if (FAILED(hr = read_activation_graph( family, full_name, &data, &graph, &graph_size ))) return hr;
     hr = E_APPLICATION_NOT_REGISTERED;
     if (wine_package_is_framework( data )) goto done;
     for (i = 0; i < data->application_count; ++i)
@@ -235,7 +313,7 @@ static HRESULT WINAPI manager_ActivateApplication( IApplicationActivationManager
         hr = HRESULT_FROM_WIN32( ERROR_FILENAME_EXCED_RANGE );
         goto done;
     }
-    if (FAILED(hr = create_package_token( full_name, relative_id, path, &token ))) goto done;
+    if (FAILED(hr = create_package_token( full_name, relative_id, path, graph, graph_size, &token ))) goto done;
     InitializeProcThreadAttributeList( NULL, 1, 0, &attribute_size );
     if (!attribute_size || !(startup.lpAttributeList = malloc( attribute_size )))
     {
@@ -270,6 +348,7 @@ done:
     free( command_line );
     free( executable );
     HeapFree( GetProcessHeap(), 0, data );
+    HeapFree( GetProcessHeap(), 0, graph );
     return hr;
 }
 

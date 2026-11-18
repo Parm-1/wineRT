@@ -23,7 +23,9 @@
 
 #include <stdio.h>
 
+#ifndef WINE_UNIX_LIB
 #include "winreg.h"
+#endif
 #include <appmodel.h>
 
 /* Each value is a complete, immutable snapshot. RegSetValueEx publishes it in
@@ -133,9 +135,59 @@ static inline const WCHAR *wine_package_string( const struct wine_package_data *
     return NULL;
 }
 
+/* UTF-16 helpers also used by the Unix server transport validator. */
+static inline SIZE_T wine_package_strlen( const WCHAR *s )
+{
+    const WCHAR *end = s;
+    while (*end) ++end;
+    return end - s;
+}
+
+static inline int wine_package_ascii_compare( const WCHAR *s, const char *ascii, SIZE_T count )
+{
+    while (count--)
+    {
+        unsigned int a = *s++, b = (unsigned char)*ascii++;
+        if (a >= 'A' && a <= 'Z') a += 'a' - 'A';
+        if (b >= 'A' && b <= 'Z') b += 'a' - 'A';
+        if (a != b) return a < b ? -1 : 1;
+        if (!a) return 0;
+    }
+    return 0;
+}
+
+static inline BOOL wine_package_names_equal( const WCHAR *left, const WCHAR *right )
+{
+    unsigned int a, b;
+
+    do
+    {
+        a = *left++;
+        b = *right++;
+        if (a >= 'A' && a <= 'Z') a += 'a' - 'A';
+        if (b >= 'A' && b <= 'Z') b += 'a' - 'A';
+        if (a != b) return FALSE;
+    } while (a);
+    return TRUE;
+}
+
+static inline BOOL wine_package_matches_dependency( const struct wine_package_data *package,
+        const struct wine_package_dependency *dependency, const struct wine_package_data *framework )
+{
+    const WCHAR *publisher, *expected;
+    ULONGLONG minimum = ((ULONGLONG)dependency->minimum_version_high << 32) | dependency->minimum_version_low;
+
+    if (framework->version < minimum || !wine_package_names_equal( wine_package_string( framework, framework->name ),
+        wine_package_string( package, dependency->name ) )) return FALSE;
+    publisher = wine_package_string( framework, framework->publisher );
+    expected = wine_package_string( package, dependency->publisher );
+    while (*publisher && *publisher == *expected) { ++publisher; ++expected; }
+    return *publisher == *expected;
+}
+
 static inline BOOL wine_package_valid_name( const WCHAR *str, UINT min, UINT max )
 {
-    UINT len = wcslen( str );
+    UINT len = wine_package_strlen( str );
 
     if (len < min || len > max) return FALSE;
     for (; *str; ++str)
@@ -151,18 +203,18 @@ static inline BOOL wine_package_valid_name( const WCHAR *str, UINT min, UINT max
  */
 static inline BOOL wine_package_valid_string( const WCHAR *str, UINT min, UINT max )
 {
-    static const WCHAR *reserved[] = {L"con", L"prn", L"aux", L"nul"};
+    static const char *reserved[] = {"con", "prn", "aux", "nul"};
     const WCHAR *p;
-    UINT i, len = wcslen( str );
+    UINT i, len = wine_package_strlen( str );
 
     if (!wine_package_valid_name( str, min, max )) return FALSE;
     if (!len) return TRUE;
-    if (str[len - 1] == '.' || !wcsnicmp( str, L"xn--", 4 )) return FALSE;
-    for (p = str; (p = wcschr( p, '.' )); ++p)
-        if (!wcsnicmp( p, L".xn--", 5 )) return FALSE;
+    if (str[len - 1] == '.' || !wine_package_ascii_compare( str, "xn--", 4 )) return FALSE;
+    for (p = str; *p; ++p)
+        if (*p == '.' && !wine_package_ascii_compare( p, ".xn--", 5 )) return FALSE;
     for (i = 0; i < ARRAY_SIZE(reserved); ++i)
-        if (!wcsnicmp( str, reserved[i], 3 ) && (!str[3] || str[3] == '.')) return FALSE;
-    if (len >= 4 && (!wcsnicmp( str, L"com", 3 ) || !wcsnicmp( str, L"lpt", 3 )) &&
+        if (!wine_package_ascii_compare( str, reserved[i], 3 ) && (!str[3] || str[3] == '.')) return FALSE;
+    if (len >= 4 && (!wine_package_ascii_compare( str, "com", 3 ) || !wine_package_ascii_compare( str, "lpt", 3 )) &&
         str[3] >= '1' && str[3] <= '9' && (!str[4] || str[4] == '.')) return FALSE;
     return TRUE;
 }
@@ -170,13 +222,15 @@ static inline BOOL wine_package_valid_string( const WCHAR *str, UINT min, UINT m
 static inline BOOL wine_package_valid_executable( const WCHAR *path )
 {
     const WCHAR *start, *end;
-    UINT len = wcslen( path );
+    UINT len = wine_package_strlen( path );
 
-    if (len < 5 || len > 256 || wcsicmp( path + len - 4, L".exe" ) ||
-        path[0] == '/' || path[0] == '\\' || wcspbrk( path, L"<>:\"|?*" )) return FALSE;
+    if (len < 5 || len > 256 || wine_package_ascii_compare( path + len - 4, ".exe", 5 ) ||
+        path[0] == '/' || path[0] == '\\') return FALSE;
+    for (start = path; *start; ++start)
+        if (*start < 128 && strchr( "<>:\"|?*", *start )) return FALSE;
     for (start = path; *start; start = *end ? end + 1 : end)
     {
-        end = start + wcscspn( start, L"/\\" );
+        for (end = start; *end && *end != '/' && *end != '\\'; ++end) {}
         if (end == start || (end - start == 1 && *start == '.') ||
             (end - start == 2 && start[0] == '.' && start[1] == '.')) return FALSE;
     }
@@ -185,22 +239,29 @@ static inline BOOL wine_package_valid_executable( const WCHAR *path )
 
 static inline BOOL wine_package_valid_publisher_id( const WCHAR *id )
 {
-    static const WCHAR alphabet[] = L"0123456789abcdefghjkmnpqrstvwxyz";
+    static const char alphabet[] = "0123456789abcdefghjkmnpqrstvwxyz";
     UINT i;
 
-    if (wcslen( id ) != PACKAGE_PUBLISHERID_MAX_LENGTH) return FALSE;
+    if (wine_package_strlen( id ) != PACKAGE_PUBLISHERID_MAX_LENGTH) return FALSE;
     for (i = 0; i < PACKAGE_PUBLISHERID_MAX_LENGTH; ++i)
-        if (!wcschr( alphabet, id[i] )) return FALSE;
+        if ((id[i] >= 128 || !strchr( alphabet, id[i] ))) return FALSE;
     return TRUE;
 }
 
 static inline BOOL wine_package_valid_path( const WCHAR *path )
 {
-    UINT len = wcslen( path );
+    UINT len = wine_package_strlen( path );
 
     if (len >= 3 && ((path[0] >= 'a' && path[0] <= 'z') || (path[0] >= 'A' && path[0] <= 'Z')) &&
         path[1] == ':' && (path[2] == '/' || path[2] == '\\')) return TRUE;
     return len >= 2 && (path[0] == '/' || path[0] == '\\') && (path[1] == '/' || path[1] == '\\');
+}
+
+static inline BOOL wine_package_entry_point( const WCHAR *str )
+{
+    const char *expected = "Windows.FullTrustApplication";
+    while (*str && *str == *expected) { ++str; ++expected; }
+    return !*str && !*expected;
 }
 
 static inline BOOL wine_package_validate_data( const struct wine_package_data *data, SIZE_T size )
@@ -222,7 +283,7 @@ static inline BOOL wine_package_validate_data( const struct wine_package_data *d
          (!wine_package_valid_string( name, PACKAGE_NAME_MIN_LENGTH, PACKAGE_NAME_MAX_LENGTH ) ||
           !wine_package_valid_string( resource_id, PACKAGE_RESOURCEID_MIN_LENGTH, PACKAGE_RESOURCEID_MAX_LENGTH ))) ||
         !wine_package_valid_name( name, PACKAGE_NAME_MIN_LENGTH, PACKAGE_NAME_MAX_LENGTH ) ||
-        wcslen( publisher ) < PACKAGE_PUBLISHER_MIN_LENGTH || wcslen( publisher ) > PACKAGE_PUBLISHER_MAX_LENGTH ||
+        wine_package_strlen( publisher ) < PACKAGE_PUBLISHER_MIN_LENGTH || wine_package_strlen( publisher ) > PACKAGE_PUBLISHER_MAX_LENGTH ||
         !wine_package_valid_publisher_id( publisher_id ) ||
         !wine_package_valid_name( resource_id, PACKAGE_RESOURCEID_MIN_LENGTH, PACKAGE_RESOURCEID_MAX_LENGTH ) ||
         !wine_package_valid_path( path )) return FALSE;
@@ -245,7 +306,7 @@ static inline BOOL wine_package_validate_data( const struct wine_package_data *d
         if (!id || !executable || !entry_point ||
             !wine_package_valid_name( id, 1, PACKAGE_RELATIVE_APPLICATION_ID_MAX_LENGTH - 1 ) ||
             !wine_package_valid_executable( executable ) ||
-            wcscmp( entry_point, L"Windows.FullTrustApplication" )) return FALSE;
+            !wine_package_entry_point( entry_point )) return FALSE;
     }
     dependencies = wine_package_dependencies( data, &dependency_count );
     for (i = 0; i < dependency_count; ++i)
@@ -253,10 +314,10 @@ static inline BOOL wine_package_validate_data( const struct wine_package_data *d
         name = wine_package_string( data, dependencies[i].name );
         publisher = wine_package_string( data, dependencies[i].publisher );
         if (!name || !wine_package_valid_string( name, PACKAGE_NAME_MIN_LENGTH, PACKAGE_NAME_MAX_LENGTH ) ||
-            !publisher || wcslen( publisher ) < PACKAGE_PUBLISHER_MIN_LENGTH ||
-            wcslen( publisher ) > PACKAGE_PUBLISHER_MAX_LENGTH) return FALSE;
+            !publisher || wine_package_strlen( publisher ) < PACKAGE_PUBLISHER_MIN_LENGTH ||
+            wine_package_strlen( publisher ) > PACKAGE_PUBLISHER_MAX_LENGTH) return FALSE;
         for (j = 0; j < i; ++j)
-            if (!wcsicmp( name, wine_package_string( data, dependencies[j].name ) )) return FALSE;
+            if (wine_package_names_equal( name, wine_package_string( data, dependencies[j].name ) )) return FALSE;
     }
     return TRUE;
 }
@@ -276,26 +337,48 @@ static inline BOOL wine_package_validate( const struct wine_package_data *data, 
  * package-string validation was introduced. */
 static inline BOOL wine_package_value_identity( const WCHAR *name, const struct wine_package_data *data )
 {
-    WCHAR expected[PACKAGE_FULL_NAME_MAX_LENGTH + 1];
-    const WCHAR *architecture;
+    char version[64];
+    const char *architecture;
+    const WCHAR *fields[3];
+    unsigned int i;
 
     switch (data->architecture)
     {
-    case PROCESSOR_ARCHITECTURE_INTEL: architecture = L"x86"; break;
-    case PROCESSOR_ARCHITECTURE_AMD64: architecture = L"x64"; break;
-    case PROCESSOR_ARCHITECTURE_ARM: architecture = L"arm"; break;
-    case PROCESSOR_ARCHITECTURE_ARM64: architecture = L"arm64"; break;
-    case PROCESSOR_ARCHITECTURE_NEUTRAL: architecture = L"neutral"; break;
+    case PROCESSOR_ARCHITECTURE_INTEL: architecture = "x86"; break;
+    case PROCESSOR_ARCHITECTURE_AMD64: architecture = "x64"; break;
+    case PROCESSOR_ARCHITECTURE_ARM: architecture = "arm"; break;
+    case PROCESSOR_ARCHITECTURE_ARM64: architecture = "arm64"; break;
+    case PROCESSOR_ARCHITECTURE_NEUTRAL: architecture = "neutral"; break;
     default: return FALSE;
     }
-    if (swprintf( expected, ARRAY_SIZE(expected), L"%s_%u.%u.%u.%u_%s_%s_%s",
-                  wine_package_string( data, data->name ), (UINT)(data->version >> 48),
-                  (UINT)((data->version >> 32) & 0xffff), (UINT)((data->version >> 16) & 0xffff),
-                  (UINT)(data->version & 0xffff), architecture,
-                  wine_package_string( data, data->resource_id ),
-                  wine_package_string( data, data->publisher_id ) ) < 0) return FALSE;
-    return !wcsicmp( name, expected );
+    snprintf( version, sizeof(version), "_%u.%u.%u.%u_%s_", (UINT)(data->version >> 48),
+              (UINT)((data->version >> 32) & 0xffff), (UINT)((data->version >> 16) & 0xffff),
+              (UINT)(data->version & 0xffff), architecture );
+    fields[0] = wine_package_string( data, data->name );
+    fields[1] = wine_package_string( data, data->resource_id );
+    fields[2] = wine_package_string( data, data->publisher_id );
+    for (i = 0; i < ARRAY_SIZE(fields); ++i)
+    {
+        const WCHAR *field = fields[i];
+        while (*field)
+        {
+            unsigned int a = *name++, b = *field++;
+            if (a >= 'A' && a <= 'Z') a += 'a' - 'A';
+            if (b >= 'A' && b <= 'Z') b += 'a' - 'A';
+            if (a != b) return FALSE;
+        }
+        if (!i)
+        {
+            SIZE_T len = strlen( version );
+            if (wine_package_ascii_compare( name, version, len )) return FALSE;
+            name += len;
+        }
+        else if (i == 1 && *name++ != '_') return FALSE;
+    }
+    return !*name;
 }
+
+#ifndef WINE_UNIX_LIB
 
 /* Returns a caller-owned process-heap allocation. The registry read copies one
  * complete value; retries only accommodate a replacement with a larger value. */
@@ -336,6 +419,66 @@ static inline void wine_package_release_dependencies( struct wine_package_data *
     HeapFree( heap, 0, packages );
 }
 
+
+#endif /* WINE_UNIX_LIB */
+
+/* A graph is a private, pointer-free copy of the selected catalog records.
+ * The main package comes first, followed by the selected frameworks. */
+struct wine_package_graph
+{
+    UINT32 version;
+    UINT32 count;
+    UINT32 offsets[1];
+};
+
+#define WINE_PACKAGE_GRAPH_VERSION 1
+#define WINE_PACKAGE_GRAPH_MAX_COUNT 129
+
+static inline SIZE_T wine_package_graph_align( SIZE_T offset )
+{
+    return (offset + 7) & ~(SIZE_T)7;
+}
+
+static inline const struct wine_package_data *wine_package_graph_entry( const struct wine_package_graph *graph,
+                                                                        UINT32 index )
+{
+    return (const struct wine_package_data *)((const BYTE *)graph + graph->offsets[index]);
+}
+
+static inline BOOL wine_package_graph_valid( const struct wine_package_graph *graph, SIZE_T size )
+{
+    const struct wine_package_dependency *dependencies = NULL;
+    const struct wine_package_data *data, *head = NULL;
+    SIZE_T offset;
+    UINT32 i, count;
+
+    if (size < sizeof(*graph) || graph->version != WINE_PACKAGE_GRAPH_VERSION ||
+        !graph->count || graph->count > WINE_PACKAGE_GRAPH_MAX_COUNT) return FALSE;
+    offset = wine_package_graph_align( offsetof(struct wine_package_graph, offsets) + graph->count * sizeof(UINT32) );
+    for (i = 0; i < graph->count; ++i)
+    {
+        if (offset > size || size - offset < offsetof(struct wine_package_data, applications) ||
+            graph->offsets[i] != offset) return FALSE;
+        data = wine_package_graph_entry( graph, i );
+        if (data->size > size - offset || !wine_package_validate_data( data, data->size ) ||
+            wine_package_is_framework( data ) != !!i) return FALSE;
+        if (!i)
+        {
+            head = data;
+            dependencies = wine_package_dependencies( head, &count );
+            if (count != graph->count - 1) return FALSE;
+        }
+        else if (data->architecture != head->architecture || data->architecture == PROCESSOR_ARCHITECTURE_NEUTRAL ||
+                 *wine_package_string( data, data->resource_id ) ||
+                 !wine_package_matches_dependency( head, &dependencies[i - 1], data )) return FALSE;
+        offset = wine_package_graph_align( offset + data->size );
+    }
+    return offset == size;
+}
+
+#ifndef WINE_UNIX_LIB
+const struct wine_package_graph *WINAPI __wine_get_process_package_graph(void);
+
 /* The caller holds the deployment mutex and owns the catalog key. The result
  * owns one snapshot per declaration, in manifest order. */
 static inline LONG wine_package_resolve_dependencies( HKEY key, const struct wine_package_data *package,
@@ -344,10 +487,8 @@ static inline LONG wine_package_resolve_dependencies( HKEY key, const struct win
     WCHAR full_name[PACKAGE_FULL_NAME_MAX_LENGTH + 1];
     const struct wine_package_dependency *dependencies;
     struct wine_package_data *framework, **packages;
-    const WCHAR *name, *publisher;
     UINT32 i, entries, resolved = 0;
     DWORD index, length;
-    ULONGLONG minimum;
     BOOL unsupported = FALSE;
     LONG status;
     HANDLE heap = GetProcessHeap();
@@ -379,13 +520,9 @@ static inline LONG wine_package_resolve_dependencies( HKEY key, const struct win
             HeapFree( heap, 0, framework );
             continue;
         }
-        name = wine_package_string( framework, framework->name );
-        publisher = wine_package_string( framework, framework->publisher );
         for (i = 0; i < entries; ++i)
         {
-            minimum = ((ULONGLONG)dependencies[i].minimum_version_high << 32) | dependencies[i].minimum_version_low;
-            if (framework->version < minimum || wcsicmp( name, wine_package_string( package, dependencies[i].name ) ) ||
-                wcscmp( publisher, wine_package_string( package, dependencies[i].publisher ) )) continue;
+            if (!wine_package_matches_dependency( package, &dependencies[i], framework )) continue;
             /* Neutral and resource variants, and more than one eligible record,
              * require graph selection rules beyond the concrete singleton. */
             if (packages[i] || framework->architecture == PROCESSOR_ARCHITECTURE_NEUTRAL ||
@@ -408,5 +545,7 @@ static inline LONG wine_package_resolve_dependencies( HKEY key, const struct win
     }
     return status;
 }
+
+#endif /* WINE_UNIX_LIB */
 
 #endif

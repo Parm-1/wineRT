@@ -83,6 +83,8 @@ extern int token_sid_present( struct token *token, const struct sid *sid, int de
 extern int token_is_valid_owner( struct token *token, const struct sid *sid );
 extern int token_has_package( struct token *token );
 extern int token_filter_package( struct token *token, const struct security_descriptor *sd );
+extern void capture_process_package( struct process *process );
+extern void release_process_package( struct process *process );
 
 static inline struct ace *ace_first( const struct acl *acl )
 {
