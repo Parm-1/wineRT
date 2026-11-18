@@ -58,6 +58,24 @@ struct appx_file_plan_entry_header
 C_ASSERT( sizeof(struct appx_file_plan_header) == 16 );
 C_ASSERT( sizeof(struct appx_file_plan_entry_header) == 24 );
 
+/* The V2 batch starts with this header and one frame per tree,
+ * in catalog value-name order. Each frame is followed by the aligned
+ * file plan (execute request) or undo record (saved intent), then the
+ * catalog comparison padded to four bytes with zeros. */
+#define APPX_FILE_BATCH_INTENT_VERSION 2u
+struct appx_file_batch_intent_header
+{
+    UINT32 version, tree_count, reserved0, reserved1;
+};
+
+struct appx_file_intent_frame
+{
+    UINT32 file_size, catalog_size;
+};
+
+C_ASSERT( sizeof(struct appx_file_batch_intent_header) == 16 );
+C_ASSERT( sizeof(struct appx_file_intent_frame) == 8 );
+
 struct appx_file_plan_cursor
 {
     const unsigned char *data;
