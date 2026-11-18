@@ -1224,9 +1224,10 @@ static LONG remove_empty_registry_key( HKEY user )
     return RegDeleteKeyW( user, WINE_PACKAGE_REGISTRY_KEY );
 }
 
-static HRESULT acquire_package_deployment_mutex( HANDLE *mutex )
+HRESULT acquire_package_deployment_mutex( HANDLE *mutex )
 {
     DWORD wait;
+    HRESULT hr;
 
     *mutex = CreateMutexW( NULL, FALSE, WINE_PACKAGE_DEPLOYMENT_MUTEX );
     if (!*mutex) return HRESULT_FROM_WIN32( GetLastError() );
@@ -1237,9 +1238,17 @@ static HRESULT acquire_package_deployment_mutex( HANDLE *mutex )
         WARN( "Continuing after an abandoned package deployment transaction.\n" );
         return S_OK;
     }
+    hr = wait == WAIT_FAILED ? HRESULT_FROM_WIN32( GetLastError() ) : E_FAIL;
     CloseHandle( *mutex );
     *mutex = NULL;
-    return wait == WAIT_FAILED ? HRESULT_FROM_WIN32( GetLastError() ) : E_FAIL;
+    return hr;
+}
+
+void release_package_deployment_mutex( HANDLE mutex )
+{
+    if (!ReleaseMutex( mutex ))
+        WARN( "Failed to release package deployment mutex, error %lu.\n", GetLastError() );
+    CloseHandle( mutex );
 }
 
 static void release_dacl_change( struct package_dacl_change *change )
@@ -1579,10 +1588,7 @@ static void CALLBACK deployment_callback( TP_CALLBACK_INSTANCE *instance, void *
             {
                 if (impl->remove) hr = remove_package( impl->user, impl->path );
                 else hr = register_package( impl->user, name, data );
-                if (!ReleaseMutex( deployment_mutex ))
-                    WARN( "Failed to release package deployment mutex, error %lu.\n", GetLastError() );
-                CloseHandle( deployment_mutex );
-                deployment_mutex = NULL;
+                release_package_deployment_mutex( deployment_mutex );
             }
         }
         impl->error = hr;
@@ -1591,7 +1597,6 @@ static void CALLBACK deployment_callback( TP_CALLBACK_INSTANCE *instance, void *
     }
     completed = impl->status == Completed;
     LeaveCriticalSection( &impl->cs );
-    if (deployment_mutex) CloseHandle( deployment_mutex );
     free( data );
     free( name );
     if (completed) report_progress( impl, 100 );

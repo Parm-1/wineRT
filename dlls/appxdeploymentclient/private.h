@@ -45,6 +45,8 @@ extern HRESULT package_manifest_read( const WCHAR *filename, WCHAR **full_name, 
                                       HRESULT *extended_error );
 extern HRESULT deployment_operation_create( const WCHAR *path, BOOL remove,
         IAsyncOperationWithProgress_DeploymentResult_DeploymentProgress **out );
+extern HRESULT acquire_package_deployment_mutex( HANDLE *mutex );
+extern void release_package_deployment_mutex( HANDLE mutex );
 extern HRESULT package_lookup( HSTRING full_name, IPackage **out );
 extern HRESULT packages_enumerate( HSTRING name, HSTRING publisher, HSTRING family, IIterable_Package **out );
 
