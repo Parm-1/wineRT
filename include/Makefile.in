@@ -1116,6 +1116,7 @@ SOURCES = \
 	windows.ui.xaml.interop.idl \
 	windowscontracts.idl \
 	windowsx.h \
+	wine/acl_normalize.h \
 	wine/afd.h \
 	wine/appmodel.h \
 	wine/appx_file_plan.h \
