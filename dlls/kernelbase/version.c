@@ -41,6 +41,7 @@
 
 #include "kernelbase.h"
 #include "wine/appmodel.h"
+#include "wine/appx_recovery.h"
 #include "wine/debug.h"
 #include "wine/list.h"
 #include "wine/server.h"
@@ -1700,7 +1701,7 @@ LONG WINAPI DECLSPEC_HOTPATCH GetPackagesByPackageFamily(const WCHAR *family_nam
     WCHAR name[PACKAGE_FULL_NAME_MAX_LENGTH + 1], family[PACKAGE_FAMILY_NAME_MAX_LENGTH + 1];
     struct wine_package_data *data = NULL;
     UINT32 capacity, chars, total = 0, needed = 0, i;
-    DWORD index, length, wait;
+    DWORD index, length;
     HANDLE mutex;
     LONG status;
     HKEY key;
@@ -1710,15 +1711,8 @@ LONG WINAPI DECLSPEC_HOTPATCH GetPackagesByPackageFamily(const WCHAR *family_nam
         return ERROR_INVALID_PARAMETER;
     capacity = *count;
     chars = *buffer_len;
-    if (!(mutex = CreateMutexW( NULL, FALSE, WINE_PACKAGE_DEPLOYMENT_MUTEX ))) return GetLastError();
-    wait = WaitForSingleObject( mutex, INFINITE );
-    if (wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED)
-    {
-        status = wait == WAIT_FAILED ? GetLastError() : ERROR_GEN_FAILURE;
-        CloseHandle( mutex );
-        return status;
-    }
-    status = RegOpenKeyExW( HKEY_CURRENT_USER, WINE_PACKAGE_REGISTRY_KEY, 0, KEY_QUERY_VALUE, &key );
+    if ((status = wine_appx_lock_catalog( &mutex ))) return status;
+    status = wine_appx_open_catalog( &key );
     if (status == ERROR_FILE_NOT_FOUND) status = ERROR_SUCCESS;
     else if (!status)
     {
@@ -1758,8 +1752,7 @@ LONG WINAPI DECLSPEC_HOTPATCH GetPackagesByPackageFamily(const WCHAR *family_nam
         }
         RegCloseKey( key );
     }
-    ReleaseMutex( mutex );
-    CloseHandle( mutex );
+    wine_appx_unlock_catalog( mutex );
     if (!status)
     {
         *count = total;
@@ -1791,6 +1784,7 @@ LONG WINAPI GetPackagePathByFullName(const WCHAR *name, UINT32 *len, WCHAR *path
     struct wine_package_data *data;
     const WCHAR *value;
     UINT32 required, capacity;
+    HANDLE mutex;
     HKEY key;
     LONG status;
 
@@ -1798,22 +1792,23 @@ LONG WINAPI GetPackagePathByFullName(const WCHAR *name, UINT32 *len, WCHAR *path
         return ERROR_INVALID_PARAMETER;
 
     TRACE( "name %s, len %p, path %p.\n", debugstr_w(name), len, path );
-    if ((status = RegOpenKeyExW( HKEY_CURRENT_USER, WINE_PACKAGE_REGISTRY_KEY, 0, KEY_QUERY_VALUE, &key )))
-        return status == ERROR_FILE_NOT_FOUND ? ERROR_NOT_FOUND : status;
-    status = wine_package_read( key, name, &data );
-    RegCloseKey( key );
-    if (!status)
+    if ((status = wine_appx_lock_catalog( &mutex ))) return status;
+    if (!(status = wine_appx_open_catalog( &key )))
     {
-        value = wine_package_string( data, data->path );
-        required = wcslen( value ) + 1;
-        capacity = *len;
-        *len = required;
-        if (capacity < required) status = ERROR_INSUFFICIENT_BUFFER;
-        else memcpy( path, value, required * sizeof(WCHAR) );
+        status = wine_package_read( key, name, &data );
+        RegCloseKey( key );
     }
+    wine_appx_unlock_catalog( mutex );
+    if (status) return status == ERROR_FILE_NOT_FOUND ? ERROR_NOT_FOUND : status;
+    value = wine_package_string( data, data->path );
+    required = wcslen( value ) + 1;
+    capacity = *len;
+    *len = required;
+    if (capacity < required) status = ERROR_INSUFFICIENT_BUFFER;
+    else memcpy( path, value, required * sizeof(WCHAR) );
     HeapFree( GetProcessHeap(), 0, data );
 
-    return status == ERROR_FILE_NOT_FOUND ? ERROR_NOT_FOUND : status;
+    return status;
 }
 
 static const struct
@@ -1930,31 +1925,18 @@ static struct package_info_reference *find_package_info_reference( PACKAGE_INFO_
 static LONG read_package_info_reference( const WCHAR *name, struct package_info_reference *reference )
 {
     HANDLE mutex;
-    DWORD wait;
-    HKEY user, key;
+    HKEY key;
     LONG status;
 
-    if (!(mutex = CreateMutexW( NULL, FALSE, WINE_PACKAGE_DEPLOYMENT_MUTEX ))) return GetLastError();
-    wait = WaitForSingleObject( mutex, INFINITE );
-    if (wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED)
+    if ((status = wine_appx_lock_catalog( &mutex ))) return status;
+    if (!(status = wine_appx_open_catalog( &key )))
     {
-        status = wait == WAIT_FAILED ? GetLastError() : ERROR_GEN_FAILURE;
-        CloseHandle( mutex );
-        return status;
+        status = wine_package_read( key, name, &reference->package );
+        if (!status) status = wine_package_resolve_dependencies( key, reference->package,
+            &reference->dependencies, &reference->dependency_count );
+        RegCloseKey( key );
     }
-    if (!(status = RegOpenCurrentUser( KEY_READ, &user )))
-    {
-        if (!(status = RegOpenKeyExW( user, WINE_PACKAGE_REGISTRY_KEY, 0, KEY_QUERY_VALUE, &key )))
-        {
-            status = wine_package_read( key, name, &reference->package );
-            if (!status) status = wine_package_resolve_dependencies( key, reference->package,
-                &reference->dependencies, &reference->dependency_count );
-            RegCloseKey( key );
-        }
-        RegCloseKey( user );
-    }
-    ReleaseMutex( mutex );
-    CloseHandle( mutex );
+    wine_appx_unlock_catalog( mutex );
     return status;
 }
 
@@ -2152,31 +2134,19 @@ static LONG package_id_from_development_full_name( const WCHAR *full_name, UINT3
     PACKAGE_ID id = {0};
     UINT32 capacity = *length, chars = ARRAY_SIZE(canonical), size, bytes[4];
     SIZE_T total = sizeof(id) + ((ULONG_PTR)buffer % sizeof(WCHAR));
-    HKEY user, key;
+    HKEY key;
     HANDLE mutex;
-    DWORD wait;
     LONG status;
     unsigned int i;
 
     if (!valid_package_full_name( full_name )) return ERROR_INVALID_PARAMETER;
-    if (!(mutex = CreateMutexW( NULL, FALSE, WINE_PACKAGE_DEPLOYMENT_MUTEX ))) return GetLastError();
-    wait = WaitForSingleObject( mutex, INFINITE );
-    if (wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED)
-    {
-        status = wait == WAIT_FAILED ? GetLastError() : ERROR_GEN_FAILURE;
-        CloseHandle( mutex );
-        return status;
-    }
+    if ((status = wine_appx_lock_catalog( &mutex ))) return status;
     /* Use the effective user's catalog, as development registration does.
      * Catalog readability is not a complete native package-access check. */
-    if (!(status = RegOpenCurrentUser( KEY_READ, &user )))
+    if (!(status = wine_appx_open_catalog( &key )))
     {
-        if (!(status = RegOpenKeyExW( user, WINE_PACKAGE_REGISTRY_KEY, 0, KEY_QUERY_VALUE, &key )))
-        {
-            status = wine_package_read( key, full_name, &data );
-            RegCloseKey( key );
-        }
-        RegCloseKey( user );
+        status = wine_package_read( key, full_name, &data );
+        RegCloseKey( key );
     }
     if (!status)
     {
@@ -2191,8 +2161,7 @@ static LONG package_id_from_development_full_name( const WCHAR *full_name, UINT3
         if (PackageFullNameFromId( &id, &chars, canonical ) || wcsicmp( canonical, full_name ))
             status = ERROR_INVALID_DATA;
     }
-    ReleaseMutex( mutex );
-    CloseHandle( mutex );
+    wine_appx_unlock_catalog( mutex );
     if (status) goto done;
 
     /* PACKAGE_ID represents an absent resource identifier with NULL. The

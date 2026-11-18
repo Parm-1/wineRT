@@ -24,6 +24,7 @@
 #include "winreg.h"
 #include "sddl.h"
 #include "wine/appmodel.h"
+#include "wine/appx_recovery.h"
 #include "wine/debug.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(appx);
@@ -706,7 +707,7 @@ static const struct wine_package_graph *package_graph_for_record( const struct p
 static void close_package_catalog( struct package_catalog *catalog )
 {
     if (catalog->key) RegCloseKey( catalog->key );
-    release_package_deployment_mutex( catalog->mutex );
+    wine_appx_unlock_catalog( catalog->mutex );
 }
 
 static HRESULT open_package_catalog( struct package_catalog *catalog )
@@ -732,14 +733,14 @@ static HRESULT open_package_catalog( struct package_catalog *catalog )
     LocalFree( sid );
     if (status) return HRESULT_FROM_WIN32( status );
 
-    hr = acquire_package_deployment_mutex( &catalog->mutex );
+    hr = HRESULT_FROM_WIN32( wine_appx_lock_catalog( &catalog->mutex ) );
     if (SUCCEEDED(hr))
     {
-        status = RegOpenKeyExW( user, WINE_PACKAGE_REGISTRY_KEY, 0, KEY_QUERY_VALUE, &key );
+        status = wine_appx_open_catalog_key( user, &key );
         if (!status) catalog->key = key;
         else if (status != ERROR_FILE_NOT_FOUND)
         {
-            release_package_deployment_mutex( catalog->mutex );
+            wine_appx_unlock_catalog( catalog->mutex );
             hr = HRESULT_FROM_WIN32( status );
         }
     }

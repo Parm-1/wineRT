@@ -26,6 +26,7 @@
 #include "winternl.h"
 #include "winioctl.h"
 #include "wine/appmodel.h"
+#include "wine/appx_recovery.h"
 #include "wine/debug.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(appx);
@@ -1214,41 +1215,14 @@ static LONG remove_empty_registry_key( HKEY user )
     HKEY key;
     LONG status;
 
-    if ((status = RegOpenKeyExW( user, WINE_PACKAGE_REGISTRY_KEY, 0, KEY_QUERY_VALUE, &key )))
+    if ((status = RegOpenKeyExW( user, WINE_PACKAGE_REGISTRY_KEY, 0, KEY_QUERY_VALUE | KEY_WOW64_64KEY, &key )))
         return status;
     status = RegQueryInfoKeyW( key, NULL, NULL, NULL, &subkeys, NULL, NULL,
                                &values, NULL, NULL, NULL, NULL );
     RegCloseKey( key );
     if (status) return status;
     if (subkeys || values) return ERROR_BUSY;
-    return RegDeleteKeyW( user, WINE_PACKAGE_REGISTRY_KEY );
-}
-
-HRESULT acquire_package_deployment_mutex( HANDLE *mutex )
-{
-    DWORD wait;
-    HRESULT hr;
-
-    *mutex = CreateMutexW( NULL, FALSE, WINE_PACKAGE_DEPLOYMENT_MUTEX );
-    if (!*mutex) return HRESULT_FROM_WIN32( GetLastError() );
-    wait = WaitForSingleObject( *mutex, INFINITE );
-    if (wait == WAIT_OBJECT_0) return S_OK;
-    if (wait == WAIT_ABANDONED)
-    {
-        WARN( "Continuing after an abandoned package deployment transaction.\n" );
-        return S_OK;
-    }
-    hr = wait == WAIT_FAILED ? HRESULT_FROM_WIN32( GetLastError() ) : E_FAIL;
-    CloseHandle( *mutex );
-    *mutex = NULL;
-    return hr;
-}
-
-void release_package_deployment_mutex( HANDLE mutex )
-{
-    if (!ReleaseMutex( mutex ))
-        WARN( "Failed to release package deployment mutex, error %lu.\n", GetLastError() );
-    CloseHandle( mutex );
+    return RegDeleteKeyExW( user, WINE_PACKAGE_REGISTRY_KEY, KEY_WOW64_64KEY, 0 );
 }
 
 static void release_dacl_change( struct package_dacl_change *change )
@@ -1316,7 +1290,7 @@ static HRESULT check_package_dependencies( HKEY user, const struct wine_package_
     LONG status;
     HKEY key;
 
-    status = RegOpenKeyExW( user, WINE_PACKAGE_REGISTRY_KEY, 0, KEY_QUERY_VALUE, &key );
+    status = RegOpenKeyExW( user, WINE_PACKAGE_REGISTRY_KEY, 0, KEY_QUERY_VALUE | KEY_WOW64_64KEY, &key );
     if (status == ERROR_FILE_NOT_FOUND) status = ERROR_INSTALL_RESOLVE_DEPENDENCY_FAILED;
     if (status) return HRESULT_FROM_WIN32( status );
 
@@ -1343,7 +1317,7 @@ static HRESULT register_package( HKEY user, const WCHAR *name, const struct wine
 
     if (FAILED(hr = prepare_package_dacl( data, TRUE, NULL, &dacl ))) return hr;
     status = RegCreateKeyExW( user, WINE_PACKAGE_REGISTRY_KEY, 0, NULL, 0,
-                              KEY_QUERY_VALUE | KEY_SET_VALUE, NULL, &key, &disposition );
+                              KEY_QUERY_VALUE | KEY_SET_VALUE | KEY_WOW64_64KEY, NULL, &key, &disposition );
     if (status)
     {
         hr = HRESULT_FROM_WIN32( status );
@@ -1515,7 +1489,7 @@ static HRESULT remove_package( HKEY user, const WCHAR *name )
     HRESULT hr;
 
     status = RegOpenKeyExW( user, WINE_PACKAGE_REGISTRY_KEY, 0,
-                            KEY_QUERY_VALUE | KEY_SET_VALUE, &key );
+                            KEY_QUERY_VALUE | KEY_SET_VALUE | KEY_WOW64_64KEY, &key );
     if (status == ERROR_FILE_NOT_FOUND) return HRESULT_FROM_WIN32( ERROR_INSTALL_PACKAGE_NOT_FOUND );
     if (status) return HRESULT_FROM_WIN32( status );
     if (!(status = read_registry_value( key, name, &before )) && !before.present)
@@ -1592,11 +1566,16 @@ static void CALLBACK deployment_callback( TP_CALLBACK_INSTANCE *instance, void *
     {
         if (SUCCEEDED(hr))
         {
-            if (SUCCEEDED(hr = acquire_package_deployment_mutex( &deployment_mutex )))
+            hr = HRESULT_FROM_WIN32( wine_appx_lock_catalog( &deployment_mutex ) );
+            if (SUCCEEDED(hr))
             {
-                if (impl->remove) hr = remove_package( impl->user, impl->path );
-                else hr = register_package( impl->user, name, data );
-                release_package_deployment_mutex( deployment_mutex );
+                hr = HRESULT_FROM_WIN32( wine_appx_check_catalog_recovery( impl->user ) );
+                if (SUCCEEDED(hr))
+                {
+                    if (impl->remove) hr = remove_package( impl->user, impl->path );
+                    else hr = register_package( impl->user, name, data );
+                }
+                wine_appx_unlock_catalog( deployment_mutex );
             }
         }
         impl->error = hr;
@@ -1639,7 +1618,7 @@ HRESULT deployment_operation_create( const WCHAR *path, BOOL remove, deployment_
     impl->remove = remove;
     InitializeCriticalSectionEx( &impl->cs, 0, 0 );
     hr = CoCreateGuid( &impl->result->activity_id );
-    if (SUCCEEDED(hr) && (status = RegOpenCurrentUser( KEY_READ | KEY_WRITE, &impl->user ))) hr = HRESULT_FROM_WIN32( status );
+    if (SUCCEEDED(hr) && (status = wine_appx_open_user( KEY_READ | KEY_WRITE, &impl->user ))) hr = HRESULT_FROM_WIN32( status );
     if (FAILED(hr)) goto failed;
 
     /* The worker owns a reference even when the caller immediately releases. */

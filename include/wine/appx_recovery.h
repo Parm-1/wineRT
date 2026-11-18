@@ -100,4 +100,96 @@ static inline BOOL wine_appx_recovery_decode( const void *data, SIZE_T size, str
     return TRUE;
 }
 
+#ifndef WINE_UNIX_LIB
+
+#include <wine/appmodel.h>
+#include <wine/server.h>
+
+static inline LONG wine_appx_lock_catalog( HANDLE *mutex )
+{
+    HANDLE handle;
+    DWORD wait;
+    LONG status;
+
+    *mutex = NULL;
+    if (!(handle = CreateMutexW( NULL, FALSE, WINE_PACKAGE_DEPLOYMENT_MUTEX ))) return GetLastError();
+    wait = WaitForSingleObject( handle, INFINITE );
+    if (wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED)
+    {
+        *mutex = handle;
+        return ERROR_SUCCESS;
+    }
+    status = wait == WAIT_FAILED ? GetLastError() : ERROR_GEN_FAILURE;
+    CloseHandle( handle );
+    return status;
+}
+
+static inline void wine_appx_unlock_catalog( HANDLE mutex )
+{
+    ReleaseMutex( mutex );
+    CloseHandle( mutex );
+}
+
+/* Match the registry path to the effective user without creating a hive
+ * or taking the predefined HKCU fallback. */
+static inline LONG wine_appx_open_user( REGSAM access, HKEY *user )
+{
+    OBJECT_ATTRIBUTES attr;
+    UNICODE_STRING path;
+    HANDLE handle;
+    NTSTATUS status;
+
+    *user = NULL;
+    if ((status = RtlFormatCurrentUserKeyPath( &path ))) return RtlNtStatusToDosError( status );
+    InitializeObjectAttributes( &attr, &path, OBJ_CASE_INSENSITIVE, NULL, NULL );
+    status = NtOpenKey( &handle, access, &attr );
+    RtlFreeUnicodeString( &path );
+    if (!status) *user = (HKEY)handle;
+    return RtlNtStatusToDosError( status );
+}
+
+/* Hold the catalog mutex from the query through the final registry access.
+ * WAIT_ABANDONED alone says nothing about an intent surviving a restart. */
+static inline LONG wine_appx_check_catalog_recovery( HKEY user )
+{
+    LONG error;
+
+    SERVER_START_REQ( package_registry_transaction )
+    {
+        NTSTATUS status;
+
+        req->user = wine_server_obj_handle( user );
+        req->operation = APPX_REGISTRY_QUERY;
+        status = wine_server_call( req );
+        if (status) error = RtlNtStatusToDosError( status );
+        else if (reply->cookie != APPX_REGISTRY_REPLY_COOKIE ||
+                 reply->publication != APPX_REGISTRY_UNPUBLISHED ||
+                 (reply->state & ~(APPX_REGISTRY_HAS_INTENT | APPX_REGISTRY_NEEDS_SYNC)))
+            error = ERROR_RECOVERY_FAILURE;
+        else error = reply->state ? ERROR_RETRY : ERROR_SUCCESS;
+    }
+    SERVER_END_REQ;
+    return error;
+}
+
+static inline LONG wine_appx_open_catalog_key( HKEY user, HKEY *key )
+{
+    LONG error = wine_appx_check_catalog_recovery( user );
+
+    if (error) return error;
+    return RegOpenKeyExW( user, WINE_PACKAGE_REGISTRY_KEY, 0, KEY_QUERY_VALUE | KEY_WOW64_64KEY, key );
+}
+
+static inline LONG wine_appx_open_catalog( HKEY *key )
+{
+    HKEY user;
+    LONG error;
+
+    if ((error = wine_appx_open_user( KEY_QUERY_VALUE, &user ))) return error;
+    error = wine_appx_open_catalog_key( user, key );
+    RegCloseKey( user );
+    return error;
+}
+
+#endif /* WINE_UNIX_LIB */
 #endif /* __WINE_APPX_RECOVERY_H */

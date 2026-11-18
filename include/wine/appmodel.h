@@ -32,7 +32,8 @@
  * one operation, so readers never see an incomplete registration. Offsets are
  * bytes from the start of the record, not pointers or native Windows layouts. */
 #define WINE_PACKAGE_REGISTRY_KEY L"Software\\Wine\\AppModel\\Packages"
-#define WINE_PACKAGE_DEPLOYMENT_MUTEX L"__WINE_APPX_DEPLOYMENT_MUTEX__"
+/* The persisted package catalog is shared by sessions in one prefix. */
+#define WINE_PACKAGE_DEPLOYMENT_MUTEX L"Global\\__WINE_APPX_DEPLOYMENT_MUTEX__"
 #define WINE_PACKAGE_DATA_VERSION 1
 #define WINE_PACKAGE_DATA_VERSION_2 2
 #define WINE_PACKAGE_DATA_VERSION_3 3
