@@ -25,13 +25,15 @@
 
 #include "ntstatus.h"
 #include "windef.h"
+#include "winbase.h"
 #include "winnt.h"
 #include "winioctl.h"
 #include "winternl.h"
 #include "delayloadhandler.h"
 
-#include "wine/exception.h"
+#include "wine/appmodel.h"
 #include "wine/debug.h"
+#include "wine/exception.h"
 #include "wine/list.h"
 #include "ntdll_misc.h"
 #include "ddk/ntddk.h"
@@ -2651,22 +2653,22 @@ static NTSTATUS get_dll_load_path_search_flags( LPCWSTR module, DWORD flags, WCH
 
     if (flags & LOAD_LIBRARY_SEARCH_SYSTEM32) len += wcslen( system_dir );
 
-    if ((p = ret = RtlAllocateHeap( GetProcessHeap(), 0, len * sizeof(WCHAR) )))
+    if (!(p = ret = RtlAllocateHeap( GetProcessHeap(), 0, len * sizeof(WCHAR) )))
+        return STATUS_NO_MEMORY;
+
+    if (module) p = append_path( p, module, mod_end - module );
+    if (image) p = append_path( p, image, image_end - image );
+    if (flags & LOAD_LIBRARY_SEARCH_USER_DIRS)
     {
-        if (module) p = append_path( p, module, mod_end - module );
-        if (image) p = append_path( p, image, image_end - image );
-        if (flags & LOAD_LIBRARY_SEARCH_USER_DIRS)
-        {
-            LIST_FOR_EACH_ENTRY( dir, &dll_dir_list, struct dll_dir_entry, entry )
-                p = append_path( p, dir->dir + 4 /* \??\ */, -1 );
-            p = append_path( p, dll_directory.Buffer, dll_directory.Length / sizeof(WCHAR) );
-        }
-        if (flags & LOAD_LIBRARY_SEARCH_SYSTEM32) wcscpy( p, system_dir );
-        else
-        {
-            if (p > ret) p--;
-            *p = 0;
-        }
+        LIST_FOR_EACH_ENTRY( dir, &dll_dir_list, struct dll_dir_entry, entry )
+            p = append_path( p, dir->dir + 4 /* \??\ */, -1 );
+        p = append_path( p, dll_directory.Buffer, dll_directory.Length / sizeof(WCHAR) );
+    }
+    if (flags & LOAD_LIBRARY_SEARCH_SYSTEM32) wcscpy( p, system_dir );
+    else
+    {
+        if (p > ret) p--;
+        *p = 0;
     }
     *path = ret;
     return STATUS_SUCCESS;
@@ -3251,6 +3253,61 @@ done:
 }
 
 /***********************************************************************
+ *	search_packaged_dll_file
+ *
+ * Search the static graph followed by the executable and system directories.
+ */
+static NTSTATUS search_packaged_dll_file( const struct wine_package_graph *graph, const WCHAR *name,
+                                         UNICODE_STRING *nt_name, WINE_MODREF **pwm, HANDLE *mapping,
+                                         SECTION_IMAGE_INFORMATION *image_info, struct file_id *id )
+{
+    const WCHAR *image = NtCurrentTeb()->Peb->ProcessParameters->ImagePathName.Buffer, *dir;
+    const struct wine_package_data *package;
+    SIZE_T len, name_len = wcslen( name ) + 1;
+    WCHAR *path;
+    BOOL found_image = FALSE;
+    NTSTATUS status;
+    UINT32 i;
+
+    for (i = 0; i < graph->count + 2; ++i)
+    {
+        if (i < graph->count)
+        {
+            package = wine_package_graph_entry( graph, i );
+            dir = wine_package_string( package, package->path );
+            len = wcslen( dir );
+        }
+        else if (i == graph->count)
+        {
+            dir = image;
+            len = get_module_path_end( image ) - image;
+            if (!len) continue;
+        }
+        else
+        {
+            dir = system_dir;
+            len = ARRAY_SIZE(system_dir) - 1;
+        }
+
+        /* A package root is one directory, including any semicolons in it. */
+        if (!(path = RtlAllocateHeap( GetProcessHeap(), 0, (len + name_len + 1) * sizeof(WCHAR) )))
+            return STATUS_NO_MEMORY;
+        memcpy( path, dir, len * sizeof(WCHAR) );
+        if (path[len - 1] != '\\' && path[len - 1] != '/') path[len++] = '\\';
+        memcpy( path + len, name, name_len * sizeof(WCHAR) );
+        status = RtlDosPathNameToNtPathName_U_WithStatus( path, nt_name, NULL, NULL );
+        RtlFreeHeap( GetProcessHeap(), 0, path );
+        if (status) return status;
+
+        status = open_dll_file( nt_name, pwm, mapping, image_info, id );
+        if (status == STATUS_NOT_SUPPORTED) found_image = TRUE;
+        else if (status != STATUS_DLL_NOT_FOUND) return status;
+        RtlFreeUnicodeString( nt_name );
+    }
+    return found_image ? STATUS_NOT_SUPPORTED : STATUS_DLL_NOT_FOUND;
+}
+
+/***********************************************************************
  *	find_dll_file
  *
  * Find the file (or already loaded module) for a given dll name.
@@ -3259,6 +3316,7 @@ static NTSTATUS find_dll_file( const WCHAR *load_path, const WCHAR *libname, UNI
                                WINE_MODREF **pwm, HANDLE *mapping, SECTION_IMAGE_INFORMATION *image_info,
                                struct file_id *id, BOOL *redirected, BOOL find_loaded )
 {
+    const struct wine_package_graph *graph;
     WCHAR *fullname = NULL;
     NTSTATUS status;
     ULONG wow64_old_value = 0;
@@ -3301,7 +3359,9 @@ static NTSTATUS find_dll_file( const WCHAR *load_path, const WCHAR *libname, UNI
 
     if (RtlDetermineDosPathNameType_U( libname ) == RtlPathTypeRelative)
     {
-        status = search_dll_file( load_path, libname, nt_name, pwm, mapping, image_info, id );
+        if (!load_path && (graph = __wine_get_process_package_graph()))
+            status = search_packaged_dll_file( graph, libname, nt_name, pwm, mapping, image_info, id );
+        else status = search_dll_file( load_path, libname, nt_name, pwm, mapping, image_info, id );
         switch (status)
         {
         case STATUS_NOT_SUPPORTED:
@@ -3459,17 +3519,22 @@ NTSTATUS WINAPI DECLSPEC_HOTPATCH LdrLoadDll(LPCWSTR search_path, DWORD *load_fl
     WINE_MODREF *wm;
     NTSTATUS nts;
     ULONG flags = 0;
-    WCHAR *dllname = append_dll_ext( libname->Buffer );
+    WCHAR *dllname;
     WCHAR *path_name = NULL, *dummy;
 
     if (load_flags) flags = *load_flags;
     if (!search_path || ((ULONG_PTR)search_path & 1))
     {
-        if ((nts = LdrGetDllPath( libname->Buffer, (ULONG_PTR)search_path & load_library_search_flags, &path_name, &dummy )))
+        ULONG search_flags = (ULONG_PTR)search_path & load_library_search_flags;
+
+        /* Leave the path implicit so recursive imports use the process graph. */
+        if ((search_flags || default_search_flags || !__wine_get_process_package_graph()) &&
+            (nts = LdrGetDllPath( libname->Buffer, search_flags, &path_name, &dummy )))
             return nts;
     }
     else path_name = (WCHAR *)search_path;
 
+    dllname = append_dll_ext( libname->Buffer );
     RtlEnterCriticalSection( &loader_section );
 
     nts = load_dll( path_name, dllname ? dllname : libname->Buffer, flags, &wm, FALSE );
@@ -4494,7 +4559,8 @@ void loader_init( CONTEXT *context, void **entry )
 #endif
         if (TRACE_ON(relay)) RELAY_SetupDLL( ntdll_module );
 
-        if ((status = load_dll( NULL, L"kernel32.dll", 0, &kernel32, FALSE )) != STATUS_SUCCESS)
+        if ((status = load_dll( __wine_get_process_package_graph() ? system_dir : NULL,
+                                L"kernel32.dll", 0, &kernel32, FALSE )) != STATUS_SUCCESS)
         {
             MESSAGE( "wine: could not load kernel32.dll, status %lx\n", status );
             NtTerminateProcess( GetCurrentProcess(), status );
