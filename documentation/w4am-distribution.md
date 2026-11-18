@@ -1,4 +1,40 @@
-# W4AM development source
+# Wine integration for Apple Music on Linux
 
-See LICENSE, COPYING.LIB, AUTHORS, and NOTICES.md for terms and attribution.
-Use the build tools and validation records that match this source revision.
+This project builds a Wine-derived runtime for x86-64 Arch Linux. The
+runtime and launcher are available for preview testing. A distribution
+build has yet to demonstrate verified Apple Music setup, sign-in, and
+playback. See the [installation guide](w4am-install.md) for supported
+preview use and [validation scope](w4am-verified-fixes.md) for what has
+been checked.
+
+## Wine 11.22 build pin
+
+The upstream development tag is `wine-11.22`, commit
+`9f8c4ae4d35c7ff4153267aba9618c026f5f5583`. The distribution revision
+adds the compatibility changes and the build, packaging, and launcher
+tools. The package's `build-info.txt` identifies both revisions. Test
+results apply to the source and package checksums named in their
+validation records.
+
+Use a clean checkout of the target source revision and the pinned SDK
+recipe under `tools/w4am-sdk`. The build and package scripts produce
+separate source and runtime archives, package metadata, dependency
+records and checksums. The [installation guide](w4am-install.md#build-from-source)
+has the build commands. Builds use deterministic archive metadata. The
+previous preview's reproducibility check compared independent fresh
+checkouts on one host using the same pinned SDK. New revisions require
+their own comparison.
+
+## Licensing and source
+
+Wine's license terms and upstream attribution are in `LICENSE`,
+`COPYING.LIB`, and `AUTHORS`. See `NOTICES.md` for additional notices.
+The Arch package carries its exact corresponding Wine source archive and
+checksum in `/opt/wine-w4am/share/doc/wine-w4am/`. The packaging output
+also provides the source archive separately.
+
+The project distributes Wine-built components and project tools. Apple
+Music and its framework dependencies come from their authorized
+distributors. Remove personal profiles, credentials, account logs, and
+proprietary application payloads from any material submitted with an
+issue or release.

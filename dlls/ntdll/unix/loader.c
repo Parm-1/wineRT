@@ -508,6 +508,14 @@ static int exec_wineserver( pid_t *pid, char **argv )
 {
     char *path;
 
+    /* The managed launcher supplies one verified server for this prefix. */
+    if (getenv( "W4AM_MANAGED_RUNTIME" ))
+    {
+        path = getenv( "WINESERVER" );
+        if (!path || path[0] != '/') return ENOENT;
+        return build_path_and_exec( pid, "", path, argv );
+    }
+
     if (!is_win64 && alt_build_dir)  /* look for 64-bit server */
         return build_path_and_exec( pid, alt_build_dir, "server/wineserver", argv );
 
