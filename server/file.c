@@ -23,6 +23,7 @@
 #include <assert.h>
 #include <fcntl.h>
 #include <stdarg.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -32,6 +33,12 @@
 #include <sys/types.h>
 #include <time.h>
 #include <unistd.h>
+#if defined(__linux__) && defined(HAVE_SYS_SYSCALL_H)
+#include <sys/syscall.h>
+#endif
+#if defined(__linux__) && defined(HAVE_SYS_VFS_H)
+#include <sys/vfs.h>
+#endif
 #ifdef HAVE_UTIME_H
 #include <utime.h>
 #endif
@@ -407,6 +414,191 @@ static void file_set_xattr_error(void)
     case ENOSYS:     set_error( STATUS_NOT_IMPLEMENTED ); break;
     default:         file_set_error(); break;
     }
+}
+
+#define PACKAGE_FILE_HANDLE_MAX 128
+#define PACKAGE_FILE_XATTR_MAX  (64u * 1024u) /* Linux VFS XATTR_SIZE_MAX */
+
+struct package_file_identity
+{
+    unsigned int fs_type, handle_type, handle_size;
+    unsigned char fsid[8], handle[PACKAGE_FILE_HANDLE_MAX];
+};
+
+struct package_file_image
+{
+    struct stat stat;
+    struct package_file_identity identity;
+    int mount_id; /* live traversal check only; this number can change across reopen */
+    bool xattr_present;
+    size_t xattr_size;
+    unsigned char *xattr;
+};
+
+#if defined(__linux__) && defined(SYS_name_to_handle_at) && defined(AT_EMPTY_PATH) && \
+    defined(HAVE_SYS_VFS_H) && defined(HAVE_FSTATFS) && defined(HAVE_SYS_XATTR_H) && defined(HAVE_STRUCT_STAT_ST_CTIM)
+#ifndef AT_HANDLE_FID
+#define AT_HANDLE_FID 0x200
+#endif
+#define PACKAGE_BTRFS_MAGIC  0x9123683e
+#define BTRFS_FID_TYPE       0x4d /* FILEID_BTRFS_WITHOUT_PARENT */
+#define BTRFS_FID_SIZE       20   /* object id, subvolume id and generation */
+
+static bool capture_package_file_identity( int fd, struct package_file_image *image )
+{
+    struct
+    {
+        unsigned int handle_bytes;
+        int handle_type;
+        unsigned char bytes[PACKAGE_FILE_HANDLE_MAX];
+    } handle = { .handle_bytes = sizeof(handle.bytes) };
+    struct statfs fs;
+    int ret;
+
+    C_ASSERT( sizeof(fs.f_fsid) == sizeof(image->identity.fsid) );
+
+    if (fstatfs( fd, &fs ) == -1)
+    {
+        file_set_error();
+        return false;
+    }
+    if ((unsigned int)fs.f_type != PACKAGE_BTRFS_MAGIC)
+    {
+        set_error( STATUS_NOT_SUPPORTED );
+        return false;
+    }
+    do ret = syscall( SYS_name_to_handle_at, fd, "", &handle, &image->mount_id, AT_EMPTY_PATH | AT_HANDLE_FID );
+    while (ret == -1 && errno == EINTR);
+    if (ret == -1)
+    {
+        switch (errno)
+        {
+        case EINVAL:
+        case ENOSYS:
+        case EOPNOTSUPP:
+        case EOVERFLOW:
+            set_error( STATUS_NOT_SUPPORTED );
+            break;
+        default:
+            file_set_error();
+            break;
+        }
+        return false;
+    }
+    if (handle.handle_type != BTRFS_FID_TYPE || handle.handle_bytes != BTRFS_FID_SIZE || image->mount_id <= 0)
+    {
+        set_error( STATUS_NOT_SUPPORTED );
+        return false;
+    }
+
+    image->identity.fs_type = fs.f_type;
+    memcpy( image->identity.fsid, &fs.f_fsid, sizeof(image->identity.fsid) );
+    image->identity.handle_type = handle.handle_type;
+    image->identity.handle_size = handle.handle_bytes;
+    memcpy( image->identity.handle, handle.bytes, handle.handle_bytes );
+    return true;
+}
+
+/* Unlike the generic descriptor lookup, unsupported storage is not absence. */
+static ssize_t query_package_xattr( int fd, const char *name, void *buffer, size_t size )
+{
+    ssize_t ret;
+
+    do ret = get_fd_xattr( fd, name, buffer, size );
+    while (ret == -1 && errno == EINTR);
+    return ret;
+}
+
+static bool capture_package_file_xattr( int fd, struct package_file_image *image )
+{
+    ssize_t size, ret;
+
+    if (query_package_xattr( fd, XATTR_REPARSE, NULL, 0 ) >= 0)
+    {
+        set_error( STATUS_NOT_SUPPORTED );
+        return false;
+    }
+    if (errno != ENODATA) goto xattr_error;
+
+    size = query_package_xattr( fd, XATTR_SECURITY_DESCRIPTOR, NULL, 0 );
+    if (size < 0)
+    {
+        if (errno == ENODATA) return true;
+        goto xattr_error;
+    }
+    if (size > PACKAGE_FILE_XATTR_MAX)
+    {
+        set_error( STATUS_EA_TOO_LARGE );
+        return false;
+    }
+
+    image->xattr_present = true;
+    image->xattr_size = size;
+    if (size && !(image->xattr = mem_alloc( size ))) return false;
+    ret = query_package_xattr( fd, XATTR_SECURITY_DESCRIPTOR, image->xattr, size );
+    if (ret == size) return true;
+    if (ret < 0 && errno != ENODATA && errno != ERANGE) goto xattr_error;
+    set_error( STATUS_FILE_LOCK_CONFLICT );
+    return false;
+
+xattr_error:
+    file_set_xattr_error();
+    return false;
+}
+
+static bool package_file_unchanged( const struct stat *before, const struct stat *after )
+{
+    return before->st_dev == after->st_dev && before->st_ino == after->st_ino &&
+           before->st_mode == after->st_mode && before->st_uid == after->st_uid &&
+           before->st_gid == after->st_gid && before->st_nlink == after->st_nlink &&
+           before->st_size == after->st_size && before->st_ctim.tv_sec == after->st_ctim.tv_sec &&
+           before->st_ctim.tv_nsec == after->st_ctim.tv_nsec &&
+           before->st_mtim.tv_sec == after->st_mtim.tv_sec && before->st_mtim.tv_nsec == after->st_mtim.tv_nsec;
+}
+#endif
+
+/* The caller retains and authorizes the fd, checks its relationship to the
+ * package root, and frees the returned xattr bytes after a successful capture.
+ * Leave the result untouched on failure. Do not interpret the stored bytes as
+ * a descriptor here; even a stale or empty xattr differs from absence. */
+static bool capture_package_file_image( int fd, struct package_file_image *out )
+{
+#if defined(__linux__) && defined(SYS_name_to_handle_at) && defined(AT_EMPTY_PATH) && \
+    defined(HAVE_SYS_VFS_H) && defined(HAVE_FSTATFS) && defined(HAVE_SYS_XATTR_H) && defined(HAVE_STRUCT_STAT_ST_CTIM)
+    struct package_file_image image = {0};
+    struct stat after;
+
+    if (fstat( fd, &image.stat ) == -1)
+    {
+        file_set_error();
+        return false;
+    }
+    if ((!S_ISREG(image.stat.st_mode) && !S_ISDIR(image.stat.st_mode)) ||
+        !image.stat.st_nlink || (S_ISREG(image.stat.st_mode) && image.stat.st_nlink != 1))
+    {
+        set_error( STATUS_NOT_SUPPORTED );
+        return false;
+    }
+    if (!capture_package_file_identity( fd, &image ) || !capture_package_file_xattr( fd, &image )) goto failed;
+    if (fstat( fd, &after ) == -1)
+    {
+        file_set_error();
+        goto failed;
+    }
+    if (!package_file_unchanged( &image.stat, &after ))
+    {
+        set_error( STATUS_FILE_LOCK_CONFLICT );
+        goto failed;
+    }
+    *out = image;
+    return true;
+
+failed:
+    free( image.xattr );
+#else
+    set_error( STATUS_NOT_SUPPORTED );
+#endif
+    return false;
 }
 
 static size_t security_descriptor_size( const struct security_descriptor *sd )

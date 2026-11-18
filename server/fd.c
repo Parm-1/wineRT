@@ -2786,8 +2786,6 @@ static void unmount_device( dev_t dev )
     release_object( device );
 }
 
-#define XATTR_REPARSE XATTR_USER_PREFIX "WINEREPARSE"
-
 int set_fd_xattr( int filedes, const char *name, const void *value, size_t size )
 {
 #ifdef HAVE_SYS_XATTR_H
