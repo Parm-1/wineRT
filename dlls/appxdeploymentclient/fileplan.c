@@ -26,9 +26,11 @@
 #include "windef.h"
 #include "winbase.h"
 #include "winternl.h"
+#include "wine/acl_normalize.h"
 #include "wine/appx_file_plan.h"
 #include "wine/appx_recovery.h"
 #include "wine/file_dacl.h"
+#include "wine/rbtree.h"
 #include "private.h"
 
 #undef FileAttributes /* WinRT enum collides with FILE_DIRECTORY_INFORMATION. */
@@ -588,73 +590,627 @@ static NTSTATUS write_contained_plan_binding( struct plan_buffer *buffer, const 
     return append_plan_padding( buffer );
 }
 
-HRESULT execute_package_file_batch( HKEY user, const struct package_file_edit *edits, unsigned int count )
+struct staged_plan_node
 {
-    const struct appx_file_contained_intent_header header = {APPX_FILE_CONTAINED_INTENT_VERSION, count, count, 0};
-    unsigned int i, entries_left = APPX_FILE_PLAN_MAX_ENTRIES;
-    size_t retained_left = APPX_RECOVERY_MAX_BYTES, outside_size;
-    struct plan_buffer buffer = {0};
-    struct package_plan *plans;
+    struct rb_entry identity_entry;
+    FILE_OBJECTID_BUFFER identity;
+    struct staged_plan_node *next, *parent, *children, *sibling;
+    struct package_plan_entry entry;
+    PSECURITY_DESCRIPTOR stored;
+    size_t stored_size;
+    NTSTATUS update_status, edge_update_status;
+    unsigned int tree_index, node_index;
+    BOOL included;
+};
+
+struct staged_plan_phase
+{
+    struct staged_plan_node *node;
+    PSECURITY_DESCRIPTOR raw, stored;
+    size_t raw_size, stored_size;
+};
+
+struct staged_plan_binding
+{
+    struct staged_plan_node *root, *outside;
+};
+
+struct staged_plan
+{
+    struct rb_tree identities;
+    struct staged_plan_node *nodes;
+    struct staged_plan_binding *bindings;
+    struct staged_plan_phase *phases;
+    struct staged_plan_node **children;
+    FILE_DIRECTORY_INFORMATION *directory_info;
+    unsigned int node_count, identity_count;
+    size_t retained_size, transient_size;
+};
+
+static HRESULT plan_status_result( NTSTATUS status )
+{
+    return HRESULT_FROM_WIN32( RtlNtStatusToDosError( status ) );
+}
+
+static int compare_staged_identity( const void *key, const struct rb_entry *entry )
+{
+    const struct staged_plan_node *node = RB_ENTRY_VALUE( entry, const struct staged_plan_node, identity_entry );
+
+    return memcmp( key, node->identity.ObjectId, sizeof(node->identity.ObjectId) );
+}
+
+static int __cdecl compare_staged_children( const void *left, const void *right )
+{
+    const struct staged_plan_node *const *a = left, *const *b = right;
+
+    return strcmp( (*a)->entry.path, (*b)->entry.path );
+}
+
+static PSECURITY_DESCRIPTOR staged_plan_current( const struct staged_plan_node *node )
+{
+    return node->stored ? node->stored : node->entry.original;
+}
+
+static NTSTATUS charge_staged_bytes( struct staged_plan *plan, size_t size )
+{
+    if (size > APPX_RECOVERY_MAX_BYTES - plan->retained_size - plan->transient_size) return STATUS_BUFFER_OVERFLOW;
+    plan->retained_size += size;
+    return STATUS_SUCCESS;
+}
+
+/* Nodes and their first witnesses stay live for the entire request. An
+ * outside witness does not become a physical tree entry until observed as
+ * a catalog root or through an enumerated edge. */
+static HRESULT intern_staged_node( struct staged_plan *plan, struct package_plan_entry *entry,
+                                   NTSTATUS update_status, BOOL included, struct staged_plan_node **result )
+{
+    const size_t original_size = GetSecurityDescriptorLength( entry->original );
+    struct staged_plan_node *node;
+    FILE_OBJECTID_BUFFER id;
+    struct rb_entry *match;
     NTSTATUS status;
     HRESULT hr;
 
+    if (FAILED(hr = query_package_file_id( entry->handle, &id ))) return hr;
+    match = rb_get( &plan->identities, id.ObjectId );
+    if (match)
+    {
+        node = RB_ENTRY_VALUE( match, struct staged_plan_node, identity_entry );
+        if ((node->entry.flags & APPX_FILE_PLAN_DIRECTORY) != (entry->flags & APPX_FILE_PLAN_DIRECTORY) ||
+            original_size != GetSecurityDescriptorLength( node->entry.original ) ||
+            memcmp( node->entry.original, entry->original, original_size ))
+            return plan_status_result( STATUS_FILE_LOCK_CONFLICT );
+    }
+    else
+    {
+        if (plan->identity_count == APPX_FILE_PLAN_MAX_ENTRIES + APPX_FILE_CONTAINED_MAX_COUNT)
+            return plan_status_result( STATUS_BUFFER_OVERFLOW );
+        if ((status = charge_staged_bytes( plan, original_size ))) return plan_status_result( status );
+        if (!(node = calloc( 1, sizeof(*node) ))) return E_OUTOFMEMORY;
+        node->entry = *entry;
+        node->identity = id;
+        node->update_status = update_status;
+        node->tree_index = ~0u;
+        memset( entry, 0, sizeof(*entry) );
+        node->next = plan->nodes;
+        plan->nodes = node;
+        rb_put( &plan->identities, id.ObjectId, &node->identity_entry );
+        ++plan->identity_count;
+    }
+
+    if (included && !node->included)
+    {
+        if (plan->node_count == APPX_FILE_PLAN_MAX_ENTRIES) return plan_status_result( STATUS_BUFFER_OVERFLOW );
+        node->included = TRUE;
+        ++plan->node_count;
+    }
+
+    if (node->update_status && !update_status && entry->handle)
+    {
+        NtClose( node->entry.handle );
+        node->entry.handle = entry->handle;
+        node->update_status = STATUS_SUCCESS;
+        entry->handle = NULL;
+    }
+    *result = node;
+    return S_OK;
+}
+
+static HRESULT stage_plan_root( struct staged_plan *plan, const struct package_file_edit *edit,
+                                ACCESS_MASK access, struct staged_plan_node **result )
+{
+    const WCHAR *path = wine_package_string( edit->data, edit->data->path );
+    struct package_plan_entry entry = {.flags = APPX_FILE_PLAN_DIRECTORY};
+    NTSTATUS status;
+    HRESULT hr;
+
+    if (!path) return HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
+    if (!(status = open_plan_root( path, edit->directory, access, &entry.handle )))
+        status = query_plan_security( entry.handle, &entry.original, NULL );
+    if (status) hr = plan_status_result( status );
+    else hr = intern_staged_node( plan, &entry, access & WRITE_DAC ? STATUS_SUCCESS : STATUS_ACCESS_DENIED,
+                                  TRUE, result );
+    release_plan_entry( &entry );
+    return hr;
+}
+
+static HRESULT stage_outside_parent( struct staged_plan *plan, const struct package_file_edit *edit,
+                                     struct staged_plan_binding *binding )
+{
+    const WCHAR *path = wine_package_string( edit->data, edit->data->path );
+    struct package_plan_entry entry = {.flags = APPX_FILE_PLAN_DIRECTORY};
+    struct staged_plan_node *outside;
+    NTSTATUS status;
+    HRESULT hr;
+
+    if (!(status = open_outside_parent( path, &entry.handle )))
+        status = query_plan_security( entry.handle, &entry.original, NULL );
+    if (status) hr = plan_status_result( status );
+    else if (SUCCEEDED(hr = intern_staged_node( plan, &entry, STATUS_ACCESS_DENIED, FALSE, &outside )))
+    {
+        if (outside == binding->root || (binding->root->parent && binding->root->parent != outside))
+            hr = plan_status_result( STATUS_FILE_LOCK_CONFLICT );
+        else binding->outside = outside;
+    }
+    release_plan_entry( &entry );
+    return hr;
+}
+
+static HRESULT stage_plan_child( struct staged_plan *plan, HANDLE scan, struct staged_plan_node *parent,
+                                 struct staged_plan_node **result )
+{
+    struct package_plan_entry entry;
+    struct staged_plan_node *child, *ancestor;
+    NTSTATUS status, update_status;
+    char *name = NULL;
+    BOOL cut;
+    HRESULT hr;
+
+    if ((status = capture_plan_child( scan, plan->directory_info, &entry, &update_status, &cut )))
+        return plan_status_result( status );
+    if ((status = query_plan_path( entry.handle, NULL, &name ))) hr = plan_status_result( status );
+    else if (SUCCEEDED(hr = intern_staged_node( plan, &entry, update_status, TRUE, &child )))
+    {
+        /* A second observed name for this object is outside the tree contract. */
+        for (ancestor = parent; ancestor && ancestor != child; ancestor = ancestor->parent) ;
+        if (ancestor || child->parent) hr = plan_status_result( STATUS_FILE_LOCK_CONFLICT );
+        else if ((status = charge_staged_bytes( plan, strlen( name ) + 1 ))) hr = plan_status_result( status );
+        else
+        {
+            child->parent = parent;
+            child->edge_update_status = update_status;
+            child->entry.path = name;
+            *result = child;
+            name = NULL;
+        }
+    }
+
+    free( name );
+    release_plan_entry( &entry );
+    return hr;
+}
+
+#define STAGED_DIRECTORY_INFO_SIZE (offsetof(FILE_DIRECTORY_INFORMATION, FileName) + USHRT_MAX)
+
+static HRESULT enumerate_staged_children( struct staged_plan *plan, struct staged_plan_node *parent )
+{
+    const ACCESS_MASK access = READ_CONTROL | FILE_LIST_DIRECTORY | FILE_TRAVERSE;
+    unsigned int i, count = 0;
+    NTSTATUS status;
+    HANDLE scan;
+    HRESULT hr;
+
+    if (!(parent->entry.flags & APPX_FILE_PLAN_DIRECTORY) || (parent->entry.flags & APPX_FILE_PLAN_ENUMERATED))
+        return S_OK;
+    if ((status = open_plan_root( NULL, parent->entry.handle, access, &scan ))) return plan_status_result( status );
+    while (!(status = read_plan_child( scan, plan->directory_info, STAGED_DIRECTORY_INFO_SIZE )))
+    {
+        if (count == APPX_FILE_PLAN_MAX_ENTRIES)
+        {
+            NtClose( scan );
+            return plan_status_result( STATUS_BUFFER_OVERFLOW );
+        }
+        if (FAILED(hr = stage_plan_child( plan, scan, parent, &plan->children[count] )))
+        {
+            NtClose( scan );
+            return hr;
+        }
+        ++count;
+    }
+    NtClose( scan );
+    if (status != STATUS_NO_MORE_FILES) return plan_status_result( status );
+    qsort( plan->children, count, sizeof(*plan->children), compare_staged_children );
+    for (i = 1; i < count; ++i)
+        if (!compare_staged_children( &plan->children[i - 1], &plan->children[i] ))
+            return plan_status_result( STATUS_FILE_LOCK_CONFLICT );
+    while (count)
+    {
+        struct staged_plan_node *child = plan->children[--count];
+
+        child->sibling = parent->children;
+        parent->children = child;
+    }
+    parent->entry.flags |= APPX_FILE_PLAN_ENUMERATED;
+    return S_OK;
+}
+
+/* The inputs are the query-facing descriptor at phase start and the raw
+ * assignment derived during that phase. The original stays immutable. */
+static NTSTATUS store_phase_dacl( PSECURITY_DESCRIPTOR before, PSECURITY_DESCRIPTOR projected,
+                                   PSECURITY_DESCRIPTOR *result, size_t *allocated )
+{
+    const SECURITY_DESCRIPTOR_CONTROL dacl_bits = SE_DACL_PRESENT | SE_DACL_DEFAULTED |
+        SE_DACL_AUTO_INHERIT_REQ | SE_DACL_AUTO_INHERITED | SE_DACL_PROTECTED;
+    SECURITY_DESCRIPTOR_CONTROL before_control, after_control;
+    SECURITY_DESCRIPTOR_RELATIVE *stored;
+    ACL_SIZE_INFORMATION info;
+    DWORD revision, owner_size, group_size, acl_size = 0;
+    BOOL present, defaulted;
+    PSID owner, group;
+    PACL dacl;
+    unsigned int status;
+    size_t size;
+
+    if (!GetSecurityDescriptorControl( before, &before_control, &revision ) ||
+        !GetSecurityDescriptorControl( projected, &after_control, &revision ) ||
+        !GetSecurityDescriptorOwner( before, &owner, &defaulted ) || !owner ||
+        !GetSecurityDescriptorGroup( before, &group, &defaulted ) || !group ||
+        !GetSecurityDescriptorDacl( projected, &present, &dacl, &defaulted ) || !present)
+        return STATUS_INVALID_SECURITY_DESCR;
+    owner_size = GetLengthSid( owner );
+    group_size = GetLengthSid( group );
+    if (dacl)
+    {
+        if (!GetAclInformation( dacl, &info, sizeof(info), AclSizeInformation ))
+            return STATUS_INVALID_ACL;
+        acl_size = info.AclBytesInUse;
+    }
+
+    size = sizeof(*stored) + owner_size + group_size + acl_size;
+    if (!(stored = calloc( 1, size ))) return STATUS_NO_MEMORY;
+    stored->Revision = SECURITY_DESCRIPTOR_REVISION;
+    stored->Control = (before_control & ~dacl_bits) | SE_SELF_RELATIVE |
+                      (after_control & dacl_bits & ~SE_DACL_AUTO_INHERIT_REQ);
+    stored->Owner = sizeof(*stored);
+    stored->Group = stored->Owner + owner_size;
+    memcpy( (BYTE *)stored + stored->Owner, owner, owner_size );
+    memcpy( (BYTE *)stored + stored->Group, group, group_size );
+    if (dacl)
+    {
+        PACL copy;
+
+        stored->Dacl = stored->Group + group_size;
+        copy = (PACL)((BYTE *)stored + stored->Dacl);
+        memcpy( copy, dacl, acl_size );
+        copy->AclSize = acl_size;
+        if ((stored->Control & SE_DACL_AUTO_INHERITED) && (status = wine_normalize_file_dacl( copy )))
+        {
+            free( stored );
+            return status;
+        }
+    }
+    *allocated = size;
+    *result = stored;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS hold_phase_bytes( struct staged_plan *plan, size_t size )
+{
+    if (size > APPX_RECOVERY_MAX_BYTES - plan->retained_size - plan->transient_size)
+        return STATUS_BUFFER_OVERFLOW;
+    plan->transient_size += size;
+    return STATUS_SUCCESS;
+}
+
+/* Do not replace a phase-start descriptor until every child has consumed
+ * its parent's raw projection and all stored images have been built. */
+static HRESULT project_staged_phase( struct staged_plan *plan, struct staged_plan_binding *binding, PACL acl )
+{
+    struct staged_plan_phase *queue = plan->phases;
+    struct staged_plan_node *root = binding->root;
+    NTSTATUS status;
+    unsigned int i, used = 1;
+    HRESULT hr;
+
+    queue[0] = (struct staged_plan_phase){.node = root};
+    status = __wine_derive_file_dacl( binding->outside ? staged_plan_current( binding->outside ) : NULL,
+                                     staged_plan_current( root ), acl, TRUE, &queue[0].raw );
+    if (status) goto failed;
+    queue[0].raw_size = GetSecurityDescriptorLength( queue[0].raw );
+    if ((status = hold_phase_bytes( plan, queue[0].raw_size ))) goto failed;
+
+    for (i = 0; i < used; ++i)
+    {
+        struct staged_plan_phase *phase = &queue[i];
+        struct staged_plan_node *node = phase->node, *child;
+        PSECURITY_DESCRIPTOR before = staged_plan_current( node );
+
+        if (FAILED(hr = enumerate_staged_children( plan, node ))) goto done;
+        for (child = node->children; child; child = child->sibling)
+        {
+            struct staged_plan_phase *next;
+            BOOL cut;
+
+            if ((status = get_plan_dacl_cut( staged_plan_current( child ), &cut ))) goto failed;
+            if (cut) continue;
+            if ((status = child->edge_update_status)) goto failed;
+            if (used == APPX_FILE_PLAN_MAX_ENTRIES)
+            {
+                status = STATUS_BUFFER_OVERFLOW;
+                goto failed;
+            }
+            next = &queue[used++];
+            *next = (struct staged_plan_phase){.node = child};
+            if ((status = __wine_inherit_file_dacl( before, phase->raw, staged_plan_current( child ),
+                                                    !!(child->entry.flags & APPX_FILE_PLAN_DIRECTORY), &next->raw )))
+                goto failed;
+            next->raw_size = GetSecurityDescriptorLength( next->raw );
+            if ((status = hold_phase_bytes( plan, next->raw_size ))) goto failed;
+        }
+        if ((status = store_phase_dacl( before, phase->raw, &phase->stored, &phase->stored_size )) ||
+            (status = hold_phase_bytes( plan, phase->stored_size ))) goto failed;
+        RtlDeleteSecurityObject( &phase->raw );
+        phase->raw = NULL;
+        plan->transient_size -= phase->raw_size;
+    }
+
+    for (i = 0; i < used; ++i)
+    {
+        struct staged_plan_node *node = queue[i].node;
+
+        plan->retained_size -= node->stored_size;
+        free( node->stored );
+        node->stored = queue[i].stored;
+        node->stored_size = queue[i].stored_size;
+        plan->retained_size += node->stored_size;
+        queue[i].stored = NULL;
+    }
+    hr = S_OK;
+    goto done;
+
+failed:
+    hr = plan_status_result( status );
+done:
+    for (i = 0; i < used; ++i)
+    {
+        if (queue[i].raw) RtlDeleteSecurityObject( &queue[i].raw );
+        free( queue[i].stored );
+    }
+    plan->transient_size = 0;
+    return hr;
+}
+
+static HRESULT stage_retirement( struct staged_plan *plan, const struct package_file_edit *edit,
+                                 struct staged_plan_binding *binding )
+{
+    const ACCESS_MASK update_access = READ_CONTROL | WRITE_DAC | FILE_LIST_DIRECTORY | FILE_TRAVERSE;
+    const HRESULT denied = HRESULT_FROM_WIN32( ERROR_ACCESS_DENIED );
+    struct staged_plan_node *opened = NULL;
+    PACL replacement = NULL;
+    BOOL change, protected;
+    NTSTATUS status;
+    HRESULT hr, update = S_OK;
+
+    if (edit->action == PACKAGE_FILE_ACL_REMOVE)
+    {
+        update = stage_plan_root( plan, edit, update_access, &opened );
+        if (FAILED(update) && update != denied) return update;
+        if (opened && opened != binding->root) return plan_status_result( STATUS_FILE_LOCK_CONFLICT );
+    }
+    hr = get_plan_root_acl( edit->data, edit->action, staged_plan_current( binding->root ), &replacement, &change );
+    if (FAILED(hr)) return hr;
+    if (!change) goto done;
+    if (FAILED(update))
+    {
+        hr = update;
+        goto done;
+    }
+    if ((status = get_plan_dacl_protection( staged_plan_current( binding->root ), &protected )))
+    {
+        hr = plan_status_result( status );
+        goto done;
+    }
+    if (replacement && !protected && FAILED(hr = stage_outside_parent( plan, edit, binding ))) goto done;
+    hr = project_staged_phase( plan, binding, replacement );
+
+done:
+    free( replacement );
+    return hr;
+}
+
+static NTSTATUS join_staged_path( struct staged_plan *staged, const char *parent, const char *basename, char **result )
+{
+    size_t prefix = parent ? strlen( parent ) + 1 : 0, length = strlen( basename );
+    char *path;
+    size_t size;
+
+    if (prefix + length > APPX_FILE_PLAN_MAX_PATH) return STATUS_OBJECT_NAME_INVALID;
+    size = prefix + length + 1;
+    if (size > APPX_RECOVERY_MAX_BYTES - staged->retained_size - staged->transient_size)
+        return STATUS_BUFFER_OVERFLOW;
+    if (!(path = malloc( size ))) return STATUS_NO_MEMORY;
+    if (prefix)
+    {
+        memcpy( path, parent, prefix - 1 );
+        path[prefix - 1] = '/';
+    }
+    memcpy( path + prefix, basename, length + 1 );
+    staged->transient_size += size;
+    *result = path;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS write_staged_tree( struct staged_plan *staged, struct plan_buffer *buffer,
+                                  struct package_plan_entry *entries, unsigned int binding_index,
+                                  unsigned int *written )
+{
+    const struct staged_plan_binding *binding = &staged->bindings[binding_index];
+    struct staged_plan_node **queue = staged->children;
+    struct package_plan plan = {.entries = entries};
+    unsigned int tree = binding->root->tree_index, used = 1, i;
+    NTSTATUS status;
+
+    if (binding->outside)
+    {
+        plan.outside = binding->outside->entry.handle;
+        plan.outside_sd = binding->outside->entry.original;
+    }
+    queue[0] = binding->root;
+    binding->root->node_index = 0;
+    for (i = 0; i < used; ++i)
+    {
+        struct staged_plan_node *node = queue[i], *child;
+        struct package_plan_entry *entry = &entries[i];
+
+        *entry = node->entry;
+        entry->projected = node->stored;
+        entry->parent = node->parent ? node->parent->node_index : APPX_FILE_PLAN_NO_PARENT;
+        entry->path = NULL;
+        if (node->parent && (status = join_staged_path( staged, entries[entry->parent].path,
+                                                       node->entry.path, &entry->path ))) goto done;
+        ++plan.count;
+        for (child = node->children; child; child = child->sibling)
+        {
+            if (used == staged->node_count || child->tree_index != ~0u)
+            {
+                status = STATUS_FILE_LOCK_CONFLICT;
+                goto done;
+            }
+            child->tree_index = tree;
+            child->node_index = used;
+            queue[used++] = child;
+        }
+    }
+    status = write_contained_plan_tree( buffer, &plan, binding_index );
+    if (!status) *written += plan.count;
+
+done:
+    while (plan.count) free( entries[--plan.count].path );
+    staged->transient_size = 0;
+    return status;
+}
+
+static NTSTATUS write_staged_request( struct staged_plan *staged, struct plan_buffer *buffer,
+                                      const struct package_file_edit *edits, unsigned int count )
+{
+    struct appx_file_contained_intent_header header = {APPX_FILE_CONTAINED_INTENT_VERSION, 0, count, 0};
+    struct package_plan_entry *entries = NULL;
+    unsigned int *roots, i, written = 0;
+    NTSTATUS status;
+
+    if (!(roots = malloc( count * sizeof(*roots) ))) return STATUS_NO_MEMORY;
+    /* Only enumerated edges join components. An outside witness alone does
+     * not prove membership in any serialized tree. */
+    for (i = 0; i < count; ++i)
+    {
+        const struct staged_plan_binding *binding = &staged->bindings[i];
+        struct staged_plan_node *root = binding->root;
+
+        if (root->parent)
+        {
+            if (binding->outside && binding->outside != root->parent) goto conflict;
+        }
+        else if (root->tree_index == ~0u)
+        {
+            root->tree_index = header.tree_count;
+            roots[header.tree_count++] = i;
+        }
+        else if (binding->outside)
+        {
+            const struct staged_plan_binding *designated = &staged->bindings[roots[root->tree_index]];
+
+            if (designated->outside && designated->outside != binding->outside) goto conflict;
+            if (!designated->outside) roots[root->tree_index] = i;
+        }
+    }
+    if (!header.tree_count) goto conflict;
+    status = STATUS_NO_MEMORY;
+    if (!(entries = malloc( staged->node_count * sizeof(*entries) ))) goto done;
+    if ((status = append_plan_data( buffer, &header, sizeof(header) ))) goto done;
+    for (i = 0; i < header.tree_count; ++i)
+        if ((status = write_staged_tree( staged, buffer, entries, roots[i], &written ))) goto done;
+    if (written != staged->node_count) goto conflict;
+    for (i = 0; i < count; ++i)
+    {
+        const struct staged_plan_node *node = staged->bindings[i].root;
+
+        if ((status = write_contained_plan_binding( buffer, &edits[i], node->tree_index, node->node_index ))) goto done;
+    }
+    goto done;
+
+conflict:
+    status = STATUS_FILE_LOCK_CONFLICT;
+done:
+    free( entries );
+    free( roots );
+    return status;
+}
+
+static void release_staged_plan( struct staged_plan *plan )
+{
+    while (plan->nodes)
+    {
+        struct staged_plan_node *node = plan->nodes;
+
+        plan->nodes = node->next;
+        release_plan_entry( &node->entry );
+        free( node->stored );
+        free( node );
+    }
+    free( plan->directory_info );
+    free( plan->children );
+    free( plan->phases );
+    free( plan->bindings );
+}
+
+HRESULT execute_package_file_batch( HKEY user, const struct package_file_edit *edits, unsigned int count )
+{
+    struct staged_plan plan = {0};
+    struct plan_buffer buffer = {0};
+    unsigned int i;
+    NTSTATUS status;
+    HRESULT hr = E_OUTOFMEMORY;
+
     if (!edits || count < 2 || count > APPX_FILE_CONTAINED_MAX_COUNT || count > APPX_FILE_PLAN_MAX_ENTRIES)
         return E_INVALIDARG;
-    if (!(plans = calloc( count, sizeof(*plans) ))) return E_OUTOFMEMORY;
-    if ((status = append_plan_data( &buffer, &header, sizeof(header) ))) goto from_status;
+    rb_init( &plan.identities, compare_staged_identity );
+    if (!(plan.bindings = calloc( count, sizeof(*plan.bindings) )) ||
+        !(plan.phases = malloc( APPX_FILE_PLAN_MAX_ENTRIES * sizeof(*plan.phases) )) ||
+        !(plan.children = malloc( APPX_FILE_PLAN_MAX_ENTRIES * sizeof(*plan.children) )) ||
+        !(plan.directory_info = malloc( STAGED_DIRECTORY_INFO_SIZE ))) goto done;
     for (i = 0; i < count; ++i)
     {
         const struct package_file_edit *edit = &edits[i];
-        struct package_plan *plan = &plans[i];
 
-        if (!edit->data || !edit->catalog || !edit->catalog_size)
+        if (!edit->data || !edit->catalog || !edit->catalog_size ||
+            (edit->action != PACKAGE_FILE_ACL_REMOVE && edit->action != PACKAGE_FILE_ACL_OBSERVE))
         {
             hr = E_INVALIDARG;
             goto done;
         }
-        /* Every remaining tree needs at least its root entry. */
-        if (entries_left < count - i)
-        {
-            status = STATUS_BUFFER_OVERFLOW;
-            goto from_status;
-        }
-        plan->max_entries = entries_left;
-        plan->max_retained_bytes = retained_left;
-        if (FAILED(hr = collect_package_plan( edit->data, edit->directory, edit->action, plan )))
-            goto done;
-        entries_left -= plan->count;
-        retained_left -= plan->retained_bytes;
-        outside_size = plan->outside_sd ? GetSecurityDescriptorLength( plan->outside_sd ) : 0;
-        if (outside_size > retained_left)
-        {
-            status = STATUS_BUFFER_OVERFLOW;
-            goto from_status;
-        }
-        retained_left -= outside_size;
-
-        if ((status = write_contained_plan_tree( &buffer, plan, i ))) goto from_status;
+        if (FAILED(hr = stage_plan_root( &plan, edit, READ_CONTROL, &plan.bindings[i].root ))) goto done;
     }
     for (i = 0; i < count; ++i)
-        if ((status = write_contained_plan_binding( &buffer, &edits[i], i, 0 ))) goto from_status;
-
-    SERVER_START_REQ( execute_appx_file_transaction )
+        if (FAILED(hr = stage_retirement( &plan, &edits[i], &plan.bindings[i] ))) goto done;
+    if (!(status = write_staged_request( &plan, &buffer, edits, count )))
     {
-        req->user = wine_server_obj_handle( user );
-        req->plan_size = 0;
-        wine_server_add_data( req, buffer.data, buffer.size );
-        status = wine_server_call( req );
-        if (!status && (reply->cookie != APPX_REGISTRY_REPLY_COOKIE ||
-                        reply->publication != APPX_REGISTRY_PUBLISHED_SYNCED || reply->state))
-            status = STATUS_UNSUCCESSFUL;
+        SERVER_START_REQ( execute_appx_file_transaction )
+        {
+            req->user = wine_server_obj_handle( user );
+            req->plan_size = 0;
+            wine_server_add_data( req, buffer.data, buffer.size );
+            status = wine_server_call( req );
+            if (!status && (reply->cookie != APPX_REGISTRY_REPLY_COOKIE ||
+                            reply->publication != APPX_REGISTRY_PUBLISHED_SYNCED || reply->state))
+                status = STATUS_UNSUCCESSFUL;
+        }
+        SERVER_END_REQ;
     }
-    SERVER_END_REQ;
+    hr = plan_status_result( status );
 
-from_status:
-    hr = HRESULT_FROM_WIN32( RtlNtStatusToDosError( status ) );
 done:
     free( buffer.data );
-    for (i = 0; i < count; ++i) release_plan( &plans[i] );
-    free( plans );
+    release_staged_plan( &plan );
     return hr;
 }
 
