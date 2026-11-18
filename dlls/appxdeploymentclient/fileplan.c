@@ -71,11 +71,16 @@ static NTSTATUS open_plan_entry( HANDLE parent, UNICODE_STRING *name, BOOL direc
 {
     OBJECT_ATTRIBUTES attr;
     IO_STATUS_BLOCK io;
-    ULONG options = FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT | FILE_OPEN_FOR_BACKUP_INTENT;
+    ULONG options = FILE_OPEN_REPARSE_POINT | FILE_OPEN_FOR_BACKUP_INTENT;
 
     options |= directory ? FILE_DIRECTORY_FILE : FILE_NON_DIRECTORY_FILE;
+    if (directory && (access & FILE_LIST_DIRECTORY))
+    {
+        access |= SYNCHRONIZE;
+        options |= FILE_SYNCHRONOUS_IO_NONALERT;
+    }
     InitializeObjectAttributes( &attr, name, OBJ_CASE_INSENSITIVE, parent, NULL );
-    return NtOpenFile( handle, access | SYNCHRONIZE, &attr, &io, FILE_SHARE_READ | FILE_SHARE_WRITE |
+    return NtOpenFile( handle, access, &attr, &io, FILE_SHARE_READ | FILE_SHARE_WRITE |
                        FILE_SHARE_DELETE, options );
 }
 
