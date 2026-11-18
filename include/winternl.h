@@ -5657,6 +5657,7 @@ static inline PLIST_ENTRY RemoveTailList(PLIST_ENTRY le)
 
 /* Wine internal functions */
 
+NTSYSAPI NTSTATUS WINAPI __wine_load_packaged_library( const WCHAR *name, DWORD reserved, HMODULE *module );
 NTSYSAPI NTSTATUS WINAPI __wine_unix_spawnvp( char * const argv[], int wait );
 
 #define RTL_IMAGE_MAX_DOS_HEADER (256u * 1024 * 1024)

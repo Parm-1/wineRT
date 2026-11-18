@@ -478,7 +478,6 @@ static inline BOOL wine_package_graph_valid( const struct wine_package_graph *gr
 
 #ifndef WINE_UNIX_LIB
 const struct wine_package_graph *WINAPI __wine_get_process_package_graph(void);
-NTSTATUS WINAPI __wine_load_packaged_library( const WCHAR *name, DWORD reserved, HMODULE *module );
 
 /* The caller holds the deployment mutex and owns the catalog key. The result
  * owns one snapshot per declaration, in manifest order. */
