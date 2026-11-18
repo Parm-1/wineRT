@@ -40,6 +40,9 @@
 
 extern IActivationFactory *package_manager_factory;
 
+struct _FILE_OBJECTID_BUFFER;
+extern HRESULT query_package_file_id( HANDLE file, struct _FILE_OBJECTID_BUFFER *id );
+
 struct wine_package_data;
 extern HRESULT package_registration_acl( const struct wine_package_data *data, BOOL add, PACL original,
                                          PACL *replacement, BOOL *changed );

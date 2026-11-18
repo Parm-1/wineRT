@@ -1349,12 +1349,12 @@ static HRESULT open_package_directory( const WCHAR *path, HANDLE *directory )
     return HRESULT_FROM_WIN32( RtlNtStatusToDosError( status ) );
 }
 
-static HRESULT package_directory_id( HANDLE directory, FILE_OBJECTID_BUFFER *id )
+HRESULT query_package_file_id( HANDLE file, FILE_OBJECTID_BUFFER *id )
 {
     DWORD size = 0;
 
     memset( id, 0, sizeof(*id) );
-    if (!DeviceIoControl( directory, FSCTL_GET_OBJECT_ID, NULL, 0, id, sizeof(*id), &size, NULL ))
+    if (!DeviceIoControl( file, FSCTL_GET_OBJECT_ID, NULL, 0, id, sizeof(*id), &size, NULL ))
         return HRESULT_FROM_WIN32( GetLastError() );
     if (size != sizeof(*id)) return HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
     return S_OK;
@@ -1422,8 +1422,8 @@ static HRESULT refresh_framework_registration( HKEY user, const WCHAR *name, con
 
     if (FAILED(hr = open_package_directory( wine_package_string( old, old->path ), &old_directory )) ||
         FAILED(hr = open_package_directory( wine_package_string( data, data->path ), &new_directory )) ||
-        FAILED(hr = package_directory_id( old_directory, &old_id )) ||
-        FAILED(hr = package_directory_id( new_directory, &new_id ))) goto done;
+        FAILED(hr = query_package_file_id( old_directory, &old_id )) ||
+        FAILED(hr = query_package_file_id( new_directory, &new_id ))) goto done;
 
     /* The checked file plan binds the new catalog path back to the held old
      * object. A different object would also require retiring the old ACL. */
@@ -1605,7 +1605,7 @@ static HRESULT find_package_survivors( HKEY key, struct package_removal *removal
                 {
                     directory->next = *directories;
                     *directories = directory;
-                    if (SUCCEEDED(hr = package_directory_id( directory->handle, &id )))
+                    if (SUCCEEDED(hr = query_package_file_id( directory->handle, &id )))
                         for (; i < count; ++i)
                             if (same_package_family( data, removals[i].data ) &&
                                 !memcmp( id.ObjectId, removals[i].id.ObjectId, sizeof(id.ObjectId) ))
@@ -1739,7 +1739,7 @@ static HRESULT remove_package( HKEY user, const WCHAR *name )
         removal = &removals[i];
         if (FAILED(hr = open_package_directory( wine_package_string( removal->data, removal->data->path ),
                                                &removal->directory )) ||
-            FAILED(hr = package_directory_id( removal->directory, &removal->id ))) goto done;
+            FAILED(hr = query_package_file_id( removal->directory, &removal->id ))) goto done;
         removal->edit_acl = TRUE;
     }
     if (FAILED(hr = find_package_survivors( key, removals, count, &directories ))) goto done;
