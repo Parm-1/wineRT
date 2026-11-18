@@ -1187,35 +1187,102 @@ HRESULT package_registration_acl( const struct wine_package_data *data, BOOL add
     return hr;
 }
 
-static HRESULT check_package_dependencies( HKEY user, const struct wine_package_data *data )
+static const struct wine_package_data *get_package_registration( const struct package_registry_value *value,
+                                                                 const WCHAR *name )
 {
-    struct wine_package_data **dependencies;
-    UINT32 count;
-    LONG status;
-    HKEY key;
+    const struct wine_package_data *data = (const struct wine_package_data *)value->data;
 
-    status = RegOpenKeyExW( user, WINE_PACKAGE_REGISTRY_KEY, 0, KEY_QUERY_VALUE | KEY_WOW64_64KEY, &key );
-    if (status == ERROR_FILE_NOT_FOUND) status = ERROR_INSTALL_RESOLVE_DEPENDENCY_FAILED;
-    if (status) return HRESULT_FROM_WIN32( status );
-
-    status = wine_package_resolve_dependencies( key, data, &dependencies, &count );
-    RegCloseKey( key );
-    if (status && status != ERROR_NOT_SUPPORTED) return HRESULT_FROM_WIN32( status );
-    if (!status) wine_package_release_dependencies( dependencies, count );
-
-    /* Registration still requires graph consumers and dependency servicing. */
-    return E_NOTIMPL;
+    if (!value->present || value->type != REG_BINARY || !wine_package_validate( data, value->size ) ||
+        !wine_package_value_identity( name, data )) return NULL;
+    return data;
 }
 
-static HRESULT transact_package_registration( HKEY user, const WCHAR *name, const struct wine_package_data *data,
-                                              HANDLE directory, BOOL add, BOOL edit_acl, BOOL key_exists,
-                                              const struct package_registry_value *before )
+/* The caller owns the returned snapshot. S_FALSE marks the end of the catalog. */
+static HRESULT next_package_registration( HKEY key, DWORD *index, WCHAR *name, struct wine_package_data **data )
+{
+    DWORD length = PACKAGE_FULL_NAME_MAX_LENGTH + 1;
+    LONG status;
+
+    if ((status = RegEnumValueW( key, (*index)++, name, &length, NULL, NULL, NULL, NULL )))
+        return status == ERROR_NO_MORE_ITEMS ? S_FALSE : HRESULT_FROM_WIN32( status );
+    return HRESULT_FROM_WIN32( wine_package_read( key, name, data ) );
+}
+
+static BOOL same_package_family( const struct wine_package_data *left, const struct wine_package_data *right )
+{
+    return wine_package_names_equal( wine_package_string( left, left->name ), wine_package_string( right, right->name ) ) &&
+           wine_package_names_equal( wine_package_string( left, left->publisher_id ),
+                                     wine_package_string( right, right->publisher_id ) );
+}
+
+static BOOL same_package_record( const struct wine_package_data *left, const struct wine_package_data *right )
+{
+    return left->size == right->size && !memcmp( left, right, left->size );
+}
+
+static BOOL package_may_depend_on( const struct wine_package_data *package, const struct wine_package_data *framework )
+{
+    const struct wine_package_dependency *dependencies;
+    UINT32 count, i;
+
+    if (!wine_package_is_framework( framework )) return FALSE;
+    dependencies = wine_package_dependencies( package, &count );
+    for (i = 0; i < count; ++i)
+        if (wine_package_dependency_match( package, &dependencies[i], framework ) != WINE_PACKAGE_DEPENDENCY_NONE)
+            return TRUE;
+    return FALSE;
+}
+
+static HRESULT resolve_package_graph( HKEY key, const struct wine_package_data *package,
+                                      struct wine_package_data ***dependencies, UINT32 *count )
+{
+    SIZE_T size;
+    UINT32 i, declarations;
+    LONG status;
+
+    *dependencies = NULL;
+    *count = 0;
+    if (!wine_package_dependencies( package, &declarations )) return HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
+    if (declarations >= WINE_PACKAGE_GRAPH_MAX_COUNT) return HRESULT_FROM_WIN32( ERROR_BUFFER_OVERFLOW );
+    if (!key) return HRESULT_FROM_WIN32( ERROR_INSTALL_RESOLVE_DEPENDENCY_FAILED );
+    if ((status = wine_package_resolve_dependencies( key, package, dependencies, count )))
+        return status == ERROR_NOT_SUPPORTED ? E_NOTIMPL : HRESULT_FROM_WIN32( status );
+
+    /* Shell activation serializes the head and ordered bindings in an aligned graph. */
+    size = wine_package_graph_align( offsetof(struct wine_package_graph, offsets) + (*count + 1) * sizeof(UINT32) );
+    for (i = 0; i <= *count; ++i)
+    {
+        const struct wine_package_data *record = i ? (*dependencies)[i - 1] : package;
+        if (record->size > WINE_PACKAGE_GRAPH_MAX_BYTES - size)
+        {
+            wine_package_release_dependencies( *dependencies, *count );
+            *dependencies = NULL;
+            *count = 0;
+            return HRESULT_FROM_WIN32( ERROR_BUFFER_OVERFLOW );
+        }
+        size = wine_package_graph_align( size + record->size );
+    }
+    return S_OK;
+}
+
+static BOOL graph_binds_framework( struct wine_package_data **dependencies, UINT32 count,
+                                   const struct wine_package_data *framework )
+{
+    UINT32 i;
+
+    for (i = 0; i < count; ++i)
+        if (same_package_record( dependencies[i], framework )) return TRUE;
+    return FALSE;
+}
+
+static HRESULT make_package_comparison( const WCHAR *name, const struct wine_package_data *after,
+                                        BOOL key_exists, const struct package_registry_value *before,
+                                        const void **comparison, UINT32 *comparison_size )
 {
     struct wine_appx_recovery_header catalog = {.version = WINE_APPX_RECOVERY_VERSION};
     SIZE_T name_size = wcslen( name ) * sizeof(WCHAR);
     BYTE *buffer, *cursor;
     UINT32 size;
-    HRESULT hr;
 
     if (!name_size || name_size > PACKAGE_FULL_NAME_MAX_LENGTH * sizeof(WCHAR)) return E_INVALIDARG;
     if (key_exists) catalog.flags |= WINE_APPX_RECOVERY_BEFORE_KEY;
@@ -1225,10 +1292,10 @@ static HRESULT transact_package_registration( HKEY user, const WCHAR *name, cons
         catalog.before_type = before->type;
         catalog.before_size = before->size;
     }
-    if (add)
+    if (after)
     {
         catalog.flags |= WINE_APPX_RECOVERY_AFTER_VALUE;
-        catalog.after_size = data->size;
+        catalog.after_size = after->size;
     }
     catalog.name_size = name_size;
     size = sizeof(catalog) + name_size;
@@ -1243,33 +1310,24 @@ static HRESULT transact_package_registration( HKEY user, const WCHAR *name, cons
     cursor += name_size;
     if (catalog.before_size) memcpy( cursor, before->data, catalog.before_size );
     cursor += catalog.before_size;
-    if (catalog.after_size) memcpy( cursor, data, catalog.after_size );
-    hr = execute_package_file_plan( user, data, directory, add, edit_acl, buffer, size );
-    free( buffer );
-    return hr;
+    if (catalog.after_size) memcpy( cursor, after, catalog.after_size );
+    *comparison = buffer;
+    *comparison_size = size;
+    return S_OK;
 }
 
-static HRESULT register_package( HKEY user, const WCHAR *name, const struct wine_package_data *data )
+static HRESULT transact_package_registration( HKEY user, const WCHAR *name, const struct wine_package_data *data,
+                                              HANDLE directory, BOOL add, BOOL edit_acl, BOOL key_exists,
+                                              const struct package_registry_value *before )
 {
-    struct package_registry_value before = {0};
-    BOOL exists = FALSE;
-    LONG status;
-    HKEY key;
+    const void *comparison;
+    UINT32 size;
     HRESULT hr;
 
-    if (data->format == WINE_PACKAGE_DATA_VERSION_3) return check_package_dependencies( user, data );
-
-    status = RegOpenKeyExW( user, WINE_PACKAGE_REGISTRY_KEY, 0, KEY_QUERY_VALUE | KEY_WOW64_64KEY, &key );
-    if (!status)
-    {
-        exists = TRUE;
-        status = read_registry_value( key, name, &before );
-        RegCloseKey( key );
-    }
-    else if (status == ERROR_FILE_NOT_FOUND) status = ERROR_SUCCESS;
-    if (status) hr = HRESULT_FROM_WIN32( status );
-    else hr = transact_package_registration( user, name, data, NULL, TRUE, TRUE, exists, &before );
-    release_registry_value( &before );
+    if (FAILED(hr = make_package_comparison( name, add ? data : NULL, key_exists, before, &comparison, &size )))
+        return hr;
+    hr = execute_package_file_plan( user, data, directory, add, edit_acl, comparison, size );
+    free( (void *)comparison );
     return hr;
 }
 
@@ -1321,77 +1379,261 @@ static void release_package_directories( struct package_directory *directories )
     }
 }
 
-static const struct wine_package_data *get_package_registration( const struct package_registry_value *value,
-                                                                 const WCHAR *name )
+static BOOL same_framework_payload( const struct wine_package_data *left, const struct wine_package_data *right )
 {
-    const struct wine_package_data *data = (const struct wine_package_data *)value->data;
+    SIZE_T flags = offsetof(struct wine_package_data, applications);
+    SIZE_T strings = flags + sizeof(UINT32);
 
-    if (!value->present || value->type != REG_BINARY || !wine_package_validate( data, value->size ) ||
-        !wine_package_value_identity( name, data )) return NULL;
-    return data;
+    return left->size == right->size && !memcmp( left, right, flags ) &&
+           !memcmp( (const BYTE *)left + strings, (const BYTE *)right + strings, left->size - strings );
 }
 
-/* The deployment mutex serializes cooperating current-user catalog writers.
- * Keep every compared directory open through the catalog/ACL change. This is
- * live-object identity only; it does not establish historical path identity or
- * exclude external catalog and namespace changes. */
-static HRESULT find_package_survivor( HKEY key, const WCHAR *removed,
-                                      const struct wine_package_data *target,
-                                      const FILE_OBJECTID_BUFFER *target_id,
-                                      struct package_directory **directories, BOOL *survivor )
+/* These transitions retain both the catalog path and its registration ACL. */
+static HRESULT transact_framework_state( HKEY user, const WCHAR *name, const struct wine_package_data *after,
+                                         const struct package_registry_value *before )
 {
-    WCHAR name[PACKAGE_FULL_NAME_MAX_LENGTH + 1];
-    const struct wine_package_data *data;
-    struct package_registry_value value;
-    struct package_directory *directory;
-    FILE_OBJECTID_BUFFER id;
-    DWORD index = 0, length;
+    PSECURITY_DESCRIPTOR sd = NULL;
+    PACL original = NULL, replacement = NULL;
+    HANDLE directory;
+    BOOL changed;
+    HRESULT hr;
+    DWORD status;
+
+    if (FAILED(hr = open_package_directory( wine_package_string( after, after->path ), &directory ))) return hr;
+    status = GetSecurityInfo( directory, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, &original, NULL, &sd );
+    hr = HRESULT_FROM_WIN32( status );
+    if (SUCCEEDED(hr) &&
+        SUCCEEDED(hr = package_registration_acl( after, TRUE, original, &replacement, &changed )))
+    {
+        if (changed) hr = HRESULT_FROM_WIN32( ERROR_INVALID_ACL );
+        else hr = transact_package_registration( user, name, after, directory, TRUE, FALSE, TRUE, before );
+    }
+    free( replacement );
+    LocalFree( sd );
+    CloseHandle( directory );
+    return hr;
+}
+
+static HRESULT check_package_registration( HKEY key, const WCHAR *name, const struct wine_package_data *data,
+                                           const struct wine_package_data *old )
+{
+    WCHAR registered_name[PACKAGE_FULL_NAME_MAX_LENGTH + 1];
+    struct wine_package_data *registered, **dependencies;
+    BOOL referenced = FALSE;
+    DWORD index = 0;
+    UINT32 count;
+    HRESULT hr;
+
+    if (data->format == WINE_PACKAGE_DATA_VERSION_3)
+    {
+        if (FAILED(hr = resolve_package_graph( key, data, &dependencies, &count ))) return hr;
+        wine_package_release_dependencies( dependencies, count );
+    }
+    if (!key) return S_OK;
+
+    while ((hr = next_package_registration( key, &index, registered_name, &registered )) == S_OK)
+    {
+        /* Shell activation needs one head record for the app family. */
+        if ((data->format == WINE_PACKAGE_DATA_VERSION_3 || registered->format == WINE_PACKAGE_DATA_VERSION_3) &&
+            !wine_package_names_equal( name, registered_name ) && same_package_family( data, registered ))
+            hr = E_NOTIMPL;
+        else if (package_may_depend_on( registered, data ))
+        {
+            /* A new eligible framework would change or make an existing
+             * consumer's binding ambiguous. Only exact payloads can retry. */
+            if (!old) hr = E_NOTIMPL;
+            else if (SUCCEEDED(hr = resolve_package_graph( key, registered, &dependencies, &count )))
+            {
+                if (!graph_binds_framework( dependencies, count, old )) hr = HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
+                else referenced = TRUE;
+                wine_package_release_dependencies( dependencies, count );
+            }
+        }
+        HeapFree( GetProcessHeap(), 0, registered );
+        if (FAILED(hr)) return hr;
+    }
+    if (hr != S_FALSE) return hr;
+    if (old && wine_package_is_implicit( old ) && !referenced) return HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
+    return S_OK;
+}
+
+static HRESULT register_package( HKEY user, const WCHAR *name, const struct wine_package_data *data )
+{
+    struct package_registry_value before = {0};
+    const struct wine_package_data *old = NULL;
+    HKEY key = NULL;
     LONG status;
     HRESULT hr;
 
-    *survivor = FALSE;
-    for (;;)
+    status = RegOpenKeyExW( user, WINE_PACKAGE_REGISTRY_KEY, 0, KEY_QUERY_VALUE | KEY_WOW64_64KEY, &key );
+    if (!status) status = read_registry_value( key, name, &before );
+    else if (status == ERROR_FILE_NOT_FOUND) status = ERROR_SUCCESS;
+    hr = HRESULT_FROM_WIN32( status );
+    if (FAILED(hr)) goto done;
+    if (before.present)
     {
-        length = ARRAY_SIZE(name);
-        status = RegEnumValueW( key, index++, name, &length, NULL, NULL, NULL, NULL );
-        if (status == ERROR_NO_MORE_ITEMS) return S_OK;
-        if (status) return HRESULT_FROM_WIN32( status );
-        if (!wcsicmp( name, removed )) continue;
-        if ((status = read_registry_value( key, name, &value ))) return HRESULT_FROM_WIN32( status );
-        /* A framework removal may affect a dependent outside its family. */
-        if (!(data = get_package_registration( &value, name )) ||
-            (wine_package_is_framework( target ) && data->format == WINE_PACKAGE_DATA_VERSION_3))
-            hr = HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
-        else if (wcsicmp( wine_package_string( target, target->name ), wine_package_string( data, data->name ) ) ||
-                 wcsicmp( wine_package_string( target, target->publisher_id ),
-                           wine_package_string( data, data->publisher_id ) )) hr = S_OK;
-        else if (!(directory = calloc( 1, sizeof(*directory) ))) hr = E_OUTOFMEMORY;
-        else
+        if (!(old = get_package_registration( &before, name )))
         {
-            if (SUCCEEDED(hr = open_package_directory( wine_package_string( data, data->path ), &directory->handle )))
-            {
-                directory->next = *directories;
-                *directories = directory;
-                if (SUCCEEDED(hr = package_directory_id( directory->handle, &id )) &&
-                    !memcmp( id.ObjectId, target_id->ObjectId, sizeof(id.ObjectId) )) *survivor = TRUE;
-            }
-            else free( directory );
+            hr = HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
+            goto done;
         }
-        release_registry_value( &value );
-        /* Do not stop at the first survivor: another relevant record may be
-         * corrupt or unresolvable and must fail before any mutation. */
+        if (old->format != data->format ||
+            (data->format == WINE_PACKAGE_DATA_VERSION_3 && !same_package_record( data, old )) ||
+            (wine_package_is_framework( data ) && !same_framework_payload( data, old )))
+        {
+            hr = E_NOTIMPL;
+            goto done;
+        }
+    }
+    if (FAILED(hr = check_package_registration( key, name, data, old ))) goto done;
+    if (old && wine_package_is_implicit( old )) hr = transact_framework_state( user, name, data, &before );
+    else hr = transact_package_registration( user, name, data, NULL, TRUE, TRUE, !!key, &before );
+
+done:
+    if (key) RegCloseKey( key );
+    release_registry_value( &before );
+    return hr;
+}
+
+struct package_removal
+{
+    WCHAR name[PACKAGE_FULL_NAME_MAX_LENGTH + 1];
+    const struct wine_package_data *data;
+    HANDLE directory;
+    FILE_OBJECTID_BUFFER id;
+    BOOL referenced, edit_acl;
+};
+
+static HRESULT find_framework_references( HKEY key, const WCHAR *excluded, struct package_removal *removals,
+                                          UINT32 removal_count )
+{
+    WCHAR name[PACKAGE_FULL_NAME_MAX_LENGTH + 1];
+    struct wine_package_data *data, **dependencies;
+    DWORD index = 0;
+    UINT32 i, count;
+    HRESULT hr;
+
+    if (!removal_count) return S_OK;
+    while ((hr = next_package_registration( key, &index, name, &data )) == S_OK)
+    {
+        if (!wine_package_names_equal( name, excluded ))
+        {
+            for (i = 0; i < removal_count; ++i)
+                if (package_may_depend_on( data, removals[i].data )) break;
+            if (i < removal_count && SUCCEEDED(hr = resolve_package_graph( key, data, &dependencies, &count )))
+            {
+                /* Verify actual selected records, including identity and path,
+                 * rather than treating a declaration as a reverse binding. */
+                for (; i < removal_count; ++i)
+                {
+                    if (!package_may_depend_on( data, removals[i].data )) continue;
+                    if (!graph_binds_framework( dependencies, count, removals[i].data ))
+                    {
+                        hr = HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
+                        break;
+                    }
+                    removals[i].referenced = TRUE;
+                }
+                wine_package_release_dependencies( dependencies, count );
+            }
+        }
+        HeapFree( GetProcessHeap(), 0, data );
         if (FAILED(hr)) return hr;
     }
+    return hr == S_FALSE ? S_OK : hr;
+}
+
+/* Keep the compared directories open through the checked catalog/ACL change.
+ * The identity is that of the live object beneath each catalog path. */
+static HRESULT find_package_survivors( HKEY key, struct package_removal *removals, UINT32 count,
+                                       struct package_directory **directories )
+{
+    WCHAR name[PACKAGE_FULL_NAME_MAX_LENGTH + 1];
+    struct wine_package_data *data;
+    struct package_directory *directory;
+    FILE_OBJECTID_BUFFER id;
+    DWORD index = 0;
+    UINT32 i;
+    HRESULT hr;
+
+    while ((hr = next_package_registration( key, &index, name, &data )) == S_OK)
+    {
+        for (i = 0; i < count; ++i)
+            if (wine_package_names_equal( name, removals[i].name )) break;
+        if (i == count)
+        {
+            for (i = 0; i < count; ++i)
+                if (same_package_family( data, removals[i].data )) break;
+            if (i < count)
+            {
+                if (!(directory = calloc( 1, sizeof(*directory) ))) hr = E_OUTOFMEMORY;
+                else if (FAILED(hr = open_package_directory( wine_package_string( data, data->path ),
+                                                           &directory->handle ))) free( directory );
+                else
+                {
+                    directory->next = *directories;
+                    *directories = directory;
+                    if (SUCCEEDED(hr = package_directory_id( directory->handle, &id )))
+                        for (; i < count; ++i)
+                            if (same_package_family( data, removals[i].data ) &&
+                                !memcmp( id.ObjectId, removals[i].id.ObjectId, sizeof(id.ObjectId) ))
+                                removals[i].edit_acl = FALSE;
+                }
+            }
+        }
+        HeapFree( GetProcessHeap(), 0, data );
+        if (FAILED(hr)) return hr;
+    }
+    return hr == S_FALSE ? S_OK : hr;
+}
+
+static int __cdecl compare_package_removals( const void *left, const void *right )
+{
+    const struct package_removal *a = left, *b = right;
+    return wcsicmp( a->name, b->name );
+}
+
+static HRESULT transact_package_removals( HKEY user, struct package_removal *removals, UINT32 count )
+{
+    struct package_file_edit *edits;
+    unsigned int i;
+    HRESULT hr;
+
+    if (!(edits = calloc( count, sizeof(*edits) ))) return E_OUTOFMEMORY;
+    qsort( removals, count, sizeof(*removals), compare_package_removals );
+    for (i = 0; i < count; ++i)
+    {
+        const struct package_removal *removal = &removals[i];
+        const struct package_registry_value before = {(BYTE *)removal->data, removal->data->size, REG_BINARY, TRUE};
+        struct package_file_edit *edit = &edits[i];
+
+        if (FAILED(hr = make_package_comparison( removal->name, NULL, TRUE, &before,
+                                                &edit->catalog, &edit->catalog_size ))) goto done;
+        edit->data = removal->data;
+        edit->directory = removal->directory;
+        edit->edit_acl = removal->edit_acl;
+    }
+    if (count == 1)
+        hr = execute_package_file_plan( user, edits->data, edits->directory, FALSE, edits->edit_acl,
+                                        edits->catalog, edits->catalog_size );
+    else hr = execute_package_file_batch( user, edits, count );
+
+done:
+    while (i) free( (void *)edits[--i].catalog );
+    free( edits );
+    return hr;
 }
 
 static HRESULT remove_package( HKEY user, const WCHAR *name )
 {
     struct package_registry_value before = {0};
     const struct wine_package_data *data;
+    struct wine_package_data **dependencies = NULL, *implicit;
     struct package_directory *directories = NULL;
-    FILE_OBJECTID_BUFFER id;
-    HANDLE directory = NULL;
-    BOOL survivor;
+    struct package_removal *removals = NULL, *removal;
+    const UINT32 flags = WINE_PACKAGE_FLAG_FRAMEWORK | WINE_PACKAGE_FLAG_IMPLICIT;
+    UINT32 count = 1, dependency_count = 0, name_length, i, next;
+    PACKAGE_ID id;
     LONG status;
     HKEY key;
     HRESULT hr;
@@ -1400,23 +1642,83 @@ static HRESULT remove_package( HKEY user, const WCHAR *name )
                             KEY_QUERY_VALUE | KEY_SET_VALUE | KEY_WOW64_64KEY, &key );
     if (status == ERROR_FILE_NOT_FOUND) return HRESULT_FROM_WIN32( ERROR_INSTALL_PACKAGE_NOT_FOUND );
     if (status) return HRESULT_FROM_WIN32( status );
-    if (!(status = read_registry_value( key, name, &before )) && !before.present)
-        status = ERROR_INSTALL_PACKAGE_NOT_FOUND;
-    /* Dependency servicing still gates removal of the dependent itself. */
-    if (!status && (!(data = get_package_registration( &before, name )) ||
-                    data->format == WINE_PACKAGE_DATA_VERSION_3)) status = ERROR_INVALID_DATA;
-    if (status)
+    if ((status = read_registry_value( key, name, &before )) || !before.present)
     {
-        hr = HRESULT_FROM_WIN32( status );
+        hr = HRESULT_FROM_WIN32( status ? status : ERROR_INSTALL_PACKAGE_NOT_FOUND );
         goto done;
     }
-    if (FAILED(hr = open_package_directory( wine_package_string( data, data->path ), &directory ))) goto done;
-    if (FAILED(hr = package_directory_id( directory, &id ))) goto done;
-    if (FAILED(hr = find_package_survivor( key, name, data, &id, &directories, &survivor ))) goto done;
-    hr = transact_package_registration( user, name, data, directory, FALSE, !survivor, TRUE, &before );
+    if (!(data = get_package_registration( &before, name )))
+    {
+        hr = HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
+        goto done;
+    }
+    if (wine_package_is_implicit( data ))
+    {
+        hr = E_NOTIMPL;
+        goto done;
+    }
+
+    if (data->format == WINE_PACKAGE_DATA_VERSION_3 &&
+        FAILED(hr = resolve_package_graph( key, data, &dependencies, &dependency_count ))) goto done;
+    if (!(removals = calloc( dependency_count + 1, sizeof(*removals) )))
+    {
+        hr = E_OUTOFMEMORY;
+        goto done;
+    }
+    removals[0].data = data;
+    wcscpy( removals[0].name, name );
+    if (wine_package_is_framework( data ))
+    {
+        if (FAILED(hr = find_framework_references( key, name, removals, 1 ))) goto done;
+        if (removals[0].referenced)
+        {
+            if (!(implicit = malloc( data->size )))
+            {
+                hr = E_OUTOFMEMORY;
+                goto done;
+            }
+            memcpy( implicit, data, data->size );
+            memcpy( (BYTE *)implicit + offsetof(struct wine_package_data, applications), &flags, sizeof(flags) );
+            hr = transact_framework_state( user, name, implicit, &before );
+            free( implicit );
+            goto done;
+        }
+    }
+    for (i = 0; i < dependency_count; ++i)
+    {
+        if (!wine_package_is_implicit( dependencies[i] )) continue;
+        removal = &removals[count++];
+        removal->data = dependencies[i];
+        wine_package_fill_id( removal->data, &id );
+        name_length = ARRAY_SIZE(removal->name);
+        if ((status = PackageFullNameFromId( &id, &name_length, removal->name )))
+        {
+            hr = HRESULT_FROM_WIN32( status );
+            goto done;
+        }
+    }
+    if (FAILED(hr = find_framework_references( key, name, removals + 1, count - 1 ))) goto done;
+    for (i = next = 1; i < count; ++i)
+        if (!removals[i].referenced) removals[next++] = removals[i];
+    count = next;
+
+    for (i = 0; i < count; ++i)
+    {
+        removal = &removals[i];
+        if (FAILED(hr = open_package_directory( wine_package_string( removal->data, removal->data->path ),
+                                               &removal->directory )) ||
+            FAILED(hr = package_directory_id( removal->directory, &removal->id ))) goto done;
+        removal->edit_acl = TRUE;
+    }
+    if (FAILED(hr = find_package_survivors( key, removals, count, &directories ))) goto done;
+    hr = transact_package_removals( user, removals, count );
 
 done:
-    if (directory) CloseHandle( directory );
+    if (removals)
+        for (i = 0; i < count; ++i)
+            if (removals[i].directory) CloseHandle( removals[i].directory );
+    free( removals );
+    if (dependencies) wine_package_release_dependencies( dependencies, dependency_count );
     release_package_directories( directories );
     RegCloseKey( key );
     release_registry_value( &before );

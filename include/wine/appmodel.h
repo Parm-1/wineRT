@@ -38,6 +38,7 @@
 #define WINE_PACKAGE_DATA_VERSION_2 2
 #define WINE_PACKAGE_DATA_VERSION_3 3
 #define WINE_PACKAGE_FLAG_FRAMEWORK 0x1
+#define WINE_PACKAGE_FLAG_IMPLICIT  0x2
 
 struct wine_package_application
 {
@@ -88,6 +89,14 @@ static inline const struct wine_package_dependency *wine_package_dependencies( c
     return (const struct wine_package_dependency *)(bytes + offset);
 }
 
+/* The V2 flags word follows the fixed data header. */
+static inline UINT32 wine_package_framework_flags( const struct wine_package_data *data )
+{
+    UINT32 flags;
+    memcpy( &flags, (const BYTE *)data + offsetof(struct wine_package_data, applications), sizeof(flags) );
+    return flags;
+}
+
 /* V1 has an application table followed by strings. V2 stores only a flags word
  * before the strings. V3 keeps the v1 application table and appends a UINT32
  * dependency count and its four-byte-aligned entries before the strings. */
@@ -96,7 +105,7 @@ static inline SIZE_T wine_package_strings_start( const struct wine_package_data 
     const struct wine_package_dependency *dependencies;
     SIZE_T start = offsetof(struct wine_package_data, applications);
     UINT32 count;
-    unsigned int flags;
+    UINT32 flags;
 
     if (data->size < start) return 0;
     switch (data->format)
@@ -106,8 +115,9 @@ static inline SIZE_T wine_package_strings_start( const struct wine_package_data 
         return start + data->application_count * sizeof(data->applications[0]);
     case WINE_PACKAGE_DATA_VERSION_2:
         if (data->application_count || data->size - start < sizeof(flags)) return 0;
-        memcpy( &flags, (const BYTE *)data + start, sizeof(flags) );
-        if (flags != WINE_PACKAGE_FLAG_FRAMEWORK) return 0;
+        flags = wine_package_framework_flags( data );
+        if (flags != WINE_PACKAGE_FLAG_FRAMEWORK &&
+            flags != (WINE_PACKAGE_FLAG_FRAMEWORK | WINE_PACKAGE_FLAG_IMPLICIT)) return 0;
         return start + sizeof(flags);
     case WINE_PACKAGE_DATA_VERSION_3:
         if (!(dependencies = wine_package_dependencies( data, &count ))) return 0;
@@ -121,6 +131,11 @@ static inline SIZE_T wine_package_strings_start( const struct wine_package_data 
 static inline BOOL wine_package_is_framework( const struct wine_package_data *data )
 {
     return data->format == WINE_PACKAGE_DATA_VERSION_2;
+}
+
+static inline BOOL wine_package_is_implicit( const struct wine_package_data *data )
+{
+    return wine_package_is_framework( data ) && (wine_package_framework_flags( data ) & WINE_PACKAGE_FLAG_IMPLICIT);
 }
 
 static inline const WCHAR *wine_package_string( const struct wine_package_data *data, unsigned int offset )
@@ -195,6 +210,27 @@ static inline BOOL wine_package_matches_dependency( const struct wine_package_da
     expected = wine_package_string( package, dependency->publisher );
     while (*publisher && *publisher == *expected) { ++publisher; ++expected; }
     return *publisher == *expected;
+}
+
+enum wine_package_dependency_match
+{
+    WINE_PACKAGE_DEPENDENCY_NONE,
+    WINE_PACKAGE_DEPENDENCY_CONCRETE,
+    WINE_PACKAGE_DEPENDENCY_UNSUPPORTED,
+};
+
+static inline enum wine_package_dependency_match wine_package_dependency_match(
+        const struct wine_package_data *package, const struct wine_package_dependency *dependency,
+        const struct wine_package_data *framework )
+{
+    if (!wine_package_is_framework( framework ) ||
+        (framework->architecture != package->architecture && framework->architecture != PROCESSOR_ARCHITECTURE_NEUTRAL) ||
+        !wine_package_matches_dependency( package, dependency, framework )) return WINE_PACKAGE_DEPENDENCY_NONE;
+
+    /* These candidates require selection rules beyond the concrete singleton. */
+    if (framework->architecture == PROCESSOR_ARCHITECTURE_NEUTRAL ||
+        *wine_package_string( framework, framework->resource_id )) return WINE_PACKAGE_DEPENDENCY_UNSUPPORTED;
+    return WINE_PACKAGE_DEPENDENCY_CONCRETE;
 }
 
 static inline BOOL wine_package_valid_name( const WCHAR *str, UINT min, UINT max )
@@ -471,9 +507,8 @@ static inline BOOL wine_package_graph_valid( const struct wine_package_graph *gr
             dependencies = wine_package_dependencies( head, &count );
             if (count != graph->count - 1) return FALSE;
         }
-        else if (data->architecture != head->architecture || data->architecture == PROCESSOR_ARCHITECTURE_NEUTRAL ||
-                 *wine_package_string( data, data->resource_id ) ||
-                 !wine_package_matches_dependency( head, &dependencies[i - 1], data )) return FALSE;
+        else if (wine_package_dependency_match( head, &dependencies[i - 1], data ) !=
+                 WINE_PACKAGE_DEPENDENCY_CONCRETE) return FALSE;
         offset = wine_package_graph_align( offset + data->size );
     }
     return offset == size;
@@ -491,6 +526,7 @@ static inline LONG wine_package_resolve_dependencies( HKEY key, const struct win
 {
     WCHAR full_name[PACKAGE_FULL_NAME_MAX_LENGTH + 1];
     const struct wine_package_dependency *dependencies;
+    enum wine_package_dependency_match match;
     struct wine_package_data *framework, **packages;
     UINT32 i, entries, resolved = 0;
     DWORD index, length;
@@ -519,19 +555,16 @@ static inline LONG wine_package_resolve_dependencies( HKEY key, const struct win
         if (status) break;
         status = wine_package_read( key, full_name, &framework );
         if (status) break;
-        if (!wine_package_is_framework( framework ) || (framework->architecture != package->architecture &&
-            framework->architecture != PROCESSOR_ARCHITECTURE_NEUTRAL))
+        if (!wine_package_is_framework( framework ))
         {
             HeapFree( heap, 0, framework );
             continue;
         }
         for (i = 0; i < entries; ++i)
         {
-            if (!wine_package_matches_dependency( package, &dependencies[i], framework )) continue;
-            /* Neutral and resource variants, and more than one eligible record,
-             * require graph selection rules beyond the concrete singleton. */
-            if (packages[i] || framework->architecture == PROCESSOR_ARCHITECTURE_NEUTRAL ||
-                *wine_package_string( framework, framework->resource_id )) unsupported = TRUE;
+            match = wine_package_dependency_match( package, &dependencies[i], framework );
+            if (match == WINE_PACKAGE_DEPENDENCY_NONE) continue;
+            if (packages[i] || match == WINE_PACKAGE_DEPENDENCY_UNSUPPORTED) unsupported = TRUE;
             else
             {
                 packages[i] = framework;
