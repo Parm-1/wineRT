@@ -3354,6 +3354,34 @@ static NTSTATUS get_appx_file_target( const struct wine_appx_recovery_view *view
     return STATUS_SUCCESS;
 }
 
+static NTSTATUS compare_appx_file_catalog( struct key *user, const struct wine_appx_recovery_view *view,
+                                          struct registry_value_change *catalog, struct key **parent,
+                                          unsigned int *depth )
+{
+    unsigned int access;
+    NTSTATUS status;
+    bool exists;
+    int index;
+
+    if ((status = open_appx_catalog( user, parent, depth ))) return status;
+    exists = *depth == ARRAY_SIZE(appx_catalog_path);
+    if (exists != !!(view->header.flags & WINE_APPX_RECOVERY_BEFORE_KEY)) return STATUS_TRANSACTIONAL_CONFLICT;
+    access = exists ? KEY_QUERY_VALUE | KEY_SET_VALUE : KEY_CREATE_SUB_KEY;
+    if (!check_object_access( NULL, &(*parent)->obj, &access )) return get_error();
+    catalog->name = (struct unicode_str){view->name, view->header.name_size};
+    catalog->before = (struct registry_value_image){view->header.before_type, view->header.before_size, view->before,
+                                                     !!(view->header.flags & WINE_APPX_RECOVERY_BEFORE_VALUE)};
+    catalog->after = (struct registry_value_image){REG_BINARY, view->header.after_size, view->after,
+                                                    !!(view->header.flags & WINE_APPX_RECOVERY_AFTER_VALUE)};
+    if (exists)
+    {
+        if (!registry_value_matches( find_value( *parent, catalog->name, &index ), &catalog->before ))
+            return STATUS_TRANSACTIONAL_CONFLICT;
+        catalog->key = *parent;
+    }
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS execute_appx_file_plan( struct save_branch_info *branch, const void *data, data_size_t size,
                                         data_size_t plan_size, enum registry_publication *publication )
 {
@@ -3365,13 +3393,11 @@ static NTSTATUS execute_appx_file_plan( struct save_branch_info *branch, const v
     struct wine_package_data *target = NULL;
     struct package_file_tree *tree = NULL;
     struct key *parent, *next;
-    const WCHAR *path, *end;
+    const WCHAR *path;
     const void *catalog_data;
-    unsigned int depth, access;
+    unsigned int depth;
     data_size_t catalog_size;
-    bool exists;
     NTSTATUS status;
-    int index;
 
     *publication = REGISTRY_UNPUBLISHED;
     if (!branch->checked_admitted || branch->load_incomplete || branch->appx_record.state == APPX_HIVE_MALFORMED)
@@ -3382,27 +3408,10 @@ static NTSTATUS execute_appx_file_plan( struct save_branch_info *branch, const v
     catalog_size = size - plan_size;
     if (!wine_appx_recovery_decode( catalog_data, catalog_size, &view ) || view.header.plan_size)
         return STATUS_INVALID_PARAMETER;
-    if ((status = open_appx_catalog( branch->key, &parent, &depth ))) return status;
-    exists = depth == ARRAY_SIZE(appx_catalog_path);
-    if (exists != !!(view.header.flags & WINE_APPX_RECOVERY_BEFORE_KEY)) return STATUS_TRANSACTIONAL_CONFLICT;
-
-    access = exists ? KEY_QUERY_VALUE | KEY_SET_VALUE : KEY_CREATE_SUB_KEY;
-    if (!check_object_access( NULL, &parent->obj, &access )) return get_error();
-    catalog.name = (struct unicode_str){view.name, view.header.name_size};
-    catalog.before = (struct registry_value_image){view.header.before_type, view.header.before_size, view.before,
-                                                  !!(view.header.flags & WINE_APPX_RECOVERY_BEFORE_VALUE)};
-    catalog.after = (struct registry_value_image){REG_BINARY, view.header.after_size, view.after,
-                                                 !!(view.header.flags & WINE_APPX_RECOVERY_AFTER_VALUE)};
-    if (exists)
-    {
-        if (!registry_value_matches( find_value( parent, catalog.name, &index ), &catalog.before ))
-            return STATUS_TRANSACTIONAL_CONFLICT;
-        catalog.key = parent;
-    }
+    if ((status = compare_appx_file_catalog( branch->key, &view, &catalog, &parent, &depth ))) return status;
     if ((status = get_appx_file_target( &view, &target ))) return status;
     path = wine_package_string( target, target->path );
-    for (end = path; *end; ++end) {}
-    if (!(tree = prepare_package_file_tree( data, plan_size, path, end - path )))
+    if (!(tree = prepare_package_file_tree( data, plan_size, path, wine_package_strlen( path ) )))
     {
         status = get_error();
         goto done;
@@ -3415,7 +3424,7 @@ static NTSTATUS execute_appx_file_plan( struct save_branch_info *branch, const v
         goto done;
     }
 
-    if (!exists)
+    if (!catalog.key)
     {
         for (; depth < ARRAY_SIZE(appx_catalog_path); ++depth)
         {
@@ -3440,12 +3449,40 @@ done:
     return status;
 }
 
-DECL_HANDLER(execute_appx_file_transaction)
+static struct save_branch_info *get_appx_file_branch( obj_handle_t handle )
 {
-    enum registry_publication publication = REGISTRY_UNPUBLISHED;
     struct save_branch_info *branch;
     struct key *user;
-    NTSTATUS status = STATUS_NOT_SUPPORTED;
+
+    if (current->token || !equal_sid( token_get_user( current->process->token ), &local_user_sid ))
+    {
+        set_error( STATUS_ACCESS_DENIED );
+        return NULL;
+    }
+    if (!(user = get_hkey_obj( handle, KEY_QUERY_VALUE | KEY_CREATE_SUB_KEY ))) return NULL;
+    if (!(branch = find_user_save_branch( user )) || branch->key != user)
+    {
+        set_error( STATUS_NOT_SUPPORTED );
+        branch = NULL;
+    }
+    release_object( user );
+    return branch;
+}
+
+static void appx_file_reply_state( const struct save_branch_info *branch, enum registry_publication publication,
+                                   unsigned int *out, unsigned int *state )
+{
+    if (branch->appx_record.size) *state |= APPX_REGISTRY_HAS_INTENT;
+    if (branch->sync_pending) *state |= APPX_REGISTRY_NEEDS_SYNC;
+    if (publication == REGISTRY_PUBLISHED_UNSYNCED) *out = APPX_REGISTRY_PUBLISHED_UNSYNCED;
+    else if (publication == REGISTRY_PUBLISHED_SYNCED) *out = APPX_REGISTRY_PUBLISHED_SYNCED;
+}
+
+DECL_HANDLER(execute_appx_file_transaction)
+{
+    enum registry_publication publication;
+    struct save_branch_info *branch;
+    NTSTATUS status;
 
     reply->cookie = APPX_REGISTRY_REPLY_COOKIE;
     reply->publication = APPX_REGISTRY_UNPUBLISHED;
@@ -3455,20 +3492,88 @@ DECL_HANDLER(execute_appx_file_transaction)
         set_error( STATUS_INVALID_PARAMETER );
         return;
     }
-    if (current->token || !equal_sid( token_get_user( current->process->token ), &local_user_sid ))
+    if (!(branch = get_appx_file_branch( req->user ))) return;
+    status = execute_appx_file_plan( branch, get_req_data(), get_req_data_size(), req->plan_size, &publication );
+    appx_file_reply_state( branch, publication, &reply->publication, &reply->state );
+    set_error( status );
+}
+
+static NTSTATUS rollback_appx_file_plan( struct save_branch_info *branch, obj_handle_t outside,
+                                         const obj_handle_t *handles, unsigned int count,
+                                         enum registry_publication *publication )
+{
+    const struct appx_hive_record *intent = &branch->appx_record;
+    struct appx_hive_record clear = {.state = APPX_HIVE_ADOPTED};
+    struct appx_file_intent_header header;
+    struct registry_value_change catalog = {0};
+    struct wine_appx_recovery_view view;
+    struct wine_package_data *target;
+    const unsigned char *file;
+    const WCHAR *path;
+    struct key *parent;
+    data_size_t remaining;
+    unsigned int depth;
+    NTSTATUS status;
+
+    *publication = REGISTRY_UNPUBLISHED;
+    if (!branch->checked_admitted || branch->load_incomplete || intent->state != APPX_HIVE_ADOPTED)
+        return STATUS_NOT_SUPPORTED;
+    if (!intent->size)
     {
-        set_error( STATUS_ACCESS_DENIED );
+        if (outside || count) return STATUS_TRANSACTIONAL_CONFLICT;
+        /* This settles a previously visible final decision without
+         * claiming any publication for this request. */
+        if (!sync_registered_branch( branch ))
+        {
+            file_set_error();
+            return get_error();
+        }
+        return STATUS_SUCCESS;
+    }
+    if (!count) return STATUS_INVALID_PARAMETER;
+    if (!intent->data || intent->size < sizeof(header) || intent->size > APPX_RECOVERY_MAX_BYTES)
+        return STATUS_DATA_ERROR;
+    memcpy( &header, intent->data, sizeof(header) );
+    remaining = intent->size - sizeof(header);
+    if (header.version != APPX_FILE_INTENT_VERSION || header.reserved || !header.file_size ||
+        header.file_size % 4 || header.file_size > remaining || header.catalog_size != remaining - header.file_size)
+        return STATUS_DATA_ERROR;
+    file = intent->data + sizeof(header);
+    if (!wine_appx_recovery_decode( file + header.file_size, header.catalog_size, &view ) || view.header.plan_size)
+        return STATUS_DATA_ERROR;
+    if ((status = compare_appx_file_catalog( branch->key, &view, &catalog, &parent, &depth ))) return status;
+    if ((status = get_appx_file_target( &view, &target ))) return status;
+    path = wine_package_string( target, target->path );
+    if (!sync_registered_branch( branch ))
+    {
+        file_set_error();
+        status = get_error();
+    }
+    else if (!restore_package_file_tree( file, header.file_size, path, wine_package_strlen( path ),
+                                         outside, handles, count )) status = get_error();
+    else status = publish_appx_hive_record( branch, NULL, &clear, publication );
+    free( target );
+    return status;
+}
+
+DECL_HANDLER(rollback_appx_file_transaction)
+{
+    enum registry_publication publication;
+    struct save_branch_info *branch;
+    data_size_t size = get_req_data_size();
+    NTSTATUS status;
+
+    reply->cookie = APPX_REGISTRY_REPLY_COOKIE;
+    reply->publication = APPX_REGISTRY_UNPUBLISHED;
+    reply->state = 0;
+    if (get_reply_max_size() || size % sizeof(obj_handle_t) ||
+        size > APPX_FILE_PLAN_MAX_ENTRIES * sizeof(obj_handle_t))
+    {
+        set_error( STATUS_INVALID_PARAMETER );
         return;
     }
-    if (!(user = get_hkey_obj( req->user, KEY_QUERY_VALUE | KEY_CREATE_SUB_KEY ))) return;
-    if ((branch = find_user_save_branch( user )) && branch->key == user)
-    {
-        status = execute_appx_file_plan( branch, get_req_data(), get_req_data_size(), req->plan_size, &publication );
-        if (branch->appx_record.size) reply->state |= APPX_REGISTRY_HAS_INTENT;
-        if (branch->sync_pending) reply->state |= APPX_REGISTRY_NEEDS_SYNC;
-        if (publication == REGISTRY_PUBLISHED_UNSYNCED) reply->publication = APPX_REGISTRY_PUBLISHED_UNSYNCED;
-        else if (publication == REGISTRY_PUBLISHED_SYNCED) reply->publication = APPX_REGISTRY_PUBLISHED_SYNCED;
-    }
-    release_object( user );
+    if (!(branch = get_appx_file_branch( req->user ))) return;
+    status = rollback_appx_file_plan( branch, req->outside, get_req_data(), size / sizeof(obj_handle_t), &publication );
+    appx_file_reply_state( branch, publication, &reply->publication, &reply->state );
     set_error( status );
 }

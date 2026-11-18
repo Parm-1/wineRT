@@ -312,9 +312,11 @@ void read_request( struct thread *thread )
     {
         if ((ret = read( get_unix_fd( thread->request_fd ), &thread->req,
                          sizeof(thread->req) )) != sizeof(thread->req)) goto error;
-        if ((thread->req.request_header.req == REQ_package_registry_transaction ||
-             thread->req.request_header.req == REQ_execute_appx_file_transaction) &&
-            thread->req.request_header.request_size > APPX_RECOVERY_MAX_BYTES)
+        if (((thread->req.request_header.req == REQ_package_registry_transaction ||
+              thread->req.request_header.req == REQ_execute_appx_file_transaction) &&
+             thread->req.request_header.request_size > APPX_RECOVERY_MAX_BYTES) ||
+            (thread->req.request_header.req == REQ_rollback_appx_file_transaction &&
+             thread->req.request_header.request_size > APPX_FILE_PLAN_MAX_ENTRIES * sizeof(obj_handle_t)))
         {
             fatal_protocol_error( thread, "oversized AppX transaction request\n" );
             return;

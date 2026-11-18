@@ -4436,6 +4436,7 @@ enum inproc_sync_type
 #define APPX_REGISTRY_NEEDS_SYNC        0x02
 #define APPX_REGISTRY_REPLY_COOKIE      0x58505041
 #define APPX_RECOVERY_MAX_BYTES         (16u * 1024u * 1024u)
+#define APPX_FILE_PLAN_MAX_ENTRIES       4096u
 
 /* Apply an authorized file plan and commit the fixed AppX catalog change. */
 @REQ(execute_appx_file_transaction)
@@ -4446,4 +4447,15 @@ enum inproc_sync_type
     unsigned int        cookie;
     unsigned int        publication;    /* final catalog publication only */
     unsigned int        state;          /* pending recovery or directory sync */
+@END
+
+/* Restore the current checked AppX intent using freshly reopened handles. */
+@REQ(rollback_appx_file_transaction)
+    obj_handle_t        user;           /* handle to the real user hive root */
+    obj_handle_t        outside;        /* reopened outside parent, when recorded */
+    VARARG(handles,appx_recovery);      /* object handles in recorded order */
+@REPLY
+    unsigned int        cookie;
+    unsigned int        publication;    /* intent retirement publication */
+    unsigned int        state;
 @END

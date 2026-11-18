@@ -26,7 +26,6 @@
 #include <wine/server_protocol.h>
 
 #define APPX_FILE_PLAN_VERSION          1u
-#define APPX_FILE_PLAN_MAX_ENTRIES      4096u
 #define APPX_FILE_PLAN_MAX_PATH         4095u
 #define APPX_FILE_PLAN_NO_PARENT        (~0u)
 #define APPX_FILE_PLAN_DIRECTORY        0x01u

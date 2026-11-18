@@ -6374,6 +6374,7 @@ struct package_registry_transaction_reply
 #define APPX_REGISTRY_NEEDS_SYNC        0x02
 #define APPX_REGISTRY_REPLY_COOKIE      0x58505041
 #define APPX_RECOVERY_MAX_BYTES         (16u * 1024u * 1024u)
+#define APPX_FILE_PLAN_MAX_ENTRIES       4096u
 
 
 struct execute_appx_file_transaction_request
@@ -6385,6 +6386,24 @@ struct execute_appx_file_transaction_request
     char __pad_20[4];
 };
 struct execute_appx_file_transaction_reply
+{
+    struct reply_header __header;
+    unsigned int        cookie;
+    unsigned int        publication;
+    unsigned int        state;
+    char __pad_20[4];
+};
+
+
+struct rollback_appx_file_transaction_request
+{
+    struct request_header __header;
+    obj_handle_t        user;
+    obj_handle_t        outside;
+    /* VARARG(handles,appx_recovery); */
+    char __pad_20[4];
+};
+struct rollback_appx_file_transaction_reply
 {
     struct reply_header __header;
     unsigned int        cookie;
@@ -6711,6 +6730,7 @@ enum request
     REQ_get_process_package_graph,
     REQ_package_registry_transaction,
     REQ_execute_appx_file_transaction,
+    REQ_rollback_appx_file_transaction,
     REQ_NB_REQUESTS
 };
 
@@ -7033,6 +7053,7 @@ union generic_request
     struct get_process_package_graph_request get_process_package_graph_request;
     struct package_registry_transaction_request package_registry_transaction_request;
     struct execute_appx_file_transaction_request execute_appx_file_transaction_request;
+    struct rollback_appx_file_transaction_request rollback_appx_file_transaction_request;
 };
 union generic_reply
 {
@@ -7353,8 +7374,9 @@ union generic_reply
     struct get_process_package_graph_reply get_process_package_graph_reply;
     struct package_registry_transaction_reply package_registry_transaction_reply;
     struct execute_appx_file_transaction_reply execute_appx_file_transaction_reply;
+    struct rollback_appx_file_transaction_reply rollback_appx_file_transaction_reply;
 };
 
-#define SERVER_PROTOCOL_VERSION 985
+#define SERVER_PROTOCOL_VERSION 986
 
 #endif /* __WINE_WINE_SERVER_PROTOCOL_H */
