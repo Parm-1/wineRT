@@ -78,10 +78,18 @@ C_ASSERT( sizeof(struct appx_file_intent_frame) == 8 );
 
 /* V3 has a physical tree table followed by a catalog retirement table.
  * A tree header precedes each aligned file plan or undo record. A binding
- * header precedes each comparison, padded to four bytes with zeros.
- * A tree's root_binding selects the catalog row for reopening its node 0. */
+ * header precedes each comparison, padded to four bytes with zeros, and
+ * its optional anchor. A tree's root_binding selects the catalog row
+ * for reopening its node 0. Only the undo's other rows carry anchors. */
 #define APPX_FILE_CONTAINED_INTENT_VERSION 3u
 #define APPX_FILE_CONTAINED_MAX_COUNT      4096u
+#define APPX_FILE_CONTAINED_ANCHOR_SIZE    148u
+
+enum appx_file_contained_mode
+{
+    APPX_FILE_CONTAINED_REQUEST,
+    APPX_FILE_CONTAINED_UNDO,
+};
 
 struct appx_file_contained_intent_header
 {
@@ -95,7 +103,7 @@ struct appx_file_contained_tree_header
 
 struct appx_file_contained_binding_header
 {
-    UINT32 comparison_size, tree_index, node_index, reserved;
+    UINT32 comparison_size, tree_index, node_index, anchor_size;
 };
 
 C_ASSERT( sizeof(struct appx_file_contained_intent_header) == 16 );
@@ -138,7 +146,7 @@ struct appx_file_contained_tree
 struct appx_file_contained_binding
 {
     struct appx_file_contained_binding_header header;
-    const void *comparison;
+    const void *comparison, *anchor;
 };
 
 static inline BOOL appx_file_plan_take( struct appx_file_plan_cursor *cursor, data_size_t size, const void **field )
@@ -261,9 +269,11 @@ static inline BOOL appx_file_contained_next_binding( struct appx_file_plan_curso
 
     if (next.index >= next.count || !appx_file_plan_take( &next, sizeof(decoded.header), &field )) return FALSE;
     memcpy( &decoded.header, field, sizeof(decoded.header) );
-    if (!decoded.header.comparison_size || decoded.header.reserved ||
+    if (!decoded.header.comparison_size ||
+        (decoded.header.anchor_size && decoded.header.anchor_size != APPX_FILE_CONTAINED_ANCHOR_SIZE) ||
         decoded.header.node_index >= APPX_FILE_CONTAINED_MAX_COUNT ||
-        !appx_file_plan_take( &next, decoded.header.comparison_size, &decoded.comparison )) return FALSE;
+        !appx_file_plan_take( &next, decoded.header.comparison_size, &decoded.comparison ) ||
+        !appx_file_plan_take( &next, decoded.header.anchor_size, &decoded.anchor )) return FALSE;
     ++next.index;
     *binding = decoded;
     *cursor = next;
@@ -272,9 +282,11 @@ static inline BOOL appx_file_contained_next_binding( struct appx_file_plan_curso
 
 /* The input stays immutable while any view is in use. The caller supplies
  * at least tree_count scratch elements, disjoint from the input and view.
- * The scratch can be reused after this call. File and comparison semantics,
+ * The scratch can be reused after this call. The trusted caller selects
+ * the request or undo grammar. File, comparison and anchor semantics,
  * including each tree's actual node count, belong to the consumers. */
-static inline BOOL appx_file_contained_begin( const void *data, data_size_t size, UINT16 *root_bindings,
+static inline BOOL appx_file_contained_begin( const void *data, data_size_t size,
+                                             enum appx_file_contained_mode mode, UINT16 *root_bindings,
                                              UINT32 root_capacity, struct appx_file_contained_view *view )
 {
     struct appx_file_contained_view decoded;
@@ -283,7 +295,8 @@ static inline BOOL appx_file_contained_begin( const void *data, data_size_t size
     struct appx_file_plan_cursor cursor;
     UINT32 i, roots_found = 0;
 
-    if (!appx_file_contained_read_header( data, size, &decoded.header ) ||
+    if ((mode != APPX_FILE_CONTAINED_REQUEST && mode != APPX_FILE_CONTAINED_UNDO) ||
+        !appx_file_contained_read_header( data, size, &decoded.header ) ||
         !root_bindings || root_capacity < decoded.header.tree_count) return FALSE;
 
     decoded.trees = (struct appx_file_plan_cursor){(const unsigned char *)data + sizeof(decoded.header),
@@ -301,9 +314,13 @@ static inline BOOL appx_file_contained_begin( const void *data, data_size_t size
     cursor = decoded.bindings;
     for (i = 0; i < decoded.header.retirement_count; ++i)
     {
+        BOOL designated;
+
         if (!appx_file_contained_next_binding( &cursor, &binding ) ||
             binding.header.tree_index >= decoded.header.tree_count) return FALSE;
-        if (root_bindings[binding.header.tree_index] != i) continue;
+        designated = root_bindings[binding.header.tree_index] == i;
+        if (!!binding.header.anchor_size != (mode == APPX_FILE_CONTAINED_UNDO && !designated)) return FALSE;
+        if (!designated) continue;
         if (binding.header.node_index) return FALSE;
         ++roots_found;
     }
