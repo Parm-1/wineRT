@@ -3265,7 +3265,8 @@ static NTSTATUS validate_appx_catalog_image( const struct wine_appx_recovery_vie
     if (!view->header.after_size) return STATUS_SUCCESS;
     if (!(value = memdup( view->after, view->header.after_size ))) return STATUS_NO_MEMORY;
     if (wine_package_validate( value, view->header.after_size ) &&
-        (value->format == WINE_PACKAGE_DATA_VERSION || value->format == WINE_PACKAGE_DATA_VERSION_2) &&
+        (value->format == WINE_PACKAGE_DATA_VERSION ||
+         (value->format == WINE_PACKAGE_DATA_VERSION_2 && !wine_package_is_implicit( value ))) &&
         wine_package_value_identity( view->name, value )) status = STATUS_SUCCESS;
     free( value );
     return status;
