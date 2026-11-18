@@ -3613,16 +3613,13 @@ static NTSTATUS describe_appx_file_plan( struct save_branch_info *branch, obj_ha
     if (branch->appx_record.state == APPX_HIVE_LEGACY)
     {
         if ((status = find_appx_child( branch->key, appx_recovery_key_name, &legacy ))) return status;
-        if (legacy)
-        {
-            if (!check_object_access( NULL, &legacy->obj, &access )) return get_error();
-            if (find_value( legacy, appx_prepared, &index ))
-            {
-                reply->state |= APPX_REGISTRY_HAS_INTENT;
-                return STATUS_NOT_SUPPORTED;
-            }
-        }
+        if (legacy && !check_object_access( NULL, &legacy->obj, &access )) return get_error();
         if ((status = open_appx_catalog( branch->key, &catalog, &depth ))) return status;
+        if (legacy && find_value( legacy, appx_prepared, &index ))
+        {
+            reply->state |= APPX_REGISTRY_HAS_INTENT;
+            return STATUS_RETRY;
+        }
         return branch->sync_pending ? STATUS_RETRY : STATUS_SUCCESS;
     }
     if (branch->appx_record.state != APPX_HIVE_ADOPTED) return STATUS_NOT_SUPPORTED;
