@@ -2633,32 +2633,50 @@ bool describe_package_file_record( const void *record, data_size_t size, const W
     return true;
 }
 
-/* The caller owns the admitted private record throughout this dispatch,
- * has checked catalog authority and synced any preceding publication, and
- * keeps the record pending on failure. Handles are in persisted order. */
-bool restore_package_file_tree( const void *record, data_size_t size, const WCHAR *catalog_path, size_t path_length,
-                                obj_handle_t outside, const obj_handle_t *handles, unsigned int count )
+struct package_tree_restore
+{
+    struct package_file_tree *tree;
+    struct package_file_restore entries[];
+};
+
+static void release_package_tree_restore( struct package_tree_restore *restore )
+{
+    release_package_file_tree( restore->tree );
+    free( restore );
+}
+
+/* The caller owns the admitted record throughout the dispatch. Bind and
+ * validate all supplied objects before changing the first descriptor. */
+static struct package_tree_restore *prepare_package_tree_restore( const void *record, data_size_t size,
+                                                                  const WCHAR *catalog_path, size_t path_length,
+                                                                  obj_handle_t outside, const obj_handle_t *handles,
+                                                                  unsigned int count )
 {
     struct package_file_record_view decoded;
     struct package_file_record_entry_view entry;
     struct package_file_tree *tree;
-    struct package_file_restore *restore, outside_image;
+    struct package_file_restore outside_image;
+    struct package_tree_restore *restore;
     size_t remaining = APPX_RECOVERY_MAX_BYTES;
     unsigned int i;
-    bool ok = false;
 
     if (!read_package_file_record( record, size, &decoded ))
     {
         set_error( STATUS_DATA_ERROR );
-        return false;
+        return NULL;
     }
     if (!handles || count != decoded.header.count || !!outside != decoded.header.has_outside)
     {
         set_error( STATUS_INVALID_PARAMETER );
-        return false;
+        return NULL;
     }
-    if (!(tree = alloc_package_file_tree( count ))) return false;
-    if (!(restore = mem_alloc( count * sizeof(*restore) ))) goto done;
+    if (!(tree = alloc_package_file_tree( count ))) return NULL;
+    if (!(restore = mem_alloc( sizeof(*restore) + count * sizeof(*restore->entries) )))
+    {
+        release_package_file_tree( tree );
+        return NULL;
+    }
+    restore->tree = tree;
     if (!match_package_file_record_path( &decoded, catalog_path, path_length, &tree->drive )) goto done;
     if (outside && (!prepare_package_file_restore( &decoded.outside, outside, &tree->outside, &outside_image ) ||
                     !retain_package_tree_image( &tree->outside, &remaining ))) goto done;
@@ -2672,34 +2690,56 @@ bool restore_package_file_tree( const void *record, data_size_t size, const WCHA
             goto done;
         }
         if (!set_package_tree_entry( tree, i, entry.entry.parent, entry.entry.flags, entry.path, entry.entry.path_size ) ||
-            !prepare_package_file_restore( &entry, handles[i], file, &restore[i] ) ||
+            !prepare_package_file_restore( &entry, handles[i], file, &restore->entries[i] ) ||
             !retain_package_tree_image( file, &remaining ) ||
-            !check_package_tree_cut( tree, i, !!restore[i].after_size )) goto done;
+            !check_package_tree_cut( tree, i, !!restore->entries[i].after_size )) goto done;
     }
     if (!index_package_tree( tree ) || !verify_package_file_tree_state( tree, false )) goto done;
 
-    for (i = count; i-- > 0;)
-    {
-        const struct package_file_restore *file = &restore[i];
-        const struct package_dacl_update update = {&file->original, file->after, file->after_size};
-
-        if (file->after_size && !update_package_file_dacl( tree->entries[i].file.unix_fd, &update, true )) goto done;
-    }
-
-    if (!verify_package_file_tree( tree, false )) goto done;
-    if (outside && !verify_package_file_state( &tree->outside, false )) goto done;
-    for (i = 0; i < count; ++i)
-    {
-        const struct package_file_image *original = &restore[i].original;
-
-        if (!verify_package_file_image( tree->entries[i].file.unix_fd, original, original->xattr_present,
-                                        original->xattr, original->xattr_size )) goto done;
-    }
-    ok = true;
+    return restore;
 
 done:
-    free( restore );
-    release_package_file_tree( tree );
+    release_package_tree_restore( restore );
+    return NULL;
+}
+
+static bool apply_package_tree_restore( struct package_tree_restore *restore )
+{
+    struct package_file_tree *tree = restore->tree;
+    unsigned int i;
+
+    for (i = tree->count; i-- > 0;)
+    {
+        const struct package_file_restore *file = &restore->entries[i];
+        const struct package_dacl_update update = {&file->original, file->after, file->after_size};
+
+        if (file->after_size && !update_package_file_dacl( tree->entries[i].file.unix_fd, &update, true )) return false;
+    }
+
+    if (!verify_package_file_tree( tree, false )) return false;
+    if (tree->outside.object && !verify_package_file_state( &tree->outside, false )) return false;
+    for (i = 0; i < tree->count; ++i)
+    {
+        const struct package_file_image *original = &restore->entries[i].original;
+
+        if (!verify_package_file_image( tree->entries[i].file.unix_fd, original, original->xattr_present,
+                                        original->xattr, original->xattr_size )) return false;
+    }
+    return true;
+}
+
+/* The caller has checked catalog authority and synced any preceding
+ * publication. Keep the record pending on failure. */
+bool restore_package_file_tree( const void *record, data_size_t size, const WCHAR *catalog_path, size_t path_length,
+                                obj_handle_t outside, const obj_handle_t *handles, unsigned int count )
+{
+    struct package_tree_restore *restore;
+    bool ok;
+
+    if (!(restore = prepare_package_tree_restore( record, size, catalog_path, path_length, outside, handles, count )))
+        return false;
+    ok = apply_package_tree_restore( restore );
+    release_package_tree_restore( restore );
     return ok;
 }
 
