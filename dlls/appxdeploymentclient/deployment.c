@@ -1321,15 +1321,12 @@ static void release_package_directories( struct package_directory *directories )
     }
 }
 
-/* Until removal services dependencies, retain the existing catalog and DACL
- * when any participant has a format the removal transaction cannot handle. */
-static const struct wine_package_data *get_removable_registration( const struct package_registry_value *value,
-                                                                   const WCHAR *name )
+static const struct wine_package_data *get_package_registration( const struct package_registry_value *value,
+                                                                 const WCHAR *name )
 {
     const struct wine_package_data *data = (const struct wine_package_data *)value->data;
 
     if (!value->present || value->type != REG_BINARY || !wine_package_validate( data, value->size ) ||
-        (data->format != WINE_PACKAGE_DATA_VERSION && data->format != WINE_PACKAGE_DATA_VERSION_2) ||
         !wine_package_value_identity( name, data )) return NULL;
     return data;
 }
@@ -1361,7 +1358,10 @@ static HRESULT find_package_survivor( HKEY key, const WCHAR *removed,
         if (status) return HRESULT_FROM_WIN32( status );
         if (!wcsicmp( name, removed )) continue;
         if ((status = read_registry_value( key, name, &value ))) return HRESULT_FROM_WIN32( status );
-        if (!(data = get_removable_registration( &value, name ))) hr = HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
+        /* A framework removal may affect a dependent outside its family. */
+        if (!(data = get_package_registration( &value, name )) ||
+            (wine_package_is_framework( target ) && data->format == WINE_PACKAGE_DATA_VERSION_3))
+            hr = HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
         else if (wcsicmp( wine_package_string( target, target->name ), wine_package_string( data, data->name ) ) ||
                  wcsicmp( wine_package_string( target, target->publisher_id ),
                            wine_package_string( data, data->publisher_id ) )) hr = S_OK;
@@ -1402,7 +1402,9 @@ static HRESULT remove_package( HKEY user, const WCHAR *name )
     if (status) return HRESULT_FROM_WIN32( status );
     if (!(status = read_registry_value( key, name, &before )) && !before.present)
         status = ERROR_INSTALL_PACKAGE_NOT_FOUND;
-    if (!status && !(data = get_removable_registration( &before, name ))) status = ERROR_INVALID_DATA;
+    /* Dependency servicing still gates removal of the dependent itself. */
+    if (!status && (!(data = get_package_registration( &before, name )) ||
+                    data->format == WINE_PACKAGE_DATA_VERSION_3)) status = ERROR_INVALID_DATA;
     if (status)
     {
         hr = HRESULT_FROM_WIN32( status );
