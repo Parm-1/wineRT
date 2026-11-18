@@ -1388,18 +1388,29 @@ static BOOL same_framework_payload( const struct wine_package_data *left, const 
            !memcmp( (const BYTE *)left + strings, (const BYTE *)right + strings, left->size - strings );
 }
 
-/* These transitions retain both the catalog path and its registration ACL. */
+/* The publisher and family spelling feed dependency matching and ACLs. */
+static BOOL same_framework_identity( const struct wine_package_data *left, const struct wine_package_data *right )
+{
+    return left->architecture == right->architecture && left->version == right->version &&
+           !wcscmp( wine_package_string( left, left->name ), wine_package_string( right, right->name ) ) &&
+           !wcscmp( wine_package_string( left, left->publisher ), wine_package_string( right, right->publisher ) ) &&
+           !wcscmp( wine_package_string( left, left->resource_id ), wine_package_string( right, right->resource_id ) ) &&
+           !wcscmp( wine_package_string( left, left->publisher_id ), wine_package_string( right, right->publisher_id ) );
+}
+
+/* A metadata update retains the live directory and its registration ACL. */
 static HRESULT transact_framework_state( HKEY user, const WCHAR *name, const struct wine_package_data *after,
-                                         const struct package_registry_value *before )
+                                         HANDLE retained, const struct package_registry_value *before )
 {
     PSECURITY_DESCRIPTOR sd = NULL;
     PACL original = NULL, replacement = NULL;
-    HANDLE directory;
+    HANDLE directory = retained;
     BOOL changed;
     HRESULT hr;
     DWORD status;
 
-    if (FAILED(hr = open_package_directory( wine_package_string( after, after->path ), &directory ))) return hr;
+    if (!directory && FAILED(hr = open_package_directory( wine_package_string( after, after->path ), &directory )))
+        return hr;
     status = GetSecurityInfo( directory, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, &original, NULL, &sd );
     hr = HRESULT_FROM_WIN32( status );
     if (SUCCEEDED(hr) &&
@@ -1410,12 +1421,36 @@ static HRESULT transact_framework_state( HKEY user, const WCHAR *name, const str
     }
     free( replacement );
     LocalFree( sd );
-    CloseHandle( directory );
+    if (!retained) CloseHandle( directory );
+    return hr;
+}
+
+static HRESULT refresh_framework_registration( HKEY user, const WCHAR *name, const struct wine_package_data *old,
+                                                const struct wine_package_data *data,
+                                                const struct package_registry_value *before )
+{
+    FILE_OBJECTID_BUFFER old_id, new_id;
+    HANDLE old_directory = NULL, new_directory = NULL;
+    HRESULT hr;
+
+    if (FAILED(hr = open_package_directory( wine_package_string( old, old->path ), &old_directory )) ||
+        FAILED(hr = open_package_directory( wine_package_string( data, data->path ), &new_directory )) ||
+        FAILED(hr = package_directory_id( old_directory, &old_id )) ||
+        FAILED(hr = package_directory_id( new_directory, &new_id ))) goto done;
+
+    /* The checked file plan binds the new catalog path back to the held old
+     * object. A different object would also require retiring the old ACL. */
+    if (memcmp( old_id.ObjectId, new_id.ObjectId, sizeof(old_id.ObjectId) )) hr = E_NOTIMPL;
+    else hr = transact_framework_state( user, name, data, old_directory, before );
+
+done:
+    if (new_directory) CloseHandle( new_directory );
+    if (old_directory) CloseHandle( old_directory );
     return hr;
 }
 
 static HRESULT check_package_registration( HKEY key, const WCHAR *name, const struct wine_package_data *data,
-                                           const struct wine_package_data *old )
+                                           const struct wine_package_data *old, BOOL refresh )
 {
     WCHAR registered_name[PACKAGE_FULL_NAME_MAX_LENGTH + 1];
     struct wine_package_data *registered, **dependencies;
@@ -1437,11 +1472,11 @@ static HRESULT check_package_registration( HKEY key, const WCHAR *name, const st
         if ((data->format == WINE_PACKAGE_DATA_VERSION_3 || registered->format == WINE_PACKAGE_DATA_VERSION_3) &&
             !wine_package_names_equal( name, registered_name ) && same_package_family( data, registered ))
             hr = E_NOTIMPL;
-        else if (package_may_depend_on( registered, data ))
+        else if (package_may_depend_on( registered, data ) || (old && package_may_depend_on( registered, old )))
         {
-            /* A new eligible framework would change or make an existing
-             * consumer's binding ambiguous. Only exact payloads can retry. */
-            if (!old) hr = E_NOTIMPL;
+            /* A new eligible framework or a changed payload can change an
+             * existing binding. Only exact payloads can retry in that case. */
+            if (!old || refresh) hr = E_NOTIMPL;
             else if (SUCCEEDED(hr = resolve_package_graph( key, registered, &dependencies, &count )))
             {
                 if (!graph_binds_framework( dependencies, count, old )) hr = HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
@@ -1461,6 +1496,7 @@ static HRESULT register_package( HKEY user, const WCHAR *name, const struct wine
 {
     struct package_registry_value before = {0};
     const struct wine_package_data *old = NULL;
+    BOOL refresh = FALSE;
     HKEY key = NULL;
     LONG status;
     HRESULT hr;
@@ -1478,15 +1514,24 @@ static HRESULT register_package( HKEY user, const WCHAR *name, const struct wine
             goto done;
         }
         if (old->format != data->format ||
-            (data->format == WINE_PACKAGE_DATA_VERSION_3 && !same_package_record( data, old )) ||
-            (wine_package_is_framework( data ) && !same_framework_payload( data, old )))
+            (data->format == WINE_PACKAGE_DATA_VERSION_3 && !same_package_record( data, old )))
         {
             hr = E_NOTIMPL;
             goto done;
         }
+        if (wine_package_is_framework( data ) && !same_framework_payload( data, old ))
+        {
+            if (wine_package_is_implicit( old ) || !same_framework_identity( old, data ))
+            {
+                hr = E_NOTIMPL;
+                goto done;
+            }
+            refresh = TRUE;
+        }
     }
-    if (FAILED(hr = check_package_registration( key, name, data, old ))) goto done;
-    if (old && wine_package_is_implicit( old )) hr = transact_framework_state( user, name, data, &before );
+    if (FAILED(hr = check_package_registration( key, name, data, old, refresh ))) goto done;
+    if (refresh) hr = refresh_framework_registration( user, name, old, data, &before );
+    else if (old && wine_package_is_implicit( old )) hr = transact_framework_state( user, name, data, NULL, &before );
     else hr = transact_package_registration( user, name, data, NULL, TRUE, TRUE, !!key, &before );
 
 done:
@@ -1679,7 +1724,7 @@ static HRESULT remove_package( HKEY user, const WCHAR *name )
             }
             memcpy( implicit, data, data->size );
             memcpy( (BYTE *)implicit + offsetof(struct wine_package_data, applications), &flags, sizeof(flags) );
-            hr = transact_framework_state( user, name, implicit, &before );
+            hr = transact_framework_state( user, name, implicit, NULL, &before );
             free( implicit );
             goto done;
         }
