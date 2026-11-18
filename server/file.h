@@ -281,6 +281,20 @@ struct package_file_restore_parcel
  * retain its recovery journal on failure, including after partial writes. */
 extern bool restore_package_file_trees( const struct package_file_restore_parcel *parcels, unsigned int count );
 
+struct package_file_restore_binding
+{
+    const WCHAR *catalog_path;
+    size_t path_length;
+    unsigned int tree_index, node_index;
+    struct package_file_identity anchor;
+};
+
+/* Non-designated V3 bindings are already checked against the pending
+ * catalog. Paths and bindings stay valid through restore verification. */
+extern bool restore_contained_package_file_trees( const struct package_file_restore_parcel *parcels,
+                                                  unsigned int count, const struct package_file_restore_binding *bindings,
+                                                  unsigned int binding_count );
+
 /* file mapping functions */
 
 struct memory_view;
