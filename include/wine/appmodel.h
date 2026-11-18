@@ -275,7 +275,7 @@ static inline BOOL wine_package_entry_point( const WCHAR *str )
     return !*str && !*expected;
 }
 
-static inline BOOL wine_package_validate_data( const struct wine_package_data *data, SIZE_T size )
+static inline BOOL wine_package_validate( const struct wine_package_data *data, SIZE_T size )
 {
     const struct wine_package_dependency *dependencies;
     const WCHAR *name, *publisher, *publisher_id, *resource_id, *path;
@@ -331,15 +331,6 @@ static inline BOOL wine_package_validate_data( const struct wine_package_data *d
             if (wine_package_names_equal( name, wine_package_string( data, dependencies[j].name ) )) return FALSE;
     }
     return TRUE;
-}
-
-/* Dependency declarations are decoded before registration, but the catalog
- * only accepts formats whose complete graph it can currently expose. */
-static inline BOOL wine_package_validate( const struct wine_package_data *data, SIZE_T size )
-{
-    return size >= offsetof(struct wine_package_data, applications) &&
-           (data->format == WINE_PACKAGE_DATA_VERSION || data->format == WINE_PACKAGE_DATA_VERSION_2) &&
-           wine_package_validate_data( data, size );
 }
 
 /* Bind a catalog value to the identity serialized by the manifest producer.
@@ -471,7 +462,7 @@ static inline BOOL wine_package_graph_valid( const struct wine_package_graph *gr
         if (offset > size || size - offset < offsetof(struct wine_package_data, applications) ||
             graph->offsets[i] != offset) return FALSE;
         data = wine_package_graph_entry( graph, i );
-        if (data->size > size - offset || !wine_package_validate_data( data, data->size ) ||
+        if (data->size > size - offset || !wine_package_validate( data, data->size ) ||
             wine_package_is_framework( data ) != !!i) return FALSE;
         if (!i)
         {

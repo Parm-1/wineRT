@@ -22,6 +22,7 @@
 #include "weakref.h"
 #include "appmodel.h"
 #include "winreg.h"
+#include "sddl.h"
 #include "wine/appmodel.h"
 #include "wine/debug.h"
 
@@ -300,6 +301,7 @@ struct dependency_state
 {
     LONG64 revision;
     LONG ref;
+    UINT32 count;
 };
 
 struct package
@@ -309,6 +311,7 @@ struct package
     struct package_id *id;
     struct wine_package_data *data;
     const struct wine_package_graph *graph; /* validated snapshot, owned by the process */
+    struct wine_package_data **registered_dependencies; /* owned snapshots for a registered lookup */
     struct dependency_state *dependencies;
 };
 
@@ -467,18 +470,22 @@ static ULONG WINAPI package_AddRef( IPackage *iface )
     return weak_reference_strong_add_ref( &impl_from_IPackage( iface )->weak_reference_source );
 }
 
+static void package_destroy( struct package *impl )
+{
+    IPackageId_Release( &impl->id->IPackageId_iface );
+    if (impl->registered_dependencies)
+        wine_package_release_dependencies( impl->registered_dependencies, impl->dependencies->count );
+    dependency_state_release( impl->dependencies );
+    HeapFree( GetProcessHeap(), 0, impl->data );
+    free( impl );
+}
+
 static ULONG WINAPI package_Release( IPackage *iface )
 {
     struct package *impl = impl_from_IPackage( iface );
     ULONG ref = weak_reference_strong_release( &impl->weak_reference_source );
 
-    if (!ref)
-    {
-        IPackageId_Release( &impl->id->IPackageId_iface );
-        dependency_state_release( impl->dependencies );
-        HeapFree( GetProcessHeap(), 0, impl->data );
-        free( impl );
-    }
+    if (!ref) package_destroy( impl );
     return ref;
 }
 
@@ -564,10 +571,33 @@ static const struct IPackageVtbl package_vtbl =
     package_get_Dependencies,
 };
 
+/* The deployment mutex protects catalog throughout selection. A lookup of
+ * this process's head uses the graph already chosen at activation. */
+static HRESULT package_init_dependencies( struct package *impl, const struct wine_package_data *data,
+                                          const struct wine_package_graph *graph, HKEY catalog )
+{
+    struct dependency_state *state;
+    LONG status;
+
+    if (graph ? graph->count == 1 : data->format != WINE_PACKAGE_DATA_VERSION_3) return S_OK;
+    if (!(state = calloc( 1, sizeof(*state) ))) return E_OUTOFMEMORY;
+    state->ref = 1;
+    impl->dependencies = state;
+    if (graph)
+    {
+        impl->graph = graph;
+        state->count = graph->count - 1;
+    }
+    else if ((status = wine_package_resolve_dependencies( catalog, data, &impl->registered_dependencies,
+                                                          &state->count )))
+        return HRESULT_FROM_WIN32( status );
+    return S_OK;
+}
+
 /* Transfers the registry snapshot on success. The Id object owns its strings
  * independently, so callers can retain it after releasing the Package. */
 static HRESULT package_create( const WCHAR *full_name, struct wine_package_data *data,
-                               const struct wine_package_graph *graph, IPackage **out )
+                               const struct wine_package_graph *graph, HKEY catalog, IPackage **out )
 {
     WCHAR family[PACKAGE_FAMILY_NAME_MAX_LENGTH + 1];
     const WCHAR *strings[ID_STRING_COUNT];
@@ -591,6 +621,7 @@ static HRESULT package_create( const WCHAR *full_name, struct wine_package_data 
         free( impl );
         return hr;
     }
+    impl->id = id;
     strings[ID_NAME] = wine_package_string( data, data->name );
     strings[ID_PUBLISHER] = wine_package_string( data, data->publisher );
     strings[ID_RESOURCE] = wine_package_string( data, data->resource_id );
@@ -600,40 +631,23 @@ static HRESULT package_create( const WCHAR *full_name, struct wine_package_data 
     strings[ID_FAMILY_NAME] = family;
     for (i = 0; i < ARRAY_SIZE(strings); ++i)
         if (FAILED(hr = WindowsCreateString( strings[i], wcslen( strings[i] ), &id->strings[i] )))
-        {
-            IPackageId_Release( &id->IPackageId_iface );
-            free( impl );
-            return hr;
-        }
+            goto failed;
     id->version.Major = data->version >> 48;
     id->version.Minor = data->version >> 32;
     id->version.Build = data->version >> 16;
     id->version.Revision = data->version;
     id->architecture = data->architecture;
     impl->IPackage_iface.lpVtbl = &package_vtbl;
-    impl->id = id;
-    impl->data = data;
-    impl->graph = graph;
-    if (graph && graph->count > 1)
-    {
-        if (!(impl->dependencies = calloc( 1, sizeof(*impl->dependencies) )))
-        {
-            IPackageId_Release( &id->IPackageId_iface );
-            free( impl );
-            return E_OUTOFMEMORY;
-        }
-        impl->dependencies->ref = 1;
-    }
+    if (FAILED(hr = package_init_dependencies( impl, data, graph, catalog ))) goto failed;
     if (FAILED(hr = weak_reference_source_init( &impl->weak_reference_source,
-            (IUnknown *)&impl->IPackage_iface )))
-    {
-        IPackageId_Release( &id->IPackageId_iface );
-        dependency_state_release( impl->dependencies );
-        free( impl );
-        return hr;
-    }
+            (IUnknown *)&impl->IPackage_iface ))) goto failed;
+    impl->data = data;
     *out = &impl->IPackage_iface;
     return S_OK;
+
+failed:
+    package_destroy( impl );
+    return hr;
 }
 
 static LONG package_record_full_name( const struct wine_package_data *data, WCHAR *name )
@@ -656,7 +670,7 @@ static HRESULT package_from_graph_record( const struct wine_package_data *record
     if ((status = package_record_full_name( record, name ))) return HRESULT_FROM_WIN32( status );
     if (!(data = HeapAlloc( GetProcessHeap(), 0, record->size ))) return E_OUTOFMEMORY;
     memcpy( data, record, record->size );
-    if (FAILED(hr = package_create( name, data, graph, out ))) HeapFree( GetProcessHeap(), 0, data );
+    if (FAILED(hr = package_create( name, data, graph, NULL, out ))) HeapFree( GetProcessHeap(), 0, data );
     return hr;
 }
 
@@ -670,14 +684,64 @@ HRESULT WINAPI __wine_get_current_package( IPackage **out )
     return package_from_graph_record( wine_package_graph_entry( graph, 0 ), graph, out );
 }
 
-static const struct wine_package_graph *package_graph_for_name( const WCHAR *name )
+struct package_catalog
 {
-    const struct wine_package_graph *graph = __wine_get_process_package_graph();
-    WCHAR current[PACKAGE_FULL_NAME_MAX_LENGTH + 1];
+    HANDLE mutex;
+    HKEY key;
+    const struct wine_package_graph *process_graph;
+    WCHAR process_head[PACKAGE_FULL_NAME_MAX_LENGTH + 1];
+};
 
-    if (!graph || package_record_full_name( wine_package_graph_entry( graph, 0 ), current ) ||
-        wcsicmp( current, name )) return NULL;
-    return graph;
+static const struct wine_package_graph *package_graph_for_name( const struct package_catalog *catalog,
+                                                                const WCHAR *name )
+{
+    if (catalog->process_graph && !wcsicmp( catalog->process_head, name )) return catalog->process_graph;
+    return NULL;
+}
+
+static void close_package_catalog( struct package_catalog *catalog )
+{
+    if (catalog->key) RegCloseKey( catalog->key );
+    release_package_deployment_mutex( catalog->mutex );
+}
+
+static HRESULT open_package_catalog( struct package_catalog *catalog )
+{
+    struct { TOKEN_USER user; BYTE sid[SECURITY_MAX_SID_SIZE]; } caller, process;
+    const struct wine_package_graph *graph = __wine_get_process_package_graph();
+    WCHAR *sid;
+    HKEY user, key;
+    DWORD size;
+    LONG status;
+    HRESULT hr;
+
+    catalog->key = NULL;
+    catalog->process_graph = NULL;
+    /* Bind the registry path and process-graph comparison to the same caller. */
+    if (!GetTokenInformation( GetCurrentThreadEffectiveToken(), TokenUser, &caller, sizeof(caller), &size ) ||
+        !ConvertSidToStringSidW( caller.user.User.Sid, &sid )) return HRESULT_FROM_WIN32( GetLastError() );
+    if (graph && GetTokenInformation( GetCurrentProcessToken(), TokenUser, &process, sizeof(process), &size ) &&
+        EqualSid( caller.user.User.Sid, process.user.User.Sid ) &&
+        !package_record_full_name( wine_package_graph_entry( graph, 0 ), catalog->process_head ))
+        catalog->process_graph = graph;
+
+    status = RegOpenKeyExW( HKEY_USERS, sid, 0, KEY_READ, &user );
+    LocalFree( sid );
+    if (status) return HRESULT_FROM_WIN32( status );
+
+    hr = acquire_package_deployment_mutex( &catalog->mutex );
+    if (SUCCEEDED(hr))
+    {
+        status = RegOpenKeyExW( user, WINE_PACKAGE_REGISTRY_KEY, 0, KEY_QUERY_VALUE, &key );
+        if (!status) catalog->key = key;
+        else if (status != ERROR_FILE_NOT_FOUND)
+        {
+            release_package_deployment_mutex( catalog->mutex );
+            hr = HRESULT_FROM_WIN32( status );
+        }
+    }
+    RegCloseKey( user );
+    return hr;
 }
 
 HRESULT package_lookup( HSTRING name, IPackage **out )
@@ -686,7 +750,7 @@ HRESULT package_lookup( HSTRING name, IPackage **out )
     struct wine_package_data *data;
     BOOL embedded;
     UINT32 size = 0;
-    HKEY key;
+    struct package_catalog catalog;
     LONG status;
     HRESULT hr;
 
@@ -696,15 +760,18 @@ HRESULT package_lookup( HSTRING name, IPackage **out )
         return E_INVALIDARG;
     if (FAILED(hr = WindowsStringHasEmbeddedNull( name, &embedded ))) return hr;
     if (embedded || PackageIdFromFullName( full_name, 0, &size, NULL ) != ERROR_INSUFFICIENT_BUFFER) return E_INVALIDARG;
-    status = RegOpenKeyExW( HKEY_CURRENT_USER, WINE_PACKAGE_REGISTRY_KEY, 0, KEY_QUERY_VALUE, &key );
-    if (status == ERROR_FILE_NOT_FOUND) return S_OK;
-    if (status) return HRESULT_FROM_WIN32( status );
-    status = wine_package_read( key, full_name, &data );
-    RegCloseKey( key );
-    if (status == ERROR_FILE_NOT_FOUND) return S_OK;
-    if (status) return HRESULT_FROM_WIN32( status );
-    hr = package_create( full_name, data, package_graph_for_name( full_name ), out );
-    if (FAILED(hr)) HeapFree( GetProcessHeap(), 0, data );
+    if (FAILED(hr = open_package_catalog( &catalog ))) return hr;
+    if (catalog.key)
+    {
+        status = wine_package_read( catalog.key, full_name, &data );
+        if (!status)
+        {
+            hr = package_create( full_name, data, package_graph_for_name( &catalog, full_name ), catalog.key, out );
+            if (FAILED(hr)) HeapFree( GetProcessHeap(), 0, data );
+        }
+        else if (status != ERROR_FILE_NOT_FOUND) hr = HRESULT_FROM_WIN32( status );
+    }
+    close_package_catalog( &catalog );
     return hr;
 }
 
@@ -1069,7 +1136,7 @@ static const struct IVectorView_PackageVtbl view_vtbl =
 static HRESULT packages_dependency_view( struct package *package, IVectorView_Package **out )
 {
     const struct wine_package_graph *graph = package->graph;
-    UINT32 count = graph ? graph->count - 1 : 0;
+    UINT32 count = package->dependencies ? package->dependencies->count : 0;
     struct packages *impl;
     HRESULT hr;
 
@@ -1086,7 +1153,8 @@ static HRESULT packages_dependency_view( struct package *package, IVectorView_Pa
     }
     while (impl->count < count)
     {
-        const struct wine_package_data *record = wine_package_graph_entry( graph, impl->count + 1 );
+        const struct wine_package_data *record = graph ? wine_package_graph_entry( graph, impl->count + 1 )
+                                                       : package->registered_dependencies[impl->count];
 
         if (FAILED(hr = package_from_graph_record( record, NULL, &impl->items[impl->count] )))
         {
@@ -1116,7 +1184,7 @@ HRESULT packages_enumerate( HSTRING name, HSTRING publisher, HSTRING family, IIt
     IPackage *package, **items;
     DWORD index, length;
     BOOL embedded;
-    HKEY key;
+    struct package_catalog catalog;
     LONG status;
     HRESULT hr;
 
@@ -1131,25 +1199,18 @@ HRESULT packages_enumerate( HSTRING name, HSTRING publisher, HSTRING family, IIt
     if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
     impl->IIterable_Package_iface.lpVtbl = &packages_vtbl;
     impl->ref = 1;
-    status = RegOpenKeyExW( HKEY_CURRENT_USER, WINE_PACKAGE_REGISTRY_KEY, 0, KEY_QUERY_VALUE, &key );
-    if (status == ERROR_FILE_NOT_FOUND) goto success;
-    if (status)
-    {
-        hr = HRESULT_FROM_WIN32( status );
-        goto failed;
-    }
-    hr = S_OK;
-    for (index = 0;; ++index)
+    if (FAILED(hr = open_package_catalog( &catalog ))) goto failed;
+    for (index = 0; catalog.key; ++index)
     {
         length = ARRAY_SIZE(full_name);
-        status = RegEnumValueW( key, index, full_name, &length, NULL, NULL, NULL, NULL );
+        status = RegEnumValueW( catalog.key, index, full_name, &length, NULL, NULL, NULL, NULL );
         if (status == ERROR_NO_MORE_ITEMS) break;
         if (status)
         {
             hr = HRESULT_FROM_WIN32( status );
             break;
         }
-        status = wine_package_read( key, full_name, &data );
+        status = wine_package_read( catalog.key, full_name, &data );
         if (status == ERROR_FILE_NOT_FOUND) continue;
         if (status)
         {
@@ -1179,15 +1240,14 @@ HRESULT packages_enumerate( HSTRING name, HSTRING publisher, HSTRING family, IIt
             capacity = next_capacity;
             impl->items = items;
         }
-        if (FAILED(hr = package_create( full_name, data, package_graph_for_name( full_name ), &package ))) break;
+        if (FAILED(hr = package_create( full_name, data, package_graph_for_name( &catalog, full_name ), catalog.key, &package ))) break;
         data = NULL;
         impl->items[impl->count++] = package;
     }
-    RegCloseKey( key );
+    close_package_catalog( &catalog );
     HeapFree( GetProcessHeap(), 0, data );
     if (FAILED(hr)) goto failed;
 
-success:
     *out = &impl->IIterable_Package_iface;
     return S_OK;
 failed:
