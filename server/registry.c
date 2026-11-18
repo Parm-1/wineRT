@@ -3431,20 +3431,6 @@ struct appx_file_intent_header
 
 C_ASSERT( sizeof(struct appx_file_intent_header) == 16 );
 
-#define APPX_FILE_BATCH_INTENT_VERSION 2u
-struct appx_file_batch_intent_header
-{
-    UINT32 version, tree_count, reserved0, reserved1;
-};
-
-struct appx_file_intent_frame
-{
-    UINT32 file_size, catalog_size;
-};
-
-C_ASSERT( sizeof(struct appx_file_batch_intent_header) == 16 );
-C_ASSERT( sizeof(struct appx_file_intent_frame) == 8 );
-
 static NTSTATUS create_appx_file_intent( const struct package_file_tree *tree, const void *catalog,
                                          data_size_t catalog_size, struct appx_hive_record *intent )
 {

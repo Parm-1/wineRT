@@ -44,8 +44,8 @@ struct package_plan_entry
 struct package_plan
 {
     struct package_plan_entry *entries;
-    unsigned int count, capacity;
-    size_t retained_bytes;
+    unsigned int count, capacity, max_entries;
+    size_t retained_bytes, max_retained_bytes;
     HANDLE outside;
     PSECURITY_DESCRIPTOR outside_sd;
 };
@@ -191,10 +191,10 @@ static NTSTATUS append_plan_entry( struct package_plan *plan, const struct packa
 
     if (entry->projected) size += GetSecurityDescriptorLength( entry->projected );
     if (entry->path) size += strlen( entry->path ) + 1;
-    if (size > APPX_RECOVERY_MAX_BYTES - plan->retained_bytes) return STATUS_BUFFER_OVERFLOW;
+    if (size > plan->max_retained_bytes - plan->retained_bytes) return STATUS_BUFFER_OVERFLOW;
     if (plan->count == plan->capacity)
     {
-        unsigned int capacity = min( APPX_FILE_PLAN_MAX_ENTRIES, plan->capacity ? 2 * plan->capacity : 16 );
+        unsigned int capacity = min( plan->max_entries, plan->capacity ? 2 * plan->capacity : 16 );
         struct package_plan_entry *entries;
 
         if (plan->count == capacity) return STATUS_BUFFER_OVERFLOW;
@@ -475,7 +475,8 @@ HRESULT execute_package_file_plan( HKEY user, const struct wine_package_data *da
                                    BOOL add, BOOL edit_acl,
                                    const void *catalog, UINT32 catalog_size )
 {
-    struct package_plan plan = {0};
+    struct package_plan plan = {.max_entries = APPX_FILE_PLAN_MAX_ENTRIES,
+                                .max_retained_bytes = APPX_RECOVERY_MAX_BYTES};
     struct plan_buffer buffer = {0};
     NTSTATUS status;
     HRESULT hr;
@@ -505,6 +506,80 @@ HRESULT execute_package_file_plan( HKEY user, const struct wine_package_data *da
     free( buffer.data );
     release_plan( &plan );
     return HRESULT_FROM_WIN32( RtlNtStatusToDosError( status ) );
+}
+
+HRESULT execute_package_file_batch( HKEY user, const struct package_file_edit *edits, unsigned int count )
+{
+    const struct appx_file_batch_intent_header header = {APPX_FILE_BATCH_INTENT_VERSION, count, 0, 0};
+    unsigned int i, entries_left = APPX_FILE_PLAN_MAX_ENTRIES;
+    size_t retained_left = APPX_RECOVERY_MAX_BYTES, outside_size;
+    struct plan_buffer buffer = {0};
+    struct package_plan *plans;
+    NTSTATUS status;
+    HRESULT hr;
+
+    if (!edits || count < 2 || count > APPX_FILE_PLAN_MAX_ENTRIES) return E_INVALIDARG;
+    if (!(plans = calloc( count, sizeof(*plans) ))) return E_OUTOFMEMORY;
+    if ((status = append_plan_data( &buffer, &header, sizeof(header) ))) goto from_status;
+    for (i = 0; i < count; ++i)
+    {
+        const struct package_file_edit *edit = &edits[i];
+        struct appx_file_intent_frame frame = {.catalog_size = edit->catalog_size};
+        data_size_t offset = buffer.size;
+        struct package_plan *plan = &plans[i];
+
+        if (!edit->data || !edit->catalog || !edit->catalog_size)
+        {
+            hr = E_INVALIDARG;
+            goto done;
+        }
+        /* Every remaining tree needs at least its root entry. */
+        if (entries_left < count - i)
+        {
+            status = STATUS_BUFFER_OVERFLOW;
+            goto from_status;
+        }
+        plan->max_entries = entries_left;
+        plan->max_retained_bytes = retained_left;
+        if (FAILED(hr = collect_package_plan( edit->data, edit->directory, edit->add, edit->edit_acl, plan )))
+            goto done;
+        entries_left -= plan->count;
+        retained_left -= plan->retained_bytes;
+        outside_size = plan->outside_sd ? GetSecurityDescriptorLength( plan->outside_sd ) : 0;
+        if (outside_size > retained_left)
+        {
+            status = STATUS_BUFFER_OVERFLOW;
+            goto from_status;
+        }
+        retained_left -= outside_size;
+
+        if ((status = append_plan_data( &buffer, NULL, sizeof(frame) )) ||
+            (status = write_package_plan( plan, &buffer ))) goto from_status;
+        frame.file_size = buffer.size - offset - sizeof(frame);
+        memcpy( buffer.data + offset, &frame, sizeof(frame) );
+        if ((status = append_plan_data( &buffer, edit->catalog, edit->catalog_size )) ||
+            (status = append_plan_padding( &buffer ))) goto from_status;
+    }
+
+    SERVER_START_REQ( execute_appx_file_transaction )
+    {
+        req->user = wine_server_obj_handle( user );
+        req->plan_size = 0;
+        wine_server_add_data( req, buffer.data, buffer.size );
+        status = wine_server_call( req );
+        if (!status && (reply->cookie != APPX_REGISTRY_REPLY_COOKIE ||
+                        reply->publication != APPX_REGISTRY_PUBLISHED_SYNCED || reply->state))
+            status = STATUS_UNSUCCESSFUL;
+    }
+    SERVER_END_REQ;
+
+from_status:
+    hr = HRESULT_FROM_WIN32( RtlNtStatusToDosError( status ) );
+done:
+    free( buffer.data );
+    for (i = 0; i < count; ++i) release_plan( &plans[i] );
+    free( plans );
+    return hr;
 }
 
 #define PACKAGE_RECOVERY_PATH_BYTES ((APPX_FILE_PLAN_MAX_PATH + 3) * sizeof(WCHAR))
