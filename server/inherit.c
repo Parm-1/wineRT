@@ -23,6 +23,7 @@
 #include "object.h"
 #include "thread.h"
 #include "security.h"
+#include "wine/acl_normalize.h"
 #include "wine/rbtree.h"
 
 struct inherited_entry
@@ -142,41 +143,20 @@ static unsigned int append_entry( struct acl_builder *builder, const struct ace 
     return STATUS_SUCCESS;
 }
 
-/* Automatic file updates remove identical ordinary ACEs without coalescing
- * callback entries or changing the order of the remaining entries. */
+C_ASSERT( sizeof(struct acl) == sizeof(ACL) );
+C_ASSERT( offsetof( struct acl, size ) == offsetof( ACL, AclSize ) );
+C_ASSERT( offsetof( struct acl, count ) == offsetof( ACL, AceCount ) );
+C_ASSERT( sizeof(((struct acl *)0)->size) == sizeof(((ACL *)0)->AclSize) );
+C_ASSERT( sizeof(((struct acl *)0)->count) == sizeof(((ACL *)0)->AceCount) );
+C_ASSERT( offsetof( struct ace, mask ) == sizeof(ACE_HEADER) );
+C_ASSERT( offsetof( struct ace, type ) == offsetof( ACE_HEADER, AceType ) );
+C_ASSERT( offsetof( struct ace, size ) == offsetof( ACE_HEADER, AceSize ) );
+C_ASSERT( sizeof(((struct ace *)0)->type) == sizeof(((ACE_HEADER *)0)->AceType) );
+C_ASSERT( sizeof(((struct ace *)0)->size) == sizeof(((ACE_HEADER *)0)->AceSize) );
+
 unsigned int normalize_file_dacl( struct acl *acl )
 {
-    struct inherited_entry *entries;
-    struct rb_tree tree;
-    struct ace *source, *target, *next;
-    unsigned int i, count = 0, size, removed;
-    int ordinary;
-
-    if (acl->count < 2) return STATUS_SUCCESS;
-    if (!(entries = malloc( acl->count * sizeof(*entries) ))) return STATUS_NO_MEMORY;
-    rb_init( &tree, compare_entry );
-    source = target = ace_first( acl );
-    for (i = 0; i < acl->count; i++, source = next)
-    {
-        next = ace_next( source );
-        size = source->size;
-        ordinary = source->type == ACCESS_ALLOWED_ACE_TYPE || source->type == ACCESS_DENIED_ACE_TYPE;
-        if (ordinary && rb_get( &tree, source )) continue;
-        memmove( target, source, size );
-        if (ordinary)
-        {
-            entries[count].ace = target;
-            rb_put( &tree, target, &entries[count].entry );
-        }
-        target = ace_next( target );
-        count++;
-    }
-    removed = (char *)source - (char *)target;
-    memmove( target, source, (char *)acl + acl->size - (char *)source );
-    acl->size -= removed;
-    acl->count = count;
-    free( entries );
-    return STATUS_SUCCESS;
+    return wine_normalize_file_dacl( acl );
 }
 
 /* Transform only the parent's inheritable entries. Protection, explicit
