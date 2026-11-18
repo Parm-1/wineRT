@@ -28,6 +28,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <errno.h>
+#include <dirent.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/types.h>
@@ -1740,6 +1741,231 @@ failed:
     free( fallback );
     release_package_file_preparation( &prepared );
     return false;
+}
+
+struct package_file_tree_entry
+{
+    struct package_file_preparation file;
+    const char *path, *name;
+    unsigned int parent, flags, path_size, name_size, depth;
+    bool seen;
+};
+
+struct package_file_tree
+{
+    unsigned int count;
+    struct package_file_preparation outside;
+    struct package_file_tree_entry **links;
+    struct package_file_tree_entry entries[];
+};
+
+static void release_package_file_tree( struct package_file_tree *tree )
+{
+    unsigned int i;
+
+    for (i = 0; i < tree->count; ++i) release_package_file_preparation( &tree->entries[i].file );
+    release_package_file_preparation( &tree->outside );
+    free( tree->links );
+    free( tree );
+}
+
+static bool retain_package_tree_image( const struct package_file_preparation *file, size_t *remaining )
+{
+    size_t size = file->before.xattr_size + file->after_size;
+
+    if (size > *remaining)
+    {
+        set_error( STATUS_BUFFER_OVERFLOW );
+        return false;
+    }
+    *remaining -= size;
+    return true;
+}
+
+static int compare_package_tree_id( const void *left, const void *right )
+{
+    const struct package_file_identity *a = &(*(struct package_file_tree_entry * const *)left)->file.before.identity;
+    const struct package_file_identity *b = &(*(struct package_file_tree_entry * const *)right)->file.before.identity;
+    int ret;
+
+    if (a->fs_type != b->fs_type) return a->fs_type < b->fs_type ? -1 : 1;
+    if (a->handle_type != b->handle_type) return a->handle_type < b->handle_type ? -1 : 1;
+    if (a->handle_size != b->handle_size) return a->handle_size < b->handle_size ? -1 : 1;
+    if ((ret = memcmp( a->fsid, b->fsid, sizeof(a->fsid) ))) return ret;
+    return memcmp( a->handle, b->handle, a->handle_size );
+}
+
+static int compare_package_tree_name( const void *left, const void *right )
+{
+    const struct package_file_tree_entry *a = *(struct package_file_tree_entry * const *)left;
+    const struct package_file_tree_entry *b = *(struct package_file_tree_entry * const *)right;
+
+    if (a->parent != b->parent) return a->parent < b->parent ? -1 : 1;
+    if (a->name_size != b->name_size) return a->name_size < b->name_size ? -1 : 1;
+    return memcmp( a->name, b->name, a->name_size );
+}
+
+/* Use an independent directory description. A dup would share the Windows
+ * enumeration offset. The retained directory has already passed access
+ * checks and every declared child is checked against its own retained fd. */
+static bool verify_package_tree_inventory( const struct package_file_tree_entry *parent, unsigned int index,
+                                           struct package_file_tree_entry **links, unsigned int count )
+{
+    struct package_file_tree_entry key = {.parent = index}, *lookup = &key, **found;
+    struct dirent *ent;
+    DIR *dir;
+    int fd, error = 0;
+
+    if ((fd = openat( get_file_unix_fd( parent->file.file ), ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC )) == -1)
+    {
+        file_set_error();
+        return false;
+    }
+    if (!(dir = fdopendir( fd )))
+    {
+        error = errno;
+        close( fd );
+        errno = error;
+        file_set_error();
+        return false;
+    }
+    for (;;)
+    {
+        errno = 0;
+        if (!(ent = readdir( dir )))
+        {
+            error = errno;
+            break;
+        }
+        if (!strcmp( ent->d_name, "." ) || !strcmp( ent->d_name, ".." )) continue;
+        key.name = ent->d_name;
+        key.name_size = strlen( key.name );
+        found = bsearch( &lookup, links, count, sizeof(*links), compare_package_tree_name );
+        if (!found || (*found)->seen)
+        {
+            closedir( dir );
+            set_error( STATUS_FILE_LOCK_CONFLICT );
+            return false;
+        }
+        (*found)->seen = true;
+    }
+    if (closedir( dir ) == -1 && !error) error = errno;
+    if (!error) return true;
+    errno = error;
+    file_set_error();
+    return false;
+}
+
+static bool verify_package_file_tree( struct package_file_tree *tree )
+{
+    struct package_file_tree_entry *entry, *parent;
+    unsigned int i;
+
+    for (i = 0; i < tree->count; ++i)
+    {
+        entry = &tree->entries[i];
+        parent = i ? &tree->entries[entry->parent] : entry;
+        entry->seen = false;
+        if (!verify_package_file_locator( get_file_unix_fd( parent->file.file ), &parent->file.before,
+                                          get_file_unix_fd( entry->file.file ), &entry->file.before,
+                                          entry->name, entry->name_size )) return false;
+    }
+    for (i = 0; i < tree->count; ++i)
+    {
+        entry = &tree->entries[i];
+        if ((entry->flags & APPX_FILE_PLAN_ENUMERATED) &&
+            !verify_package_tree_inventory( entry, i, tree->links, tree->count - 1 )) return false;
+    }
+    for (i = 1; i < tree->count; ++i)
+        if (!tree->entries[i].seen)
+        {
+            set_error( STATUS_FILE_LOCK_CONFLICT );
+            return false;
+        }
+    return true;
+}
+
+/* Paths borrow the plan buffer for the duration of this dispatch. The
+ * receiver must independently prove the catalog-to-root and outside-parent
+ * bindings before relying on this tree, and recheck the graph before publish. */
+static struct package_file_tree *prepare_package_file_tree( const void *data, data_size_t size )
+{
+    size_t remaining = APPX_RECOVERY_MAX_BYTES;
+    struct package_file_tree_entry **links, *entry, *parent;
+    struct appx_file_plan_entry decoded;
+    struct appx_file_plan_view plan;
+    struct package_file_tree *tree;
+    unsigned int i, offset, count;
+
+    if (!appx_file_plan_begin( data, size, &plan ))
+    {
+        set_error( STATUS_INVALID_PARAMETER );
+        return NULL;
+    }
+    count = plan.header.count;
+    if (!(tree = calloc( 1, sizeof(*tree) + count * sizeof(*entry) )))
+    {
+        set_error( STATUS_NO_MEMORY );
+        return NULL;
+    }
+    tree->count = count;
+    if (!(tree->links = links = mem_alloc( count * sizeof(*links) ))) goto failed;
+    if (plan.header.outside_parent)
+    {
+        decoded = (struct appx_file_plan_entry){.header = {.file = plan.header.outside_parent,
+                   .flags = APPX_FILE_PLAN_DIRECTORY, .witness_size = plan.header.outside_witness_size},
+                   .witness = plan.outside_witness};
+        if (!prepare_package_file_entry( &decoded, &tree->outside ) ||
+            !retain_package_tree_image( &tree->outside, &remaining )) goto failed;
+    }
+    for (i = 0; i < count; ++i)
+    {
+        if (!appx_file_plan_next( &plan.cursor, &decoded )) goto invalid;
+        entry = links[i] = &tree->entries[i];
+        entry->parent = decoded.header.parent;
+        entry->flags = decoded.header.flags;
+        entry->path = decoded.path;
+        entry->path_size = decoded.header.path_size;
+        if (i)
+        {
+            parent = &tree->entries[entry->parent];
+            offset = parent->path_size ? parent->path_size + 1 : 0;
+            if (!(parent->flags & APPX_FILE_PLAN_ENUMERATED) || offset >= entry->path_size ||
+                (offset && (memcmp( entry->path, parent->path, parent->path_size ) ||
+                            entry->path[parent->path_size] != '/'))) goto invalid;
+            entry->name = entry->path + offset;
+            entry->name_size = entry->path_size - offset;
+            entry->depth = parent->depth + 1;
+            if (entry->depth > PACKAGE_LOCATOR_MAX_DEPTH || entry->name_size > PACKAGE_LOCATOR_COMPONENT_MAX ||
+                memchr( entry->name, '/', entry->name_size )) goto invalid;
+        }
+        if (!prepare_package_file_entry( &decoded, &entry->file ) ||
+            !retain_package_tree_image( &entry->file, &remaining )) goto failed;
+        if (i && entry->file.cuts_inheritance)
+        {
+            if (entry->file.after || (entry->flags & APPX_FILE_PLAN_ENUMERATED)) goto invalid;
+        }
+        else if ((entry->flags & APPX_FILE_PLAN_DIRECTORY) && !(entry->flags & APPX_FILE_PLAN_ENUMERATED) &&
+                 (i || count != 1 || entry->file.after)) goto invalid;
+    }
+    qsort( links, count, sizeof(*links), compare_package_tree_id );
+    for (i = 1; i < count; ++i)
+        if (!compare_package_tree_id( &links[i - 1], &links[i] )) goto conflict;
+    for (i = 1; i < count; ++i) links[i - 1] = &tree->entries[i];
+    qsort( links, count - 1, sizeof(*links), compare_package_tree_name );
+    for (i = 1; i < count - 1; ++i)
+        if (!compare_package_tree_name( &links[i - 1], &links[i] )) goto conflict;
+    if (!verify_package_file_tree( tree )) goto failed;
+    return tree;
+
+conflict:
+    set_error( STATUS_FILE_LOCK_CONFLICT );
+    goto failed;
+invalid:
+    set_error( STATUS_INVALID_PARAMETER );
+failed:
+    release_package_file_tree( tree );
+    return NULL;
 }
 
 int set_file_security_descriptor( struct object *obj, int unix_fd,
