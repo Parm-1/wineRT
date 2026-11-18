@@ -504,14 +504,6 @@ static void report_progress( struct deployment_operation *impl, UINT32 percentag
     }
 }
 
-struct package_dacl_change
-{
-    const WCHAR *path;
-    PSECURITY_DESCRIPTOR descriptor;
-    PACL replacement;
-    BOOL changed;
-};
-
 struct package_registry_value
 {
     BYTE *data;
@@ -1177,110 +1169,22 @@ static LONG read_registry_value( HKEY key, const WCHAR *name, struct package_reg
     return ERROR_SUCCESS;
 }
 
-static BOOL registry_value_equal( const struct package_registry_value *value, BOOL present,
-                                  DWORD type, const BYTE *data, DWORD size )
-{
-    return value->present == present && (!present ||
-           (value->type == type && value->size == size && !memcmp( value->data, data, size )));
-}
-
-static LONG rollback_registry_value( HKEY key, const WCHAR *name,
-                                     const struct package_registry_value *before,
-                                     BOOL expected_present, DWORD expected_type,
-                                     const BYTE *expected_data, DWORD expected_size )
-{
-    struct package_registry_value current;
-    LONG status;
-
-    if ((status = read_registry_value( key, name, &current ))) return status;
-    if (!registry_value_equal( &current, expected_present, expected_type, expected_data, expected_size ))
-    {
-        WARN( "Not rolling back concurrently changed package catalog value %s.\n", debugstr_w(name) );
-        release_registry_value( &current );
-        return ERROR_BUSY;
-    }
-    if (before->present)
-        status = RegSetValueExW( key, name, 0, before->type, before->data, before->size );
-    else if (current.present)
-        status = RegDeleteValueW( key, name );
-    else
-        status = ERROR_SUCCESS;
-    release_registry_value( &current );
-    return status;
-}
-
-static LONG remove_empty_registry_key( HKEY user )
-{
-    DWORD subkeys, values;
-    HKEY key;
-    LONG status;
-
-    if ((status = RegOpenKeyExW( user, WINE_PACKAGE_REGISTRY_KEY, 0, KEY_QUERY_VALUE | KEY_WOW64_64KEY, &key )))
-        return status;
-    status = RegQueryInfoKeyW( key, NULL, NULL, NULL, &subkeys, NULL, NULL,
-                               &values, NULL, NULL, NULL, NULL );
-    RegCloseKey( key );
-    if (status) return status;
-    if (subkeys || values) return ERROR_BUSY;
-    return RegDeleteKeyExW( user, WINE_PACKAGE_REGISTRY_KEY, KEY_WOW64_64KEY, 0 );
-}
-
-static void release_dacl_change( struct package_dacl_change *change )
-{
-    free( change->replacement );
-    LocalFree( change->descriptor );
-    memset( change, 0, sizeof(*change) );
-}
-
-static HRESULT prepare_package_dacl( const struct wine_package_data *data, BOOL add, HANDLE directory,
-                                     struct package_dacl_change *change )
+HRESULT package_registration_acl( const struct wine_package_data *data, BOOL add, PACL original,
+                                  PACL *replacement, BOOL *changed )
 {
     WCHAR family[PACKAGE_FAMILY_NAME_MAX_LENGTH + 1];
     const WCHAR *name = wine_package_string( data, data->name );
     const WCHAR *publisher_id = wine_package_string( data, data->publisher_id );
-    PACL original = NULL;
     PACL prefix = NULL;
-    DWORD error;
     HRESULT hr;
 
-    memset( change, 0, sizeof(*change) );
-    change->path = wine_package_string( data, data->path );
-    if (!name || !publisher_id || !change->path ||
+    if (!name || !publisher_id ||
         swprintf( family, ARRAY_SIZE(family), L"%s_%s", name, publisher_id ) < 0)
         return HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
     if (FAILED(hr = create_package_prefix( family, &prefix ))) return hr;
-    if (directory)
-        error = GetSecurityInfo( directory, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
-                                  NULL, NULL, &original, NULL, &change->descriptor );
-    else
-        error = GetNamedSecurityInfoW( (WCHAR *)change->path, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
-                                       NULL, NULL, &original, NULL, &change->descriptor );
-    if (error)
-    {
-        hr = HRESULT_FROM_WIN32( error );
-        goto done;
-    }
-    if (FAILED(hr = create_updated_acl( original, prefix, add,
-                                        &change->replacement, &change->changed ))) goto done;
-done:
+    hr = create_updated_acl( original, prefix, add, replacement, changed );
     free( prefix );
-    if (FAILED(hr)) release_dacl_change( change );
     return hr;
-}
-
-static HRESULT apply_package_dacl( const struct package_dacl_change *change, HANDLE directory )
-{
-    DWORD error;
-
-    if (!change->changed) return S_OK;
-    if (directory)
-        error = SetSecurityInfo( directory, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
-                                  NULL, NULL, change->replacement, NULL );
-    else
-        error = SetNamedSecurityInfoW( (WCHAR *)change->path, SE_FILE_OBJECT,
-                                       DACL_SECURITY_INFORMATION, NULL, NULL,
-                                       change->replacement, NULL );
-    return HRESULT_FROM_WIN32( error );
 }
 
 static HRESULT check_package_dependencies( HKEY user, const struct wine_package_data *data )
@@ -1303,49 +1207,69 @@ static HRESULT check_package_dependencies( HKEY user, const struct wine_package_
     return E_NOTIMPL;
 }
 
+static HRESULT transact_package_registration( HKEY user, const WCHAR *name, const struct wine_package_data *data,
+                                              HANDLE directory, BOOL add, BOOL edit_acl, BOOL key_exists,
+                                              const struct package_registry_value *before )
+{
+    struct wine_appx_recovery_header catalog = {.version = WINE_APPX_RECOVERY_VERSION};
+    SIZE_T name_size = wcslen( name ) * sizeof(WCHAR);
+    BYTE *buffer, *cursor;
+    UINT32 size;
+    HRESULT hr;
+
+    if (!name_size || name_size > PACKAGE_FULL_NAME_MAX_LENGTH * sizeof(WCHAR)) return E_INVALIDARG;
+    if (key_exists) catalog.flags |= WINE_APPX_RECOVERY_BEFORE_KEY;
+    if (before->present)
+    {
+        catalog.flags |= WINE_APPX_RECOVERY_BEFORE_VALUE;
+        catalog.before_type = before->type;
+        catalog.before_size = before->size;
+    }
+    if (add)
+    {
+        catalog.flags |= WINE_APPX_RECOVERY_AFTER_VALUE;
+        catalog.after_size = data->size;
+    }
+    catalog.name_size = name_size;
+    size = sizeof(catalog) + name_size;
+    if (catalog.before_size > APPX_RECOVERY_MAX_BYTES - size ||
+        catalog.after_size > APPX_RECOVERY_MAX_BYTES - size - catalog.before_size)
+        return HRESULT_FROM_WIN32( ERROR_BUFFER_OVERFLOW );
+    size += catalog.before_size + catalog.after_size;
+    if (!(buffer = malloc( size ))) return E_OUTOFMEMORY;
+    memcpy( buffer, &catalog, sizeof(catalog) );
+    cursor = buffer + sizeof(catalog);
+    memcpy( cursor, name, name_size );
+    cursor += name_size;
+    if (catalog.before_size) memcpy( cursor, before->data, catalog.before_size );
+    cursor += catalog.before_size;
+    if (catalog.after_size) memcpy( cursor, data, catalog.after_size );
+    hr = execute_package_file_plan( user, data, directory, add, edit_acl, buffer, size );
+    free( buffer );
+    return hr;
+}
+
 static HRESULT register_package( HKEY user, const WCHAR *name, const struct wine_package_data *data )
 {
     struct package_registry_value before = {0};
-    struct package_dacl_change dacl = {0};
-    DWORD disposition = 0;
-    LONG rollback_status = ERROR_SUCCESS, status;
-    BOOL remove_created_key = FALSE;
+    BOOL exists = FALSE;
+    LONG status;
     HKEY key;
     HRESULT hr;
 
     if (data->format == WINE_PACKAGE_DATA_VERSION_3) return check_package_dependencies( user, data );
 
-    if (FAILED(hr = prepare_package_dacl( data, TRUE, NULL, &dacl ))) return hr;
-    status = RegCreateKeyExW( user, WINE_PACKAGE_REGISTRY_KEY, 0, NULL, 0,
-                              KEY_QUERY_VALUE | KEY_SET_VALUE | KEY_WOW64_64KEY, NULL, &key, &disposition );
-    if (status)
+    status = RegOpenKeyExW( user, WINE_PACKAGE_REGISTRY_KEY, 0, KEY_QUERY_VALUE | KEY_WOW64_64KEY, &key );
+    if (!status)
     {
-        hr = HRESULT_FROM_WIN32( status );
-        goto done;
+        exists = TRUE;
+        status = read_registry_value( key, name, &before );
+        RegCloseKey( key );
     }
-    if (!(status = read_registry_value( key, name, &before )))
-        status = RegSetValueExW( key, name, 0, REG_BINARY, (const BYTE *)data, data->size );
-    if (status)
-    {
-        hr = HRESULT_FROM_WIN32( status );
-        remove_created_key = disposition == REG_CREATED_NEW_KEY;
-    }
-    else if (FAILED(hr = apply_package_dacl( &dacl, NULL )))
-    {
-        rollback_status = rollback_registry_value( key, name, &before, TRUE, REG_BINARY,
-                                                   (const BYTE *)data, data->size );
-        if (rollback_status)
-            WARN( "Failed to roll back package catalog value %s, error %lu.\n",
-                  debugstr_w(name), rollback_status );
-        else if (disposition == REG_CREATED_NEW_KEY && !before.present)
-            remove_created_key = TRUE;
-    }
-    RegCloseKey( key );
-    if (remove_created_key && (status = remove_empty_registry_key( user )))
-        WARN( "Failed to remove newly created package catalog key, error %lu.\n", status );
-done:
+    else if (status == ERROR_FILE_NOT_FOUND) status = ERROR_SUCCESS;
+    if (status) hr = HRESULT_FROM_WIN32( status );
+    else hr = transact_package_registration( user, name, data, NULL, TRUE, TRUE, exists, &before );
     release_registry_value( &before );
-    release_dacl_change( &dacl );
     return hr;
 }
 
@@ -1460,31 +1384,15 @@ static HRESULT find_package_survivor( HKEY key, const WCHAR *removed,
     }
 }
 
-static HRESULT reopen_package_directory( HANDLE directory, HANDLE *writable )
-{
-    UNICODE_STRING name = RTL_CONSTANT_STRING(L"");
-    OBJECT_ATTRIBUTES attr;
-    IO_STATUS_BLOCK io;
-    NTSTATUS status;
-
-    *writable = NULL;
-    InitializeObjectAttributes( &attr, &name, OBJ_CASE_INSENSITIVE, directory, NULL );
-    status = NtOpenFile( writable, READ_CONTROL | WRITE_DAC, &attr, &io,
-                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                         FILE_DIRECTORY_FILE | FILE_OPEN_FOR_BACKUP_INTENT );
-    return HRESULT_FROM_WIN32( RtlNtStatusToDosError( status ) );
-}
-
 static HRESULT remove_package( HKEY user, const WCHAR *name )
 {
     struct package_registry_value before = {0};
-    struct package_dacl_change dacl = {0};
     const struct wine_package_data *data;
     struct package_directory *directories = NULL;
-    FILE_OBJECTID_BUFFER id, writable_id;
-    HANDLE directory = NULL, writable = NULL;
+    FILE_OBJECTID_BUFFER id;
+    HANDLE directory = NULL;
     BOOL survivor;
-    LONG rollback_status, status;
+    LONG status;
     HKEY key;
     HRESULT hr;
 
@@ -1501,38 +1409,15 @@ static HRESULT remove_package( HKEY user, const WCHAR *name )
         goto done;
     }
     if (FAILED(hr = open_package_directory( wine_package_string( data, data->path ), &directory ))) goto done;
-    if (FAILED(hr = prepare_package_dacl( data, FALSE, directory, &dacl ))) goto done;
     if (FAILED(hr = package_directory_id( directory, &id ))) goto done;
     if (FAILED(hr = find_package_survivor( key, name, data, &id, &directories, &survivor ))) goto done;
-    if (!survivor && dacl.changed)
-    {
-        if (FAILED(hr = reopen_package_directory( directory, &writable ))) goto done;
-        if (FAILED(hr = package_directory_id( writable, &writable_id ))) goto done;
-        if (memcmp( id.ObjectId, writable_id.ObjectId, sizeof(id.ObjectId) ))
-        {
-            hr = HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
-            goto done;
-        }
-    }
-    if ((status = RegDeleteValueW( key, name )))
-    {
-        hr = HRESULT_FROM_WIN32( status );
-        goto done;
-    }
-    if (!survivor && FAILED(hr = apply_package_dacl( &dacl, writable )))
-    {
-        rollback_status = rollback_registry_value( key, name, &before, FALSE, 0, NULL, 0 );
-        if (rollback_status)
-            WARN( "Failed to restore package catalog value %s, error %lu.\n",
-                  debugstr_w(name), rollback_status );
-    }
+    hr = transact_package_registration( user, name, data, directory, FALSE, !survivor, TRUE, &before );
+
 done:
-    if (writable) CloseHandle( writable );
     if (directory) CloseHandle( directory );
     release_package_directories( directories );
     RegCloseKey( key );
     release_registry_value( &before );
-    release_dacl_change( &dacl );
     return hr;
 }
 
@@ -1598,9 +1483,18 @@ HRESULT deployment_operation_create( const WCHAR *path, BOOL remove, deployment_
     struct deployment_operation *impl;
     HRESULT hr;
     LONG status;
+    HANDLE token;
 
     TRACE( "path %s, remove %u, out %p.\n", debugstr_w(path), remove, out );
     *out = NULL;
+    /* The threadpool worker uses the process token. Do not transfer an
+     * impersonated caller's hive or silently change its execution context. */
+    if (OpenThreadToken( GetCurrentThread(), TOKEN_QUERY, TRUE, &token ))
+    {
+        CloseHandle( token );
+        return HRESULT_FROM_WIN32( ERROR_NOT_SUPPORTED );
+    }
+    if ((status = GetLastError()) != ERROR_NO_TOKEN) return HRESULT_FROM_WIN32( status );
     if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
     if (!(impl->path = wcsdup( path )) || !(impl->result = calloc( 1, sizeof(*impl->result) )))
     {
