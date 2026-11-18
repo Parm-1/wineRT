@@ -563,9 +563,34 @@ HRESULT execute_package_file_plan( HKEY user, const struct wine_package_data *da
     return HRESULT_FROM_WIN32( RtlNtStatusToDosError( status ) );
 }
 
+static NTSTATUS write_contained_plan_tree( struct plan_buffer *buffer, const struct package_plan *plan,
+                                          unsigned int root_binding )
+{
+    struct appx_file_contained_tree_header frame = {.root_binding = root_binding};
+    data_size_t offset = buffer->size;
+    NTSTATUS status;
+
+    if ((status = append_plan_data( buffer, NULL, sizeof(frame) )) ||
+        (status = write_package_plan( plan, buffer ))) return status;
+    frame.file_size = buffer->size - offset - sizeof(frame);
+    memcpy( buffer->data + offset, &frame, sizeof(frame) );
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS write_contained_plan_binding( struct plan_buffer *buffer, const struct package_file_edit *edit,
+                                             unsigned int tree, unsigned int node )
+{
+    const struct appx_file_contained_binding_header binding = {edit->catalog_size, tree, node, 0};
+    NTSTATUS status;
+
+    if ((status = append_plan_data( buffer, &binding, sizeof(binding) )) ||
+        (status = append_plan_data( buffer, edit->catalog, edit->catalog_size ))) return status;
+    return append_plan_padding( buffer );
+}
+
 HRESULT execute_package_file_batch( HKEY user, const struct package_file_edit *edits, unsigned int count )
 {
-    const struct appx_file_batch_intent_header header = {APPX_FILE_BATCH_INTENT_VERSION, count, 0, 0};
+    const struct appx_file_contained_intent_header header = {APPX_FILE_CONTAINED_INTENT_VERSION, count, count, 0};
     unsigned int i, entries_left = APPX_FILE_PLAN_MAX_ENTRIES;
     size_t retained_left = APPX_RECOVERY_MAX_BYTES, outside_size;
     struct plan_buffer buffer = {0};
@@ -573,14 +598,13 @@ HRESULT execute_package_file_batch( HKEY user, const struct package_file_edit *e
     NTSTATUS status;
     HRESULT hr;
 
-    if (!edits || count < 2 || count > APPX_FILE_PLAN_MAX_ENTRIES) return E_INVALIDARG;
+    if (!edits || count < 2 || count > APPX_FILE_CONTAINED_MAX_COUNT || count > APPX_FILE_PLAN_MAX_ENTRIES)
+        return E_INVALIDARG;
     if (!(plans = calloc( count, sizeof(*plans) ))) return E_OUTOFMEMORY;
     if ((status = append_plan_data( &buffer, &header, sizeof(header) ))) goto from_status;
     for (i = 0; i < count; ++i)
     {
         const struct package_file_edit *edit = &edits[i];
-        struct appx_file_intent_frame frame = {.catalog_size = edit->catalog_size};
-        data_size_t offset = buffer.size;
         struct package_plan *plan = &plans[i];
 
         if (!edit->data || !edit->catalog || !edit->catalog_size)
@@ -608,13 +632,10 @@ HRESULT execute_package_file_batch( HKEY user, const struct package_file_edit *e
         }
         retained_left -= outside_size;
 
-        if ((status = append_plan_data( &buffer, NULL, sizeof(frame) )) ||
-            (status = write_package_plan( plan, &buffer ))) goto from_status;
-        frame.file_size = buffer.size - offset - sizeof(frame);
-        memcpy( buffer.data + offset, &frame, sizeof(frame) );
-        if ((status = append_plan_data( &buffer, edit->catalog, edit->catalog_size )) ||
-            (status = append_plan_padding( &buffer ))) goto from_status;
+        if ((status = write_contained_plan_tree( &buffer, plan, i ))) goto from_status;
     }
+    for (i = 0; i < count; ++i)
+        if ((status = write_contained_plan_binding( &buffer, &edits[i], i, 0 ))) goto from_status;
 
     SERVER_START_REQ( execute_appx_file_transaction )
     {
