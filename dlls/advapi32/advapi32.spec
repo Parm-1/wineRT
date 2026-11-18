@@ -875,3 +875,5 @@
 @ stdcall WmiSetSingleItemW(long wstr long long long ptr)
 # @ stub Wow64Win32ApiEntry
 @ stdcall WriteEncryptedFileRaw(ptr ptr ptr)
+@ stdcall __wine_derive_file_dacl(ptr ptr ptr long ptr)
+@ stdcall __wine_inherit_file_dacl(ptr ptr ptr long ptr)
