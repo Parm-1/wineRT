@@ -254,30 +254,52 @@ static NTSTATUS append_plan_entry( struct package_plan *plan, const struct packa
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS collect_plan_child( struct package_plan *plan, unsigned int parent,
-                                    const FILE_DIRECTORY_INFORMATION *info )
+/* The caller owns the returned handle and witness on success. A successful
+ * read-only retry preserves the original update-open result for projection. */
+static NTSTATUS capture_plan_child( HANDLE parent, const FILE_DIRECTORY_INFORMATION *info,
+                                    struct package_plan_entry *result, NTSTATUS *update_status, BOOL *cut )
 {
-    struct package_plan_entry entry = {.parent = parent};
-    const struct package_plan_entry *directory = &plan->entries[parent];
+    struct package_plan_entry entry = {0};
     UNICODE_STRING name = {info->FileNameLength, info->FileNameLength, (WCHAR *)info->FileName};
     ACCESS_MASK access = READ_CONTROL | WRITE_DAC;
-    BOOL is_directory = !!(info->FileAttributes & FILE_ATTRIBUTE_DIRECTORY), cut;
-    NTSTATUS status, update_status;
+    BOOL directory = !!(info->FileAttributes & FILE_ATTRIBUTE_DIRECTORY);
+    NTSTATUS status;
 
     if (info->FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) return STATUS_NOT_SUPPORTED;
-    if (is_directory)
+    if (directory)
     {
         entry.flags = APPX_FILE_PLAN_DIRECTORY;
         access |= FILE_LIST_DIRECTORY | FILE_TRAVERSE;
     }
-    update_status = open_package_entry( directory->handle, &name, is_directory, access, TRUE, &entry.handle );
-    if (update_status == STATUS_ACCESS_DENIED)
-        status = open_package_entry( directory->handle, &name, is_directory, READ_CONTROL, FALSE, &entry.handle );
-    else status = update_status;
+    *update_status = open_package_entry( parent, &name, directory, access, TRUE, &entry.handle );
+    if (*update_status == STATUS_ACCESS_DENIED)
+        status = open_package_entry( parent, &name, directory, READ_CONTROL, FALSE, &entry.handle );
+    else status = *update_status;
     if (status) return status;
-    if ((status = query_plan_security( entry.handle, &entry.original, &cut ))) goto failed;
+    if ((status = query_plan_security( entry.handle, &entry.original, cut )))
+    {
+        release_plan_entry( &entry );
+        return status;
+    }
+
+    *result = entry;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS collect_plan_child( struct package_plan *plan, unsigned int parent,
+                                    const FILE_DIRECTORY_INFORMATION *info )
+{
+    const struct package_plan_entry *directory = &plan->entries[parent];
+    struct package_plan_entry entry;
+    NTSTATUS status, update_status;
+    BOOL cut;
+
+    if ((status = capture_plan_child( directory->handle, info, &entry, &update_status, &cut ))) return status;
+    entry.parent = parent;
     if (!cut)
     {
+        BOOL is_directory = !!(entry.flags & APPX_FILE_PLAN_DIRECTORY);
+
         if ((status = update_status)) goto failed;
         if ((status = __wine_inherit_file_dacl( directory->original, directory->projected, entry.original,
                                                is_directory, &entry.projected ))) goto failed;
