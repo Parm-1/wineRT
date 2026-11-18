@@ -217,6 +217,23 @@ extern unsigned char *serialize_package_file_tree( const struct package_file_tre
                                                    data_size_t *size );
 extern bool apply_package_file_tree( struct package_file_tree *tree );
 
+/* Server-private native-endian identity. Live mount IDs are traversal-local. */
+#define PACKAGE_FILE_HANDLE_MAX 128
+struct package_file_identity
+{
+    unsigned int fs_type, handle_type, handle_size;
+    unsigned char fsid[8], handle[PACKAGE_FILE_HANDLE_MAX];
+};
+
+/* Bind an independent catalog path to a directory in a prepared tree.
+ * Persist its captured anchor with the path and node index. During recovery,
+ * pass that saved anchor and the same binding against the reopened tree.
+ * Both anchor arguments are optional. Capture writes only on success. */
+extern bool verify_package_file_tree_locator( const struct package_file_tree *tree, unsigned int index,
+                                              const WCHAR *catalog_path, size_t path_length,
+                                              const struct package_file_identity *saved_anchor,
+                                              struct package_file_identity *captured_anchor );
+
 struct package_file_plan_parcel
 {
     const void *plan;
