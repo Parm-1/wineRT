@@ -29,6 +29,7 @@
 #include "winternl.h"
 #include "ddk/ntddk.h"
 #include "kernelbase.h"
+#include "wine/appmodel.h"
 #include "wine/list.h"
 #include "wine/asm.h"
 #include "wine/debug.h"
@@ -587,11 +588,13 @@ HMODULE WINAPI DECLSPEC_HOTPATCH LoadLibraryExW( LPCWSTR name, HANDLE file, DWOR
 /***********************************************************************
  *      LoadPackagedLibrary    (kernelbase.@)
  */
-HMODULE WINAPI /* DECLSPEC_HOTPATCH */ LoadPackagedLibrary( LPCWSTR name, DWORD reserved )
+HMODULE WINAPI DECLSPEC_HOTPATCH LoadPackagedLibrary( LPCWSTR name, DWORD reserved )
 {
-    FIXME( "semi-stub, name %s, reserved %#lx.\n", debugstr_w(name), reserved );
-    SetLastError( APPMODEL_ERROR_NO_PACKAGE );
-    return NULL;
+    HMODULE module;
+
+    TRACE( "%s, reserved %#lx.\n", debugstr_w(name), reserved );
+    if (!set_ntstatus( __wine_load_packaged_library( name, reserved, &module ))) return NULL;
+    return module;
 }
 
 

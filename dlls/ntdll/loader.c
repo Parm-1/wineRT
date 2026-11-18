@@ -789,14 +789,18 @@ static NTSTATUS build_import_name( WINE_MODREF *importer, WCHAR buffer[256], con
 }
 
 
+static BOOL has_dll_ext( const WCHAR *name )
+{
+    const WCHAR *ext = wcsrchr( name, '.' );
+    return ext && !wcschr( ext, '/' ) && !wcschr( ext, '\\');
+}
+
 /**********************************************************************
  *	    append_dll_ext
  */
 static WCHAR *append_dll_ext( const WCHAR *name )
 {
-    const WCHAR *ext = wcsrchr( name, '.' );
-
-    if (!ext || wcschr( ext, '/' ) || wcschr( ext, '\\'))
+    if (!has_dll_ext( name ))
     {
         WCHAR *ret = RtlAllocateHeap( GetProcessHeap(), 0,
                                       wcslen(name) * sizeof(WCHAR) + sizeof(L".dll") );
@@ -2246,6 +2250,15 @@ done:
 }
 
 
+static BOOL is_builtin_image( const void *module, const IMAGE_NT_HEADERS *nt )
+{
+    static const char builtin_signature[] = "Wine builtin DLL";
+    const char *signature = (const char *)((const IMAGE_DOS_HEADER *)module + 1);
+
+    return (const char *)nt - signature >= (ptrdiff_t)sizeof(builtin_signature) &&
+           !memcmp( signature, builtin_signature, sizeof(builtin_signature) );
+}
+
 /*************************************************************************
  *		build_module
  *
@@ -2255,8 +2268,6 @@ static NTSTATUS build_module( LPCWSTR load_path, const UNICODE_STRING *nt_name, 
                               const SECTION_IMAGE_INFORMATION *image_info, const struct file_id *id,
                               DWORD flags, BOOL system, BOOL redirected, WINE_MODREF **pwm )
 {
-    static const char builtin_signature[] = "Wine builtin DLL";
-    char *signature = (char *)((IMAGE_DOS_HEADER *)*module + 1);
     BOOL is_builtin;
     IMAGE_NT_HEADERS *nt;
     WINE_MODREF *wm;
@@ -2268,8 +2279,7 @@ static NTSTATUS build_module( LPCWSTR load_path, const UNICODE_STRING *nt_name, 
     map_size = (nt->OptionalHeader.SizeOfImage + page_size - 1) & ~(page_size - 1);
     if ((status = perform_relocations( *module, nt, map_size ))) return status;
 
-    is_builtin = ((char *)nt - signature >= sizeof(builtin_signature) &&
-                  !memcmp( signature, builtin_signature, sizeof(builtin_signature) ));
+    is_builtin = is_builtin_image( *module, nt );
 
     /* create the MODREF */
 
@@ -2300,6 +2310,7 @@ static NTSTATUS build_module( LPCWSTR load_path, const UNICODE_STRING *nt_name, 
             RemoveEntryList(&wm->ldr.InMemoryOrderLinks);
             RemoveEntryList(&wm->ldr.HashLinks);
             RtlRbRemoveNode( &base_address_index_tree, &wm->ldr.BaseAddressIndexNode );
+            if (cached_modref == wm) cached_modref = NULL;
 
             /* FIXME: there are several more dangling references
              * left. Including dlls loaded by this dll before the
@@ -2681,7 +2692,7 @@ static NTSTATUS get_dll_load_path_search_flags( LPCWSTR module, DWORD flags, WCH
  * Open a file for a new dll. Helper for find_dll_file.
  */
 static NTSTATUS open_dll_file( UNICODE_STRING *nt_name, WINE_MODREF **pwm, HANDLE *mapping,
-                               SECTION_IMAGE_INFORMATION *image_info, struct file_id *id )
+                               SECTION_IMAGE_INFORMATION *image_info, struct file_id *id, BOOL packaged )
 {
     FILE_BASIC_INFORMATION info;
     OBJECT_ATTRIBUTES attr;
@@ -2691,7 +2702,9 @@ static NTSTATUS open_dll_file( UNICODE_STRING *nt_name, WINE_MODREF **pwm, HANDL
     NTSTATUS status;
     HANDLE handle;
 
-    if ((*pwm = find_fullname_module( nt_name ))) return STATUS_SUCCESS;
+    if ((*pwm = find_fullname_module( nt_name )) &&
+        (!packaged || !((*pwm)->ldr.Flags & LDR_WINE_INTERNAL))) return STATUS_SUCCESS;
+    *pwm = NULL;
 
     InitializeObjectAttributes( &attr, nt_name, OBJ_CASE_INSENSITIVE, 0, NULL );
     if ((status = NtOpenFile( &handle, GENERIC_READ | SYNCHRONIZE, &attr, &io,
@@ -2709,12 +2722,13 @@ static NTSTATUS open_dll_file( UNICODE_STRING *nt_name, WINE_MODREF **pwm, HANDL
         return STATUS_DLL_NOT_FOUND;
     }
 
+    memset( id, 0, sizeof(*id) );
     if (!NtFsControlFile( handle, 0, NULL, NULL, &io, FSCTL_GET_OBJECT_ID, NULL, 0, &fid, sizeof(fid) )
         && io.Information >= sizeof(fid))
     {
         memcpy( id->ObjectId, fid.ObjectId, sizeof(id->ObjectId) );
         memcpy( id->BirthVolumeId, fid.BirthVolumeId, sizeof(id->BirthVolumeId) );
-        if ((*pwm = find_fileid_module( id )))
+        if (!packaged && (*pwm = find_fileid_module( id )))
         {
             TRACE( "%s is the same file as existing module %p %s\n", debugstr_w( nt_name->Buffer ),
                    (*pwm)->ldr.DllBase, debugstr_w( (*pwm)->ldr.FullDllName.Buffer ));
@@ -2805,7 +2819,7 @@ static WINE_MODREF *find_existing_module( HMODULE module )
  */
 static NTSTATUS load_native_dll( LPCWSTR load_path, const UNICODE_STRING *nt_name, HANDLE mapping,
                                  const SECTION_IMAGE_INFORMATION *image_info, const struct file_id *id,
-                                 DWORD flags, BOOL system, BOOL redirected, WINE_MODREF** pwm )
+                                 DWORD flags, BOOL system, BOOL redirected, BOOL packaged, WINE_MODREF **pwm )
 {
     void *module = NULL;
     SIZE_T len = 0;
@@ -2816,12 +2830,38 @@ static NTSTATUS load_native_dll( LPCWSTR load_path, const UNICODE_STRING *nt_nam
 
     if ((*pwm = find_existing_module( module )))  /* already loaded */
     {
+        if (packaged)
+        {
+            UNICODE_STRING loaded_name;
+
+            if ((*pwm)->ldr.Flags & LDR_WINE_INTERNAL) status = STATUS_DLL_NOT_FOUND;
+            else if (!(status = RtlDosPathNameToNtPathName_U_WithStatus( (*pwm)->ldr.FullDllName.Buffer,
+                                                                        &loaded_name, NULL, NULL )))
+            {
+                if (!RtlEqualUnicodeString( nt_name, &loaded_name, TRUE )) status = STATUS_DLL_NOT_FOUND;
+                RtlFreeUnicodeString( &loaded_name );
+            }
+            if (status)
+            {
+                if (module != (*pwm)->ldr.DllBase) NtUnmapViewOfSection( NtCurrentProcess(), module );
+                *pwm = NULL;
+                return status;
+            }
+        }
         if ((*pwm)->ldr.LoadCount != -1) (*pwm)->ldr.LoadCount++;
         TRACE( "found %s for %s at %p, count=%d\n",
                debugstr_us(&(*pwm)->ldr.FullDllName), debugstr_us(nt_name),
                (*pwm)->ldr.DllBase, (*pwm)->ldr.LoadCount);
         if (module != (*pwm)->ldr.DllBase) NtUnmapViewOfSection( NtCurrentProcess(), module );
         return STATUS_SUCCESS;
+    }
+    if (packaged)
+    {
+        const IMAGE_NT_HEADERS *nt = RtlImageNtHeader( module );
+
+        /* Wine load-order overrides can substitute a builtin during mapping. */
+        if (!nt) status = STATUS_INVALID_IMAGE_FORMAT;
+        else if (is_builtin_image( module, nt )) status = STATUS_DLL_NOT_FOUND;
     }
 #ifdef _WIN64
     if (status == STATUS_IMAGE_MACHINE_TYPE_MISMATCH && !convert_to_pe64( module, image_info ))
@@ -3160,7 +3200,7 @@ static NTSTATUS find_builtin_without_file( const WCHAR *name, UNICODE_STRING *ne
         RtlAppendUnicodeToString( new_name, pe_dir );
         RtlAppendUnicodeToString( new_name, L"\\" );
         RtlAppendUnicodeToString( new_name, name );
-        status = open_dll_file( new_name, pwm, mapping, image_info, id );
+        status = open_dll_file( new_name, pwm, mapping, image_info, id, FALSE );
         if (status != STATUS_DLL_NOT_FOUND) goto done;
 
         new_name->Length = len;
@@ -3169,7 +3209,7 @@ static NTSTATUS find_builtin_without_file( const WCHAR *name, UNICODE_STRING *ne
         RtlAppendUnicodeToString( new_name, pe_dir );
         RtlAppendUnicodeToString( new_name, L"\\" );
         RtlAppendUnicodeToString( new_name, name );
-        status = open_dll_file( new_name, pwm, mapping, image_info, id );
+        status = open_dll_file( new_name, pwm, mapping, image_info, id, FALSE );
         if (status != STATUS_DLL_NOT_FOUND) goto done;
         RtlFreeUnicodeString( new_name );
     }
@@ -3182,12 +3222,12 @@ static NTSTATUS find_builtin_without_file( const WCHAR *name, UNICODE_STRING *ne
         RtlAppendUnicodeToString( new_name, pe_dir );
         RtlAppendUnicodeToString( new_name, L"\\" );
         RtlAppendUnicodeToString( new_name, name );
-        status = open_dll_file( new_name, pwm, mapping, image_info, id );
+        status = open_dll_file( new_name, pwm, mapping, image_info, id, FALSE );
         if (status != STATUS_DLL_NOT_FOUND) goto done;
         new_name->Length = len;
         RtlAppendUnicodeToString( new_name, L"\\" );
         RtlAppendUnicodeToString( new_name, name );
-        status = open_dll_file( new_name, pwm, mapping, image_info, id );
+        status = open_dll_file( new_name, pwm, mapping, image_info, id, FALSE );
         if (status == STATUS_NOT_SUPPORTED) found_image = TRUE;
         else if (status != STATUS_DLL_NOT_FOUND) goto done;
         RtlFreeUnicodeString( new_name );
@@ -3238,7 +3278,7 @@ static NTSTATUS search_dll_file( LPCWSTR paths, LPCWSTR search, UNICODE_STRING *
         nt_name->Buffer = NULL;
         if ((status = RtlDosPathNameToNtPathName_U_WithStatus( name, nt_name, NULL, NULL ))) goto done;
 
-        status = open_dll_file( nt_name, pwm, mapping, image_info, id );
+        status = open_dll_file( nt_name, pwm, mapping, image_info, id, FALSE );
         if (status == STATUS_NOT_SUPPORTED) found_image = TRUE;
         else if (status != STATUS_DLL_NOT_FOUND) goto done;
         RtlFreeUnicodeString( nt_name );
@@ -3252,24 +3292,63 @@ done:
     return status;
 }
 
+static NTSTATUS get_dll_nt_path( const WCHAR *dir, SIZE_T len, const WCHAR *name, SIZE_T name_len,
+                                UNICODE_STRING *nt_name )
+{
+    WCHAR *path;
+    NTSTATUS status;
+
+    if (!(path = RtlAllocateHeap( GetProcessHeap(), 0, (len + name_len + 1) * sizeof(WCHAR) )))
+        return STATUS_NO_MEMORY;
+    memcpy( path, dir, len * sizeof(WCHAR) );
+    if (path[len - 1] != '\\' && path[len - 1] != '/') path[len++] = '\\';
+    memcpy( path + len, name, name_len * sizeof(WCHAR) );
+    status = RtlDosPathNameToNtPathName_U_WithStatus( path, nt_name, NULL, NULL );
+    RtlFreeHeap( GetProcessHeap(), 0, path );
+    return status;
+}
+
+/* A named package request must remain under the selected root after normalization. */
+static NTSTATUS check_package_dll_path( const WCHAR *dir, SIZE_T len, const UNICODE_STRING *nt_name )
+{
+    UNICODE_STRING root;
+    NTSTATUS status;
+
+    if ((status = get_dll_nt_path( dir, len, L"", 1, &root ))) return status;
+    len = root.Length / sizeof(WCHAR);
+    if (!len || root.Length >= nt_name->Length || !RtlPrefixUnicodeString( &root, nt_name, TRUE ) ||
+        (root.Buffer[len - 1] != '\\' && nt_name->Buffer[len] != '\\'))
+        status = STATUS_INVALID_PARAMETER;
+    RtlFreeUnicodeString( &root );
+    return status;
+}
+
+enum package_dll_search
+{
+    PACKAGE_DLL_SEARCH_ORDINARY,
+    PACKAGE_DLL_SEARCH_LOADED,
+    PACKAGE_DLL_SEARCH_NAMED,
+};
+
 /***********************************************************************
  *	search_packaged_dll_file
  *
- * Search the static graph followed by the executable and system directories.
+ * Ordinary loads continue to the executable and system directories.
+ * The named packaged lookup considers only candidates from the graph.
  */
 static NTSTATUS search_packaged_dll_file( const struct wine_package_graph *graph, const WCHAR *name,
+                                         enum package_dll_search search,
                                          UNICODE_STRING *nt_name, WINE_MODREF **pwm, HANDLE *mapping,
                                          SECTION_IMAGE_INFORMATION *image_info, struct file_id *id )
 {
     const WCHAR *image = NtCurrentTeb()->Peb->ProcessParameters->ImagePathName.Buffer, *dir;
     const struct wine_package_data *package;
     SIZE_T len, name_len = wcslen( name ) + 1;
-    WCHAR *path;
-    BOOL found_image = FALSE;
+    BOOL packaged = search != PACKAGE_DLL_SEARCH_ORDINARY, found_image = FALSE;
     NTSTATUS status;
     UINT32 i;
 
-    for (i = 0; i < graph->count + 2; ++i)
+    for (i = 0; i < graph->count + (packaged ? 0 : 2); ++i)
     {
         if (i < graph->count)
         {
@@ -3290,16 +3369,17 @@ static NTSTATUS search_packaged_dll_file( const struct wine_package_graph *graph
         }
 
         /* A package root is one directory, including any semicolons in it. */
-        if (!(path = RtlAllocateHeap( GetProcessHeap(), 0, (len + name_len + 1) * sizeof(WCHAR) )))
-            return STATUS_NO_MEMORY;
-        memcpy( path, dir, len * sizeof(WCHAR) );
-        if (path[len - 1] != '\\' && path[len - 1] != '/') path[len++] = '\\';
-        memcpy( path + len, name, name_len * sizeof(WCHAR) );
-        status = RtlDosPathNameToNtPathName_U_WithStatus( path, nt_name, NULL, NULL );
-        RtlFreeHeap( GetProcessHeap(), 0, path );
-        if (status) return status;
+        if ((status = get_dll_nt_path( dir, len, name, name_len, nt_name ))) return status;
+        if (packaged && (status = check_package_dll_path( dir, len, nt_name ))) return status;
 
-        status = open_dll_file( nt_name, pwm, mapping, image_info, id );
+        if (search == PACKAGE_DLL_SEARCH_LOADED)
+        {
+            if ((*pwm = find_fullname_module( nt_name )) && !((*pwm)->ldr.Flags & LDR_WINE_INTERNAL))
+                return STATUS_SUCCESS;
+            *pwm = NULL;
+            status = STATUS_DLL_NOT_FOUND;
+        }
+        else status = open_dll_file( nt_name, pwm, mapping, image_info, id, packaged );
         if (status == STATUS_NOT_SUPPORTED) found_image = TRUE;
         else if (status != STATUS_DLL_NOT_FOUND) return status;
         RtlFreeUnicodeString( nt_name );
@@ -3360,7 +3440,8 @@ static NTSTATUS find_dll_file( const WCHAR *load_path, const WCHAR *libname, UNI
     if (RtlDetermineDosPathNameType_U( libname ) == RtlPathTypeRelative)
     {
         if (!load_path && (graph = __wine_get_process_package_graph()))
-            status = search_packaged_dll_file( graph, libname, nt_name, pwm, mapping, image_info, id );
+            status = search_packaged_dll_file( graph, libname, PACKAGE_DLL_SEARCH_ORDINARY,
+                                               nt_name, pwm, mapping, image_info, id );
         else status = search_dll_file( load_path, libname, nt_name, pwm, mapping, image_info, id );
         switch (status)
         {
@@ -3374,7 +3455,7 @@ static NTSTATUS find_dll_file( const WCHAR *load_path, const WCHAR *libname, UNI
         }
     }
     else if (!(status = RtlDosPathNameToNtPathName_U_WithStatus( libname, nt_name, NULL, NULL )))
-        status = open_dll_file( nt_name, pwm, mapping, image_info, id );
+        status = open_dll_file( nt_name, pwm, mapping, image_info, id, FALSE );
 
     if (status == STATUS_NOT_SUPPORTED) status = STATUS_INVALID_IMAGE_FORMAT;
 
@@ -3385,31 +3466,49 @@ static NTSTATUS find_dll_file( const WCHAR *load_path, const WCHAR *libname, UNI
 
 
 /***********************************************************************
- *	load_dll  (internal)
+ *	load_dll_with_graph
  *
  * Load a PE style module according to the load order.
  * The loader_section must be locked while calling this function.
  */
-static NTSTATUS load_dll( const WCHAR *load_path, const WCHAR *libname, DWORD flags, WINE_MODREF** pwm, BOOL system )
+static NTSTATUS load_dll_with_graph( const WCHAR *load_path, const WCHAR *libname, DWORD flags,
+                                     WINE_MODREF **pwm, BOOL system, const struct wine_package_graph *graph )
 {
-    UNICODE_STRING nt_name;
-    struct file_id id;
+    UNICODE_STRING nt_name = {0};
+    struct file_id id = {0};
     HANDLE mapping = 0;
     SECTION_IMAGE_INFORMATION image_info;
     NTSTATUS nts = STATUS_DLL_NOT_FOUND;
-    BOOL redirected;
+    BOOL redirected = FALSE;
     void *prev;
 
     TRACE( "looking for %s in %s\n", debugstr_w(libname), debugstr_w(load_path) );
 
-    if (system && system_dll_path.Buffer)
-        nts = search_dll_file( system_dll_path.Buffer, libname, &nt_name, pwm, &mapping, &image_info, &id );
-
-    if (nts)
+    *pwm = NULL;
+    if (graph)
     {
-        nts = find_dll_file( load_path, libname, &nt_name, pwm, &mapping, &image_info, &id,
-                             &redirected, FALSE );
-        system = FALSE;
+        ULONG wow64_old_value = 0;
+
+        RtlWow64EnableFsRedirectionEx( 0, &wow64_old_value );
+        if (graph->count > 1)
+            nts = search_packaged_dll_file( graph, libname, PACKAGE_DLL_SEARCH_LOADED,
+                                           &nt_name, pwm, &mapping, &image_info, &id );
+        if (nts == STATUS_DLL_NOT_FOUND)
+            nts = search_packaged_dll_file( graph, libname, PACKAGE_DLL_SEARCH_NAMED,
+                                           &nt_name, pwm, &mapping, &image_info, &id );
+        if (wow64_old_value) RtlWow64EnableFsRedirectionEx( 1, &wow64_old_value );
+        if (nts == STATUS_NOT_SUPPORTED || nts == STATUS_INVALID_IMAGE_NOT_MZ) nts = STATUS_INVALID_IMAGE_FORMAT;
+    }
+    else
+    {
+        if (system && system_dll_path.Buffer)
+            nts = search_dll_file( system_dll_path.Buffer, libname, &nt_name, pwm, &mapping, &image_info, &id );
+        if (nts)
+        {
+            nts = find_dll_file( load_path, libname, &nt_name, pwm, &mapping, &image_info, &id,
+                                 &redirected, FALSE );
+            system = FALSE;
+        }
     }
 
     if (*pwm)  /* found already loaded module */
@@ -3436,7 +3535,7 @@ static NTSTATUS load_dll( const WCHAR *load_path, const WCHAR *libname, DWORD fl
 
     case STATUS_SUCCESS:  /* valid PE file */
         nts = load_native_dll( load_path, &nt_name, mapping, &image_info, &id, flags, system,
-                               redirected, pwm );
+                               redirected, !!graph, pwm );
         break;
     }
 
@@ -3451,6 +3550,11 @@ done:
     if (mapping) NtClose( mapping );
     RtlFreeUnicodeString( &nt_name );
     return nts;
+}
+
+static NTSTATUS load_dll( const WCHAR *load_path, const WCHAR *libname, DWORD flags, WINE_MODREF **pwm, BOOL system )
+{
+    return load_dll_with_graph( load_path, libname, flags, pwm, system, NULL );
 }
 
 
@@ -3507,6 +3611,27 @@ NTSTATUS CDECL wine_server_handle_to_fd( HANDLE handle, unsigned int access, int
     return WINE_UNIX_CALL( unix_wine_server_handle_to_fd, &params );
 }
 
+static NTSTATUS load_library( const WCHAR *path, const WCHAR *name, DWORD flags,
+                              const struct wine_package_graph *graph, HMODULE *module )
+{
+    WINE_MODREF *wm;
+    NTSTATUS status;
+
+    RtlEnterCriticalSection( &loader_section );
+    status = load_dll_with_graph( path, name, flags, &wm, FALSE, graph );
+    if (!status)
+    {
+        if ((status = process_attach( wm->ldr.DdagNode, NULL )))
+        {
+            LdrUnloadDll( wm->ldr.DllBase );
+            wm = NULL;
+        }
+    }
+    if (wm) *module = wm->ldr.DllBase;
+    RtlLeaveCriticalSection( &loader_section );
+    return status;
+}
+
 /******************************************************************
  *		LdrLoadDll (NTDLL.@)
  */
@@ -3516,7 +3641,6 @@ NTSTATUS WINAPI DECLSPEC_HOTPATCH LdrLoadDll(LPCWSTR search_path, DWORD *load_fl
     const ULONG load_library_search_flags = LOAD_WITH_ALTERED_SEARCH_PATH | LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR
                 | LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_USER_DIRS
                 | LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS;
-    WINE_MODREF *wm;
     NTSTATUS nts;
     ULONG flags = 0;
     WCHAR *dllname;
@@ -3535,25 +3659,47 @@ NTSTATUS WINAPI DECLSPEC_HOTPATCH LdrLoadDll(LPCWSTR search_path, DWORD *load_fl
     else path_name = (WCHAR *)search_path;
 
     dllname = append_dll_ext( libname->Buffer );
-    RtlEnterCriticalSection( &loader_section );
-
-    nts = load_dll( path_name, dllname ? dllname : libname->Buffer, flags, &wm, FALSE );
-
-    if (nts == STATUS_SUCCESS)
-    {
-        nts = process_attach( wm->ldr.DdagNode, NULL );
-        if (nts != STATUS_SUCCESS)
-        {
-            LdrUnloadDll(wm->ldr.DllBase);
-            wm = NULL;
-        }
-    }
-    if (wm) *hModule = wm->ldr.DllBase;
-
-    RtlLeaveCriticalSection( &loader_section );
+    nts = load_library( path_name, dllname ? dllname : libname->Buffer, flags, NULL, hModule );
     RtlFreeHeap( GetProcessHeap(), 0, dllname );
     if (path_name != search_path) RtlReleasePath( path_name );
     return nts;
+}
+
+static BOOL is_package_dll_name( const WCHAR *name )
+{
+    const WCHAR *component = name, *end;
+
+    if (!name || !*name || RtlDetermineDosPathNameType_U( name ) != RtlPathTypeRelative ||
+        wcschr( name, ':' )) return FALSE;
+
+    for (end = name; ; ++end)
+    {
+        if (*end && *end != '\\' && *end != '/') continue;
+        if (end - component == 2 && component[0] == '.' && component[1] == '.') return FALSE;
+        if (!*end) return TRUE;
+        component = end + 1;
+    }
+}
+
+/******************************************************************
+ *		__wine_load_packaged_library (NTDLL.@)
+ */
+NTSTATUS WINAPI __wine_load_packaged_library( const WCHAR *name, DWORD reserved, HMODULE *module )
+{
+    const struct wine_package_graph *graph = __wine_get_process_package_graph();
+    UNICODE_STRING str;
+    WCHAR *dllname = NULL;
+    NTSTATUS status;
+
+    if (!graph) return STATUS_NO_APPLICATION_PACKAGE;
+    if (reserved || !is_package_dll_name( name )) return STATUS_INVALID_PARAMETER;
+    if ((status = RtlInitUnicodeStringEx( &str, name ))) return status;
+    if (!has_dll_ext( name ) && !(dllname = append_dll_ext( name ))) return STATUS_NO_MEMORY;
+
+    /* Only the named load is strict. Imports use the implicit ordinary path. */
+    status = load_library( NULL, dllname ? dllname : name, 0, graph, module );
+    RtlFreeHeap( GetProcessHeap(), 0, dllname );
+    return status;
 }
 
 
