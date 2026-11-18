@@ -32,6 +32,7 @@
 
 #include "wine/debug.h"
 #include "wine/list.h"
+#include "wine/rbtree.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(xmllite);
 
@@ -234,6 +235,8 @@ static WCHAR xmlnsW[] = L"xmlns";
 static const strval strval_empty = { emptyW, 0 };
 static const strval strval_xml = { xmlW, 3 };
 static const strval strval_xmlns = { xmlnsW, 5 };
+static const WCHAR xmlns_uriW[] = L"http://www.w3.org/2000/xmlns/";
+static const WCHAR xml_uriW[] = L"http://www.w3.org/XML/1998/namespace";
 
 struct reader_position
 {
@@ -2275,12 +2278,83 @@ static HRESULT reader_parse_attribute(xmlreader *reader)
     if (FAILED(hr)) return hr;
 
     if (attr->flags & (ATTRIBUTE_NS_DEFINITION | ATTRIBUTE_DEFAULT_NS_DEFINITION))
-        reader_push_ns(reader, &attr->localname, &attr->value, !!(attr->flags & ATTRIBUTE_DEFAULT_NS_DEFINITION));
+    {
+        if ((attr->flags & ATTRIBUTE_NS_DEFINITION) && !attr->value.len)
+            return NC_E_EMPTYURI;
+        if (FAILED(hr = reader_push_ns(reader, &attr->localname, &attr->value,
+                !!(attr->flags & ATTRIBUTE_DEFAULT_NS_DEFINITION)))) return hr;
+    }
 
     reader->attribute_state = ATTRIBUTE_PARSE_INITIAL;
     TRACE("%s=%s\n", debug_strval(reader, &attr->localname), debug_strval(reader, &attr->value));
     return reader_add_attr(reader, &attr->prefix, &attr->localname, &attr->qname,
             &attr->value, &attr->position, attr->flags);
+}
+
+static BOOL reader_has_prefix(xmlreader *reader, const strval *prefix)
+{
+    return !prefix->len || strval_eq(reader, prefix, &strval_xml) ||
+            strval_eq(reader, prefix, &strval_xmlns) || reader_lookup_ns(reader, prefix);
+}
+
+static BOOL reader_get_attribute_ns_uri(xmlreader *reader, struct attribute *attr,
+        const WCHAR **uri, UINT *len);
+
+struct expanded_attribute_name
+{
+    struct rb_entry entry;
+    const WCHAR *local, *uri;
+    UINT local_len, uri_len;
+};
+
+static int compare_expanded_attribute_names(const void *key, const struct rb_entry *entry)
+{
+    const struct expanded_attribute_name *a = key, *b = RB_ENTRY_VALUE(entry, struct expanded_attribute_name, entry);
+    int ret;
+
+    if (a->local_len != b->local_len) return a->local_len < b->local_len ? -1 : 1;
+    if ((ret = memcmp(a->local, b->local, a->local_len * sizeof(WCHAR)))) return ret;
+    if (a->uri_len != b->uri_len) return a->uri_len < b->uri_len ? -1 : 1;
+    return memcmp(a->uri, b->uri, a->uri_len * sizeof(WCHAR));
+}
+
+static HRESULT reader_validate_stag(xmlreader *reader, const struct element *tag)
+{
+    struct expanded_attribute_name stack_names[16], *names = stack_names;
+    size_t count = reader->attr_count;
+    struct attribute *attr;
+    struct rb_tree seen;
+    unsigned int i = 0;
+    HRESULT hr = S_OK;
+
+    if (!reader_has_prefix(reader, &tag->prefix)) return NC_E_UNDECLAREDPREFIX;
+
+    if (count > ARRAY_SIZE(stack_names))
+    {
+        if (count > ~(size_t)0 / sizeof(*names)) return E_OUTOFMEMORY;
+        if (!(names = reader_alloc(reader, count * sizeof(*names)))) return E_OUTOFMEMORY;
+    }
+
+    rb_init(&seen, compare_expanded_attribute_names);
+    LIST_FOR_EACH_ENTRY(attr, &reader->attrs, struct attribute, entry)
+    {
+        struct expanded_attribute_name *name = &names[i++];
+
+        if (!reader_get_attribute_ns_uri(reader, attr, &name->uri, &name->uri_len))
+        {
+            hr = NC_E_UNDECLAREDPREFIX;
+            break;
+        }
+        name->local = reader_get_strptr(reader, &attr->localname);
+        name->local_len = attr->localname.len;
+        if (rb_put(&seen, name, &name->entry))
+        {
+            hr = WC_E_UNIQUEATTRIBUTE;
+            break;
+        }
+    }
+    if (names != stack_names) reader_free(reader, names);
+    return hr;
 }
 
 /* [12 NS] STag ::= '<' QName (S Attribute)* S? '>'
@@ -2317,6 +2391,7 @@ static HRESULT reader_parse_stag(xmlreader *reader)
 
             /* skip '/>' */
             reader_skipn(reader, 2);
+            if (FAILED(hr = reader_validate_stag(reader, tag))) return hr;
 
             reader_free_strvalued(reader, &element->qname);
             reader_free_strvalued(reader, &element->localname);
@@ -2334,6 +2409,7 @@ static HRESULT reader_parse_stag(xmlreader *reader)
         {
             /* skip '>' */
             reader_skipn(reader, 1);
+            if (FAILED(hr = reader_validate_stag(reader, tag))) return hr;
             return reader_push_element(reader, &tag->prefix, &tag->localname, &tag->qname, &tag->position);
         }
 
@@ -2370,8 +2446,6 @@ static HRESULT reader_parse_element(xmlreader *reader)
         /* this handles empty elements too */
         hr = reader_parse_stag(reader);
         if (FAILED(hr)) return hr;
-
-        /* FIXME: need to check for defined namespace to reject invalid prefix */
 
         /* if we got empty element and stack is empty go straight to Misc */
         if (reader->is_empty_element && list_empty(&reader->elements))
@@ -3085,10 +3159,9 @@ static HRESULT WINAPI xmlreader_MoveToNextAttribute(IXmlReader* iface)
     return next ? S_OK : S_FALSE;
 }
 
-static void reader_get_attribute_ns_uri(xmlreader *reader, struct attribute *attr, const WCHAR **uri, UINT *len)
+static BOOL reader_get_attribute_ns_uri(xmlreader *reader, struct attribute *attr, const WCHAR **uri, UINT *len)
 {
-    static const WCHAR xmlns_uriW[] = L"http://www.w3.org/2000/xmlns/";
-    static const WCHAR xml_uriW[] = L"http://www.w3.org/XML/1998/namespace";
+    struct ns *ns;
 
     /* Check for reserved prefixes first */
     if ((strval_eq(reader, &attr->prefix, &strval_empty) && strval_eq(reader, &attr->localname, &strval_xmlns)) ||
@@ -3096,33 +3169,23 @@ static void reader_get_attribute_ns_uri(xmlreader *reader, struct attribute *att
     {
         *uri = xmlns_uriW;
         *len = ARRAY_SIZE(xmlns_uriW) - 1;
+        return TRUE;
     }
     else if (strval_eq(reader, &attr->prefix, &strval_xml))
     {
         *uri = xml_uriW;
         *len = ARRAY_SIZE(xml_uriW) - 1;
+        return TRUE;
     }
-    else
+    if (attr->prefix.len && (ns = reader_lookup_ns(reader, &attr->prefix)))
     {
-        *uri = NULL;
-        *len = 0;
+        *uri = ns->uri.str;
+        *len = ns->uri.len;
+        return TRUE;
     }
-
-    if (!*uri)
-    {
-        struct ns *ns;
-
-        if ((ns = reader_lookup_ns(reader, &attr->prefix)))
-        {
-            *uri = ns->uri.str;
-            *len = ns->uri.len;
-        }
-        else
-        {
-            *uri = emptyW;
-            *len = 0;
-        }
-    }
+    *uri = emptyW;
+    *len = 0;
+    return !attr->prefix.len;
 }
 
 static void reader_get_attribute_local_name(xmlreader *reader, struct attribute *attr, const WCHAR **name, UINT *len)
@@ -3305,11 +3368,19 @@ static HRESULT WINAPI xmlreader_GetNamespaceUri(IXmlReader* iface, const WCHAR *
     case XmlNodeType_Element:
     case XmlNodeType_EndElement:
         {
-            ns = reader_lookup_ns(This, prefix);
-
-            /* pick top default ns if any */
-            if (!ns)
-                ns = reader_lookup_nsdef(This);
+            if (strval_eq(This, prefix, &strval_xml))
+            {
+                *uri = xml_uriW;
+                *len = ARRAY_SIZE(xml_uriW) - 1;
+                break;
+            }
+            if (strval_eq(This, prefix, &strval_xmlns))
+            {
+                *uri = xmlns_uriW;
+                *len = ARRAY_SIZE(xmlns_uriW) - 1;
+                break;
+            }
+            ns = prefix->len ? reader_lookup_ns(This, prefix) : reader_lookup_nsdef(This);
 
             if (ns) {
                 *uri = ns->uri.str;
