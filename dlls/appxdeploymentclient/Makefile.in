@@ -5,6 +5,7 @@ IMPORTS = combase ntdll advapi32 bcrypt shlwapi userenv xmllite uuid
 SOURCES = \
 	classes.idl \
 	deployment.c \
+	fileplan.c \
 	main.c \
 	manifest.c \
 	metadata.c \
