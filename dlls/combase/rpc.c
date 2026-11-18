@@ -651,11 +651,18 @@ HRESULT rpc_get_local_class_object(REFCLSID rclsid, REFIID riid, void **obj)
                 return hr;
         }
 
+        /* Waiting without a handle through CoWaitForMultipleHandles fails immediately. */
+        if (!process)
+        {
+            Sleep(1000);
+            continue;
+        }
+
         /* Wait for one second, even if messages arrive. */
         start_ticks = GetTickCount();
         do
         {
-            if (SUCCEEDED(CoWaitForMultipleHandles(0, 1000, (process != 0), &process, &index)) && process && !index)
+            if (SUCCEEDED(CoWaitForMultipleHandles(0, 1000, 1, &process, &index)) && !index)
             {
                 WARN("Server for %s failed to start.\n", debugstr_guid(rclsid));
                 CloseHandle(process);
@@ -663,7 +670,7 @@ HRESULT rpc_get_local_class_object(REFCLSID rclsid, REFIID riid, void **obj)
             }
         } while (GetTickCount() - start_ticks < 1000);
 
-        if (process) CloseHandle(process);
+        CloseHandle(process);
     }
 
     if (!objref && tries > MAXTRIES &&
