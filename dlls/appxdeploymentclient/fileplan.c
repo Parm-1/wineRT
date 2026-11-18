@@ -66,15 +66,15 @@ static void release_plan( struct package_plan *plan )
     free( plan->outside_sd );
 }
 
-static NTSTATUS open_plan_entry( HANDLE parent, UNICODE_STRING *name, BOOL directory, ACCESS_MASK access,
-                                 HANDLE *handle )
+static NTSTATUS open_package_entry( HANDLE parent, UNICODE_STRING *name, BOOL directory, ACCESS_MASK access,
+                                    BOOL synchronous, HANDLE *handle )
 {
     OBJECT_ATTRIBUTES attr;
     IO_STATUS_BLOCK io;
     ULONG options = FILE_OPEN_REPARSE_POINT | FILE_OPEN_FOR_BACKUP_INTENT;
 
     options |= directory ? FILE_DIRECTORY_FILE : FILE_NON_DIRECTORY_FILE;
-    if (directory && (access & FILE_LIST_DIRECTORY))
+    if (synchronous && directory && (access & FILE_LIST_DIRECTORY))
     {
         access |= SYNCHRONIZE;
         options |= FILE_SYNCHRONOUS_IO_NONALERT;
@@ -84,13 +84,13 @@ static NTSTATUS open_plan_entry( HANDLE parent, UNICODE_STRING *name, BOOL direc
                        FILE_SHARE_DELETE, options );
 }
 
-static NTSTATUS open_plan_directory( const WCHAR *path, ACCESS_MASK access, HANDLE *handle )
+static NTSTATUS open_package_directory_path( const WCHAR *path, ACCESS_MASK access, BOOL synchronous, HANDLE *handle )
 {
     UNICODE_STRING name;
     NTSTATUS status;
 
     if (!RtlDosPathNameToNtPathName_U( path, &name, NULL, NULL )) return STATUS_OBJECT_PATH_SYNTAX_BAD;
-    status = open_plan_entry( NULL, &name, TRUE, access, handle );
+    status = open_package_entry( NULL, &name, TRUE, access, synchronous, handle );
     RtlFreeUnicodeString( &name );
     return status;
 }
@@ -99,8 +99,8 @@ static NTSTATUS open_plan_root( const WCHAR *path, HANDLE retained, ACCESS_MASK 
 {
     UNICODE_STRING empty = RTL_CONSTANT_STRING(L"");
 
-    if (retained) return open_plan_entry( retained, &empty, TRUE, access, handle );
-    return open_plan_directory( path, access, handle );
+    if (retained) return open_package_entry( retained, &empty, TRUE, access, TRUE, handle );
+    return open_package_directory_path( path, access, TRUE, handle );
 }
 
 static NTSTATUS query_plan_security( HANDLE handle, PSECURITY_DESCRIPTOR *result, BOOL *cut )
@@ -128,7 +128,7 @@ static NTSTATUS query_plan_security( HANDLE handle, PSECURITY_DESCRIPTOR *result
     return status;
 }
 
-static NTSTATUS acquire_outside_parent( struct package_plan *plan, const WCHAR *path )
+static NTSTATUS open_outside_parent( const WCHAR *path, HANDLE *handle )
 {
     const WCHAR *end = wcsrchr( path, '\\' );
     WCHAR *copy;
@@ -142,13 +142,19 @@ static NTSTATUS acquire_outside_parent( struct package_plan *plan, const WCHAR *
     if (!(copy = malloc( (length + 1) * sizeof(*copy) ))) return STATUS_NO_MEMORY;
     memcpy( copy, path, length * sizeof(*copy) );
     copy[length] = 0;
-    status = open_plan_directory( copy, READ_CONTROL, &plan->outside );
+    status = open_package_directory_path( copy, READ_CONTROL, FALSE, handle );
     free( copy );
-    if (status) return status;
-    return query_plan_security( plan->outside, &plan->outside_sd, NULL );
+    return status;
 }
 
-static NTSTATUS set_plan_path( struct package_plan_entry *entry, const char *parent )
+static NTSTATUS acquire_outside_parent( struct package_plan *plan, const WCHAR *path )
+{
+    NTSTATUS status = open_outside_parent( path, &plan->outside );
+
+    return status ? status : query_plan_security( plan->outside, &plan->outside_sd, NULL );
+}
+
+static NTSTATUS query_plan_path( HANDLE handle, const char *parent, char **path )
 {
     union
     {
@@ -160,7 +166,7 @@ static NTSTATUS set_plan_path( struct package_plan_entry *entry, const char *par
     const char *start, *end;
     NTSTATUS status;
 
-    status = NtQueryInformationFile( entry->handle, &io, &name, sizeof(name), WineFileUnixNameInformation );
+    status = NtQueryInformationFile( handle, &io, &name, sizeof(name), WineFileUnixNameInformation );
     if (status) return status;
     if (!name.info.Length || name.info.Length > sizeof(name.storage) - offsetof(WINE_FILE_UNIX_NAME_INFORMATION, Name))
         return STATUS_OBJECT_NAME_INVALID;
@@ -168,14 +174,14 @@ static NTSTATUS set_plan_path( struct package_plan_entry *entry, const char *par
     while (start > name.info.Name && start[-1] != '/') --start;
     if (!(size = end - start) || size + prefix > APPX_FILE_PLAN_MAX_PATH || memchr( start, 0, size ))
         return STATUS_OBJECT_NAME_INVALID;
-    if (!(entry->path = malloc( prefix + size + 1 ))) return STATUS_NO_MEMORY;
+    if (!(*path = malloc( prefix + size + 1 ))) return STATUS_NO_MEMORY;
     if (prefix)
     {
-        memcpy( entry->path, parent, prefix - 1 );
-        entry->path[prefix - 1] = '/';
+        memcpy( *path, parent, prefix - 1 );
+        (*path)[prefix - 1] = '/';
     }
-    memcpy( entry->path + prefix, start, size );
-    entry->path[prefix + size] = 0;
+    memcpy( *path + prefix, start, size );
+    (*path)[prefix + size] = 0;
     return STATUS_SUCCESS;
 }
 
@@ -217,9 +223,9 @@ static NTSTATUS collect_plan_child( struct package_plan *plan, unsigned int pare
         entry.flags = APPX_FILE_PLAN_DIRECTORY;
         access |= FILE_LIST_DIRECTORY | FILE_TRAVERSE;
     }
-    update_status = open_plan_entry( directory->handle, &name, is_directory, access, &entry.handle );
+    update_status = open_package_entry( directory->handle, &name, is_directory, access, TRUE, &entry.handle );
     if (update_status == STATUS_ACCESS_DENIED)
-        status = open_plan_entry( directory->handle, &name, is_directory, READ_CONTROL, &entry.handle );
+        status = open_package_entry( directory->handle, &name, is_directory, READ_CONTROL, FALSE, &entry.handle );
     else status = update_status;
     if (status) return status;
     if ((status = query_plan_security( entry.handle, &entry.original, &cut ))) goto failed;
@@ -230,7 +236,7 @@ static NTSTATUS collect_plan_child( struct package_plan *plan, unsigned int pare
                                                is_directory, &entry.projected ))) goto failed;
         if (is_directory) entry.flags |= APPX_FILE_PLAN_ENUMERATED;
     }
-    if ((status = set_plan_path( &entry, directory->path )) ||
+    if ((status = query_plan_path( entry.handle, directory->path, &entry.path )) ||
         (status = append_plan_entry( plan, &entry ))) goto failed;
     return STATUS_SUCCESS;
 
@@ -246,6 +252,27 @@ static int compare_plan_path( const void *left, const void *right )
     return strcmp( a->path, b->path );
 }
 
+static NTSTATUS read_plan_child( HANDLE directory, FILE_DIRECTORY_INFORMATION *info, ULONG size )
+{
+    const size_t name_offset = offsetof(FILE_DIRECTORY_INFORMATION, FileName);
+    IO_STATUS_BLOCK io;
+    NTSTATUS status;
+
+    for (;;)
+    {
+        status = NtQueryDirectoryFile( directory, NULL, NULL, NULL, &io, info, size,
+                                       FileDirectoryInformation, TRUE, NULL, FALSE );
+        if (status) return status == STATUS_PENDING ? STATUS_UNSUCCESSFUL : status;
+        if (io.Information < name_offset || io.Information > size ||
+            !info->FileNameLength || info->FileNameLength > io.Information - name_offset ||
+            info->FileNameLength % sizeof(WCHAR)) return STATUS_DATA_ERROR;
+        if ((info->FileNameLength == sizeof(WCHAR) && info->FileName[0] == '.') ||
+            (info->FileNameLength == 2 * sizeof(WCHAR) && info->FileName[0] == '.' && info->FileName[1] == '.'))
+            continue;
+        return STATUS_SUCCESS;
+    }
+}
+
 static HRESULT collect_package_plan( const struct wine_package_data *data, HANDLE directory, BOOL add, BOOL edit_acl,
                                      struct package_plan *plan )
 {
@@ -258,7 +285,6 @@ static HRESULT collect_package_plan( const struct wine_package_data *data, HANDL
     PACL original, replacement = NULL;
     BOOL change = FALSE, present, defaulted;
     unsigned int i, first;
-    IO_STATUS_BLOCK io;
     NTSTATUS status, update_status = STATUS_SUCCESS;
     HRESULT hr = S_OK;
     DWORD revision;
@@ -309,19 +335,7 @@ static HRESULT collect_package_plan( const struct wine_package_data *data, HANDL
         first = plan->count;
         for (;;)
         {
-            status = NtQueryDirectoryFile( handle, NULL, NULL, NULL, &io, info, info_size,
-                                           FileDirectoryInformation, TRUE, NULL, FALSE );
-            if (status) break;
-            if (io.Information < name_offset || io.Information > info_size ||
-                !info->FileNameLength || info->FileNameLength > io.Information - name_offset ||
-                info->FileNameLength % sizeof(WCHAR))
-            {
-                status = STATUS_DATA_ERROR;
-                break;
-            }
-            if ((info->FileNameLength == sizeof(WCHAR) && info->FileName[0] == '.') ||
-                (info->FileNameLength == 2 * sizeof(WCHAR) && info->FileName[0] == '.' && info->FileName[1] == '.'))
-                continue;
+            if ((status = read_plan_child( handle, info, info_size ))) break;
             if ((status = collect_plan_child( plan, i, info ))) break;
         }
         if (status != STATUS_NO_MORE_FILES)
@@ -490,5 +504,294 @@ HRESULT execute_package_file_plan( HKEY user, const struct wine_package_data *da
     }
     free( buffer.data );
     release_plan( &plan );
+    return HRESULT_FROM_WIN32( RtlNtStatusToDosError( status ) );
+}
+
+#define PACKAGE_RECOVERY_PATH_BYTES ((APPX_FILE_PLAN_MAX_PATH + 3) * sizeof(WCHAR))
+
+struct package_recovery_description
+{
+    unsigned int state, count, has_outside, root_access;
+    data_size_t path_size;
+};
+
+static NTSTATUS describe_package_recovery( HKEY user, HANDLE root, void *data, data_size_t capacity,
+                                           struct package_recovery_description *description )
+{
+    struct package_recovery_description value;
+    data_size_t size, expected;
+    unsigned int cookie;
+    NTSTATUS status;
+
+    SERVER_START_REQ( describe_appx_file_transaction )
+    {
+        req->user = wine_server_obj_handle( user );
+        req->root = wine_server_obj_handle( root );
+        wine_server_set_reply( req, data, capacity );
+        status = wine_server_call( req );
+        cookie = reply->cookie;
+        size = wine_server_reply_size( reply );
+        value.state = reply->state;
+        value.count = reply->count;
+        value.has_outside = reply->has_outside;
+        value.root_access = reply->root_access;
+        value.path_size = reply->path_size;
+    }
+    SERVER_END_REQ;
+
+    if (status)
+    {
+        if (cookie == APPX_REGISTRY_REPLY_COOKIE && status == STATUS_NOT_SUPPORTED &&
+            (value.state & APPX_REGISTRY_HAS_INTENT)) return STATUS_RETRY;
+        return status;
+    }
+    if (cookie != APPX_REGISTRY_REPLY_COOKIE || (value.state & ~(APPX_REGISTRY_HAS_INTENT | APPX_REGISTRY_NEEDS_SYNC)) ||
+        value.count > APPX_FILE_PLAN_MAX_ENTRIES || value.has_outside > 1 || value.path_size > PACKAGE_RECOVERY_PATH_BYTES ||
+        value.path_size % sizeof(WCHAR)) return STATUS_DATA_ERROR;
+    if (value.state & APPX_REGISTRY_HAS_INTENT)
+    {
+        if (!value.count || !value.path_size || !(value.root_access & READ_CONTROL) ||
+            (value.root_access & ~(READ_CONTROL | WRITE_DAC | FILE_LIST_DIRECTORY | FILE_TRAVERSE)))
+            return STATUS_DATA_ERROR;
+        expected = value.path_size;
+        if (root) expected = ((expected + 3) & ~3u) + value.count * sizeof(struct appx_reopen_entry);
+        if (size != expected) return STATUS_DATA_ERROR;
+    }
+    else if (size || value.path_size || value.count || value.has_outside || value.root_access)
+        return STATUS_DATA_ERROR;
+    *description = value;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS restore_package_recovery( HKEY user, HANDLE outside, const HANDLE *handles, unsigned int count )
+{
+    obj_handle_t *wire = NULL;
+    unsigned int i;
+    NTSTATUS status;
+
+    if (count)
+    {
+        if (!(wire = malloc( count * sizeof(*wire) ))) return STATUS_NO_MEMORY;
+        for (i = 0; i < count; ++i) wire[i] = wine_server_obj_handle( handles[i] );
+    }
+    SERVER_START_REQ( rollback_appx_file_transaction )
+    {
+        req->user = wine_server_obj_handle( user );
+        req->outside = wine_server_obj_handle( outside );
+        if (count) wine_server_add_data( req, wire, count * sizeof(*wire) );
+        status = wine_server_call( req );
+        if (!status && (reply->cookie != APPX_REGISTRY_REPLY_COOKIE || reply->state ||
+                        reply->publication != (count ? APPX_REGISTRY_PUBLISHED_SYNCED : APPX_REGISTRY_UNPUBLISHED)))
+            status = STATUS_UNSUCCESSFUL;
+    }
+    SERVER_END_REQ;
+    free( wire );
+    return status;
+}
+
+struct package_recovery_child
+{
+    HANDLE handle;
+    WCHAR *name;
+    USHORT length;
+    BOOL directory;
+    char *path;
+};
+
+static int compare_recovery_children( const void *left, const void *right )
+{
+    const struct package_recovery_child *a = left, *b = right;
+
+    return strcmp( a->path, b->path );
+}
+
+static NTSTATUS reopen_package_children( HANDLE parent, const struct appx_reopen_entry *entries, unsigned int count,
+                                          HANDLE *handles, FILE_DIRECTORY_INFORMATION *info, ULONG capacity )
+{
+    struct package_recovery_child *children, *child;
+    UNICODE_STRING name;
+    unsigned int i;
+    NTSTATUS status;
+
+    if (!(children = calloc( count, sizeof(*children) ))) return STATUS_NO_MEMORY;
+    for (i = 0; i < count; ++i)
+    {
+        child = &children[i];
+        status = read_plan_child( parent, info, capacity );
+        if (status == STATUS_NO_MORE_FILES) status = STATUS_FILE_LOCK_CONFLICT;
+        if (status) goto done;
+        if (info->FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
+        {
+            status = STATUS_NOT_SUPPORTED;
+            goto done;
+        }
+        child->directory = !!(info->FileAttributes & FILE_ATTRIBUTE_DIRECTORY);
+        child->length = info->FileNameLength;
+        if (!(child->name = malloc( child->length )))
+        {
+            status = STATUS_NO_MEMORY;
+            goto done;
+        }
+        memcpy( child->name, info->FileName, child->length );
+        name = (UNICODE_STRING){child->length, child->length, child->name};
+        if ((status = open_package_entry( parent, &name, child->directory, READ_CONTROL, FALSE, &child->handle )) ||
+            (status = query_plan_path( child->handle, NULL, &child->path ))) goto done;
+    }
+    status = read_plan_child( parent, info, capacity );
+    if (status != STATUS_NO_MORE_FILES)
+    {
+        if (!status) status = STATUS_FILE_LOCK_CONFLICT;
+        goto done;
+    }
+    qsort( children, count, sizeof(*children), compare_recovery_children );
+    for (i = 0; i < count; ++i)
+    {
+        child = &children[i];
+        if (child->directory != !!(entries[i].flags & APPX_FILE_PLAN_DIRECTORY) ||
+            (i && !strcmp( children[i - 1].path, child->path )))
+        {
+            status = STATUS_FILE_LOCK_CONFLICT;
+            goto done;
+        }
+        if (entries[i].access == READ_CONTROL)
+        {
+            handles[entries[i].index] = child->handle;
+            child->handle = NULL;
+        }
+        else
+        {
+            name = (UNICODE_STRING){child->length, child->length, child->name};
+            status = open_package_entry( parent, &name, child->directory, entries[i].access, FALSE,
+                                         &handles[entries[i].index] );
+            if (status) goto done;
+        }
+    }
+    status = STATUS_SUCCESS;
+
+done:
+    for (i = 0; i < count; ++i)
+    {
+        child = &children[i];
+        if (child->handle) NtClose( child->handle );
+        free( child->name );
+        free( child->path );
+    }
+    free( children );
+    return status;
+}
+
+static NTSTATUS reopen_package_tree( const struct appx_reopen_entry *entries, unsigned int count,
+                                     ACCESS_MASK root_access, HANDLE *handles )
+{
+    const ULONG capacity = offsetof(FILE_DIRECTORY_INFORMATION, FileName) + USHRT_MAX;
+    const struct appx_reopen_entry **index, *entry;
+    FILE_DIRECTORY_INFORMATION *info = NULL;
+    unsigned int i, end, parent;
+    NTSTATUS status = STATUS_DATA_ERROR;
+
+    if (!(index = calloc( count, sizeof(*index) ))) return STATUS_NO_MEMORY;
+    if (entries[0].index || entries[0].parent != APPX_FILE_PLAN_NO_PARENT ||
+        !(entries[0].flags & APPX_FILE_PLAN_DIRECTORY) || entries[0].access != root_access) goto done;
+    for (i = 0; i < count; ++i)
+    {
+        ACCESS_MASK expected = READ_CONTROL;
+
+        entry = &entries[i];
+        if (entry->index >= count || index[entry->index] ||
+            (entry->flags & ~(APPX_FILE_PLAN_DIRECTORY | APPX_FILE_PLAN_ENUMERATED))) goto done;
+        if ((entry->flags & APPX_FILE_PLAN_ENUMERATED) && !(entry->flags & APPX_FILE_PLAN_DIRECTORY)) goto done;
+        if (entry->access & WRITE_DAC) expected |= WRITE_DAC;
+        if ((entry->flags & APPX_FILE_PLAN_ENUMERATED) ||
+            ((entry->flags & APPX_FILE_PLAN_DIRECTORY) && (expected & WRITE_DAC)))
+            expected |= FILE_LIST_DIRECTORY | FILE_TRAVERSE;
+        if (entry->access != expected ||
+            (i && (entry->parent >= entry->index || (i > 1 && entry->parent < entries[i - 1].parent)))) goto done;
+        index[entry->index] = entry;
+    }
+    for (i = 1; i < count; ++i)
+        if (!(index[entries[i].parent]->flags & APPX_FILE_PLAN_ENUMERATED)) goto done;
+    if (count > 1 && !(info = malloc( capacity )))
+    {
+        status = STATUS_NO_MEMORY;
+        goto done;
+    }
+    for (i = 1; i < count; i = end)
+    {
+        parent = entries[i].parent;
+        for (end = i + 1; end < count && entries[end].parent == parent; ++end) {}
+        if (!handles[parent])
+        {
+            status = STATUS_DATA_ERROR;
+            goto done;
+        }
+        status = reopen_package_children( handles[parent], &entries[i], end - i, handles, info, capacity );
+        if (status) goto done;
+    }
+    status = STATUS_SUCCESS;
+
+done:
+    free( info );
+    free( index );
+    return status;
+}
+
+HRESULT recover_package_files( HKEY user )
+{
+    struct package_recovery_description initial, topology;
+    WCHAR path[PACKAGE_RECOVERY_PATH_BYTES / sizeof(WCHAR) + 1];
+    HANDLE *handles = NULL, outside = NULL;
+    BYTE *bytes = NULL;
+    data_size_t offset, size;
+    NTSTATUS status;
+    unsigned int i;
+
+    status = describe_package_recovery( user, NULL, path, PACKAGE_RECOVERY_PATH_BYTES, &initial );
+    if (status) goto done;
+    if (!(initial.state & APPX_REGISTRY_HAS_INTENT))
+    {
+        if (initial.state & APPX_REGISTRY_NEEDS_SYNC) status = restore_package_recovery( user, NULL, NULL, 0 );
+        goto done;
+    }
+    for (i = 0; i < initial.path_size / sizeof(WCHAR); ++i)
+        if (!path[i])
+        {
+            status = STATUS_DATA_ERROR;
+            goto done;
+        }
+    path[i] = 0;
+    offset = (initial.path_size + 3) & ~3u;
+    size = offset + initial.count * sizeof(struct appx_reopen_entry);
+    if (!(bytes = malloc( size )) || !(handles = calloc( initial.count, sizeof(*handles) )))
+    {
+        status = STATUS_NO_MEMORY;
+        goto done;
+    }
+    if ((status = open_package_directory_path( path, initial.root_access, FALSE, &handles[0] )) ||
+        (status = describe_package_recovery( user, handles[0], bytes, size, &topology ))) goto done;
+    if (!(topology.state & APPX_REGISTRY_HAS_INTENT) || topology.count != initial.count ||
+        topology.path_size != initial.path_size || topology.root_access != initial.root_access ||
+        topology.has_outside != initial.has_outside || memcmp( bytes, path, initial.path_size ))
+    {
+        status = STATUS_TRANSACTIONAL_CONFLICT;
+        goto done;
+    }
+    for (i = initial.path_size; i < offset; ++i)
+        if (bytes[i])
+        {
+            status = STATUS_DATA_ERROR;
+            goto done;
+        }
+    if (initial.has_outside && (status = open_outside_parent( path, &outside ))) goto done;
+    if ((status = reopen_package_tree( (const struct appx_reopen_entry *)(bytes + offset), initial.count,
+                                      initial.root_access, handles ))) goto done;
+    status = restore_package_recovery( user, outside, handles, initial.count );
+
+done:
+    if (outside) NtClose( outside );
+    if (handles)
+        for (i = 0; i < initial.count; ++i)
+            if (handles[i]) NtClose( handles[i] );
+    free( handles );
+    free( bytes );
     return HRESULT_FROM_WIN32( RtlNtStatusToDosError( status ) );
 }
