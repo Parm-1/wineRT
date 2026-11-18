@@ -1955,10 +1955,8 @@ static bool retain_package_tree_image( const struct package_file_preparation *fi
     return true;
 }
 
-static int compare_package_tree_id( const void *left, const void *right )
+static int compare_package_file_id( const struct package_file_identity *a, const struct package_file_identity *b )
 {
-    const struct package_file_identity *a = &(*(struct package_file_tree_entry * const *)left)->file.before.identity;
-    const struct package_file_identity *b = &(*(struct package_file_tree_entry * const *)right)->file.before.identity;
     int ret;
 
     if (a->fs_type != b->fs_type) return a->fs_type < b->fs_type ? -1 : 1;
@@ -1966,6 +1964,14 @@ static int compare_package_tree_id( const void *left, const void *right )
     if (a->handle_size != b->handle_size) return a->handle_size < b->handle_size ? -1 : 1;
     if ((ret = memcmp( a->fsid, b->fsid, sizeof(a->fsid) ))) return ret;
     return memcmp( a->handle, b->handle, a->handle_size );
+}
+
+static int compare_package_tree_id( const void *left, const void *right )
+{
+    const struct package_file_tree_entry *a = *(struct package_file_tree_entry * const *)left;
+    const struct package_file_tree_entry *b = *(struct package_file_tree_entry * const *)right;
+
+    return compare_package_file_id( &a->file.before.identity, &b->file.before.identity );
 }
 
 static int compare_package_tree_name( const void *left, const void *right )
@@ -2650,14 +2656,13 @@ static void release_package_tree_restore( struct package_tree_restore *restore )
 static struct package_tree_restore *prepare_package_tree_restore( const void *record, data_size_t size,
                                                                   const WCHAR *catalog_path, size_t path_length,
                                                                   obj_handle_t outside, const obj_handle_t *handles,
-                                                                  unsigned int count )
+                                                                  unsigned int count, size_t *remaining )
 {
     struct package_file_record_view decoded;
     struct package_file_record_entry_view entry;
     struct package_file_tree *tree;
     struct package_file_restore outside_image;
     struct package_tree_restore *restore;
-    size_t remaining = APPX_RECOVERY_MAX_BYTES;
     unsigned int i;
 
     if (!read_package_file_record( record, size, &decoded ))
@@ -2679,7 +2684,7 @@ static struct package_tree_restore *prepare_package_tree_restore( const void *re
     restore->tree = tree;
     if (!match_package_file_record_path( &decoded, catalog_path, path_length, &tree->drive )) goto done;
     if (outside && (!prepare_package_file_restore( &decoded.outside, outside, &tree->outside, &outside_image ) ||
-                    !retain_package_tree_image( &tree->outside, &remaining ))) goto done;
+                    !retain_package_tree_image( &tree->outside, remaining ))) goto done;
     for (i = 0; i < count; ++i)
     {
         struct package_file_preparation *file = &tree->entries[i].file;
@@ -2691,7 +2696,7 @@ static struct package_tree_restore *prepare_package_tree_restore( const void *re
         }
         if (!set_package_tree_entry( tree, i, entry.entry.parent, entry.entry.flags, entry.path, entry.entry.path_size ) ||
             !prepare_package_file_restore( &entry, handles[i], file, &restore->entries[i] ) ||
-            !retain_package_tree_image( file, &remaining ) ||
+            !retain_package_tree_image( file, remaining ) ||
             !check_package_tree_cut( tree, i, !!restore->entries[i].after_size )) goto done;
     }
     if (!index_package_tree( tree ) || !verify_package_file_tree_state( tree, false )) goto done;
@@ -2716,6 +2721,14 @@ static bool apply_package_tree_restore( struct package_tree_restore *restore )
         if (file->after_size && !update_package_file_dacl( tree->entries[i].file.unix_fd, &update, true )) return false;
     }
 
+    return true;
+}
+
+static bool verify_package_tree_restore( struct package_tree_restore *restore )
+{
+    struct package_file_tree *tree = restore->tree;
+    unsigned int i;
+
     if (!verify_package_file_tree( tree, false )) return false;
     if (tree->outside.object && !verify_package_file_state( &tree->outside, false )) return false;
     for (i = 0; i < tree->count; ++i)
@@ -2734,12 +2747,127 @@ bool restore_package_file_tree( const void *record, data_size_t size, const WCHA
                                 obj_handle_t outside, const obj_handle_t *handles, unsigned int count )
 {
     struct package_tree_restore *restore;
+    size_t remaining = APPX_RECOVERY_MAX_BYTES;
     bool ok;
 
-    if (!(restore = prepare_package_tree_restore( record, size, catalog_path, path_length, outside, handles, count )))
+    if (!(restore = prepare_package_tree_restore( record, size, catalog_path, path_length, outside, handles, count,
+                                                  &remaining )))
         return false;
-    ok = apply_package_tree_restore( restore );
+    ok = apply_package_tree_restore( restore ) && verify_package_tree_restore( restore );
     release_package_tree_restore( restore );
+    return ok;
+}
+
+struct package_restore_observation
+{
+    const struct package_file_identity *identity;
+    unsigned int tree;
+    bool writable;
+};
+
+static int compare_package_restore_observations( const void *left, const void *right )
+{
+    const struct package_restore_observation *a = left, *b = right;
+
+    return compare_package_file_id( a->identity, b->identity );
+}
+
+static bool check_package_restore_observations( struct package_tree_restore * const *restores, unsigned int count,
+                                                unsigned int observation_count )
+{
+    struct package_restore_observation *observations, *next, *first;
+    bool writable, shared;
+    unsigned int i, j;
+
+    if (!(observations = mem_alloc( observation_count * sizeof(*observations) ))) return false;
+    next = observations;
+    for (i = 0; i < count; ++i)
+    {
+        const struct package_tree_restore *restore = restores[i];
+        const struct package_file_tree *tree = restore->tree;
+
+        *next++ = (struct package_restore_observation){&tree->drive.identity, i, false};
+        if (tree->outside.object)
+            *next++ = (struct package_restore_observation){&tree->outside.before.identity, i, false};
+        for (j = 0; j < tree->count; ++j)
+            *next++ = (struct package_restore_observation){&tree->entries[j].file.before.identity, i,
+                                                           !!restore->entries[j].after_size};
+    }
+
+    qsort( observations, observation_count, sizeof(*observations), compare_package_restore_observations );
+    for (i = 0; i < observation_count; i = j)
+    {
+        first = &observations[i];
+        writable = first->writable;
+        shared = false;
+        for (j = i + 1; j < observation_count; ++j)
+        {
+            if (!package_file_identity_matches( first->identity, observations[j].identity )) break;
+            writable |= observations[j].writable;
+            shared |= first->tree != observations[j].tree;
+        }
+        if (writable && shared)
+        {
+            free( observations );
+            set_error( STATUS_FILE_LOCK_CONFLICT );
+            return false;
+        }
+    }
+    free( observations );
+    return true;
+}
+
+bool restore_package_file_trees( const struct package_file_restore_parcel *parcels, unsigned int count )
+{
+    struct package_tree_restore **restores;
+    const struct package_file_restore_parcel *parcel;
+    size_t record_remaining = APPX_RECOVERY_MAX_BYTES, image_remaining = APPX_RECOVERY_MAX_BYTES;
+    unsigned int entry_remaining = APPX_FILE_PLAN_MAX_ENTRIES;
+    unsigned int i, prepared = 0, observations = count; /* One drive anchor per tree. */
+    bool ok = false;
+
+    if (!parcels || !count || count > APPX_FILE_PLAN_MAX_ENTRIES)
+    {
+        set_error( STATUS_INVALID_PARAMETER );
+        return false;
+    }
+    if (count == 1)
+        return restore_package_file_tree( parcels->record, parcels->size, parcels->catalog_path,
+                                          parcels->path_length, parcels->outside, parcels->handles, parcels->count );
+
+    /* Each parcel has at most one outside parent. Together with the drive
+     * anchors, the index holds at most three times the entry limit. */
+    for (i = 0; i < count; ++i)
+    {
+        parcel = &parcels[i];
+        if (parcel->size > record_remaining || parcel->count > entry_remaining)
+        {
+            set_error( STATUS_BUFFER_OVERFLOW );
+            return false;
+        }
+        record_remaining -= parcel->size;
+        entry_remaining -= parcel->count;
+        observations += parcel->count + !!parcel->outside;
+    }
+
+    if (!(restores = mem_alloc( count * sizeof(*restores) ))) return false;
+    for (prepared = 0; prepared < count; ++prepared)
+    {
+        parcel = &parcels[prepared];
+        if (!(restores[prepared] = prepare_package_tree_restore( parcel->record, parcel->size, parcel->catalog_path,
+                                                                 parcel->path_length, parcel->outside, parcel->handles,
+                                                                 parcel->count, &image_remaining ))) goto done;
+    }
+    if (!check_package_restore_observations( restores, count, observations )) goto done;
+    for (i = count; i-- > 0;)
+        if (!apply_package_tree_restore( restores[i] )) goto done;
+    for (i = 0; i < count; ++i)
+        if (!verify_package_tree_restore( restores[i] )) goto done;
+    ok = true;
+
+done:
+    while (prepared) release_package_tree_restore( restores[--prepared] );
+    free( restores );
     return ok;
 }
 

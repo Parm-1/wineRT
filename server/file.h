@@ -224,6 +224,21 @@ extern bool restore_package_file_tree( const void *record, data_size_t size, con
                                       size_t path_length, obj_handle_t outside, const obj_handle_t *handles,
                                       unsigned int count );
 
+struct package_file_restore_parcel
+{
+    const void *record;
+    data_size_t size;
+    const WCHAR *catalog_path;
+    size_t path_length;
+    obj_handle_t outside;
+    const obj_handle_t *handles;
+    unsigned int count;
+};
+
+/* Borrow the parcel data and handles through the call. The caller must
+ * retain its recovery journal on failure, including after partial writes. */
+extern bool restore_package_file_trees( const struct package_file_restore_parcel *parcels, unsigned int count );
+
 /* file mapping functions */
 
 struct memory_view;
