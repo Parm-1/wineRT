@@ -689,14 +689,18 @@ struct package_catalog
     HANDLE mutex;
     HKEY key;
     const struct wine_package_graph *process_graph;
-    WCHAR process_head[PACKAGE_FULL_NAME_MAX_LENGTH + 1];
 };
 
-static const struct wine_package_graph *package_graph_for_name( const struct package_catalog *catalog,
-                                                                const WCHAR *name )
+static const struct wine_package_graph *package_graph_for_record( const struct package_catalog *catalog,
+                                                                  const struct wine_package_data *data )
 {
-    if (catalog->process_graph && !wcsicmp( catalog->process_head, name )) return catalog->process_graph;
-    return NULL;
+    const struct wine_package_data *head;
+
+    if (!catalog->process_graph) return NULL;
+    head = wine_package_graph_entry( catalog->process_graph, 0 );
+    /* Re-registration may keep the identity while changing the location or declarations. */
+    if (head->size != data->size || memcmp( head, data, data->size )) return NULL;
+    return catalog->process_graph;
 }
 
 static void close_package_catalog( struct package_catalog *catalog )
@@ -721,8 +725,7 @@ static HRESULT open_package_catalog( struct package_catalog *catalog )
     if (!GetTokenInformation( GetCurrentThreadEffectiveToken(), TokenUser, &caller, sizeof(caller), &size ) ||
         !ConvertSidToStringSidW( caller.user.User.Sid, &sid )) return HRESULT_FROM_WIN32( GetLastError() );
     if (graph && GetTokenInformation( GetCurrentProcessToken(), TokenUser, &process, sizeof(process), &size ) &&
-        EqualSid( caller.user.User.Sid, process.user.User.Sid ) &&
-        !package_record_full_name( wine_package_graph_entry( graph, 0 ), catalog->process_head ))
+        EqualSid( caller.user.User.Sid, process.user.User.Sid ))
         catalog->process_graph = graph;
 
     status = RegOpenKeyExW( HKEY_USERS, sid, 0, KEY_READ, &user );
@@ -766,7 +769,7 @@ HRESULT package_lookup( HSTRING name, IPackage **out )
         status = wine_package_read( catalog.key, full_name, &data );
         if (!status)
         {
-            hr = package_create( full_name, data, package_graph_for_name( &catalog, full_name ), catalog.key, out );
+            hr = package_create( full_name, data, package_graph_for_record( &catalog, data ), catalog.key, out );
             if (FAILED(hr)) HeapFree( GetProcessHeap(), 0, data );
         }
         else if (status != ERROR_FILE_NOT_FOUND) hr = HRESULT_FROM_WIN32( status );
@@ -1240,7 +1243,7 @@ HRESULT packages_enumerate( HSTRING name, HSTRING publisher, HSTRING family, IIt
             capacity = next_capacity;
             impl->items = items;
         }
-        if (FAILED(hr = package_create( full_name, data, package_graph_for_name( &catalog, full_name ), catalog.key, &package ))) break;
+        if (FAILED(hr = package_create( full_name, data, package_graph_for_record( &catalog, data ), catalog.key, &package ))) break;
         data = NULL;
         impl->items[impl->count++] = package;
     }
