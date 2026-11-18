@@ -3498,21 +3498,46 @@ DECL_HANDLER(execute_appx_file_transaction)
     set_error( status );
 }
 
+static NTSTATUS read_appx_file_intent( struct save_branch_info *branch, const unsigned char **file_data,
+                                        data_size_t *file_size, struct wine_package_data **target )
+{
+    const struct appx_hive_record *intent = &branch->appx_record;
+    struct appx_file_intent_header header;
+    struct registry_value_change catalog = {0};
+    struct wine_appx_recovery_view view;
+    const unsigned char *file;
+    struct key *parent;
+    data_size_t remaining;
+    unsigned int depth;
+    NTSTATUS status;
+
+    if (!intent->data || intent->size < sizeof(header) || intent->size > APPX_RECOVERY_MAX_BYTES)
+        return STATUS_DATA_ERROR;
+    memcpy( &header, intent->data, sizeof(header) );
+    remaining = intent->size - sizeof(header);
+    if (header.version != APPX_FILE_INTENT_VERSION || header.reserved || !header.file_size ||
+        header.file_size % 4 || header.file_size > remaining || header.catalog_size != remaining - header.file_size)
+        return STATUS_DATA_ERROR;
+    file = intent->data + sizeof(header);
+    if (!wine_appx_recovery_decode( file + header.file_size, header.catalog_size, &view ) || view.header.plan_size)
+        return STATUS_DATA_ERROR;
+    if ((status = compare_appx_file_catalog( branch->key, &view, &catalog, &parent, &depth ))) return status;
+    if ((status = get_appx_file_target( &view, target ))) return status;
+    *file_data = file;
+    *file_size = header.file_size;
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS rollback_appx_file_plan( struct save_branch_info *branch, obj_handle_t outside,
                                          const obj_handle_t *handles, unsigned int count,
                                          enum registry_publication *publication )
 {
     const struct appx_hive_record *intent = &branch->appx_record;
     struct appx_hive_record clear = {.state = APPX_HIVE_ADOPTED};
-    struct appx_file_intent_header header;
-    struct registry_value_change catalog = {0};
-    struct wine_appx_recovery_view view;
     struct wine_package_data *target;
     const unsigned char *file;
     const WCHAR *path;
-    struct key *parent;
-    data_size_t remaining;
-    unsigned int depth;
+    data_size_t file_size;
     NTSTATUS status;
 
     *publication = REGISTRY_UNPUBLISHED;
@@ -3531,25 +3556,14 @@ static NTSTATUS rollback_appx_file_plan( struct save_branch_info *branch, obj_ha
         return STATUS_SUCCESS;
     }
     if (!count) return STATUS_INVALID_PARAMETER;
-    if (!intent->data || intent->size < sizeof(header) || intent->size > APPX_RECOVERY_MAX_BYTES)
-        return STATUS_DATA_ERROR;
-    memcpy( &header, intent->data, sizeof(header) );
-    remaining = intent->size - sizeof(header);
-    if (header.version != APPX_FILE_INTENT_VERSION || header.reserved || !header.file_size ||
-        header.file_size % 4 || header.file_size > remaining || header.catalog_size != remaining - header.file_size)
-        return STATUS_DATA_ERROR;
-    file = intent->data + sizeof(header);
-    if (!wine_appx_recovery_decode( file + header.file_size, header.catalog_size, &view ) || view.header.plan_size)
-        return STATUS_DATA_ERROR;
-    if ((status = compare_appx_file_catalog( branch->key, &view, &catalog, &parent, &depth ))) return status;
-    if ((status = get_appx_file_target( &view, &target ))) return status;
+    if ((status = read_appx_file_intent( branch, &file, &file_size, &target ))) return status;
     path = wine_package_string( target, target->path );
     if (!sync_registered_branch( branch ))
     {
         file_set_error();
         status = get_error();
     }
-    else if (!restore_package_file_tree( file, header.file_size, path, wine_package_strlen( path ),
+    else if (!restore_package_file_tree( file, file_size, path, wine_package_strlen( path ),
                                          outside, handles, count )) status = get_error();
     else status = publish_appx_hive_record( branch, NULL, &clear, publication );
     free( target );
@@ -3576,4 +3590,68 @@ DECL_HANDLER(rollback_appx_file_transaction)
     status = rollback_appx_file_plan( branch, req->outside, get_req_data(), size / sizeof(obj_handle_t), &publication );
     appx_file_reply_state( branch, publication, &reply->publication, &reply->state );
     set_error( status );
+}
+
+static NTSTATUS describe_appx_file_plan( struct save_branch_info *branch,
+                                         struct describe_appx_file_transaction_reply *reply )
+{
+    struct wine_package_data *target;
+    const unsigned char *file;
+    const WCHAR *path;
+    data_size_t file_size, path_size;
+    unsigned int count, has_outside, access = KEY_QUERY_VALUE;
+    struct key *legacy;
+    size_t path_length;
+    NTSTATUS status;
+    int index;
+
+    if (branch->sync_pending) reply->state |= APPX_REGISTRY_NEEDS_SYNC;
+    if (!branch->checked_admitted || branch->load_incomplete) return STATUS_NOT_SUPPORTED;
+    if (branch->appx_record.state == APPX_HIVE_LEGACY)
+    {
+        if ((status = find_appx_child( branch->key, appx_recovery_key_name, &legacy ))) return status;
+        if (!legacy) return STATUS_SUCCESS;
+        if (!check_object_access( NULL, &legacy->obj, &access )) return get_error();
+        if (!find_value( legacy, appx_prepared, &index )) return STATUS_SUCCESS;
+        reply->state |= APPX_REGISTRY_HAS_INTENT;
+        return STATUS_NOT_SUPPORTED;
+    }
+    if (branch->appx_record.state != APPX_HIVE_ADOPTED) return STATUS_NOT_SUPPORTED;
+    if (!branch->appx_record.size) return STATUS_SUCCESS;
+
+    reply->state |= APPX_REGISTRY_HAS_INTENT;
+    if ((status = read_appx_file_intent( branch, &file, &file_size, &target ))) return status;
+    path = wine_package_string( target, target->path );
+    path_length = wine_package_strlen( path );
+    if (!describe_package_file_record( file, file_size, path, path_length, &count, &has_outside ))
+        status = get_error();
+    else
+    {
+        /* File-side validation has bounded the DOS root length. */
+        path_size = path_length * sizeof(WCHAR);
+        if (path_size > get_reply_max_size()) status = STATUS_BUFFER_TOO_SMALL;
+        else if (!set_reply_data( path, path_size )) status = STATUS_NO_MEMORY;
+        else
+        {
+            reply->count = count;
+            reply->has_outside = has_outside;
+        }
+    }
+    free( target );
+    return status;
+}
+
+DECL_HANDLER(describe_appx_file_transaction)
+{
+    struct save_branch_info *branch;
+
+    reply->cookie = APPX_REGISTRY_REPLY_COOKIE;
+    reply->state = reply->count = reply->has_outside = 0;
+    if (get_req_data_size())
+    {
+        set_error( STATUS_INVALID_PARAMETER );
+        return;
+    }
+    if (!(branch = get_appx_file_branch( req->user ))) return;
+    set_error( describe_appx_file_plan( branch, reply ) );
 }
