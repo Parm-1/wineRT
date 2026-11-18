@@ -2058,32 +2058,109 @@ static bool verify_package_file_tree( struct package_file_tree *tree, bool initi
     return verify_package_tree_drive( tree, initial );
 }
 
+static struct package_file_tree *alloc_package_file_tree( unsigned int count )
+{
+    struct package_file_tree *tree;
+
+    if (!(tree = calloc( 1, sizeof(*tree) + count * sizeof(*tree->entries) )))
+    {
+        set_error( STATUS_NO_MEMORY );
+        return NULL;
+    }
+    tree->count = count;
+    if (!(tree->links = mem_alloc( count * sizeof(*tree->links) )))
+    {
+        free( tree );
+        return NULL;
+    }
+    return tree;
+}
+
+static bool set_package_tree_entry( struct package_file_tree *tree, unsigned int index, unsigned int parent_index,
+                                    unsigned int flags, const char *path, unsigned int path_size )
+{
+    struct package_file_tree_entry *entry = &tree->entries[index];
+    const struct package_file_tree_entry *parent;
+    unsigned int offset;
+
+    entry->parent = parent_index;
+    entry->flags = flags;
+    entry->path = path;
+    entry->path_size = path_size;
+    if (!index) return true;
+    parent = &tree->entries[parent_index];
+    offset = parent->path_size ? parent->path_size + 1 : 0;
+    if (!(parent->flags & APPX_FILE_PLAN_ENUMERATED) || offset >= path_size ||
+        (offset && (memcmp( path, parent->path, parent->path_size ) || path[parent->path_size] != '/'))) goto invalid;
+    entry->name = path + offset;
+    entry->name_size = path_size - offset;
+    entry->depth = parent->depth + 1;
+    if (entry->depth > PACKAGE_LOCATOR_MAX_DEPTH || entry->name_size > PACKAGE_LOCATOR_COMPONENT_MAX ||
+        memchr( entry->name, '/', entry->name_size )) goto invalid;
+    return true;
+
+invalid:
+    set_error( STATUS_INVALID_PARAMETER );
+    return false;
+}
+
+static bool check_package_tree_cut( const struct package_file_tree *tree, unsigned int index, bool changed )
+{
+    const struct package_file_tree_entry *entry = &tree->entries[index];
+    const bool enumerated = entry->flags & APPX_FILE_PLAN_ENUMERATED;
+
+    if (index && entry->file.cuts_inheritance)
+    {
+        if (changed || enumerated) goto invalid;
+    }
+    else if ((entry->flags & APPX_FILE_PLAN_DIRECTORY) && !enumerated && (index || tree->count != 1 || changed))
+        goto invalid;
+    return true;
+
+invalid:
+    set_error( STATUS_INVALID_PARAMETER );
+    return false;
+}
+
+static bool index_package_tree( struct package_file_tree *tree )
+{
+    struct package_file_tree_entry **links = tree->links;
+    unsigned int i, count = tree->count;
+
+    for (i = 0; i < count; ++i) links[i] = &tree->entries[i];
+    qsort( links, count, sizeof(*links), compare_package_tree_id );
+    for (i = 1; i < count; ++i)
+        if (!compare_package_tree_id( &links[i - 1], &links[i] )) goto conflict;
+
+    for (i = 1; i < count; ++i) links[i - 1] = &tree->entries[i];
+    qsort( links, count - 1, sizeof(*links), compare_package_tree_name );
+    for (i = 1; i < count - 1; ++i)
+        if (!compare_package_tree_name( &links[i - 1], &links[i] )) goto conflict;
+    return true;
+
+conflict:
+    set_error( STATUS_FILE_LOCK_CONFLICT );
+    return false;
+}
+
 /* Entry paths borrow the plan buffer for the duration of this dispatch.
  * catalog_path is from the validated target catalog image. */
 struct package_file_tree *prepare_package_file_tree( const void *data, data_size_t size,
                                                      const WCHAR *catalog_path, size_t path_length )
 {
     size_t remaining = APPX_RECOVERY_MAX_BYTES;
-    struct package_file_tree_entry **links, *entry, *parent;
     struct appx_file_plan_entry decoded;
     struct appx_file_plan_view plan;
     struct package_file_tree *tree;
-    unsigned int i, offset, count;
+    unsigned int i;
 
     if (!appx_file_plan_begin( data, size, &plan ))
     {
         set_error( STATUS_INVALID_PARAMETER );
         return NULL;
     }
-    count = plan.header.count;
-    if (!(tree = calloc( 1, sizeof(*tree) + count * sizeof(*entry) )))
-    {
-        set_error( STATUS_NO_MEMORY );
-        return NULL;
-    }
-    tree->count = count;
+    if (!(tree = alloc_package_file_tree( plan.header.count ))) return NULL;
     if (!set_package_drive_path( &tree->drive, catalog_path, path_length )) goto failed;
-    if (!(tree->links = links = mem_alloc( count * sizeof(*links) ))) goto failed;
     if (plan.header.outside_parent)
     {
         decoded = (struct appx_file_plan_entry){.header = {.file = plan.header.outside_parent,
@@ -2092,73 +2169,51 @@ struct package_file_tree *prepare_package_file_tree( const void *data, data_size
         if (!prepare_package_file_entry( &decoded, &tree->outside ) ||
             !retain_package_tree_image( &tree->outside, &remaining )) goto failed;
     }
-    for (i = 0; i < count; ++i)
+    for (i = 0; i < tree->count; ++i)
     {
-        if (!appx_file_plan_next( &plan.cursor, &decoded )) goto invalid;
-        entry = links[i] = &tree->entries[i];
-        entry->parent = decoded.header.parent;
-        entry->flags = decoded.header.flags;
-        entry->path = decoded.path;
-        entry->path_size = decoded.header.path_size;
-        if (i)
+        struct package_file_preparation *file = &tree->entries[i].file;
+
+        if (!appx_file_plan_next( &plan.cursor, &decoded ))
         {
-            parent = &tree->entries[entry->parent];
-            offset = parent->path_size ? parent->path_size + 1 : 0;
-            if (!(parent->flags & APPX_FILE_PLAN_ENUMERATED) || offset >= entry->path_size ||
-                (offset && (memcmp( entry->path, parent->path, parent->path_size ) ||
-                            entry->path[parent->path_size] != '/'))) goto invalid;
-            entry->name = entry->path + offset;
-            entry->name_size = entry->path_size - offset;
-            entry->depth = parent->depth + 1;
-            if (entry->depth > PACKAGE_LOCATOR_MAX_DEPTH || entry->name_size > PACKAGE_LOCATOR_COMPONENT_MAX ||
-                memchr( entry->name, '/', entry->name_size )) goto invalid;
+            set_error( STATUS_INVALID_PARAMETER );
+            goto failed;
         }
-        if (!prepare_package_file_entry( &decoded, &entry->file ) ||
-            !retain_package_tree_image( &entry->file, &remaining )) goto failed;
-        if (i && entry->file.cuts_inheritance)
-        {
-            if (entry->file.after || (entry->flags & APPX_FILE_PLAN_ENUMERATED)) goto invalid;
-        }
-        else if ((entry->flags & APPX_FILE_PLAN_DIRECTORY) && !(entry->flags & APPX_FILE_PLAN_ENUMERATED) &&
-                 (i || count != 1 || entry->file.after)) goto invalid;
+        if (!set_package_tree_entry( tree, i, decoded.header.parent, decoded.header.flags,
+                                     decoded.path, decoded.header.path_size ) ||
+            !prepare_package_file_entry( &decoded, file ) ||
+            !retain_package_tree_image( file, &remaining ) ||
+            !check_package_tree_cut( tree, i, !!file->after )) goto failed;
     }
-    qsort( links, count, sizeof(*links), compare_package_tree_id );
-    for (i = 1; i < count; ++i)
-        if (!compare_package_tree_id( &links[i - 1], &links[i] )) goto conflict;
-    for (i = 1; i < count; ++i) links[i - 1] = &tree->entries[i];
-    qsort( links, count - 1, sizeof(*links), compare_package_tree_name );
-    for (i = 1; i < count - 1; ++i)
-        if (!compare_package_tree_name( &links[i - 1], &links[i] )) goto conflict;
-    if (!verify_package_file_tree( tree, true )) goto failed;
+    if (!index_package_tree( tree ) || !verify_package_file_tree( tree, true )) goto failed;
     return tree;
 
-conflict:
-    set_error( STATUS_FILE_LOCK_CONFLICT );
-    goto failed;
-invalid:
-    set_error( STATUS_INVALID_PARAMETER );
 failed:
     release_package_file_tree( tree );
     return NULL;
 }
 
-static bool verify_package_file_state( const struct package_file_preparation *file, bool applied )
+static bool verify_package_file_image( int fd, const struct package_file_image *expected, bool present,
+                                       const unsigned char *xattr, size_t size )
 {
-    const struct package_file_image *before = &file->before;
-    const bool projected = applied && file->after;
     struct package_file_image current;
     bool matches;
 
-    if (!capture_package_file_image( file->unix_fd, &current )) return false;
-    matches = package_file_identity_matches( &current.identity, &before->identity ) &&
-              package_file_owner_matches( &current.stat, &before->stat ) &&
-              current.stat.st_mode == before->stat.st_mode &&
-              package_xattr_matches( &current, projected || before->xattr_present,
-                                     projected ? file->after : before->xattr,
-                                     projected ? file->after_size : before->xattr_size );
+    if (!capture_package_file_image( fd, &current )) return false;
+    matches = package_file_identity_matches( &current.identity, &expected->identity ) &&
+              package_file_owner_matches( &current.stat, &expected->stat ) &&
+              current.stat.st_mode == expected->stat.st_mode && package_xattr_matches( &current, present, xattr, size );
     free( current.xattr );
     if (!matches) set_error( STATUS_FILE_LOCK_CONFLICT );
     return matches;
+}
+
+static bool verify_package_file_state( const struct package_file_preparation *file, bool applied )
+{
+    const struct package_file_image *before = &file->before;
+
+    if (applied && file->after)
+        return verify_package_file_image( file->unix_fd, before, true, file->after, file->after_size );
+    return verify_package_file_image( file->unix_fd, before, before->xattr_present, before->xattr, before->xattr_size );
 }
 
 static bool verify_package_file_tree_state( struct package_file_tree *tree, bool applied )
@@ -2391,7 +2446,6 @@ static bool read_package_file_record( const void *data, data_size_t size, struct
 
 struct package_file_restore
 {
-    struct package_file_preparation live;
     struct package_file_image original;
     const unsigned char *after;
     size_t after_size;
@@ -2400,11 +2454,12 @@ struct package_file_restore
 /* A decoded record borrows its images from the admitted private hive.
  * Only retain the freshly reopened handle and its live image. */
 static bool prepare_package_file_restore( const struct package_file_record_entry_view *record, obj_handle_t handle,
-                                          struct package_file_restore *out )
+                                          struct package_file_preparation *live_out, struct package_file_restore *out )
 {
     const struct package_file_record_entry *entry = &record->entry;
+    struct package_file_preparation file = {0};
     struct package_file_restore restore = {0};
-    struct package_file_image *live = &restore.live.before, *original = &restore.original;
+    struct package_file_image *live = &file.before, *original = &restore.original;
     const struct security_descriptor *observed, *before;
     struct security_descriptor *live_fallback = NULL, *original_fallback = NULL;
     struct token *token = current->process->token;
@@ -2417,7 +2472,7 @@ static bool prepare_package_file_restore( const struct package_file_record_entry
         set_error( STATUS_ACCESS_DENIED );
         return false;
     }
-    if (!snapshot_package_file_handle( handle, entry->flags, access, &restore.live )) goto failed;
+    if (!snapshot_package_file_handle( handle, entry->flags, access, &file )) goto failed;
     if (!package_file_identity_matches( &live->identity, &entry->identity ) ||
         live->stat.st_uid != entry->uid || live->stat.st_gid != entry->gid ||
         live->stat.st_nlink != entry->links) goto conflict;
@@ -2450,10 +2505,11 @@ static bool prepare_package_file_restore( const struct package_file_record_entry
             !check_package_file_update_access( original, before, restore.after, restore.after_size, token, access ))
             goto failed;
     }
-    restore.live.cuts_inheritance = (before->control & SE_DACL_PROTECTED) || !sd_get_dacl( before, &present );
+    file.cuts_inheritance = (before->control & SE_DACL_PROTECTED) || !sd_get_dacl( before, &present );
 
     free( original_fallback );
     free( live_fallback );
+    *live_out = file;
     *out = restore;
     return true;
 
@@ -2462,8 +2518,85 @@ conflict:
 failed:
     free( original_fallback );
     free( live_fallback );
-    release_package_file_preparation( &restore.live );
+    release_package_file_preparation( &file );
     return false;
+}
+
+/* The caller owns the admitted private record throughout this dispatch,
+ * has checked catalog authority and synced any preceding publication, and
+ * keeps the record pending on failure. Handles are in persisted order. */
+bool restore_package_file_tree( const void *record, data_size_t size, const WCHAR *catalog_path, size_t path_length,
+                                obj_handle_t outside, const obj_handle_t *handles, unsigned int count )
+{
+    struct package_file_record_view decoded;
+    struct package_file_record_entry_view entry;
+    struct package_file_tree *tree;
+    struct package_file_restore *restore, outside_image;
+    size_t remaining = APPX_RECOVERY_MAX_BYTES;
+    unsigned int i;
+    bool ok = false;
+
+    if (!read_package_file_record( record, size, &decoded ))
+    {
+        set_error( STATUS_DATA_ERROR );
+        return false;
+    }
+    if (!handles || count != decoded.header.count || !!outside != decoded.header.has_outside)
+    {
+        set_error( STATUS_INVALID_PARAMETER );
+        return false;
+    }
+    if (!(tree = alloc_package_file_tree( count ))) return false;
+    if (!(restore = mem_alloc( count * sizeof(*restore) ))) goto done;
+    if (!set_package_drive_path( &tree->drive, catalog_path, path_length )) goto done;
+    if ((unsigned int)tree->drive.drive[0] != decoded.header.drive || tree->drive.length != decoded.header.path_size ||
+        memcmp( tree->drive.path, decoded.path, tree->drive.length ))
+    {
+        set_error( STATUS_FILE_LOCK_CONFLICT );
+        goto done;
+    }
+    tree->drive.identity = decoded.header.anchor;
+    if (outside && (!prepare_package_file_restore( &decoded.outside, outside, &tree->outside, &outside_image ) ||
+                    !retain_package_tree_image( &tree->outside, &remaining ))) goto done;
+    for (i = 0; i < count; ++i)
+    {
+        struct package_file_preparation *file = &tree->entries[i].file;
+
+        if (!read_package_record_entry( &decoded.entries, &entry ))
+        {
+            set_error( STATUS_DATA_ERROR );
+            goto done;
+        }
+        if (!set_package_tree_entry( tree, i, entry.entry.parent, entry.entry.flags, entry.path, entry.entry.path_size ) ||
+            !prepare_package_file_restore( &entry, handles[i], file, &restore[i] ) ||
+            !retain_package_tree_image( file, &remaining ) ||
+            !check_package_tree_cut( tree, i, !!restore[i].after_size )) goto done;
+    }
+    if (!index_package_tree( tree ) || !verify_package_file_tree_state( tree, false )) goto done;
+
+    for (i = count; i-- > 0;)
+    {
+        const struct package_file_restore *file = &restore[i];
+        const struct package_dacl_update update = {&file->original, file->after, file->after_size};
+
+        if (file->after_size && !update_package_file_dacl( tree->entries[i].file.unix_fd, &update, true )) goto done;
+    }
+
+    if (!verify_package_file_tree( tree, false )) goto done;
+    if (outside && !verify_package_file_state( &tree->outside, false )) goto done;
+    for (i = 0; i < count; ++i)
+    {
+        const struct package_file_image *original = &restore[i].original;
+
+        if (!verify_package_file_image( tree->entries[i].file.unix_fd, original, original->xattr_present,
+                                        original->xattr, original->xattr_size )) goto done;
+    }
+    ok = true;
+
+done:
+    free( restore );
+    release_package_file_tree( tree );
+    return ok;
 }
 
 int set_file_security_descriptor( struct object *obj, int unix_fd,
