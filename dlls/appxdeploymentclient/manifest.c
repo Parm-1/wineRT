@@ -25,10 +25,12 @@
 #include "xmllite.h"
 #include "wine/appmodel.h"
 #include "wine/debug.h"
+#include "wine/rbtree.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(appx);
 
 static const WCHAR manifest_namespace[] = L"http://schemas.microsoft.com/appx/manifest/foundation/windows10";
+static const WCHAR phone_namespace[] = L"http://schemas.microsoft.com/appx/2014/phone/manifest";
 
 struct manifest_application
 {
@@ -43,6 +45,19 @@ struct manifest_dependency
     PACKAGE_VERSION minimum_version;
 };
 
+struct namespace_name
+{
+    const WCHAR *str;
+    size_t len;
+};
+
+struct manifest_namespace
+{
+    struct rb_entry entry;
+    struct namespace_name name;
+    WCHAR text[];
+};
+
 struct manifest
 {
     WCHAR *name, *publisher, *resource_id, *architecture_name;
@@ -50,8 +65,9 @@ struct manifest
     PACKAGE_VERSION version;
     struct manifest_application *applications;
     struct manifest_dependency *dependencies;
+    struct rb_tree ignored_namespaces;
     UINT32 application_count, dependency_count;
-    BOOL framework, applications_present, capabilities_present;
+    BOOL framework, applications_present, capabilities_present, phone_identity_present;
 };
 
 static void free_application( struct manifest_application *app )
@@ -69,6 +85,12 @@ static void free_dependency( struct manifest_dependency *dependency )
     free( dependency );
 }
 
+static void free_manifest_namespace( struct rb_entry *entry, void *context )
+{
+    (void)context;
+    free( RB_ENTRY_VALUE( entry, struct manifest_namespace, entry ) );
+}
+
 static void free_manifest( struct manifest *manifest )
 {
     struct manifest_dependency *dependency;
@@ -84,6 +106,7 @@ static void free_manifest( struct manifest *manifest )
         manifest->dependencies = dependency->next;
         free_dependency( dependency );
     }
+    rb_destroy( &manifest->ignored_namespaces, free_manifest_namespace, NULL );
     free( manifest->name );
     free( manifest->publisher );
     free( manifest->resource_id );
@@ -120,6 +143,272 @@ static HRESULT read_attribute( IXmlReader *reader, const WCHAR *name, BOOL requi
 static BOOL xml_string_equal( const WCHAR *value, UINT len, const WCHAR *expected )
 {
     return len == wcslen( expected ) && !memcmp( value, expected, len * sizeof(WCHAR) );
+}
+
+static BOOL xml_space( WCHAR c )
+{
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+/* The URI identifies a schema, not the domain hosting the identifier.
+ * Preserve the Windows manifest namespaces published in the MSIX schemas
+ * and the schema reference, even if this reader supports only part of them. */
+static BOOL is_manifest_schema_namespace( const WCHAR *uri, UINT len )
+{
+    static const WCHAR *const namespaces[] =
+    {
+        manifest_namespace,
+        phone_namespace,
+        L"http://schemas.microsoft.com/appx/2013/bundle",
+        L"http://schemas.microsoft.com/appx/2016/bundle",
+        L"http://schemas.microsoft.com/appx/2017/bundle",
+        L"http://schemas.microsoft.com/appx/2018/bundle",
+        L"http://schemas.microsoft.com/appx/2019/bundle",
+        L"http://schemas.microsoft.com/appx/manifest/cloudfiles/windows10",
+        L"http://schemas.microsoft.com/appx/manifest/com/windows10",
+        L"http://schemas.microsoft.com/appx/manifest/com/windows10/2",
+        L"http://schemas.microsoft.com/appx/manifest/com/windows10/3",
+        L"http://schemas.microsoft.com/appx/manifest/com/windows10/4",
+        L"http://schemas.microsoft.com/appx/manifest/com/windows10/5",
+        L"http://schemas.microsoft.com/appx/manifest/deployment/windows10",
+        L"http://schemas.microsoft.com/appx/manifest/desktop/windows10",
+        L"http://schemas.microsoft.com/appx/manifest/desktop/windows10/10",
+        L"http://schemas.microsoft.com/appx/manifest/desktop/windows10/11",
+        L"http://schemas.microsoft.com/appx/manifest/desktop/windows10/2",
+        L"http://schemas.microsoft.com/appx/manifest/desktop/windows10/3",
+        L"http://schemas.microsoft.com/appx/manifest/desktop/windows10/4",
+        L"http://schemas.microsoft.com/appx/manifest/desktop/windows10/5",
+        L"http://schemas.microsoft.com/appx/manifest/desktop/windows10/6",
+        L"http://schemas.microsoft.com/appx/manifest/desktop/windows10/7",
+        L"http://schemas.microsoft.com/appx/manifest/desktop/windows10/8",
+        L"http://schemas.microsoft.com/appx/manifest/desktop/windows10/9",
+        L"http://schemas.microsoft.com/appx/manifest/foundation/windows10/2",
+        L"http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities",
+        L"http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities/2",
+        L"http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities/3",
+        L"http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities/4",
+        L"http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities/5",
+        L"http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities/6",
+        L"http://schemas.microsoft.com/appx/manifest/foundation/windows10/windowscapabilities",
+        L"http://schemas.microsoft.com/appx/manifest/foundation/windows10/windowscapabilities/2",
+        L"http://schemas.microsoft.com/appx/manifest/foundation/windows10/windowscapabilities/3",
+        L"http://schemas.microsoft.com/appx/manifest/heap/windows10",
+        L"http://schemas.microsoft.com/appx/manifest/holographic/windows10",
+        L"http://schemas.microsoft.com/appx/manifest/iot/windows10",
+        L"http://schemas.microsoft.com/appx/manifest/iot/windows10/2",
+        L"http://schemas.microsoft.com/appx/manifest/mobile/windows10",
+        L"http://schemas.microsoft.com/appx/manifest/preview/windows10/msixappcompatsupport",
+        L"http://schemas.microsoft.com/appx/manifest/preview/windows10/msixappcompatsupport/3",
+        L"http://schemas.microsoft.com/appx/manifest/preview/windows10/security",
+        L"http://schemas.microsoft.com/appx/manifest/preview/windows10/security/2",
+        L"http://schemas.microsoft.com/appx/manifest/printsupport/windows10",
+        L"http://schemas.microsoft.com/appx/manifest/serverpreview/windows10",
+        L"http://schemas.microsoft.com/appx/manifest/types",
+        L"http://schemas.microsoft.com/appx/manifest/uap/windows10",
+        L"http://schemas.microsoft.com/appx/manifest/uap/windows10/10",
+        L"http://schemas.microsoft.com/appx/manifest/uap/windows10/11",
+        L"http://schemas.microsoft.com/appx/manifest/uap/windows10/12",
+        L"http://schemas.microsoft.com/appx/manifest/uap/windows10/13",
+        L"http://schemas.microsoft.com/appx/manifest/uap/windows10/15",
+        L"http://schemas.microsoft.com/appx/manifest/uap/windows10/16",
+        L"http://schemas.microsoft.com/appx/manifest/uap/windows10/17",
+        L"http://schemas.microsoft.com/appx/manifest/uap/windows10/2",
+        L"http://schemas.microsoft.com/appx/manifest/uap/windows10/3",
+        L"http://schemas.microsoft.com/appx/manifest/uap/windows10/4",
+        L"http://schemas.microsoft.com/appx/manifest/uap/windows10/5",
+        L"http://schemas.microsoft.com/appx/manifest/uap/windows10/6",
+        L"http://schemas.microsoft.com/appx/manifest/uap/windows10/7",
+        L"http://schemas.microsoft.com/appx/manifest/uap/windows10/8",
+        L"http://schemas.microsoft.com/appx/manifest/virtualization/windows10",
+        L"http://schemas.microsoft.com/appx/manifest/xbox/thresholdpreview",
+    };
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE(namespaces); ++i)
+        if (xml_string_equal( uri, len, namespaces[i] )) return TRUE;
+    return FALSE;
+}
+
+static int compare_namespace_names( const void *key, const struct rb_entry *entry )
+{
+    const struct namespace_name *a = key;
+    const struct namespace_name *b = &RB_ENTRY_VALUE( entry, struct manifest_namespace, entry )->name;
+
+    if (a->len != b->len) return a->len < b->len ? -1 : 1;
+    return memcmp( a->str, b->str, a->len * sizeof(WCHAR) );
+}
+
+static HRESULT add_namespace_name( struct rb_tree *tree, const struct namespace_name *name )
+{
+    struct manifest_namespace *ns;
+
+    if (rb_get( tree, name )) return S_OK;
+    if (name->len > (SIZE_MAX - sizeof(*ns)) / sizeof(WCHAR)) return E_OUTOFMEMORY;
+    if (!(ns = malloc( sizeof(*ns) + name->len * sizeof(WCHAR) ))) return E_OUTOFMEMORY;
+    memcpy( ns->text, name->str, name->len * sizeof(WCHAR) );
+    ns->name.str = ns->text;
+    ns->name.len = name->len;
+    rb_put( tree, &ns->name, &ns->entry );
+    return S_OK;
+}
+
+static HRESULT resolve_ignorable_namespaces( IXmlReader *reader, struct manifest *manifest,
+                                             struct rb_tree *prefixes )
+{
+    static const WCHAR declaration[] = L"xmlns:";
+    struct namespace_name key;
+    const WCHAR *value;
+    struct rb_entry *entry;
+    HRESULT hr, move_hr;
+    UINT len;
+
+    for (hr = IXmlReader_MoveToFirstAttribute( reader ); hr == S_OK;
+         hr = IXmlReader_MoveToNextAttribute( reader ))
+    {
+        if (FAILED(hr = IXmlReader_GetQualifiedName( reader, &value, &len ))) break;
+        /* The default xmlns declaration defines no prefix. */
+        if (len < ARRAY_SIZE(declaration) || memcmp( value, declaration, sizeof(declaration) - sizeof(WCHAR) ))
+            continue;
+        key.str = value + ARRAY_SIZE(declaration) - 1;
+        key.len = len - ARRAY_SIZE(declaration) + 1;
+        if (!(entry = rb_get( prefixes, &key ))) continue;
+
+        if (FAILED(hr = IXmlReader_GetValue( reader, &value, &len ))) break;
+        if (!len || xml_string_has_nul( value, len ))
+        {
+            hr = APPX_E_INVALID_MANIFEST;
+            break;
+        }
+        if (!is_manifest_schema_namespace( value, len ))
+        {
+            key.str = value;
+            key.len = len;
+            if (FAILED(hr = add_namespace_name( &manifest->ignored_namespaces, &key ))) break;
+        }
+        rb_remove( prefixes, entry );
+        free_manifest_namespace( entry, NULL );
+        if (!prefixes->root) break;
+    }
+    move_hr = IXmlReader_MoveToElement( reader );
+    if (FAILED(hr)) return hr;
+    if (FAILED(move_hr)) return move_hr;
+    return prefixes->root ? APPX_E_INVALID_MANIFEST : S_OK;
+}
+
+static HRESULT read_ignorable_prefixes( IXmlReader *reader, struct rb_tree *prefixes )
+{
+    const WCHAR *value, *start, *end, *limit;
+    struct namespace_name key;
+    HRESULT hr, move_hr;
+    UINT len;
+
+    for (hr = IXmlReader_MoveToFirstAttribute( reader ); hr == S_OK;
+         hr = IXmlReader_MoveToNextAttribute( reader ))
+    {
+        if (FAILED(hr = IXmlReader_GetQualifiedName( reader, &value, &len ))) break;
+        if (!xml_string_equal( value, len, L"IgnorableNamespaces" )) continue;
+        if (FAILED(hr = IXmlReader_GetValue( reader, &value, &len ))) break;
+        if (xml_string_has_nul( value, len ))
+        {
+            hr = APPX_E_INVALID_MANIFEST;
+            break;
+        }
+        limit = value + len;
+        for (start = value; start < limit; start = end)
+        {
+            while (start < limit && xml_space( *start )) ++start;
+            if (start == limit) break;
+            for (end = start; end < limit && !xml_space( *end ); ++end) {}
+            key.str = start;
+            key.len = end - start;
+            /* xmlns is reserved for declaring namespaces, never an ignorable prefix. */
+            if (xml_string_equal( start, key.len, L"xmlns" ))
+            {
+                hr = APPX_E_INVALID_MANIFEST;
+                break;
+            }
+            if (FAILED(hr = add_namespace_name( prefixes, &key ))) break;
+        }
+        break;
+    }
+    move_hr = IXmlReader_MoveToElement( reader );
+    if (FAILED(hr)) return hr;
+    return FAILED(move_hr) ? move_hr : S_OK;
+}
+
+static HRESULT read_ignorable_namespaces( IXmlReader *reader, struct manifest *manifest )
+{
+    struct rb_tree prefixes;
+    HRESULT hr;
+
+    rb_init( &manifest->ignored_namespaces, compare_namespace_names );
+    rb_init( &prefixes, compare_namespace_names );
+    hr = read_ignorable_prefixes( reader, &prefixes );
+    if (SUCCEEDED(hr) && prefixes.root) hr = resolve_ignorable_namespaces( reader, manifest, &prefixes );
+    rb_destroy( &prefixes, free_manifest_namespace, NULL );
+    return hr;
+}
+
+static HRESULT is_ignored_namespace( IXmlReader *reader, const struct manifest *manifest, BOOL *ignored )
+{
+    struct namespace_name key;
+    HRESULT hr;
+    UINT len;
+
+    *ignored = FALSE;
+    if (!manifest->ignored_namespaces.root) return S_OK;
+    if (FAILED(hr = IXmlReader_GetNamespaceUri( reader, &key.str, &len ))) return hr;
+    key.len = len;
+    *ignored = !!rb_get( &manifest->ignored_namespaces, &key );
+    return S_OK;
+}
+
+static BOOL valid_phone_guid( const WCHAR *value, UINT length )
+{
+    UINT i;
+
+    if (length != 36) return FALSE;
+    for (i = 0; i < length; ++i)
+    {
+        if (i == 8 || i == 13 || i == 18 || i == 23)
+        {
+            if (value[i] != '-') return FALSE;
+        }
+        else if (!((value[i] >= '0' && value[i] <= '9') ||
+                   (value[i] >= 'a' && value[i] <= 'f') ||
+                   (value[i] >= 'A' && value[i] <= 'F'))) return FALSE;
+    }
+    return TRUE;
+}
+
+static HRESULT read_phone_identity( IXmlReader *reader )
+{
+    static const WCHAR xmlns_namespace[] = L"http://www.w3.org/2000/xmlns/";
+    const WCHAR *name, *ns, *value;
+    UINT name_len, ns_len, value_len, attributes = 0;
+    HRESULT hr, move_hr;
+
+    for (hr = IXmlReader_MoveToFirstAttribute( reader ); hr == S_OK;
+         hr = IXmlReader_MoveToNextAttribute( reader ))
+    {
+        if (FAILED(hr = IXmlReader_GetLocalName( reader, &name, &name_len )) ||
+            FAILED(hr = IXmlReader_GetNamespaceUri( reader, &ns, &ns_len ))) break;
+        if (xml_string_equal( ns, ns_len, xmlns_namespace )) continue;
+        if (ns_len)
+        {
+            hr = xml_string_equal( ns, ns_len, phone_namespace ) ? APPX_E_INVALID_MANIFEST : E_NOTIMPL;
+            break;
+        }
+        if (xml_string_equal( name, name_len, L"PhoneProductId" )) attributes |= 1;
+        else if (xml_string_equal( name, name_len, L"PhonePublisherId" )) attributes |= 2;
+        else { hr = APPX_E_INVALID_MANIFEST; break; }
+        if (FAILED(hr = IXmlReader_GetValue( reader, &value, &value_len ))) break;
+        if (!valid_phone_guid( value, value_len )) { hr = APPX_E_INVALID_MANIFEST; break; }
+    }
+    move_hr = IXmlReader_MoveToElement( reader );
+    if (FAILED(hr)) return hr;
+    if (FAILED(move_hr)) return move_hr;
+    return attributes == 3 ? S_OK : APPX_E_INVALID_MANIFEST;
 }
 
 static BOOL parse_version( const WCHAR *str, PACKAGE_VERSION *version )
@@ -297,7 +586,8 @@ done:
 enum manifest_section { SECTION_NONE, SECTION_APPLICATIONS, SECTION_DEPENDENCIES, SECTION_PROPERTIES };
 
 static HRESULT read_element( IXmlReader *reader, struct manifest *manifest,
-                             BOOL *root, enum manifest_section *section, BOOL *dependency_open )
+                             BOOL *root, enum manifest_section *section, BOOL *dependency_open,
+                             BOOL *phone_open )
 {
     const WCHAR *name, *ns;
     UINT name_len, ns_len;
@@ -312,6 +602,16 @@ static HRESULT read_element( IXmlReader *reader, struct manifest *manifest,
         if (*root || !xml_string_equal( name, name_len, L"Package" ) ||
             !xml_string_equal( ns, ns_len, manifest_namespace )) return APPX_E_INVALID_MANIFEST;
         *root = TRUE;
+        return read_ignorable_namespaces( reader, manifest );
+    }
+    else if (xml_string_equal( ns, ns_len, phone_namespace ))
+    {
+        if (depth != 1 || !xml_string_equal( name, name_len, L"PhoneIdentity" ) ||
+            manifest->phone_identity_present) return APPX_E_INVALID_MANIFEST;
+        *section = SECTION_NONE;
+        if (FAILED(hr = read_phone_identity( reader ))) return hr;
+        manifest->phone_identity_present = TRUE;
+        *phone_open = !IXmlReader_IsEmptyElement( reader );
     }
     else if (depth == 1)
     {
@@ -427,12 +727,41 @@ static HRESULT read_manifest( IXmlReader *reader, struct manifest *manifest, HRE
     enum manifest_section section = SECTION_NONE;
     struct framework_value framework = {0};
     HRESULT hr, validation = S_OK;
-    BOOL root = FALSE, dependency_open = FALSE;
+    BOOL root = FALSE, dependency_open = FALSE, phone_open = FALSE, ignored;
+    UINT depth, ignored_elements = 0;
     XmlNodeType type;
 
     while ((hr = IXmlReader_Read( reader, &type )) == S_OK)
     {
         if (FAILED(validation)) continue;
+        if (ignored_elements)
+        {
+            if (type == XmlNodeType_Element && !IXmlReader_IsEmptyElement( reader )) ++ignored_elements;
+            else if (type == XmlNodeType_EndElement) --ignored_elements;
+            continue;
+        }
+        if (type == XmlNodeType_Element && root)
+        {
+            validation = is_ignored_namespace( reader, manifest, &ignored );
+            if (FAILED(validation)) continue;
+            if (ignored)
+            {
+                validation = IXmlReader_GetDepth( reader, &depth );
+                if (SUCCEEDED(validation))
+                {
+                    if (depth == 1) section = SECTION_NONE;
+                    if (!IXmlReader_IsEmptyElement( reader )) ignored_elements = 1;
+                }
+                continue;
+            }
+        }
+        if (phone_open)
+        {
+            if (type == XmlNodeType_EndElement) phone_open = FALSE;
+            else if (type != XmlNodeType_Comment && type != XmlNodeType_ProcessingInstruction)
+                validation = APPX_E_INVALID_MANIFEST;
+            continue;
+        }
         if (dependency_open)
         {
             if (type == XmlNodeType_EndElement) dependency_open = FALSE;
@@ -442,7 +771,7 @@ static HRESULT read_manifest( IXmlReader *reader, struct manifest *manifest, HRE
         }
         validation = read_framework( reader, type, section, &framework, manifest );
         if (SUCCEEDED(validation) && type == XmlNodeType_Element)
-            validation = read_element( reader, manifest, &root, &section, &dependency_open );
+            validation = read_element( reader, manifest, &root, &section, &dependency_open, &phone_open );
         if (validation == E_OUTOFMEMORY) return validation;
     }
     /* Report a malformed XML document before a schema error in an earlier node.
