@@ -2101,6 +2101,208 @@ failed:
     return NULL;
 }
 
+#define PACKAGE_FILE_RECORD_VERSION 1u
+
+/* Server-private disk record. The native-endian version must match, just as
+ * the raw WINESECURITY bytes are native-endian. Never persist an fd, pointer,
+ * struct stat, or the mount number from a live traversal. */
+struct package_file_record_header
+{
+    UINT32 version, count, has_outside, drive, path_size;
+    struct package_file_identity anchor;
+};
+
+struct package_file_record_entry
+{
+    UINT32 parent, flags, path_size, mode, uid, gid, links, before_present, before_size, after_size;
+    struct package_file_identity identity;
+};
+
+C_ASSERT( sizeof(struct package_file_identity) == 148 );
+C_ASSERT( sizeof(struct package_file_record_header) == 168 );
+C_ASSERT( sizeof(struct package_file_record_entry) == 188 );
+
+struct package_file_record_entry_view
+{
+    struct package_file_record_entry entry;
+    const void *path, *before, *after;
+};
+
+struct package_file_record_view
+{
+    struct package_file_record_header header;
+    const void *path;
+    struct package_file_record_entry_view outside;
+    struct appx_file_plan_cursor entries;
+};
+
+static size_t package_record_extent( size_t len )
+{
+    return (len + 3) & ~(size_t)3;
+}
+
+static size_t package_record_entry_extent( const struct package_file_preparation *file, unsigned int path_size )
+{
+    return sizeof(struct package_file_record_entry) + package_record_extent( path_size ) +
+           package_record_extent( file->before.xattr_size ) + package_record_extent( file->after_size );
+}
+
+static void write_package_record_bytes( unsigned char **cursor, const void *data, size_t len )
+{
+    if (len) memcpy( *cursor, data, len );
+    *cursor += package_record_extent( len );
+}
+
+static void write_package_record_entry( unsigned char **cursor, const struct package_file_preparation *file,
+                                        unsigned int parent, unsigned int flags, const char *path, unsigned int len )
+{
+    struct package_file_record_entry entry =
+    {
+        .parent = parent, .flags = flags, .path_size = len, .mode = file->before.stat.st_mode,
+        .uid = file->before.stat.st_uid, .gid = file->before.stat.st_gid, .links = file->before.stat.st_nlink,
+        .before_present = file->before.xattr_present, .before_size = file->before.xattr_size,
+        .after_size = file->after_size, .identity = file->before.identity
+    };
+
+    write_package_record_bytes( cursor, &entry, sizeof(entry) );
+    write_package_record_bytes( cursor, path, len );
+    write_package_record_bytes( cursor, file->before.xattr, file->before.xattr_size );
+    write_package_record_bytes( cursor, file->after, file->after_size );
+}
+
+static bool package_record_stat_fits( const struct stat *st )
+{
+    return st->st_mode == (UINT32)st->st_mode && st->st_uid == (UINT32)st->st_uid &&
+           st->st_gid == (UINT32)st->st_gid && st->st_nlink == (UINT32)st->st_nlink;
+}
+
+/* Only preflighted, server-observed images may reach this encoder. The
+ * enclosing checked hive transaction reserves space for its catalog data. */
+static unsigned char *serialize_package_file_tree( const struct package_file_tree *tree, data_size_t maximum,
+                                                    data_size_t *size )
+{
+    const struct package_file_record_header header =
+    {
+        .version = PACKAGE_FILE_RECORD_VERSION, .count = tree->count, .has_outside = !!tree->outside.file,
+        .drive = tree->drive.drive[0], .path_size = tree->drive.length, .anchor = tree->drive.identity
+    };
+    const struct package_file_tree_entry *entry;
+    size_t total = sizeof(header) + package_record_extent( header.path_size );
+    unsigned char *data, *cursor;
+    unsigned int i;
+
+    if (header.has_outside)
+    {
+        if (!package_record_stat_fits( &tree->outside.before.stat )) goto unsupported;
+        total += package_record_entry_extent( &tree->outside, 0 );
+    }
+    for (i = 0; i < tree->count; ++i)
+    {
+        entry = &tree->entries[i];
+        if (!package_record_stat_fits( &entry->file.before.stat )) goto unsupported;
+        total += package_record_entry_extent( &entry->file, entry->path_size );
+    }
+    if (total > maximum || total > APPX_RECOVERY_MAX_BYTES)
+    {
+        set_error( STATUS_BUFFER_OVERFLOW );
+        return NULL;
+    }
+    if (!(data = calloc( 1, total )))
+    {
+        set_error( STATUS_NO_MEMORY );
+        return NULL;
+    }
+    cursor = data;
+    write_package_record_bytes( &cursor, &header, sizeof(header) );
+    write_package_record_bytes( &cursor, tree->drive.path, header.path_size );
+    if (header.has_outside)
+        write_package_record_entry( &cursor, &tree->outside, APPX_FILE_PLAN_NO_PARENT,
+                                    APPX_FILE_PLAN_DIRECTORY, NULL, 0 );
+    for (i = 0; i < tree->count; ++i)
+    {
+        entry = &tree->entries[i];
+        write_package_record_entry( &cursor, &entry->file, entry->parent, entry->flags, entry->path, entry->path_size );
+    }
+    *size = total;
+    return data;
+
+unsupported:
+    set_error( STATUS_NOT_SUPPORTED );
+    return NULL;
+}
+
+static bool valid_package_record_identity( const struct package_file_identity *id )
+{
+    return id->handle_size && id->handle_size <= sizeof(id->handle);
+}
+
+static bool read_package_record_entry( struct appx_file_plan_cursor *cursor,
+                                       struct package_file_record_entry_view *view )
+{
+    struct appx_file_plan_cursor next = *cursor;
+    struct package_file_record_entry_view decoded;
+    struct package_file_record_entry *entry = &decoded.entry;
+    const void *header;
+
+    if (!appx_file_plan_take( &next, sizeof(*entry), &header )) return false;
+    memcpy( entry, header, sizeof(*entry) );
+    if (!valid_package_record_identity( &entry->identity ) || !entry->links ||
+        (entry->flags & ~(APPX_FILE_PLAN_DIRECTORY | APPX_FILE_PLAN_ENUMERATED)) ||
+        ((entry->flags & APPX_FILE_PLAN_DIRECTORY) ? !S_ISDIR(entry->mode) :
+                                                   !S_ISREG(entry->mode) || entry->links != 1) ||
+        ((entry->flags & APPX_FILE_PLAN_ENUMERATED) && !(entry->flags & APPX_FILE_PLAN_DIRECTORY)) ||
+        entry->before_present > 1 || (!entry->before_present && entry->before_size) ||
+        entry->path_size > APPX_FILE_PLAN_MAX_PATH || entry->before_size > PACKAGE_FILE_XATTR_MAX ||
+        entry->after_size > PACKAGE_FILE_XATTR_MAX) return false;
+    if (!appx_file_plan_take( &next, entry->path_size, &decoded.path ) ||
+        (entry->path_size && memchr( decoded.path, 0, entry->path_size )) ||
+        !appx_file_plan_take( &next, entry->before_size, &decoded.before ) ||
+        !appx_file_plan_take( &next, entry->after_size, &decoded.after )) return false;
+    *cursor = next;
+    *view = decoded;
+    return true;
+}
+
+/* Validate the complete record before returning any slices. The replay
+ * consumer must still compare every identity, mode and applicable live
+ * image against this record before attempting to restore anything. */
+static bool read_package_file_record( const void *data, data_size_t size, struct package_file_record_view *view )
+{
+    struct package_file_record_view decoded = {0};
+    struct package_file_record_header *header = &decoded.header;
+    struct package_file_record_entry_view file;
+    struct appx_file_plan_cursor cursor = {.data = data, .remaining = size};
+    const void *bytes;
+    unsigned int i;
+
+    if (!data || (ULONG_PTR)data % 4 || size > APPX_RECOVERY_MAX_BYTES ||
+        !appx_file_plan_take( &cursor, sizeof(*header), &bytes ))
+        return false;
+    memcpy( header, bytes, sizeof(*header) );
+    if (header->version != PACKAGE_FILE_RECORD_VERSION || !header->count || header->count > APPX_FILE_PLAN_MAX_ENTRIES ||
+        header->has_outside > 1 || header->drive < 'a' || header->drive > 'z' ||
+        !valid_package_record_identity( &header->anchor ) || !header->path_size ||
+        header->path_size > APPX_FILE_PLAN_MAX_PATH ||
+        !appx_file_plan_take( &cursor, header->path_size, &decoded.path ) ||
+        memchr( decoded.path, 0, header->path_size )) return false;
+    if (header->has_outside &&
+        (!read_package_record_entry( &cursor, &decoded.outside ) ||
+         decoded.outside.entry.parent != APPX_FILE_PLAN_NO_PARENT ||
+         decoded.outside.entry.flags != APPX_FILE_PLAN_DIRECTORY || decoded.outside.entry.path_size ||
+         decoded.outside.entry.after_size)) return false;
+    decoded.entries = cursor;
+    for (i = 0; i < header->count; ++i)
+    {
+        if (!read_package_record_entry( &cursor, &file )) return false;
+        if (i ? (file.entry.parent >= i || !file.entry.path_size) :
+                (file.entry.parent != APPX_FILE_PLAN_NO_PARENT || file.entry.path_size ||
+                 !(file.entry.flags & APPX_FILE_PLAN_DIRECTORY))) return false;
+    }
+    if (cursor.remaining) return false;
+    *view = decoded;
+    return true;
+}
+
 int set_file_security_descriptor( struct object *obj, int unix_fd,
                                   const struct security_descriptor *sd, unsigned int set_info,
                                   mode_t *cached_mode, uid_t *cached_uid )
