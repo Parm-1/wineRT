@@ -1629,6 +1629,94 @@ static unsigned int validate_package_file_descriptor( const void *data, data_siz
     return sd_get_validation_status( sd, size );
 }
 
+static unsigned int package_file_plan_access( unsigned int flags, bool update )
+{
+    unsigned int access = READ_CONTROL;
+
+    if (update) access |= WRITE_DAC;
+    if ((flags & APPX_FILE_PLAN_ENUMERATED) || (update && (flags & APPX_FILE_PLAN_DIRECTORY)))
+        access |= FILE_LIST_DIRECTORY | FILE_TRAVERSE;
+    return access;
+}
+
+/* The retained typed object owns the Unix fd for this request. */
+static bool snapshot_package_file_handle( obj_handle_t handle, unsigned int flags, unsigned int access,
+                                          struct package_file_preparation *file )
+{
+    bool directory = flags & APPX_FILE_PLAN_DIRECTORY;
+    struct fd *opened;
+
+    if (directory) file->object = (struct object *)get_dir_obj( current->process, handle, access );
+    else file->object = (struct object *)get_file_obj( current->process, handle, access );
+    if (!file->object) return false;
+    if (!(opened = get_obj_fd( file->object ))) return false;
+    file->unix_fd = get_unix_fd( opened );
+    release_object( opened );
+    if (file->unix_fd == -1 || !capture_package_file_image( file->unix_fd, &file->before )) return false;
+    if (directory != !!S_ISDIR(file->before.stat.st_mode))
+    {
+        set_error( STATUS_FILE_LOCK_CONFLICT );
+        return false;
+    }
+
+    return true;
+}
+
+/* Test the two final permissions and every mode used to finish the edit
+ * or restore it. The before view itself is tested by the caller. */
+static bool check_package_file_update_access( const struct package_file_image *original,
+                                              const struct security_descriptor *before, const unsigned char *image,
+                                              size_t after_size, struct token *token, unsigned int access )
+{
+    const struct security_descriptor *after;
+    struct security_descriptor *intermediate = NULL;
+    bool ok = false;
+
+    if (unpack_file_sd_xattr( image, after_size, original->stat.st_mode,
+                              original->stat.st_uid, &after ) != 1)
+    {
+        set_error( STATUS_INVALID_SECURITY_DESCR );
+        goto done;
+    }
+    if (!package_descriptor_matches( before, after, false ))
+    {
+        set_error( STATUS_INVALID_SECURITY_DESCR );
+        goto done;
+    }
+    if (!check_package_file_access( token, after, access )) goto done;
+
+    if (!(original->stat.st_mode & S_IWUSR) &&
+        !package_xattr_matches( original, true, image, after_size ))
+    {
+        struct package_file_image temporary = *original;
+        const struct security_descriptor *during;
+
+        if (original->stat.st_uid != geteuid() || (original->stat.st_mode & (S_ISUID | S_ISGID)))
+        {
+            set_error( STATUS_NOT_SUPPORTED );
+            goto done;
+        }
+        /* A stale before xattr may become effective under this mode. The
+         * projected image has the original sentinel and uses the fallback
+         * until the temporary write permission is removed. */
+        temporary.stat.st_mode |= S_IWUSR;
+        during = package_file_effective_sd( &temporary, token, &intermediate );
+        if (!during || !check_package_file_access( token, during, access )) goto done;
+        if (!intermediate)
+        {
+            intermediate = mode_to_sd( temporary.stat.st_mode, security_unix_uid_to_sid( temporary.stat.st_uid ),
+                                       token_get_primary_group( token ) );
+            if (!intermediate || !check_package_file_access( token, intermediate, access )) goto done;
+        }
+    }
+
+    ok = true;
+
+done:
+    free( intermediate );
+    return ok;
+}
+
 /* Admit one decoded plan entry, including unchanged children observed for
  * inheritance or inventory. Path and tree membership are checked separately.
  * A comparison witness can only constrain the admitted Windows handle. */
@@ -1637,13 +1725,11 @@ static bool prepare_package_file_entry( const struct appx_file_plan_entry *entry
 {
     const struct appx_file_plan_entry_header *header = &entry->header;
     struct package_file_preparation prepared = {0};
-    const struct security_descriptor *before = NULL, *after = NULL;
+    const struct security_descriptor *before;
     const struct security_descriptor *assignment = NULL;
-    struct security_descriptor *fallback = NULL, *intermediate = NULL;
+    struct security_descriptor *fallback = NULL;
     struct token *token = current->process->token;
-    struct fd *opened;
-    unsigned int access = READ_CONTROL, status;
-    bool directory = header->flags & APPX_FILE_PLAN_DIRECTORY;
+    unsigned int access = package_file_plan_access( header->flags, !!header->assignment_size ), status;
     int present;
 
     if (current->token || !equal_sid( token_get_user( token ), &local_user_sid ))
@@ -1669,22 +1755,8 @@ static bool prepare_package_file_entry( const struct appx_file_plan_entry *entry
             set_error( STATUS_INVALID_SECURITY_DESCR );
             return false;
         }
-        access |= WRITE_DAC;
     }
-    if ((header->flags & APPX_FILE_PLAN_ENUMERATED) || (directory && assignment))
-        access |= FILE_LIST_DIRECTORY | FILE_TRAVERSE;
-    if (directory) prepared.object = (struct object *)get_dir_obj( current->process, header->file, access );
-    else prepared.object = (struct object *)get_file_obj( current->process, header->file, access );
-    if (!prepared.object) return false;
-    if (!(opened = get_obj_fd( prepared.object ))) goto failed;
-    prepared.unix_fd = get_unix_fd( opened );
-    release_object( opened );
-    if (prepared.unix_fd == -1 || !capture_package_file_image( prepared.unix_fd, &prepared.before )) goto failed;
-    if (directory != !!S_ISDIR(prepared.before.stat.st_mode))
-    {
-        set_error( STATUS_FILE_LOCK_CONFLICT );
-        goto failed;
-    }
+    if (!snapshot_package_file_handle( header->file, header->flags, access, &prepared )) goto failed;
 
     before = package_file_effective_sd( &prepared.before, token, &fallback );
     if (!before) goto failed;
@@ -1698,52 +1770,15 @@ static bool prepare_package_file_entry( const struct appx_file_plan_entry *entry
     if (!assignment) goto done;
     if (!project_package_file_dacl( &prepared.before, before, assignment, token,
                                     &prepared.after, &prepared.after_size )) goto failed;
-    if (unpack_file_sd_xattr( prepared.after, prepared.after_size, prepared.before.stat.st_mode,
-                              prepared.before.stat.st_uid, &after ) != 1)
-    {
-        set_error( STATUS_INVALID_SECURITY_DESCR );
-        goto failed;
-    }
-    if (!package_descriptor_matches( before, after, false ))
-    {
-        set_error( STATUS_INVALID_SECURITY_DESCR );
-        goto failed;
-    }
-    if (!check_package_file_access( token, after, access )) goto failed;
-
-    if (!(prepared.before.stat.st_mode & S_IWUSR) &&
-        !package_xattr_matches( &prepared.before, true, prepared.after, prepared.after_size ))
-    {
-        struct package_file_image temporary = prepared.before;
-        const struct security_descriptor *during;
-
-        if (prepared.before.stat.st_uid != geteuid() || (prepared.before.stat.st_mode & (S_ISUID | S_ISGID)))
-        {
-            set_error( STATUS_NOT_SUPPORTED );
-            goto failed;
-        }
-        /* A stale before xattr may become effective under this mode. The
-         * projected image has the original sentinel and uses the fallback
-         * until the temporary write permission is removed. */
-        temporary.stat.st_mode |= S_IWUSR;
-        during = package_file_effective_sd( &temporary, token, &intermediate );
-        if (!during || !check_package_file_access( token, during, access )) goto failed;
-        if (!intermediate)
-        {
-            intermediate = mode_to_sd( temporary.stat.st_mode, security_unix_uid_to_sid( temporary.stat.st_uid ),
-                                       token_get_primary_group( token ) );
-            if (!intermediate || !check_package_file_access( token, intermediate, access )) goto failed;
-        }
-    }
+    if (!check_package_file_update_access( &prepared.before, before, prepared.after, prepared.after_size,
+                                           token, access )) goto failed;
 
 done:
-    free( intermediate );
     free( fallback );
     *out = prepared;
     return true;
 
 failed:
-    free( intermediate );
     free( fallback );
     release_package_file_preparation( &prepared );
     return false;
@@ -2352,6 +2387,83 @@ static bool read_package_file_record( const void *data, data_size_t size, struct
     if (cursor.remaining) return false;
     *view = decoded;
     return true;
+}
+
+struct package_file_restore
+{
+    struct package_file_preparation live;
+    struct package_file_image original;
+    const unsigned char *after;
+    size_t after_size;
+};
+
+/* A decoded record borrows its images from the admitted private hive.
+ * Only retain the freshly reopened handle and its live image. */
+static bool prepare_package_file_restore( const struct package_file_record_entry_view *record, obj_handle_t handle,
+                                          struct package_file_restore *out )
+{
+    const struct package_file_record_entry *entry = &record->entry;
+    struct package_file_restore restore = {0};
+    struct package_file_image *live = &restore.live.before, *original = &restore.original;
+    const struct security_descriptor *observed, *before;
+    struct security_descriptor *live_fallback = NULL, *original_fallback = NULL;
+    struct token *token = current->process->token;
+    unsigned int access = package_file_plan_access( entry->flags, !!entry->after_size );
+    bool matched_before, matched_after, temporary;
+    int present;
+
+    if (current->token || !equal_sid( token_get_user( token ), &local_user_sid ))
+    {
+        set_error( STATUS_ACCESS_DENIED );
+        return false;
+    }
+    if (!snapshot_package_file_handle( handle, entry->flags, access, &restore.live )) goto failed;
+    if (!package_file_identity_matches( &live->identity, &entry->identity ) ||
+        live->stat.st_uid != entry->uid || live->stat.st_gid != entry->gid ||
+        live->stat.st_nlink != entry->links) goto conflict;
+
+    original->identity = entry->identity;
+    original->stat.st_mode = entry->mode;
+    original->stat.st_uid = entry->uid;
+    original->stat.st_gid = entry->gid;
+    original->stat.st_nlink = entry->links;
+    original->xattr_present = entry->before_present;
+    original->xattr_size = entry->before_size;
+    original->xattr = (unsigned char *)record->before; /* Borrowed, never updated or freed. */
+    restore.after = record->after;
+    restore.after_size = entry->after_size;
+
+    matched_before = package_xattr_matches( live, original->xattr_present, original->xattr, original->xattr_size );
+    matched_after = restore.after_size && package_xattr_matches( live, true, restore.after, restore.after_size );
+    temporary = restore.after_size && !(entry->mode & (S_IWUSR | S_ISUID | S_ISGID)) &&
+                entry->uid == geteuid() && live->stat.st_mode == (entry->mode | S_IWUSR) &&
+                !package_xattr_matches( original, true, restore.after, restore.after_size );
+    if ((!matched_before && !matched_after) || (live->stat.st_mode != entry->mode && !temporary)) goto conflict;
+
+    if (!(observed = package_file_effective_sd( live, token, &live_fallback )) ||
+        !check_package_file_access( token, observed, access )) goto failed;
+    before = observed;
+    if (restore.after_size)
+    {
+        if (!(before = package_file_effective_sd( original, token, &original_fallback )) ||
+            !check_package_file_access( token, before, access ) ||
+            !check_package_file_update_access( original, before, restore.after, restore.after_size, token, access ))
+            goto failed;
+    }
+    restore.live.cuts_inheritance = (before->control & SE_DACL_PROTECTED) || !sd_get_dacl( before, &present );
+
+    free( original_fallback );
+    free( live_fallback );
+    *out = restore;
+    return true;
+
+conflict:
+    set_error( STATUS_FILE_LOCK_CONFLICT );
+failed:
+    free( original_fallback );
+    free( live_fallback );
+    release_package_file_preparation( &restore.live );
+    return false;
 }
 
 int set_file_security_descriptor( struct object *obj, int unix_fd,
