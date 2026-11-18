@@ -38,6 +38,8 @@ struct reserve;
 # define XATTR_USER_PREFIX_LEN (sizeof(XATTR_USER_PREFIX) - 1)
 #endif
 
+#define XATTR_REPARSE XATTR_USER_PREFIX "WINEREPARSE"
+
 /* server-side representation of I/O status block */
 struct iosb
 {
