@@ -76,6 +76,32 @@ struct appx_file_intent_frame
 C_ASSERT( sizeof(struct appx_file_batch_intent_header) == 16 );
 C_ASSERT( sizeof(struct appx_file_intent_frame) == 8 );
 
+/* V3 has a physical tree table followed by a catalog retirement table.
+ * A tree header precedes each aligned file plan or undo record. A binding
+ * header precedes each comparison, padded to four bytes with zeros.
+ * A tree's root_binding selects the catalog row for reopening its node 0. */
+#define APPX_FILE_CONTAINED_INTENT_VERSION 3u
+#define APPX_FILE_CONTAINED_MAX_COUNT      4096u
+
+struct appx_file_contained_intent_header
+{
+    UINT32 version, tree_count, retirement_count, reserved;
+};
+
+struct appx_file_contained_tree_header
+{
+    UINT32 file_size, root_binding;
+};
+
+struct appx_file_contained_binding_header
+{
+    UINT32 comparison_size, tree_index, node_index, reserved;
+};
+
+C_ASSERT( sizeof(struct appx_file_contained_intent_header) == 16 );
+C_ASSERT( sizeof(struct appx_file_contained_tree_header) == 8 );
+C_ASSERT( sizeof(struct appx_file_contained_binding_header) == 16 );
+
 struct appx_file_plan_cursor
 {
     const unsigned char *data;
@@ -95,6 +121,24 @@ struct appx_file_plan_entry
     struct appx_file_plan_entry_header header;
     const char *path;
     const void *witness, *assignment;
+};
+
+struct appx_file_contained_view
+{
+    struct appx_file_contained_intent_header header;
+    struct appx_file_plan_cursor trees, bindings;
+};
+
+struct appx_file_contained_tree
+{
+    struct appx_file_contained_tree_header header;
+    const void *file;
+};
+
+struct appx_file_contained_binding
+{
+    struct appx_file_contained_binding_header header;
+    const void *comparison;
 };
 
 static inline BOOL appx_file_plan_take( struct appx_file_plan_cursor *cursor, data_size_t size, const void **field )
@@ -166,6 +210,105 @@ static inline BOOL appx_file_plan_next( struct appx_file_plan_cursor *cursor, st
     decoded.path = path;
     *entry = decoded;
     *cursor = next;
+    return TRUE;
+}
+
+/* Check the outer envelope and size caller scratch. Only begin validates
+ * the complete framing and prepares the borrowed table cursors. */
+static inline BOOL appx_file_contained_read_header( const void *data, data_size_t size,
+                                                   struct appx_file_contained_intent_header *header )
+{
+    struct appx_file_contained_intent_header decoded;
+    data_size_t minimum;
+
+    if (!data || (ULONG_PTR)data % 4 || size % 4 || size < sizeof(decoded) || size > APPX_RECOVERY_MAX_BYTES)
+        return FALSE;
+    memcpy( &decoded, data, sizeof(decoded) );
+    if (decoded.version != APPX_FILE_CONTAINED_INTENT_VERSION || decoded.reserved ||
+        !decoded.tree_count || decoded.tree_count > APPX_FILE_CONTAINED_MAX_COUNT ||
+        !decoded.retirement_count || decoded.retirement_count > APPX_FILE_CONTAINED_MAX_COUNT)
+        return FALSE;
+    minimum = sizeof(decoded) + decoded.tree_count * (sizeof(struct appx_file_contained_tree_header) + 4) +
+              decoded.retirement_count * (sizeof(struct appx_file_contained_binding_header) + 4);
+    if (size < minimum) return FALSE;
+    *header = decoded;
+    return TRUE;
+}
+
+static inline BOOL appx_file_contained_next_tree( struct appx_file_plan_cursor *cursor,
+                                                 struct appx_file_contained_tree *tree )
+{
+    struct appx_file_plan_cursor next = *cursor;
+    struct appx_file_contained_tree decoded;
+    const void *field;
+
+    if (next.index >= next.count || !appx_file_plan_take( &next, sizeof(decoded.header), &field )) return FALSE;
+    memcpy( &decoded.header, field, sizeof(decoded.header) );
+    if (!decoded.header.file_size || decoded.header.file_size % 4 ||
+        !appx_file_plan_take( &next, decoded.header.file_size, &decoded.file )) return FALSE;
+    ++next.index;
+    *tree = decoded;
+    *cursor = next;
+    return TRUE;
+}
+
+static inline BOOL appx_file_contained_next_binding( struct appx_file_plan_cursor *cursor,
+                                                    struct appx_file_contained_binding *binding )
+{
+    struct appx_file_plan_cursor next = *cursor;
+    struct appx_file_contained_binding decoded;
+    const void *field;
+
+    if (next.index >= next.count || !appx_file_plan_take( &next, sizeof(decoded.header), &field )) return FALSE;
+    memcpy( &decoded.header, field, sizeof(decoded.header) );
+    if (!decoded.header.comparison_size || decoded.header.reserved ||
+        decoded.header.node_index >= APPX_FILE_CONTAINED_MAX_COUNT ||
+        !appx_file_plan_take( &next, decoded.header.comparison_size, &decoded.comparison )) return FALSE;
+    ++next.index;
+    *binding = decoded;
+    *cursor = next;
+    return TRUE;
+}
+
+/* The input stays immutable while any view is in use. The caller supplies
+ * at least tree_count scratch elements, disjoint from the input and view.
+ * The scratch can be reused after this call. File and comparison semantics,
+ * including each tree's actual node count, belong to the consumers. */
+static inline BOOL appx_file_contained_begin( const void *data, data_size_t size, UINT16 *root_bindings,
+                                             UINT32 root_capacity, struct appx_file_contained_view *view )
+{
+    struct appx_file_contained_view decoded;
+    struct appx_file_contained_binding binding;
+    struct appx_file_contained_tree tree;
+    struct appx_file_plan_cursor cursor;
+    UINT32 i, roots_found = 0;
+
+    if (!appx_file_contained_read_header( data, size, &decoded.header ) ||
+        !root_bindings || root_capacity < decoded.header.tree_count) return FALSE;
+
+    decoded.trees = (struct appx_file_plan_cursor){(const unsigned char *)data + sizeof(decoded.header),
+                                                  size - sizeof(decoded.header), decoded.header.tree_count, 0};
+    cursor = decoded.trees;
+    for (i = 0; i < decoded.header.tree_count; ++i)
+    {
+        if (!appx_file_contained_next_tree( &cursor, &tree ) ||
+            tree.header.root_binding >= decoded.header.retirement_count) return FALSE;
+        root_bindings[i] = tree.header.root_binding;
+    }
+
+    decoded.trees.remaining -= cursor.remaining;
+    decoded.bindings = (struct appx_file_plan_cursor){cursor.data, cursor.remaining, decoded.header.retirement_count, 0};
+    cursor = decoded.bindings;
+    for (i = 0; i < decoded.header.retirement_count; ++i)
+    {
+        if (!appx_file_contained_next_binding( &cursor, &binding ) ||
+            binding.header.tree_index >= decoded.header.tree_count) return FALSE;
+        if (root_bindings[binding.header.tree_index] != i) continue;
+        if (binding.header.node_index) return FALSE;
+        ++roots_found;
+    }
+    if (cursor.remaining || roots_found != decoded.header.tree_count) return FALSE;
+    *view = decoded;
     return TRUE;
 }
 
