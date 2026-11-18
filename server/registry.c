@@ -350,14 +350,14 @@ static int grow_subkeys( struct key *key )
 }
 
 /* save a registry and all its subkeys to a text file */
-static void save_subkeys( const struct key *key, const struct key *base, FILE *f )
+static void save_subkeys( const struct key *key, const struct key *base, FILE *f, bool exact_keys )
 {
     int i;
 
     if (key->flags & KEY_VOLATILE) return;
-    /* save key if it has either some values or no subkeys, or needs special options */
-    /* keys with no values but subkeys are saved implicitly by saving the subkeys */
-    if ((key->last_value >= 0) || (key->last_subkey == -1) || key->class || (key->flags & KEY_SYMLINK))
+    /* Checked snapshots include empty persistent keys even when all their
+     * children are volatile. Legacy snapshots can imply parents via children. */
+    if (exact_keys || key->last_value >= 0 || key->last_subkey == -1 || key->class || (key->flags & KEY_SYMLINK))
     {
         fprintf( f, "\n[" );
         if (key != base) dump_path( key, base, f );
@@ -372,7 +372,7 @@ static void save_subkeys( const struct key *key, const struct key *base, FILE *f
         if (key->flags & KEY_SYMLINK) fputs( "#link\n", f );
         for (i = 0; i <= key->last_value; i++) dump_value( &key->values[i], f );
     }
-    for (i = 0; i <= key->last_subkey; i++) save_subkeys( key->subkeys[i], base, f );
+    for (i = 0; i <= key->last_subkey; i++) save_subkeys( key->subkeys[i], base, f, exact_keys );
 }
 
 static void dump_operation( const struct key *key, const struct key_value *value, const char *op )
@@ -2021,7 +2021,7 @@ void init_registry(void)
 }
 
 /* save a registry branch to a file */
-static void save_all_subkeys( struct key *key, FILE *f )
+static void save_all_subkeys( struct key *key, FILE *f, bool exact_keys )
 {
     fprintf( f, "WINE REGISTRY Version 2\n" );
     fprintf( f, ";; All keys relative to " );
@@ -2038,7 +2038,7 @@ static void save_all_subkeys( struct key *key, FILE *f )
     default:
         break;
     }
-    save_subkeys( key, key, f );
+    save_subkeys( key, key, f, exact_keys );
 }
 
 enum registry_publication
@@ -2114,7 +2114,7 @@ static enum registry_publication save_branch_checked( struct key *key, const cha
     }
 
     errno = 0;
-    save_all_subkeys( key, file );
+    save_all_subkeys( key, file, true );
     error = ferror( file ) ? (errno ? errno : EIO) : 0;
     if (!error && fflush( file ) == EOF) error = errno;
     if (!error && sync_registry_fd( fd ) == -1) error = errno;
@@ -2375,7 +2375,7 @@ static void save_registry( struct key *key, obj_handle_t handle )
         FILE *f = fdopen( fd, "w" );
         if (f)
         {
-            save_all_subkeys( key, f );
+            save_all_subkeys( key, f, false );
             if (fclose( f )) file_set_error();
         }
         else
@@ -2441,7 +2441,7 @@ static int save_branch( struct key *key, const char *filename )
         dump_operation( key, NULL, "saving" );
     }
 
-    save_all_subkeys( key, f );
+    save_all_subkeys( key, f, false );
     ret = !fclose(f);
 
     if (tmp[0])
