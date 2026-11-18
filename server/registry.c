@@ -1963,7 +1963,9 @@ static int load_init_registry_from_file( const char *filename, struct key *key )
         /* A partial load may have failed before reaching the adoption key.
          * Never replace the unreadable prior user hive with that partial image. */
         branch->load_incomplete = !loaded;
-        if (!loaded && appx_record.state != APPX_HIVE_LEGACY)
+        /* A recognized envelope in an unsupported or replaced backing
+         * file must gate writes, but its payload is not admitted. */
+        if (!admitted && appx_record.state != APPX_HIVE_LEGACY)
         {
             free( appx_record.data );
             appx_record = (struct appx_hive_record){.state = APPX_HIVE_MALFORMED};
