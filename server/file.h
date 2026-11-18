@@ -252,6 +252,12 @@ extern bool prepare_package_file_trees( const struct package_file_plan_parcel *p
                                         struct package_file_tree **trees );
 extern bool apply_package_file_trees( struct package_file_tree * const *trees, unsigned int count );
 
+/* Validate a V3 physical record and its designated catalog root. The caller
+ * supplies capacity bytes for the directory index and discards it on failure. */
+extern bool inspect_contained_package_file_record( const void *record, data_size_t size, const WCHAR *catalog_path,
+                                                   size_t path_length, unsigned char *directories,
+                                                   unsigned int capacity, unsigned int *count );
+
 extern bool describe_package_file_record( const void *record, data_size_t size, const WCHAR *catalog_path,
                                          size_t path_length, obj_handle_t root, unsigned int *count,
                                          unsigned int *has_outside, unsigned int *root_access,
