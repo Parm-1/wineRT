@@ -1234,6 +1234,155 @@ static bool project_package_file_dacl( const struct package_file_image *image, c
     return true;
 }
 
+struct package_dacl_update
+{
+    const struct package_file_image *before;
+    const unsigned char *after;
+    size_t after_size;
+};
+
+static bool package_file_identity_matches( const struct package_file_identity *left,
+                                           const struct package_file_identity *right )
+{
+    return left->fs_type == right->fs_type && left->handle_type == right->handle_type &&
+           left->handle_size == right->handle_size && left->handle_size <= sizeof(left->handle) &&
+           !memcmp( left->fsid, right->fsid, sizeof(left->fsid) ) &&
+           !memcmp( left->handle, right->handle, left->handle_size );
+}
+
+static bool package_file_owner_matches( const struct stat *left, const struct stat *right )
+{
+    return left->st_uid == right->st_uid && left->st_gid == right->st_gid && left->st_nlink == right->st_nlink;
+}
+
+static bool package_xattr_matches( const struct package_file_image *image, bool present,
+                                   const unsigned char *data, size_t size )
+{
+    return image->xattr_present == present &&
+           (!present || (image->xattr_size == size && (!size || !memcmp( image->xattr, data, size ))));
+}
+
+static bool set_package_file_mode( int fd, const struct stat *original, mode_t expected, mode_t desired )
+{
+    struct stat current;
+    int ret;
+
+    if (fstat( fd, &current ) == -1)
+    {
+        file_set_error();
+        return false;
+    }
+    if (current.st_dev != original->st_dev || current.st_ino != original->st_ino ||
+        !package_file_owner_matches( &current, original ) || current.st_mode != expected)
+    {
+        set_error( STATUS_FILE_LOCK_CONFLICT );
+        return false;
+    }
+    do ret = fchmod( fd, desired & (S_IRWXU | S_IRWXG | S_IRWXO | S_ISUID | S_ISGID | S_ISVTX) );
+    while (ret == -1 && errno == EINTR);
+    if (ret == -1) file_set_error();
+    return ret == 0;
+}
+
+/* Apply or restore one already-authorized DACL plan on a retained fd. The
+ * caller must have persisted the complete plan and serialized cooperating
+ * writers. On failure it must inspect the actual state before proceeding. */
+static bool update_package_file_dacl( int fd, const struct package_dacl_update *update, bool restore )
+{
+    const struct package_file_image *before = update->before;
+    struct package_file_image current;
+    struct stat opened;
+    mode_t mode = before->stat.st_mode, writable = mode | S_IWUSR;
+    bool can_add_write, temporary, matches_before, matches_after, want_present, matches_wanted, valid;
+    const unsigned char *want;
+    size_t want_size;
+    int ret = 0, xattr_error = 0;
+
+    if (!update->after || !update->after_size || update->after_size > PACKAGE_FILE_XATTR_MAX ||
+        before->xattr_size > PACKAGE_FILE_XATTR_MAX || (before->xattr_size && !before->xattr))
+    {
+        set_error( STATUS_INVALID_PARAMETER );
+        return false;
+    }
+
+    if (!capture_package_file_image( fd, &current )) return false;
+    opened = current.stat;
+    can_add_write = mode != writable && before->stat.st_uid == geteuid() && !(mode & (S_ISUID | S_ISGID));
+    temporary = restore && can_add_write && opened.st_mode == writable;
+    matches_before = package_xattr_matches( &current, before->xattr_present, before->xattr, before->xattr_size );
+    matches_after = package_xattr_matches( &current, true, update->after, update->after_size );
+    valid = package_file_identity_matches( &current.identity, &before->identity ) &&
+            package_file_owner_matches( &opened, &before->stat ) &&
+            (opened.st_mode == mode || temporary) && (matches_before || matches_after);
+    free( current.xattr );
+    if (!valid) goto conflict;
+
+    want_present = !restore || before->xattr_present;
+    want = restore ? before->xattr : update->after;
+    want_size = restore ? before->xattr_size : update->after_size;
+    matches_wanted = restore ? matches_before : matches_after;
+    if (!matches_wanted)
+    {
+        if (opened.st_mode != writable)
+        {
+            if (!can_add_write)
+            {
+                set_error( STATUS_NOT_SUPPORTED );
+                return false;
+            }
+            if (!set_package_file_mode( fd, &opened, mode, writable )) return false;
+            temporary = true;
+            if (!capture_package_file_image( fd, &current ))
+            {
+                set_package_file_mode( fd, &opened, writable, mode );
+                return false;
+            }
+            valid = package_file_identity_matches( &current.identity, &before->identity ) &&
+                    package_file_owner_matches( &current.stat, &before->stat ) && current.stat.st_mode == writable &&
+                    (restore ? package_xattr_matches( &current, true, update->after, update->after_size )
+                             : package_xattr_matches( &current, before->xattr_present, before->xattr,
+                                                      before->xattr_size ));
+            free( current.xattr );
+            if (!valid)
+            {
+                if (!set_package_file_mode( fd, &opened, writable, mode )) return false;
+                goto conflict;
+            }
+        }
+
+        do
+        {
+            if (want_present) ret = set_fd_xattr( fd, XATTR_SECURITY_DESCRIPTOR, want, want_size );
+            else ret = remove_fd_xattr( fd, XATTR_SECURITY_DESCRIPTOR );
+        } while (ret == -1 && errno == EINTR);
+        if (ret == -1) xattr_error = errno;
+    }
+
+    if (temporary && !set_package_file_mode( fd, &opened, writable, mode )) return false;
+    if (xattr_error)
+    {
+        errno = xattr_error;
+        file_set_xattr_error();
+        return false;
+    }
+
+    if (!capture_package_file_image( fd, &current )) return false;
+    valid = package_file_identity_matches( &current.identity, &before->identity ) &&
+            package_file_owner_matches( &current.stat, &before->stat ) && current.stat.st_mode == mode &&
+            package_xattr_matches( &current, want_present, want, want_size );
+    free( current.xattr );
+    if (!valid) goto conflict;
+
+    do ret = fsync( fd );
+    while (ret == -1 && errno == EINTR);
+    if (ret == -1) file_set_error();
+    return ret == 0;
+
+conflict:
+    set_error( STATUS_FILE_LOCK_CONFLICT );
+    return false;
+}
+
 int set_file_security_descriptor( struct object *obj, int unix_fd,
                                   const struct security_descriptor *sd, unsigned int set_info,
                                   mode_t *cached_mode, uid_t *cached_uid )
