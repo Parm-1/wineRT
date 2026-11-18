@@ -3911,10 +3911,34 @@ failed:
     return status;
 }
 
-/* Check every catalog row and physical record before describing any tree.
- * Only designated targets are needed after this read-only pass. */
+struct appx_file_recovery_bindings
+{
+    struct package_file_restore_binding *entries;
+    unsigned int count;
+};
+
+static void release_appx_file_recovery_bindings( struct appx_file_recovery_bindings *bindings )
+{
+    unsigned int i;
+
+    for (i = 0; i < bindings->count; ++i) free( (void *)bindings->entries[i].catalog_path );
+    free( bindings->entries );
+}
+
+static bool is_appx_contained_file_intent( const struct appx_hive_record *intent )
+{
+    UINT32 version;
+
+    if (!intent->data || intent->size < sizeof(version)) return false;
+    memcpy( &version, intent->data, sizeof(version) );
+    return version == APPX_FILE_CONTAINED_INTENT_VERSION;
+}
+
+/* Check every catalog row and physical record before exposing any tree.
+ * Rollback also keeps independently owned non-designated paths and anchors. */
 static NTSTATUS read_appx_contained_file_intent( struct save_branch_info *branch,
-                                                struct appx_file_recovery_tree **out, unsigned int *tree_count )
+                                                struct appx_file_recovery_tree **out, unsigned int *tree_count,
+                                                struct appx_file_recovery_bindings *out_bindings )
 {
     const struct appx_hive_record *intent = &branch->appx_record;
     struct appx_file_contained_intent_header header;
@@ -3924,6 +3948,7 @@ static NTSTATUS read_appx_contained_file_intent( struct save_branch_info *branch
     struct appx_file_contained_binding binding;
     struct wine_appx_recovery_view comparison, previous;
     struct appx_file_recovery_tree *trees = NULL;
+    struct appx_file_recovery_bindings bindings = {0};
     struct { unsigned int offset, count; } *nodes = NULL;
     UINT16 *roots = NULL;
     unsigned char *directories = NULL;
@@ -3940,6 +3965,10 @@ static NTSTATUS read_appx_contained_file_intent( struct save_branch_info *branch
     if (!(trees = calloc( header.tree_count, sizeof(*trees) )) ||
         !(nodes = mem_alloc( header.tree_count * sizeof(*nodes) )) ||
         !(directories = mem_alloc( APPX_FILE_PLAN_MAX_ENTRIES ))) goto done;
+    /* The framing check established exactly one designated row per tree. */
+    if (out_bindings && header.retirement_count > header.tree_count &&
+        !(bindings.entries = mem_alloc( (header.retirement_count - header.tree_count) *
+                                         sizeof(*bindings.entries) ))) goto done;
 
     cursor = view.bindings;
     for (i = 0; i < header.retirement_count; ++i)
@@ -3948,6 +3977,7 @@ static NTSTATUS read_appx_contained_file_intent( struct save_branch_info *branch
         struct wine_package_data *target;
         struct package_file_identity anchor;
         unsigned int tree_index;
+        bool designated;
 
         status = STATUS_DATA_ERROR;
         if (!appx_file_contained_next_binding( &cursor, &binding ) ||
@@ -3960,7 +3990,8 @@ static NTSTATUS read_appx_contained_file_intent( struct save_branch_info *branch
             goto done;
         previous = comparison;
         tree_index = binding.header.tree_index;
-        if (i != roots[tree_index])
+        designated = i == roots[tree_index];
+        if (!designated)
         {
             C_ASSERT( sizeof(anchor) == APPX_FILE_CONTAINED_ANCHOR_SIZE );
             memcpy( &anchor, binding.anchor, sizeof(anchor) );
@@ -3968,8 +3999,26 @@ static NTSTATUS read_appx_contained_file_intent( struct save_branch_info *branch
         }
         if ((status = compare_appx_file_catalog( branch->key, &comparison, &catalog, &parent, &depth ))) goto done;
         if ((status = get_appx_file_target( &comparison, &target ))) goto done;
-        if (i == roots[tree_index]) trees[tree_index].target = target;
-        else free( target );
+        if (designated) trees[tree_index].target = target;
+        else
+        {
+            if (bindings.entries)
+            {
+                const WCHAR *path = wine_package_string( target, target->path );
+                const size_t length = wine_package_strlen( path );
+                WCHAR *copy = memdup( path, (length + 1) * sizeof(*path) );
+
+                if (!copy)
+                {
+                    free( target );
+                    status = STATUS_NO_MEMORY;
+                    goto done;
+                }
+                bindings.entries[bindings.count++] = (struct package_file_restore_binding)
+                    {copy, length, tree_index, binding.header.node_index, anchor};
+            }
+            free( target );
+        }
     }
 
     for (i = 0; i < header.tree_count; ++i)
@@ -4010,9 +4059,15 @@ static NTSTATUS read_appx_contained_file_intent( struct save_branch_info *branch
     *out = trees;
     *tree_count = header.tree_count;
     trees = NULL;
+    if (out_bindings)
+    {
+        *out_bindings = bindings;
+        bindings = (struct appx_file_recovery_bindings){0};
+    }
     status = STATUS_SUCCESS;
 
 done:
+    release_appx_file_recovery_bindings( &bindings );
     if (trees) release_appx_file_intent( trees, header.tree_count );
     free( directories );
     free( nodes );
@@ -4060,6 +4115,8 @@ static NTSTATUS rollback_appx_file_plan( struct save_branch_info *branch, const 
     struct appx_hive_record clear = {.state = APPX_HIVE_ADOPTED};
     struct package_file_restore_parcel *parcels = NULL;
     struct appx_file_recovery_tree *trees;
+    struct appx_file_recovery_bindings bindings = {0};
+    bool contained;
     unsigned int tree_count, i;
     NTSTATUS status;
 
@@ -4079,7 +4136,10 @@ static NTSTATUS rollback_appx_file_plan( struct save_branch_info *branch, const 
         return STATUS_SUCCESS;
     }
     if (!count) return STATUS_INVALID_PARAMETER;
-    if ((status = read_appx_file_intent( branch, &trees, &tree_count ))) return status;
+    contained = is_appx_contained_file_intent( intent );
+    if (contained) status = read_appx_contained_file_intent( branch, &trees, &tree_count, &bindings );
+    else status = read_appx_file_intent( branch, &trees, &tree_count );
+    if (status) return status;
     if (count != tree_count)
     {
         status = STATUS_INVALID_PARAMETER;
@@ -4109,10 +4169,12 @@ static NTSTATUS rollback_appx_file_plan( struct save_branch_info *branch, const 
         file_set_error();
         status = get_error();
     }
-    else if (!restore_package_file_trees( parcels, count )) status = get_error();
+    else if (!(contained ? restore_contained_package_file_trees( parcels, count, bindings.entries, bindings.count ) :
+                           restore_package_file_trees( parcels, count ))) status = get_error();
     else status = publish_appx_hive_record( branch, NULL, 0, &clear, publication );
 
 done:
+    release_appx_file_recovery_bindings( &bindings );
     free( parcels );
     release_appx_file_intent( trees, tree_count );
     return status;
@@ -4152,7 +4214,7 @@ static NTSTATUS describe_appx_file_plan( struct save_branch_info *branch, unsign
     struct key *legacy, *catalog;
     size_t path_length;
     NTSTATUS status;
-    unsigned int depth, version = 0;
+    unsigned int depth;
     int index;
 
     if (branch->sync_pending) reply->state |= APPX_REGISTRY_NEEDS_SYNC;
@@ -4173,10 +4235,8 @@ static NTSTATUS describe_appx_file_plan( struct save_branch_info *branch, unsign
     if (!branch->appx_record.size) return open_appx_catalog( branch->key, &catalog, &depth );
 
     reply->state |= APPX_REGISTRY_HAS_INTENT;
-    if (branch->appx_record.data && branch->appx_record.size >= sizeof(version))
-        memcpy( &version, branch->appx_record.data, sizeof(version) );
-    if (version == APPX_FILE_CONTAINED_INTENT_VERSION)
-        status = read_appx_contained_file_intent( branch, &trees, &tree_count );
+    if (is_appx_contained_file_intent( &branch->appx_record ))
+        status = read_appx_contained_file_intent( branch, &trees, &tree_count, NULL );
     else
         status = read_appx_file_intent( branch, &trees, &tree_count );
     if (status) return status;
