@@ -47,6 +47,7 @@
 #include "ntstatus.h"
 #include "windef.h"
 #include "winternl.h"
+#include "wine/appx_file_plan.h"
 
 #include "file.h"
 #include "handle.h"
@@ -1253,7 +1254,6 @@ static bool package_file_identity_matches( const struct package_file_identity *l
            !memcmp( left->handle, right->handle, left->handle_size );
 }
 
-#define PACKAGE_LOCATOR_MAX_BYTES 4095
 #define PACKAGE_LOCATOR_MAX_DEPTH 64
 #define PACKAGE_LOCATOR_COMPONENT_MAX 255
 
@@ -1315,7 +1315,7 @@ static bool verify_package_file_locator( int root_fd, const struct package_file_
     size_t size;
     bool ok = false;
 
-    if (length > PACKAGE_LOCATOR_MAX_BYTES || (length && (!relative || memchr( relative, 0, length ))))
+    if (length > APPX_FILE_PLAN_MAX_PATH || (length && (!relative || memchr( relative, 0, length ))))
     {
         set_error( STATUS_INVALID_PARAMETER );
         return false;
