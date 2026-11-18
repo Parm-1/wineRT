@@ -43,13 +43,21 @@ extern IActivationFactory *package_manager_factory;
 struct wine_package_data;
 extern HRESULT package_registration_acl( const struct wine_package_data *data, BOOL add, PACL original,
                                          PACL *replacement, BOOL *changed );
+enum package_file_acl
+{
+    PACKAGE_FILE_ACL_OBSERVE,
+    PACKAGE_FILE_ACL_RETAIN,
+    PACKAGE_FILE_ACL_ADD,
+    PACKAGE_FILE_ACL_REMOVE,
+};
+
 extern HRESULT execute_package_file_plan( HKEY user, const struct wine_package_data *data, HANDLE directory,
-                                         BOOL add, BOOL edit_acl, const void *catalog, UINT32 catalog_size );
+                                          enum package_file_acl action, const void *catalog, UINT32 catalog_size );
 struct package_file_edit
 {
     const struct wine_package_data *data;
     HANDLE directory;
-    BOOL add, edit_acl;
+    enum package_file_acl action;
     const void *catalog;
     UINT32 catalog_size;
 };
