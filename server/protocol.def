@@ -4436,3 +4436,14 @@ enum inproc_sync_type
 #define APPX_REGISTRY_NEEDS_SYNC        0x02
 #define APPX_REGISTRY_REPLY_COOKIE      0x58505041
 #define APPX_RECOVERY_MAX_BYTES         (16u * 1024u * 1024u)
+
+/* Apply an authorized file plan and commit the fixed AppX catalog change. */
+@REQ(execute_appx_file_transaction)
+    obj_handle_t        user;           /* handle to the real user hive root */
+    data_size_t         plan_size;      /* aligned plan followed by the catalog record */
+    VARARG(data,appx_recovery);
+@REPLY
+    unsigned int        cookie;
+    unsigned int        publication;    /* final catalog publication only */
+    unsigned int        state;          /* pending recovery or directory sync */
+@END

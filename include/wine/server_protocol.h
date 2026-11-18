@@ -6376,6 +6376,24 @@ struct package_registry_transaction_reply
 #define APPX_RECOVERY_MAX_BYTES         (16u * 1024u * 1024u)
 
 
+struct execute_appx_file_transaction_request
+{
+    struct request_header __header;
+    obj_handle_t        user;
+    data_size_t         plan_size;
+    /* VARARG(data,appx_recovery); */
+    char __pad_20[4];
+};
+struct execute_appx_file_transaction_reply
+{
+    struct reply_header __header;
+    unsigned int        cookie;
+    unsigned int        publication;
+    unsigned int        state;
+    char __pad_20[4];
+};
+
+
 enum request
 {
     REQ_new_process,
@@ -6692,6 +6710,7 @@ enum request
     REQ_set_fd_readonly,
     REQ_get_process_package_graph,
     REQ_package_registry_transaction,
+    REQ_execute_appx_file_transaction,
     REQ_NB_REQUESTS
 };
 
@@ -7013,6 +7032,7 @@ union generic_request
     struct set_fd_readonly_request set_fd_readonly_request;
     struct get_process_package_graph_request get_process_package_graph_request;
     struct package_registry_transaction_request package_registry_transaction_request;
+    struct execute_appx_file_transaction_request execute_appx_file_transaction_request;
 };
 union generic_reply
 {
@@ -7332,8 +7352,9 @@ union generic_reply
     struct set_fd_readonly_reply set_fd_readonly_reply;
     struct get_process_package_graph_reply get_process_package_graph_reply;
     struct package_registry_transaction_reply package_registry_transaction_reply;
+    struct execute_appx_file_transaction_reply execute_appx_file_transaction_reply;
 };
 
-#define SERVER_PROTOCOL_VERSION 984
+#define SERVER_PROTOCOL_VERSION 985
 
 #endif /* __WINE_WINE_SERVER_PROTOCOL_H */
