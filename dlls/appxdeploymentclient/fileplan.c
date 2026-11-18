@@ -717,7 +717,7 @@ static HRESULT intern_staged_node( struct staged_plan *plan, struct package_plan
 }
 
 static HRESULT stage_plan_root( struct staged_plan *plan, const struct package_file_edit *edit,
-                                ACCESS_MASK access, struct staged_plan_node **result )
+                                ACCESS_MASK access, struct staged_plan_node **result, NTSTATUS *open_status )
 {
     const WCHAR *path = wine_package_string( edit->data, edit->data->path );
     struct package_plan_entry entry = {.flags = APPX_FILE_PLAN_DIRECTORY};
@@ -725,8 +725,9 @@ static HRESULT stage_plan_root( struct staged_plan *plan, const struct package_f
     HRESULT hr;
 
     if (!path) return HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
-    if (!(status = open_plan_root( path, edit->directory, access, &entry.handle )))
-        status = query_plan_security( entry.handle, &entry.original, NULL );
+    status = open_plan_root( path, edit->directory, access, &entry.handle );
+    if (open_status) *open_status = status;
+    if (!status) status = query_plan_security( entry.handle, &entry.original, NULL );
     if (status) hr = plan_status_result( status );
     else hr = intern_staged_node( plan, &entry, access & WRITE_DAC ? STATUS_SUCCESS : STATUS_ACCESS_DENIED,
                                   TRUE, result );
@@ -984,17 +985,17 @@ static HRESULT stage_retirement( struct staged_plan *plan, const struct package_
                                  struct staged_plan_binding *binding )
 {
     const ACCESS_MASK update_access = READ_CONTROL | WRITE_DAC | FILE_LIST_DIRECTORY | FILE_TRAVERSE;
-    const HRESULT denied = HRESULT_FROM_WIN32( ERROR_ACCESS_DENIED );
     struct staged_plan_node *opened = NULL;
     PACL replacement = NULL;
     BOOL change, protected;
-    NTSTATUS status;
+    NTSTATUS status, open_status = STATUS_SUCCESS;
     HRESULT hr, update = S_OK;
 
     if (edit->action == PACKAGE_FILE_ACL_REMOVE)
     {
-        update = stage_plan_root( plan, edit, update_access, &opened );
-        if (FAILED(update) && update != denied) return update;
+        update = stage_plan_root( plan, edit, update_access, &opened, &open_status );
+        /* Allow a denied update open only if the ACL already needs no change. */
+        if (FAILED(update) && open_status != STATUS_ACCESS_DENIED) return update;
         if (opened && opened != binding->root) return plan_status_result( STATUS_FILE_LOCK_CONFLICT );
     }
     hr = get_plan_root_acl( edit->data, edit->action, staged_plan_current( binding->root ), &replacement, &change );
@@ -1188,7 +1189,7 @@ HRESULT execute_package_file_batch( HKEY user, const struct package_file_edit *e
             hr = E_INVALIDARG;
             goto done;
         }
-        if (FAILED(hr = stage_plan_root( &plan, edit, READ_CONTROL, &plan.bindings[i].root ))) goto done;
+        if (FAILED(hr = stage_plan_root( &plan, edit, READ_CONTROL, &plan.bindings[i].root, NULL ))) goto done;
     }
     for (i = 0; i < count; ++i)
         if (FAILED(hr = stage_retirement( &plan, &edits[i], &plan.bindings[i] ))) goto done;
