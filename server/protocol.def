@@ -4412,3 +4412,27 @@ enum inproc_sync_type
     data_size_t         size;
     VARARG(graph,bytes);
 @END
+
+
+/* Check or publish the recovery record for the fixed package catalog in user.reg. */
+@REQ(package_registry_transaction)
+    obj_handle_t        user;           /* handle to the real user hive root */
+    unsigned int        operation;      /* APPX_REGISTRY_* */
+    VARARG(record,appx_recovery);       /* exact prepared recovery record */
+@REPLY
+    unsigned int        cookie;         /* present only when the handler ran */
+    unsigned int        publication;    /* APPX_REGISTRY_* publication state */
+    unsigned int        state;          /* pending recovery or directory sync */
+@END
+
+#define APPX_REGISTRY_QUERY             0
+#define APPX_REGISTRY_PREPARE           1
+#define APPX_REGISTRY_COMMIT            2
+#define APPX_REGISTRY_RETIRE            3
+#define APPX_REGISTRY_UNPUBLISHED       0
+#define APPX_REGISTRY_PUBLISHED_UNSYNCED 1
+#define APPX_REGISTRY_PUBLISHED_SYNCED  2
+#define APPX_REGISTRY_HAS_INTENT        0x01
+#define APPX_REGISTRY_NEEDS_SYNC        0x02
+#define APPX_REGISTRY_REPLY_COOKIE      0x58505041
+#define APPX_RECOVERY_MAX_BYTES         (16u * 1024u * 1024u)

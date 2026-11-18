@@ -657,6 +657,12 @@ static void dump_varargs_user_handles( const char *prefix, data_size_t size )
     remove_data( size );
 }
 
+static void dump_varargs_appx_recovery( const char *prefix, data_size_t size )
+{
+    fprintf( stderr, "%s{%u bytes}", prefix, size );
+    remove_data( size );
+}
+
 static void dump_varargs_bytes( const char *prefix, data_size_t size )
 {
     const unsigned char *data = cur_data;
