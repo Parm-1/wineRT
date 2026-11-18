@@ -42,6 +42,7 @@
 #include "userenv.h"
 
 #include "wine/debug.h"
+#include "wine/file_dacl.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(advapi);
 
@@ -3179,8 +3180,18 @@ static NTSTATUS open_security_directory( HANDLE file, HANDLE *directory )
                        FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT );
 }
 
-static NTSTATUS inherit_file_dacl( PSECURITY_DESCRIPTOR old_parent, PSECURITY_DESCRIPTOR new_parent,
-                                  PSECURITY_DESCRIPTOR current, BOOL directory, PSECURITY_DESCRIPTOR *result )
+static NTSTATUS project_file_dacl( PSECURITY_DESCRIPTOR parent, SECURITY_DESCRIPTOR *creator,
+                                   BOOL directory, PSECURITY_DESCRIPTOR *result )
+{
+    GENERIC_MAPPING mapping = { FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_GENERIC_EXECUTE, FILE_ALL_ACCESS };
+
+    return RtlNewSecurityObjectEx( parent, creator, result, NULL, directory,
+                                   SEF_DACL_AUTO_INHERIT | SEF_AVOID_OWNER_CHECK | SEF_AVOID_PRIVILEGE_CHECK,
+                                   NULL, &mapping );
+}
+
+NTSTATUS WINAPI __wine_inherit_file_dacl( PSECURITY_DESCRIPTOR old_parent, PSECURITY_DESCRIPTOR new_parent,
+                                         PSECURITY_DESCRIPTOR current, BOOL directory, PSECURITY_DESCRIPTOR *result )
 {
     GENERIC_MAPPING mapping = { FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_GENERIC_EXECUTE, FILE_ALL_ACCESS };
     PSECURITY_DESCRIPTOR converted = NULL;
@@ -3189,6 +3200,7 @@ static NTSTATUS inherit_file_dacl( PSECURITY_DESCRIPTOR old_parent, PSECURITY_DE
     BOOLEAN present, defaulted;
     NTSTATUS status;
 
+    if (!old_parent || !new_parent || !current || !result) return STATUS_INVALID_PARAMETER;
     get_absolute_file_dacl( current, &absolute );
     RtlGetDaclSecurityDescriptor( old_parent, &present, &parent_acl, &defaulted );
     if (!(absolute.Control & SE_DACL_AUTO_INHERITED) && absolute.Dacl &&
@@ -3198,9 +3210,7 @@ static NTSTATUS inherit_file_dacl( PSECURITY_DESCRIPTOR old_parent, PSECURITY_DE
         if (status) return status;
         get_absolute_file_dacl( converted, &absolute );
     }
-    status = RtlNewSecurityObjectEx( new_parent, &absolute, result, NULL, directory,
-                                    SEF_DACL_AUTO_INHERIT | SEF_AVOID_OWNER_CHECK | SEF_AVOID_PRIVILEGE_CHECK,
-                                    NULL, &mapping );
+    status = project_file_dacl( new_parent, &absolute, directory, result );
     if (converted) RtlDeleteSecurityObject( &converted );
     return status;
 }
@@ -3282,7 +3292,7 @@ static NTSTATUS propagate_file_dacl( HANDLE directory, PSECURITY_DESCRIPTOR old_
         if ((assignment.Control & SE_DACL_PROTECTED) || !assignment.Dacl) goto child_done;
         status = NtQueryInformationFile( child, &io, &standard, sizeof(standard), FileStandardInformation );
         if (status) goto child_done;
-        status = inherit_file_dacl( current->old_sd, current->new_sd, old_child, standard.Directory, &new_child );
+        status = __wine_inherit_file_dacl( current->old_sd, current->new_sd, old_child, standard.Directory, &new_child );
         if (status) goto child_done;
         if (standard.Directory)
         {
@@ -3336,9 +3346,33 @@ child_done:
     return status;
 }
 
+static void init_file_dacl_creator( PSECURITY_DESCRIPTOR current, SECURITY_INFORMATION info,
+                                    const SECURITY_DESCRIPTOR *assignment, SECURITY_DESCRIPTOR *creator )
+{
+    get_absolute_file_dacl( current, creator );
+    creator->Control &= SE_DACL_PROTECTED;
+    if (info & PROTECTED_DACL_SECURITY_INFORMATION) creator->Control |= SE_DACL_PROTECTED;
+    else if (info & UNPROTECTED_DACL_SECURITY_INFORMATION) creator->Control &= ~SE_DACL_PROTECTED;
+    if (!assignment->Dacl) creator->Control |= SE_DACL_PROTECTED;
+    creator->Control |= SE_DACL_PRESENT;
+    creator->Dacl = assignment->Dacl;
+    if (info & OWNER_SECURITY_INFORMATION) creator->Owner = assignment->Owner;
+    if (info & GROUP_SECURITY_INFORMATION) creator->Group = assignment->Group;
+}
+
+NTSTATUS WINAPI __wine_derive_file_dacl( PSECURITY_DESCRIPTOR parent, PSECURITY_DESCRIPTOR current, PACL dacl,
+                                        BOOL directory, PSECURITY_DESCRIPTOR *result )
+{
+    SECURITY_DESCRIPTOR creator, assignment = {.Dacl = dacl};
+
+    if (!current || !result) return STATUS_INVALID_PARAMETER;
+    init_file_dacl_creator( current, DACL_SECURITY_INFORMATION, &assignment, &creator );
+    if (creator.Control & SE_DACL_PROTECTED) parent = NULL;
+    return project_file_dacl( parent, &creator, directory, result );
+}
+
 static NTSTATUS set_file_security_info( HANDLE file, SECURITY_INFORMATION info, SECURITY_DESCRIPTOR *sd )
 {
-    GENERIC_MAPPING mapping = { FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_GENERIC_EXECUTE, FILE_ALL_ACCESS };
     PSECURITY_DESCRIPTOR old_sd = NULL, parent = NULL, updated = NULL;
     SECURITY_DESCRIPTOR creator, assignment = *sd;
     FILE_STANDARD_INFORMATION standard;
@@ -3353,23 +3387,13 @@ static NTSTATUS set_file_security_info( HANDLE file, SECURITY_INFORMATION info, 
     if (status) return status;
     status = NtQueryInformationFile( file, &io, &standard, sizeof(standard), FileStandardInformation );
     if (status) goto done;
-    get_absolute_file_dacl( old_sd, &creator );
-    creator.Control &= SE_DACL_PROTECTED;
-    if (info & PROTECTED_DACL_SECURITY_INFORMATION) creator.Control |= SE_DACL_PROTECTED;
-    else if (info & UNPROTECTED_DACL_SECURITY_INFORMATION) creator.Control &= ~SE_DACL_PROTECTED;
-    if (!sd->Dacl) creator.Control |= SE_DACL_PROTECTED;
-    creator.Control |= SE_DACL_PRESENT;
-    creator.Dacl = sd->Dacl;
-    if (info & OWNER_SECURITY_INFORMATION) creator.Owner = sd->Owner;
-    if (info & GROUP_SECURITY_INFORMATION) creator.Group = sd->Group;
+    init_file_dacl_creator( old_sd, info, sd, &creator );
     if (!(creator.Control & SE_DACL_PROTECTED))
     {
         status = get_parent_security_descriptor( file, DACL_SECURITY_INFORMATION, &parent );
         if (status == STATUS_NO_MEMORY) goto done;
     }
-    status = RtlNewSecurityObjectEx( parent, &creator, &updated, NULL, standard.Directory,
-                                    SEF_DACL_AUTO_INHERIT | SEF_AVOID_OWNER_CHECK | SEF_AVOID_PRIVILEGE_CHECK,
-                                    NULL, &mapping );
+    status = project_file_dacl( parent, &creator, standard.Directory, &updated );
     if (status) goto done;
     if (standard.Directory)
     {
