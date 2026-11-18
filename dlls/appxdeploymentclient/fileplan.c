@@ -137,17 +137,29 @@ static NTSTATUS get_plan_dacl_cut( PSECURITY_DESCRIPTOR sd, BOOL *cut )
 }
 
 static HRESULT get_plan_root_acl( const struct wine_package_data *data, enum package_file_acl action,
-                                  PSECURITY_DESCRIPTOR sd, PACL *replacement, BOOL *change )
+                                  PSECURITY_DESCRIPTOR raw, PSECURITY_DESCRIPTOR parent,
+                                  PACL *replacement, BOOL *change )
 {
+    PSECURITY_DESCRIPTOR converted = NULL;
     PACL acl, updated = NULL;
     BOOL changed = FALSE;
+    NTSTATUS status;
     HRESULT hr;
 
     if (action != PACKAGE_FILE_ACL_OBSERVE)
     {
-        if (get_plan_dacl( sd, &acl )) return HRESULT_FROM_WIN32( ERROR_INVALID_SECURITY_DESCR );
-        if (FAILED(hr = package_registration_acl( data, action != PACKAGE_FILE_ACL_REMOVE, acl,
-                                                 &updated, &changed ))) return hr;
+        /* Only the package edit consumes the Win32 DACL view. The setter and
+         * server witness still use the held raw descriptor. */
+        if (action == PACKAGE_FILE_ACL_ADD || action == PACKAGE_FILE_ACL_REMOVE)
+        {
+            status = __wine_convert_file_dacl_for_query( parent, raw, TRUE, &converted );
+            if (status) return HRESULT_FROM_WIN32( RtlNtStatusToDosError( status ) );
+        }
+        status = get_plan_dacl( converted ? converted : raw, &acl );
+        if (status) hr = HRESULT_FROM_WIN32( RtlNtStatusToDosError( status ) );
+        else hr = package_registration_acl( data, action != PACKAGE_FILE_ACL_REMOVE, acl, &updated, &changed );
+        if (converted) RtlDeleteSecurityObject( &converted );
+        if (FAILED(hr)) return hr;
         if (action == PACKAGE_FILE_ACL_RETAIN && changed)
         {
             /* Require the ACE on the descriptor sent as the server witness. */
@@ -200,7 +212,12 @@ static NTSTATUS acquire_outside_parent( struct package_plan *plan, const WCHAR *
 {
     NTSTATUS status = open_outside_parent( path, &plan->outside );
 
-    return status ? status : query_plan_security( plan->outside, &plan->outside_sd, NULL );
+    if (!status && (status = query_plan_security( plan->outside, &plan->outside_sd, NULL )))
+    {
+        NtClose( plan->outside );
+        plan->outside = NULL;
+    }
+    return status;
 }
 
 static NTSTATUS query_plan_path( HANDLE handle, const char *parent, char **path )
@@ -356,7 +373,7 @@ static HRESULT collect_package_plan( const struct wine_package_data *data, HANDL
     BOOL change, protected;
     BOOL edit = action == PACKAGE_FILE_ACL_ADD || action == PACKAGE_FILE_ACL_REMOVE;
     unsigned int i, first;
-    NTSTATUS status, update_status = STATUS_SUCCESS;
+    NTSTATUS status, update_status = STATUS_SUCCESS, parent_status = STATUS_SUCCESS;
     HRESULT hr = S_OK;
     HANDLE handle;
 
@@ -371,17 +388,33 @@ static HRESULT collect_package_plan( const struct wine_package_data *data, HANDL
     if (!root.handle && (status = open_plan_root( path, directory, READ_CONTROL, &root.handle )))
         return HRESULT_FROM_WIN32( RtlNtStatusToDosError( status ) );
     if ((status = query_plan_security( root.handle, &root.original, NULL ))) goto failed;
-    if (FAILED(hr = get_plan_root_acl( data, action, root.original, &replacement, &change ))) goto failed;
+    /* The Win32 query tolerates an unreadable parent. A changed
+     * assignment still needs the normal held parent witness. */
+    if (edit && __wine_file_dacl_needs_query_conversion( root.original ))
+    {
+        parent_status = acquire_outside_parent( plan, path );
+        if (parent_status == STATUS_NO_MEMORY)
+        {
+            status = parent_status;
+            goto failed;
+        }
+    }
+    if (FAILED(hr = get_plan_root_acl( data, action, root.original, plan->outside_sd, &replacement, &change )))
+        goto failed;
     if (change)
     {
         if ((status = update_status)) goto failed;
         root.flags |= APPX_FILE_PLAN_ENUMERATED;
         if ((status = get_plan_dacl_protection( root.original, &protected ))) goto failed;
-        if (replacement && !protected && (status = acquire_outside_parent( plan, path )))
-            goto failed;
+        if (replacement && !protected)
+        {
+            if ((status = parent_status)) goto failed;
+            if (!plan->outside && (status = acquire_outside_parent( plan, path ))) goto failed;
+        }
         if ((status = __wine_derive_file_dacl( plan->outside_sd, root.original, replacement, TRUE, &root.projected )))
             goto failed;
     }
+    /* Keep the parent witness even when the query view needs no ACL edit. */
     if ((status = append_plan_entry( plan, &root ))) goto failed;
     free( replacement );
     if (!change) return S_OK;
@@ -736,22 +769,26 @@ static HRESULT stage_plan_root( struct staged_plan *plan, const struct package_f
 }
 
 static HRESULT stage_outside_parent( struct staged_plan *plan, const struct package_file_edit *edit,
-                                     struct staged_plan_binding *binding )
+                                     struct staged_plan_node *root, struct staged_plan_node **result,
+                                     NTSTATUS *query_status )
 {
     const WCHAR *path = wine_package_string( edit->data, edit->data->path );
     struct package_plan_entry entry = {.flags = APPX_FILE_PLAN_DIRECTORY};
-    struct staged_plan_node *outside;
-    NTSTATUS status;
-    HRESULT hr;
+    HRESULT hr = S_OK;
 
-    if (!(status = open_outside_parent( path, &entry.handle )))
-        status = query_plan_security( entry.handle, &entry.original, NULL );
-    if (status) hr = plan_status_result( status );
-    else if (SUCCEEDED(hr = intern_staged_node( plan, &entry, STATUS_ACCESS_DENIED, FALSE, &outside )))
+    *query_status = STATUS_SUCCESS;
+    if (root->parent)
     {
-        if (outside == binding->root || (binding->root->parent && binding->root->parent != outside))
-            hr = plan_status_result( STATUS_FILE_LOCK_CONFLICT );
-        else binding->outside = outside;
+        *result = root->parent;
+        return S_OK;
+    }
+    if (!(*query_status = open_outside_parent( path, &entry.handle )))
+        *query_status = query_plan_security( entry.handle, &entry.original, NULL );
+    if (*query_status == STATUS_NO_MEMORY) hr = plan_status_result( *query_status );
+    else if (!*query_status)
+    {
+        hr = intern_staged_node( plan, &entry, STATUS_ACCESS_DENIED, FALSE, result );
+        if (SUCCEEDED(hr) && *result == root) hr = plan_status_result( STATUS_FILE_LOCK_CONFLICT );
     }
     release_plan_entry( &entry );
     return hr;
@@ -835,8 +872,8 @@ static HRESULT enumerate_staged_children( struct staged_plan *plan, struct stage
     return S_OK;
 }
 
-/* The inputs are the query-facing descriptor at phase start and the raw
- * assignment derived during that phase. The original stays immutable. */
+/* Apply the storage rules to a raw projected assignment using the raw
+ * phase-start descriptor for owner and group. The witness stays immutable. */
 static NTSTATUS store_phase_dacl( PSECURITY_DESCRIPTOR before, PSECURITY_DESCRIPTOR projected,
                                    PSECURITY_DESCRIPTOR *result, size_t *allocated )
 {
@@ -905,16 +942,16 @@ static NTSTATUS hold_phase_bytes( struct staged_plan *plan, size_t size )
 
 /* Do not replace a phase-start descriptor until every child has consumed
  * its parent's raw projection and all stored images have been built. */
-static HRESULT project_staged_phase( struct staged_plan *plan, struct staged_plan_binding *binding, PACL acl )
+static HRESULT project_staged_phase( struct staged_plan *plan, struct staged_plan_node *root,
+                                     struct staged_plan_node *parent, PACL acl )
 {
     struct staged_plan_phase *queue = plan->phases;
-    struct staged_plan_node *root = binding->root;
     NTSTATUS status;
     unsigned int i, used = 1;
     HRESULT hr;
 
     queue[0] = (struct staged_plan_phase){.node = root};
-    status = __wine_derive_file_dacl( binding->outside ? staged_plan_current( binding->outside ) : NULL,
+    status = __wine_derive_file_dacl( parent ? staged_plan_current( parent ) : NULL,
                                      staged_plan_current( root ), acl, TRUE, &queue[0].raw );
     if (status) goto failed;
     queue[0].raw_size = GetSecurityDescriptorLength( queue[0].raw );
@@ -985,10 +1022,11 @@ static HRESULT stage_retirement( struct staged_plan *plan, const struct package_
                                  struct staged_plan_binding *binding )
 {
     const ACCESS_MASK update_access = READ_CONTROL | WRITE_DAC | FILE_LIST_DIRECTORY | FILE_TRAVERSE;
-    struct staged_plan_node *opened = NULL;
+    struct staged_plan_node *root = binding->root, *opened = NULL, *parent = NULL;
+    PSECURITY_DESCRIPTOR before = staged_plan_current( root );
     PACL replacement = NULL;
     BOOL change, protected;
-    NTSTATUS status, open_status = STATUS_SUCCESS;
+    NTSTATUS status, open_status = STATUS_SUCCESS, parent_status = STATUS_SUCCESS;
     HRESULT hr, update = S_OK;
 
     if (edit->action == PACKAGE_FILE_ACL_REMOVE)
@@ -996,23 +1034,41 @@ static HRESULT stage_retirement( struct staged_plan *plan, const struct package_
         update = stage_plan_root( plan, edit, update_access, &opened, &open_status );
         /* Allow a denied update open only if the ACL already needs no change. */
         if (FAILED(update) && open_status != STATUS_ACCESS_DENIED) return update;
-        if (opened && opened != binding->root) return plan_status_result( STATUS_FILE_LOCK_CONFLICT );
+        if (opened && opened != root) return plan_status_result( STATUS_FILE_LOCK_CONFLICT );
+        /* Query conversion uses the simulated phase-start parent,
+         * including changes projected by a preceding retirement. */
+        if (__wine_file_dacl_needs_query_conversion( before ) &&
+            FAILED(hr = stage_outside_parent( plan, edit, root, &parent, &parent_status ))) return hr;
     }
-    hr = get_plan_root_acl( edit->data, edit->action, staged_plan_current( binding->root ), &replacement, &change );
+    hr = get_plan_root_acl( edit->data, edit->action, before, parent ? staged_plan_current( parent ) : NULL,
+                            &replacement, &change );
     if (FAILED(hr)) return hr;
-    if (!change) goto done;
+    if (!change) goto keep_parent;
     if (FAILED(update))
     {
         hr = update;
         goto done;
     }
-    if ((status = get_plan_dacl_protection( staged_plan_current( binding->root ), &protected )))
+    if ((status = get_plan_dacl_protection( before, &protected )))
     {
         hr = plan_status_result( status );
         goto done;
     }
-    if (replacement && !protected && FAILED(hr = stage_outside_parent( plan, edit, binding ))) goto done;
-    hr = project_staged_phase( plan, binding, replacement );
+    if (replacement && !protected)
+    {
+        if (!parent && !parent_status &&
+            FAILED(hr = stage_outside_parent( plan, edit, root, &parent, &parent_status ))) goto done;
+        if (parent_status)
+        {
+            hr = plan_status_result( parent_status );
+            goto done;
+        }
+    }
+    if (FAILED(hr = project_staged_phase( plan, root, parent, replacement ))) goto done;
+
+keep_parent:
+    /* An enumerated parent already has its own witness in the tree. */
+    if (parent && !root->parent) binding->outside = parent;
 
 done:
     free( replacement );

@@ -1579,16 +1579,55 @@ static BOOL has_inherited_ace( const ACL *acl )
     return FALSE;
 }
 
+static BOOL file_acl_needs_query_conversion( const SECURITY_DESCRIPTOR *sd )
+{
+    return (sd->Dacl || sd->Sacl) &&
+           !(sd->Control & (SE_DACL_AUTO_INHERITED | SE_DACL_PROTECTED |
+                            SE_SACL_AUTO_INHERITED | SE_SACL_PROTECTED)) &&
+           !has_inherited_ace( sd->Dacl ) && !has_inherited_ace( sd->Sacl );
+}
+
+static NTSTATUS convert_file_acl_for_query( PSECURITY_DESCRIPTOR parent, const SECURITY_DESCRIPTOR *current,
+                                            BOOL directory, PSECURITY_DESCRIPTOR *converted,
+                                            BOOL *convert_dacl, BOOL *convert_sacl )
+{
+    GENERIC_MAPPING mapping = { FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_GENERIC_EXECUTE, FILE_ALL_ACCESS };
+    ACL *parent_dacl = NULL, *parent_sacl = NULL;
+    SECURITY_DESCRIPTOR input = *current, source;
+    BOOLEAN present, defaulted;
+
+    RtlGetDaclSecurityDescriptor( parent, &present, &parent_dacl, &defaulted );
+    RtlGetSaclSecurityDescriptor( parent, &present, &parent_sacl, &defaulted );
+    *convert_dacl = has_inheritable_ace( parent_dacl, directory );
+    *convert_sacl = has_inheritable_ace( parent_sacl, directory );
+    if (!*convert_dacl && !*convert_sacl) return STATUS_SUCCESS;
+
+    RtlCreateSecurityDescriptor( &source, SECURITY_DESCRIPTOR_REVISION );
+    RtlSetDaclSecurityDescriptor( &source, *convert_dacl, parent_dacl, FALSE );
+    RtlSetSaclSecurityDescriptor( &source, *convert_sacl, parent_sacl, FALSE );
+    if (!*convert_dacl)
+    {
+        input.Dacl = NULL;
+        input.Control &= ~(SE_DACL_PRESENT | SE_DACL_DEFAULTED | SE_DACL_AUTO_INHERIT_REQ |
+                           SE_DACL_AUTO_INHERITED | SE_DACL_PROTECTED);
+    }
+    if (!*convert_sacl)
+    {
+        input.Sacl = NULL;
+        input.Control &= ~(SE_SACL_PRESENT | SE_SACL_DEFAULTED | SE_SACL_AUTO_INHERIT_REQ |
+                           SE_SACL_AUTO_INHERITED | SE_SACL_PROTECTED);
+    }
+    return RtlConvertToAutoInheritSecurityObject( &source, &input, converted, NULL, directory, &mapping );
+}
+
 static NTSTATUS get_file_security_info( HANDLE file, SECURITY_INFORMATION info,
                                        PSECURITY_DESCRIPTOR *result )
 {
-    GENERIC_MAPPING mapping = { FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_GENERIC_EXECUTE, FILE_ALL_ACCESS };
     SECURITY_INFORMATION query_info = info;
     PSECURITY_DESCRIPTOR current = NULL, parent = NULL, converted = NULL;
-    SECURITY_DESCRIPTOR absolute, conversion_input, conversion_parent;
+    SECURITY_DESCRIPTOR absolute;
     FILE_STANDARD_INFORMATION standard;
     IO_STATUS_BLOCK io;
-    ACL *parent_dacl = NULL, *parent_sacl = NULL;
     BOOLEAN present, defaulted;
     BOOL expanded = FALSE, convert_dacl, convert_sacl;
     ULONG size = 0;
@@ -1616,10 +1655,7 @@ static NTSTATUS get_file_security_info( HANDLE file, SECURITY_INFORMATION info,
     RtlGetDaclSecurityDescriptor( current, &present, &absolute.Dacl, &defaulted );
     RtlGetSaclSecurityDescriptor( current, &present, &absolute.Sacl, &defaulted );
 
-    if ((absolute.Dacl || absolute.Sacl) &&
-        !(absolute.Control & (SE_DACL_AUTO_INHERITED | SE_DACL_PROTECTED |
-                              SE_SACL_AUTO_INHERITED | SE_SACL_PROTECTED)) &&
-        !has_inherited_ace( absolute.Dacl ) && !has_inherited_ace( absolute.Sacl ) &&
+    if (file_acl_needs_query_conversion( &absolute ) &&
         !NtQueryInformationFile( file, &io, &standard, sizeof(standard), FileStandardInformation ))
     {
         status = get_parent_security_descriptor( file, info, &parent );
@@ -1629,42 +1665,19 @@ static NTSTATUS get_file_security_info( HANDLE file, SECURITY_INFORMATION info,
         if (!status && parent)
         {
             expanded = TRUE;
-            RtlGetDaclSecurityDescriptor( parent, &present, &parent_dacl, &defaulted );
-            RtlGetSaclSecurityDescriptor( parent, &present, &parent_sacl, &defaulted );
-            convert_dacl = has_inheritable_ace( parent_dacl, standard.Directory );
-            convert_sacl = has_inheritable_ace( parent_sacl, standard.Directory );
-            if (convert_dacl || convert_sacl)
+            status = convert_file_acl_for_query( parent, &absolute, standard.Directory, &converted,
+                                                 &convert_dacl, &convert_sacl );
+            if (status) goto done;
+            /* The query view retains the stored inheritance model. */
+            if (convert_dacl)
             {
-                conversion_input = absolute;
-                RtlCreateSecurityDescriptor( &conversion_parent, SECURITY_DESCRIPTOR_REVISION );
-                RtlSetDaclSecurityDescriptor( &conversion_parent, convert_dacl, parent_dacl, FALSE );
-                RtlSetSaclSecurityDescriptor( &conversion_parent, convert_sacl, parent_sacl, FALSE );
-                if (!convert_dacl)
-                {
-                    conversion_input.Dacl = NULL;
-                    conversion_input.Control &= ~(SE_DACL_PRESENT | SE_DACL_DEFAULTED | SE_DACL_AUTO_INHERIT_REQ |
-                                                  SE_DACL_AUTO_INHERITED | SE_DACL_PROTECTED);
-                }
-                if (!convert_sacl)
-                {
-                    conversion_input.Sacl = NULL;
-                    conversion_input.Control &= ~(SE_SACL_PRESENT | SE_SACL_DEFAULTED | SE_SACL_AUTO_INHERIT_REQ |
-                                                  SE_SACL_AUTO_INHERITED | SE_SACL_PROTECTED);
-                }
-                status = RtlConvertToAutoInheritSecurityObject( &conversion_parent, &conversion_input, &converted,
-                                                               NULL, standard.Directory, &mapping );
-                if (status) goto done;
-                /* The query view retains the stored inheritance model. */
-                if (convert_dacl)
-                {
-                    RtlGetDaclSecurityDescriptor( converted, &present, &absolute.Dacl, &defaulted );
-                    absolute.Control |= ((SECURITY_DESCRIPTOR *)converted)->Control & SE_DACL_PROTECTED;
-                }
-                if (convert_sacl)
-                {
-                    RtlGetSaclSecurityDescriptor( converted, &present, &absolute.Sacl, &defaulted );
-                    absolute.Control |= ((SECURITY_DESCRIPTOR *)converted)->Control & SE_SACL_PROTECTED;
-                }
+                RtlGetDaclSecurityDescriptor( converted, &present, &absolute.Dacl, &defaulted );
+                absolute.Control |= ((SECURITY_DESCRIPTOR *)converted)->Control & SE_DACL_PROTECTED;
+            }
+            if (convert_sacl)
+            {
+                RtlGetSaclSecurityDescriptor( converted, &present, &absolute.Sacl, &defaulted );
+                absolute.Control |= ((SECURITY_DESCRIPTOR *)converted)->Control & SE_SACL_PROTECTED;
             }
         }
     }
@@ -3158,6 +3171,27 @@ static void get_absolute_file_dacl( PSECURITY_DESCRIPTOR sd, SECURITY_DESCRIPTOR
     RtlGetOwnerSecurityDescriptor( sd, &absolute->Owner, &defaulted );
     RtlGetGroupSecurityDescriptor( sd, &absolute->Group, &defaulted );
     RtlGetDaclSecurityDescriptor( sd, &present, &absolute->Dacl, &defaulted );
+}
+
+BOOL WINAPI __wine_file_dacl_needs_query_conversion( PSECURITY_DESCRIPTOR current )
+{
+    SECURITY_DESCRIPTOR absolute;
+
+    get_absolute_file_dacl( current, &absolute );
+    return file_acl_needs_query_conversion( &absolute );
+}
+
+NTSTATUS WINAPI __wine_convert_file_dacl_for_query( PSECURITY_DESCRIPTOR parent, PSECURITY_DESCRIPTOR current,
+                                                    BOOL directory, PSECURITY_DESCRIPTOR *result )
+{
+    SECURITY_DESCRIPTOR absolute;
+    BOOL convert_dacl, convert_sacl;
+
+    *result = NULL;
+    if (!parent) return STATUS_SUCCESS;
+    get_absolute_file_dacl( current, &absolute );
+    if (!file_acl_needs_query_conversion( &absolute )) return STATUS_SUCCESS;
+    return convert_file_acl_for_query( parent, &absolute, directory, result, &convert_dacl, &convert_sacl );
 }
 
 static BOOL skip_file_security_error( NTSTATUS status )
