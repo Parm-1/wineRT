@@ -2231,10 +2231,11 @@ cleanup:
 
 /* Generic leaf frameworks. These checks describe Wine policy, not Windows
  * HRESULT parity or dependency resolution/process graph support. */
-static BOOL write_leaf_manifest( const WCHAR *directory, const char *property, const char *nodes )
+static BOOL write_leaf_manifest_ns( const WCHAR *directory, const char *attributes,
+                                    const char *property, const char *nodes )
 {
     static const char format[] =
-        "<Package xmlns=\"http://schemas.microsoft.com/appx/manifest/foundation/windows10\">"
+        "<Package xmlns=\"http://schemas.microsoft.com/appx/manifest/foundation/windows10\" %s>"
         "<Identity Name=\"WineTest.Framework\" Publisher=\"CN=Wine, O=The Wine Project, C=US\" "
         "Version=\"1.2.3.4\" ProcessorArchitecture=\"neutral\"/>"
         "<Properties>%s</Properties>%s</Package>";
@@ -2245,7 +2246,7 @@ static BOOL write_leaf_manifest( const WCHAR *directory, const char *property, c
     int len;
     BOOL ret;
 
-    len = snprintf( xml, sizeof(xml), format, property, nodes );
+    len = snprintf( xml, sizeof(xml), format, attributes, property, nodes );
     if (len < 0 || len >= sizeof(xml)) return FALSE;
     swprintf( path, ARRAY_SIZE(path), L"%s\\AppxManifest.xml", directory );
     file = CreateFileW( path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL );
@@ -2253,6 +2254,11 @@ static BOOL write_leaf_manifest( const WCHAR *directory, const char *property, c
     ret = WriteFile( file, xml, len, &written, NULL ) && written == len;
     CloseHandle( file );
     return ret;
+}
+
+static BOOL write_leaf_manifest( const WCHAR *directory, const char *property, const char *nodes )
+{
+    return write_leaf_manifest_ns( directory, "", property, nodes );
 }
 
 static HRESULT register_leaf_manifest( IPackageManager *manager, IUriRuntimeClass *uri, HRESULT *extended )
@@ -2642,7 +2648,19 @@ static void test_leaf_frameworks( IPackageManager *manager )
 {
     static const WCHAR fullname[] = L"WineTest.Framework_1.2.3.4_neutral__1dd93kt3jvn14";
     static const char application[] = "<Applications><Application Id=\"Probe\" Executable=\"application.exe\" EntryPoint=\"Windows.FullTrustApplication\"/></Applications>";
-    static const struct { const char *property, *nodes; HRESULT error; BOOL framework; } tests[] =
+    static const char phone_namespaces[] =
+        "xmlns:mp=\"http://schemas.microsoft.com/appx/2014/phone/manifest\" IgnorableNamespaces=\"mp\"";
+    static const char phone_identity[] =
+        "<mp:PhoneIdentity PhoneProductId=\"00000000-0000-0000-0000-000000000001\" "
+        "PhonePublisherId=\"00000000-0000-0000-0000-000000000000\"/>";
+    static const struct
+    {
+        const char *property, *nodes;
+        HRESULT error;
+        BOOL framework;
+        const char *attributes;
+        HRESULT extended_error;
+    } tests[] =
     {
         {"<Framework>true</Framework>", "", S_OK, TRUE},
         {"<Framework>1</Framework>", "", S_OK, TRUE},
@@ -2657,7 +2675,45 @@ static void test_leaf_frameworks( IPackageManager *manager )
         {"<Framework>true</Framework>", application, APPX_E_INVALID_MANIFEST},
         {"<Framework>true</Framework>", "<Dependencies><PackageDependency Name=\"Unsupported.Graph\" Publisher=\"CN=Wine\" MinVersion=\"1.0.0.0\"/></Dependencies>", E_NOTIMPL},
         {"<Framework>true</Framework>", "<Extensions/>", E_NOTIMPL},
-        {"<Framework>true</Framework>", "<Capabilities/><mismatch></other>", APPX_E_INVALID_MANIFEST},
+        {"<Framework>true</Framework>", "<Capabilities/><mismatch></other>", APPX_E_INVALID_MANIFEST, FALSE, NULL,
+         WC_E_ELEMENTMATCH},
+        {"<Framework>true</Framework>", "", S_OK, TRUE, "IgnorableNamespaces=\"\""},
+        {"<Framework>true</Framework>", "", APPX_E_INVALID_MANIFEST, FALSE, "IgnorableNamespaces=\"xmlns\""},
+        {"<Framework>true</Framework>",
+         "<optional:Wrapper><Identity Name=\"Ignored.Invalid\"/><Properties><Framework>false</Framework></Properties></optional:Wrapper>",
+         S_OK, TRUE, "xmlns:optional=\"urn:winetest:ignored\" IgnorableNamespaces=\" optional \""},
+        {"<Framework>true</Framework>", phone_identity, S_OK, TRUE, phone_namespaces},
+        {"<Framework>true</Framework>", phone_identity, S_OK, TRUE,
+         "xmlns:mp=\"http://schemas.microsoft.com/appx/2014/phone/manifest\""},
+        {"<Framework>true</Framework>",
+         "<mp:PhoneIdentity PhoneProductId=\"00000000-0000-0000-0000-000000000001\"/>",
+         APPX_E_INVALID_MANIFEST, FALSE, phone_namespaces},
+        {"<Framework>true</Framework>",
+         "<mp:PhoneIdentity PhoneProductId=\"00000000-0000-0000-0000-000000000001\" "
+         "PhonePublisherId=\"00000000-0000-0000-0000-000000000000\"><Identity Name=\"Ignored.Invalid\"/></mp:PhoneIdentity>",
+         APPX_E_INVALID_MANIFEST, FALSE, phone_namespaces},
+        {"<Framework>true</Framework>", "<uap:Unknown/>", E_NOTIMPL, FALSE,
+         "xmlns:uap=\"http://schemas.microsoft.com/appx/manifest/uap/windows10\" IgnorableNamespaces=\"uap\""},
+        {"<Framework>true</Framework>",
+         "<optional:Wrapper><Identity Name=\"Ignored.Invalid\"/></optional:Wrapper>", S_OK, TRUE,
+         "xmlns:optional=\"http://schemas.microsoft.com/appx/manifest/winetest-unassigned\" "
+         "IgnorableNamespaces=\"optional\""},
+        {"<Framework>true</Framework>",
+         "<mp:PhoneIdentity mp:PhoneProductId=\"00000000-0000-0000-0000-000000000001\" "
+         "mp:PhonePublisherId=\"00000000-0000-0000-0000-000000000000\"/>",
+         APPX_E_INVALID_MANIFEST, FALSE, phone_namespaces},
+        {"<Framework>true</Framework>", "<unbound:Wrapper xmlns=\"urn:winetest:ignored\"/>",
+         APPX_E_INVALID_MANIFEST, FALSE, "xmlns:optional=\"urn:winetest:ignored\" IgnorableNamespaces=\"optional\"",
+         NC_E_UNDECLAREDPREFIX},
+        {"<Framework>true</Framework>",
+         "<optional:Wrapper><unbound:Child/></optional:Wrapper>",
+         APPX_E_INVALID_MANIFEST, FALSE, "xmlns:optional=\"urn:winetest:ignored\" IgnorableNamespaces=\"optional\"",
+         NC_E_UNDECLAREDPREFIX},
+        {"<Framework>true</Framework>",
+         "<mp:PhoneIdentity PhoneProductId=\"00000000-0000-0000-0000-000000000001\" "
+         "PhoneProductId=\"00000000-0000-0000-0000-000000000001\" "
+         "PhonePublisherId=\"00000000-0000-0000-0000-000000000000\"/>",
+         APPX_E_INVALID_MANIFEST, FALSE, phone_namespaces, WC_E_UNIQUEATTRIBUTE},
     };
     WCHAR directory[MAX_PATH] = {0}, path[MAX_PATH + 10];
     IUriRuntimeClassFactory *factory = NULL;
@@ -2716,11 +2772,12 @@ static void test_leaf_frameworks( IPackageManager *manager )
             before_size = sizeof(before_data);
             before_status = RegQueryValueExW(key,fullname,NULL,NULL,before_data,&before_size);
             before = copy_named_dacl(directory);
-            ok(write_leaf_manifest(directory,tests[i].property,tests[i].nodes), "Write failed.\n");
+            ok(write_leaf_manifest_ns(directory,tests[i].attributes ? tests[i].attributes : "",
+                                     tests[i].property,tests[i].nodes), "Write failed.\n");
             hr = register_leaf_manifest(manager,uri,&extended);
             trace("leaf result %#lx expected %#lx framework %u.\n",hr,tests[i].error,tests[i].framework);
             ok(hr == tests[i].error, "Registration returned %#lx expected %#lx.\n",hr,tests[i].error);
-            ok(extended == (i == 13 ? WC_E_ELEMENTMATCH : hr),
+            ok(extended == (tests[i].extended_error ? tests[i].extended_error : hr),
                "Extended error %#lx does not preserve the parser/operation distinction.\n",extended);
             if (SUCCEEDED(hr)) registered = TRUE;
             after = copy_named_dacl(directory);
