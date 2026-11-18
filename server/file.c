@@ -1515,7 +1515,8 @@ conflict:
 
 struct package_file_preparation
 {
-    struct file *file;
+    struct object *object; /* Retains the underlying file or filesystem directory fd. */
+    int unix_fd;
     struct package_file_image before;
     unsigned char *after;
     size_t after_size;
@@ -1526,7 +1527,7 @@ static void release_package_file_preparation( struct package_file_preparation *p
 {
     free( prepared->before.xattr );
     free( prepared->after );
-    if (prepared->file) release_object( prepared->file );
+    if (prepared->object) release_object( prepared->object );
 }
 
 #define PACKAGE_DACL_CONTROL (SE_DACL_PRESENT | SE_DACL_DEFAULTED | SE_DACL_AUTO_INHERIT_REQ | \
@@ -1640,9 +1641,10 @@ static bool prepare_package_file_entry( const struct appx_file_plan_entry *entry
     const struct security_descriptor *assignment = NULL;
     struct security_descriptor *fallback = NULL, *intermediate = NULL;
     struct token *token = current->process->token;
+    struct fd *opened;
     unsigned int access = READ_CONTROL, status;
     bool directory = header->flags & APPX_FILE_PLAN_DIRECTORY;
-    int fd, present;
+    int present;
 
     if (current->token || !equal_sid( token_get_user( token ), &local_user_sid ))
     {
@@ -1671,9 +1673,13 @@ static bool prepare_package_file_entry( const struct appx_file_plan_entry *entry
     }
     if ((header->flags & APPX_FILE_PLAN_ENUMERATED) || (directory && assignment))
         access |= FILE_LIST_DIRECTORY | FILE_TRAVERSE;
-    if (!(prepared.file = get_file_obj( current->process, header->file, access ))) return false;
-    fd = get_file_unix_fd( prepared.file );
-    if (!capture_package_file_image( fd, &prepared.before )) goto failed;
+    if (directory) prepared.object = (struct object *)get_dir_obj( current->process, header->file, access );
+    else prepared.object = (struct object *)get_file_obj( current->process, header->file, access );
+    if (!prepared.object) return false;
+    if (!(opened = get_obj_fd( prepared.object ))) goto failed;
+    prepared.unix_fd = get_unix_fd( opened );
+    release_object( opened );
+    if (prepared.unix_fd == -1 || !capture_package_file_image( prepared.unix_fd, &prepared.before )) goto failed;
     if (directory != !!S_ISDIR(prepared.before.stat.st_mode))
     {
         set_error( STATUS_FILE_LOCK_CONFLICT );
@@ -1874,10 +1880,10 @@ static bool verify_package_tree_drive( struct package_file_tree *tree, bool init
         set_error( STATUS_FILE_LOCK_CONFLICT );
         goto done;
     }
-    if (!verify_package_file_locator( fd, &anchor, get_file_unix_fd( root->file ), &root->before,
+    if (!verify_package_file_locator( fd, &anchor, root->unix_fd, &root->before,
                                       drive->path, drive->length )) goto done;
-    if (outside->file &&
-        !verify_package_file_locator( fd, &anchor, get_file_unix_fd( outside->file ), &outside->before,
+    if (outside->object &&
+        !verify_package_file_locator( fd, &anchor, outside->unix_fd, &outside->before,
                                       drive->path, drive->parent_length )) goto done;
     if (initial) drive->identity = anchor.identity;
     ok = true;
@@ -1948,7 +1954,7 @@ static bool verify_package_tree_inventory( const struct package_file_tree_entry 
     DIR *dir;
     int fd, error = 0;
 
-    if ((fd = openat( get_file_unix_fd( parent->file.file ), ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC )) == -1)
+    if ((fd = openat( parent->file.unix_fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC )) == -1)
     {
         file_set_error();
         return false;
@@ -1998,8 +2004,8 @@ static bool verify_package_file_tree( struct package_file_tree *tree, bool initi
         entry = &tree->entries[i];
         parent = i ? &tree->entries[entry->parent] : entry;
         entry->seen = false;
-        if (!verify_package_file_locator( get_file_unix_fd( parent->file.file ), &parent->file.before,
-                                          get_file_unix_fd( entry->file.file ), &entry->file.before,
+        if (!verify_package_file_locator( parent->file.unix_fd, &parent->file.before,
+                                          entry->file.unix_fd, &entry->file.before,
                                           entry->name, entry->name_size )) return false;
     }
     for (i = 0; i < tree->count; ++i)
@@ -2108,7 +2114,7 @@ static bool verify_package_file_state( const struct package_file_preparation *fi
     struct package_file_image current;
     bool matches;
 
-    if (!capture_package_file_image( get_file_unix_fd( file->file ), &current )) return false;
+    if (!capture_package_file_image( file->unix_fd, &current )) return false;
     matches = package_file_identity_matches( &current.identity, &before->identity ) &&
               package_file_owner_matches( &current.stat, &before->stat ) &&
               current.stat.st_mode == before->stat.st_mode &&
@@ -2125,7 +2131,7 @@ static bool verify_package_file_tree_state( struct package_file_tree *tree, bool
     unsigned int i;
 
     if (!verify_package_file_tree( tree, false )) return false;
-    if (tree->outside.file && !verify_package_file_state( &tree->outside, applied )) return false;
+    if (tree->outside.object && !verify_package_file_state( &tree->outside, applied )) return false;
     for (i = 0; i < tree->count; ++i)
         if (!verify_package_file_state( &tree->entries[i].file, applied )) return false;
     return true;
@@ -2141,7 +2147,7 @@ bool apply_package_file_tree( struct package_file_tree *tree )
         const struct package_file_preparation *file = &tree->entries[i].file;
         const struct package_dacl_update update = {&file->before, file->after, file->after_size};
 
-        if (file->after && !update_package_file_dacl( get_file_unix_fd( file->file ), &update, false )) return false;
+        if (file->after && !update_package_file_dacl( file->unix_fd, &update, false )) return false;
     }
     return verify_package_file_tree_state( tree, true );
 }
@@ -2228,7 +2234,7 @@ unsigned char *serialize_package_file_tree( const struct package_file_tree *tree
 {
     const struct package_file_record_header header =
     {
-        .version = PACKAGE_FILE_RECORD_VERSION, .count = tree->count, .has_outside = !!tree->outside.file,
+        .version = PACKAGE_FILE_RECORD_VERSION, .count = tree->count, .has_outside = !!tree->outside.object,
         .drive = tree->drive.drive[0], .path_size = tree->drive.length, .anchor = tree->drive.identity
     };
     const struct package_file_tree_entry *entry;
