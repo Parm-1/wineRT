@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Regression checks for package archive admission and ABI dependencies."""
 # SPDX-License-Identifier: LGPL-2.1-or-later
+import hashlib
 import io
 import json
 from pathlib import Path
@@ -373,17 +374,21 @@ class SealedConfigBoundary(unittest.TestCase):
                 fixture = b"fixture corresponding source archive\n"
                 member.size = len(fixture)
                 archive.addfile(member, io.BytesIO(fixture))
+                controller = Path(__file__).with_name("w4am-managed").read_bytes()
+                self.add_file(archive, "tools/w4am-managed", controller, 0o755)
             source_bytes = source_stream.getvalue()
             (root / "source.tar.gz").write_bytes(source_bytes)
             (root / "binary.tar.gz").touch()
             with tarfile.open(root / "binary.tar.gz", "w:gz") as archive:
-                for name in ("opt", "opt/wine-w4am", "opt/wine-w4am/share",
+                for name in ("opt", "opt/wine-w4am", "opt/wine-w4am/bin", "opt/wine-w4am/share",
                              "opt/wine-w4am/share/doc",
                              "opt/wine-w4am/share/doc/wine-w4am"):
                     member = tarfile.TarInfo(name)
                     member.type = tarfile.DIRTYPE
                     member.mode = 0o755
                     archive.addfile(member)
+                for name in ("wine", "wineserver"):
+                    self.add_file(archive, f"opt/wine-w4am/bin/{name}", name.encode(), 0o755)
             lock = b"fixture SDK lock\n"
             (root / "sdk-packages.lock").write_bytes(lock)
             (base / "sdk-packages.lock").write_bytes(lock)
@@ -411,7 +416,9 @@ class SealedConfigBoundary(unittest.TestCase):
                     (("ldconfig", "-p"), {"capture_output": True}, ""),
                     (("pacman", "-Q", "bash"), {"capture_output": True}, "bash 5.2\n"),
                     (("pacman", "-Q", "coreutils"), {"capture_output": True}, "coreutils 9.5\n"),
-                    (("pacman", "-T", "bash>=5.2", "coreutils>=9.5"),
+                    (("pacman", "-Q", "python"), {"capture_output": True}, "python 3.13\n"),
+                    (("pacman", "-Q", "systemd"), {"capture_output": True}, "systemd 262\n"),
+                    (("pacman", "-T", "bash>=5.2", "coreutils>=9.5", "python>=3.13", "systemd>=262"),
                      {"capture_output": True}, ""),
                     (("makepkg", "--noconfirm", "--nocolor", "--config",
                       str(work / "makepkg.conf")), {"cwd": work}, ""),
@@ -422,7 +429,8 @@ class SealedConfigBoundary(unittest.TestCase):
                 raise AssertionError(f"Unexpected package_inside command: {args!r}, {kwargs!r}")
 
             with mock.patch.dict(package["package_inside"].__globals__,
-                                 {"Path": mapped_path, "run": fake_run}):
+                                 {"Path": mapped_path, "run": fake_run,
+                                  "copy_packaged_release": lambda work: None}):
                 package["package_inside"]()
 
             pkgbuild = work / "PKGBUILD"
@@ -465,6 +473,16 @@ package'''
             self.assertEqual((installed / "source.tar.gz").read_bytes(), source_bytes)
             self.assertEqual((installed / "source.sha256").read_text(),
                              f"{source_hash}  source.tar.gz\n")
+
+            release = json.loads((pkgdir / "usr/share/wine-w4am/managed-release.json").read_bytes())
+            self.assertEqual(release["version"], "11.21.fixture-1")
+            self.assertEqual(release["revision"], "a" * 40)
+            self.assertEqual(release["inventory"]["bin/wine"],
+                             ["file", 0o755, 4, hashlib.sha256(b"wine").hexdigest()])
+            self.assertNotIn("share/doc/wine-w4am/source.tar.gz", release["inventory"])
+            self.assertEqual((pkgdir / "usr/bin/wine-w4am-managed").read_bytes(), controller)
+            self.assertIn("Exec=/usr/bin/wine-w4am-managed",
+                          (pkgdir / "usr/share/applications/wine-w4am-managed.desktop").read_text())
 
     def test_output_checksums_list_each_sealed_input_once(self):
         names = package_checksum_names({name: "0" * 64 for name in self.names}, "candidate.pkg.tar.zst")

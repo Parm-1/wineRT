@@ -1,0 +1,506 @@
+#!/usr/bin/python3 -I
+"""Run a Windows command in the managed Wine profile."""
+# SPDX-License-Identifier: LGPL-2.1-or-later
+
+import contextlib
+import errno
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import time
+import uuid
+
+UNIT = "wine-w4am-managed.service"
+PACKAGE = "wine-w4am-candidate"
+INSTALLED = Path("/opt/wine-w4am")
+RELEASE = Path("/usr/share/wine-w4am/managed-release.json")
+FORMAT = 1
+SOURCE_ARCHIVE = "share/doc/wine-w4am/source.tar.gz"
+DESKTOP_ENV = ("DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR",
+               "DBUS_SESSION_BUS_ADDRESS", "PULSE_SERVER", "LANG", "LC_ALL", "LC_CTYPE")
+SYSTEM_ENV = {"PATH": "/usr/bin", "LC_ALL": "C"}
+FICLONE = 0x40049409  # Linux FICLONE on x86_64.
+
+
+class ManagedError(ValueError):
+    pass
+
+
+def encode(value):
+    return (json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n").encode()
+
+
+def sha256(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def read_regular(path, uid=None, *, size=-1):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ManagedError(f"Expected a regular file: {path}")
+        if uid is not None and (info.st_uid != uid or info.st_mode & 0o022):
+            raise ManagedError(f"Unexpected file ownership or permissions: {path}")
+        return stream.read(size)
+
+
+def require_directory(path, uid, private=False):
+    info = path.lstat()
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != uid
+            or info.st_mode & (0o077 if private else 0o022)):
+        raise ManagedError(f"Unexpected directory ownership or permissions: {path}")
+    return info
+
+
+def inventory(root, *, exclude_source=False, uid=None):
+    """Describe the exact runnable tree, without following directory links."""
+    root_device = root.lstat().st_dev
+    entries = {}
+    for directory, dirs, files in os.walk(root, followlinks=False, onerror=raise_walk_error):
+        for child in dirs + files:
+            path = Path(directory) / child
+            name = path.relative_to(root).as_posix()
+            info = path.lstat()
+            mode = stat.S_IMODE(info.st_mode)
+            if uid is not None and (info.st_uid != uid or
+                    (not stat.S_ISLNK(info.st_mode) and mode & 0o022)):
+                raise ManagedError(f"Unsafe runtime ownership or permissions: {name}")
+            if info.st_dev != root_device or mode & 0o7000:
+                raise ManagedError(f"Unsupported runtime entry: {name}")
+            if exclude_source and name == SOURCE_ARCHIVE:
+                if not stat.S_ISREG(info.st_mode):
+                    raise ManagedError("Unexpected corresponding-source archive type")
+                continue
+            if stat.S_ISLNK(info.st_mode):
+                target = os.readlink(path)
+                if Path(target).is_absolute() or not path.resolve(strict=True).is_relative_to(root):
+                    raise ManagedError(f"Runtime link leaves the tree: {name}")
+                entries[name] = ["link", mode, target]
+            elif stat.S_ISDIR(info.st_mode):
+                entries[name] = ["dir", mode]
+            elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+                    digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                entries[name] = ["file", mode, info.st_size, digest]
+            else:
+                raise ManagedError(f"Unsupported runtime entry: {name}")
+    return entries
+
+
+def raise_walk_error(error):
+    raise error
+
+
+def release_record(version, revision, entries):
+    return {"format": FORMAT, "package": PACKAGE, "version": version,
+            "arch": "x86_64", "revision": revision, "inventory": entries,
+            "inventory_sha256": sha256(encode(entries))}
+
+
+def installed_release():
+    # The host package manager writes these paths. Never trust a release
+    # supplied via the launcher's arguments or environment.
+    for path in (*reversed(RELEASE.parents), *reversed(INSTALLED.parents), INSTALLED):
+        require_directory(path, 0)
+    raw = read_regular(RELEASE, 0)
+    release = json.loads(raw)
+    version = release["version"]
+    revision = release["revision"]
+    if (not re.fullmatch(r"[0-9a-zA-Z.+_-]+", version)
+            or not re.fullmatch(r"[0-9a-f]{40}", revision)
+            or raw != encode(release_record(version, revision, release["inventory"]))):
+        raise ManagedError("Unrecognized installed managed release")
+    desc = Path("/var/lib/pacman/local") / f"{PACKAGE}-{version}" / "desc"
+    for path in reversed(desc.parents):
+        require_directory(path, 0)
+    fields = read_regular(desc, 0).decode().split("\n\n")
+    for field, value in (("NAME", PACKAGE), ("VERSION", version), ("ARCH", "x86_64")):
+        if f"%{field}%\n{value}" not in fields:
+            raise ManagedError("Installed ALPM identity does not match the release record")
+    for name in ("bin/wine", "bin/wineserver"):
+        entry = release["inventory"].get(name)
+        if not entry or entry[0] != "file" or not entry[1] & 0o100:
+            raise ManagedError(f"Release is missing an executable {name}")
+    return raw, release
+
+
+def verify_runtime(root, release, uid, *, installed=False):
+    require_directory(root, uid, private=not installed)
+    if inventory(root, uid=uid, exclude_source=installed) != release["inventory"]:
+        raise ManagedError(f"Runtime inventory mismatch: {root}")
+
+
+def copy_runtime(release, target):
+    entries = release["inventory"]
+    assume_copy = sum(entry[2] for entry in entries.values() if entry[0] == "file")
+    if shutil.disk_usage(target.parent).free < assume_copy + 128 * 1024**2:
+        raise ManagedError("Insufficient space for the runtime and a fresh profile")
+    target.mkdir(mode=0o700)
+    cloning = True
+    for name, entry in sorted(entries.items()):
+        source, destination = INSTALLED / name, target / name
+        kind, mode = entry[:2]
+        if kind == "dir":
+            destination.mkdir(mode=mode)
+            destination.chmod(mode)
+        elif kind == "link":
+            destination.symlink_to(entry[2])
+        else:
+            fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as src, destination.open("xb") as dst:
+                if cloning:
+                    try:
+                        fcntl.ioctl(dst, FICLONE, src.fileno())
+                    except OSError as error:
+                        if error.errno not in (errno.EOPNOTSUPP, errno.ENOTTY, errno.EXDEV, errno.EINVAL):
+                            raise
+                        cloning = False
+                if not cloning:
+                    shutil.copyfileobj(src, dst, length=1024 * 1024)
+                os.fchmod(dst.fileno(), mode)
+    print(f"Runtime staged (last file used {'reflink' if cloning else 'byte copy'}).", flush=True)
+
+
+def sync_directory(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def make_data_root(data):
+    missing = []
+    ancestor = data
+    while not ancestor.exists():
+        missing.append(ancestor)
+        ancestor = ancestor.parent
+    for path in reversed(missing):
+        path.mkdir(exist_ok=True)
+        sync_directory(path.parent)
+
+
+def sync_generation(root):
+    device = root.lstat().st_dev
+    for directory, dirs, files in os.walk(root, topdown=False, followlinks=False,
+                                          onerror=raise_walk_error):
+        for name in files + dirs:
+            path = Path(directory) / name
+            info = path.lstat()
+            if info.st_dev != device:
+                raise ManagedError(f"Unexpected mounted entry in generation: {path}")
+            if stat.S_ISREG(info.st_mode):
+                with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+                    os.fsync(stream.fileno())
+            elif not (stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)):
+                raise ManagedError(f"Unsupported file in generation: {path}")
+        sync_directory(directory)
+
+
+def write_record(path, value):
+    with path.open("xb") as stream:
+        stream.write(encode(value))
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def verify_controller():
+    uid = os.getuid()
+    cgroup = Path("/proc/self/cgroup").read_text().splitlines()
+    if (uid == 0 or not os.environ.get("INVOCATION_ID") or len(cgroup) != 1
+            or not cgroup[0].startswith("0::/")):
+        raise ManagedError("Managed Wine requires a systemd user service on cgroup v2")
+    path = Path(cgroup[0][3:])
+    if path.name != UNIT or f"user@{uid}.service" not in path.parts or ".." in path.parts:
+        raise ManagedError("Controller is outside the managed user service")
+    count = Path("/sys/fs/cgroup") / path.relative_to("/") / "pids.current"
+    if count.read_text().strip() != "1" or len(list(Path("/proc/self/task").iterdir())) != 1:
+        raise ManagedError("Managed service lacks an exclusive, accounted controller")
+    return count
+
+
+def drain(runtime, prefix, env, count):
+    subprocess.run([runtime / "bin/wineserver", "-w"], env=env, cwd=prefix.parent, check=True)
+    # Wine's wait command does not propagate the server wait result. The
+    # kernel task count also covers detached helpers and nested cgroups.
+    limit = time.monotonic() + 15
+    while count.read_text().strip() != "1":
+        if time.monotonic() >= limit:
+            raise ManagedError("Wine service still owns live tasks; wait for them to close")
+        time.sleep(0.05)
+    print("Wine cohort closed (one controller task).", flush=True)
+
+
+def wine_env(generation, desktop):
+    home = generation / "home"
+    env = {**SYSTEM_ENV, **desktop, "HOME": str(home),
+           "XDG_CONFIG_HOME": str(home / ".config"), "XDG_DATA_HOME": str(home / ".local/share"),
+           "XDG_CACHE_HOME": str(home / ".cache"), "XDG_STATE_HOME": str(home / ".local/state"),
+           "WINEPREFIX": str(generation / "prefix"),
+           "WINESERVER": str(generation / "runtime/bin/wineserver"),
+           "W4AM_MANAGED_RUNTIME": "1",
+           "WINEDLLOVERRIDES": "mscoree,mshtml,winemenubuilder.exe=d"}
+    return env
+
+
+def run_wine(generation, env, args, *, readback=False):
+    return subprocess.run([generation / "runtime/bin/wine", *args], cwd=generation,
+                          env=env, check=True, stdout=subprocess.PIPE if readback else None).stdout
+
+
+def verify_profile(generation):
+    prefix = generation / "prefix"
+    require_directory(prefix, os.getuid(), private=True)
+    drive = prefix / "drive_c"
+    require_directory(drive, os.getuid())
+    require_directory(prefix / "dosdevices", os.getuid())
+    mapping = prefix / "dosdevices/c:"
+    if not mapping.is_symlink() or mapping.resolve(strict=True) != drive:
+        raise ManagedError("Managed C: must map to the selected generation's drive_c")
+    for hive in ("system.reg", "user.reg", "userdef.reg"):
+        header = b"WINE REGISTRY Version 2\n"
+        if read_regular(prefix / hive, os.getuid(), size=len(header)) != header:
+            raise ManagedError(f"Invalid Wine registry: {hive}")
+    # New Wine prefixes may link Windows shell folders to the process HOME.
+    # This controller sets HOME inside the selected generation.
+    users = drive / "users"
+    require_directory(users, os.getuid())
+    shell_folders = {"Desktop", "Documents", "Downloads", "Music",
+                     "Pictures", "Templates", "Videos"}
+    for user in users.iterdir():
+        require_directory(user, os.getuid())
+        for name in shell_folders:
+            path = user / name
+            if path.is_symlink() and not path.resolve().is_relative_to(generation):
+                raise ManagedError(f"Managed shell folder leaves this generation: {path}")
+
+
+def prepare_profile(generation, count):
+    require_directory(generation / "home", os.getuid(), private=True)
+    env = wine_env(generation, {})
+    key = r"HKCU\Software\WineW4AM\ManagedActivation"
+    token = generation.name
+    args = ("reg.exe", "add", key, "/v", "Generation", "/t", "REG_SZ", "/d", token, "/f")
+
+    def wine(*command, readback=False):
+        return run_wine(generation, env, command, readback=readback)
+
+    try:
+        wine(*args)
+        wine("cmd.exe", "/d", "/c", rf"echo {token}>C:\.wine-w4am-ready")
+    finally:
+        drain(generation / "runtime", generation / "prefix", env, count)
+    verify_profile(generation)
+    try:
+        registry = wine("reg.exe", "query", key, "/v", "Generation", readback=True)
+        content = wine("cmd.exe", "/d", "/c", r"type C:\.wine-w4am-ready", readback=True)
+        expected = b"Generation REG_SZ " + token.encode()
+        if (expected not in [b" ".join(line.split()) for line in registry.splitlines()]
+                or content.strip() != token.encode()):
+            raise ManagedError("Fresh profile did not reopen its file and registry witness")
+    finally:
+        drain(generation / "runtime", generation / "prefix", env, count)
+    verify_profile(generation)
+
+
+def check_legacy(data):
+    legacy = data / "wine-w4am"
+    if os.path.lexists(legacy) and (legacy.is_symlink() or not legacy.is_dir() or any(legacy.iterdir())):
+        raise ManagedError("Existing legacy Wine profile requires explicit recovery or import")
+
+
+def generation_name(name):
+    if not isinstance(name, str) or not re.fullmatch(r"generation-[0-9a-f]{32}", name):
+        raise ManagedError("Unrecognized profile generation; preserve it for recovery")
+    return name
+
+
+def pair_record(name, raw, release):
+    return {"generation": name, "release_sha256": sha256(raw),
+            "inventory_sha256": release["inventory_sha256"]}
+
+
+def active_generation(root, raw, release):
+    names = {child.name for child in root.iterdir()}
+    pending = root / "preparing-v1"
+    route = root / "route.json"
+    if pending.name in names and not pending.is_symlink():
+        raise ManagedError("Unrecognized preparation marker; preserve it for recovery")
+    stage = generation_name(os.readlink(pending)) if pending.name in names else None
+    stage_files = {pending.name, stage, f".{stage}.route"} if stage else set()
+    if route.name in names:
+        record = json.loads(read_regular(route, os.getuid()))
+        name = generation_name(record["active"]["generation"])
+        pair = pair_record(name, raw, release)
+        if (record != {"format": FORMAT, "active": pair, "rollback": None}
+                or (stage and stage != name) or names - {route.name, name, pending.name}):
+            raise ManagedError("Unknown route or different installed release; preserve the profile for recovery")
+        generation = root / name
+        require_directory(generation, os.getuid(), private=True)
+        ready = json.loads(read_regular(generation / "ready.json", os.getuid()))
+        if ready != {"format": FORMAT, "pair": pair}:
+            raise ManagedError("Active route lacks its matching ready record")
+        verify_runtime(generation / "runtime", release, os.getuid())
+        verify_profile(generation)
+        require_directory(generation / "home", os.getuid(), private=True)
+        if stage:
+            pending.unlink()
+            sync_directory(root)
+        print(f"Using active pair {name}.", flush=True)
+        return generation
+
+    if names - stage_files:
+        raise ManagedError("Unknown managed data; preserve it for explicit recovery or import")
+    if stage:
+        abandoned = root / stage
+        route_next = root / f".{stage}.route"
+        # An enrolled route is absent and only this marker's exact names
+        # are eligible for recovery. rmtree never follows directory links.
+        if stage in names:
+            require_directory(abandoned, os.getuid(), private=True)
+            if not shutil.rmtree.avoids_symlink_attacks:
+                raise ManagedError("Safe interrupted-stage removal is unavailable")
+            if any(Path(p).is_relative_to(abandoned)
+                   for p in mount_points()):
+                raise ManagedError("Mount inside interrupted generation; preserve it for recovery")
+        if route_next.name in names:
+            read_regular(route_next, os.getuid())
+        if stage in names:
+            shutil.rmtree(abandoned)
+        if route_next.name in names:
+            route_next.unlink()
+        pending.unlink()
+        sync_directory(root)
+        print(f"Cleared interrupted preparation {stage}.", flush=True)
+    return None
+
+
+def mount_points():
+    for line in Path("/proc/self/mountinfo").read_text().splitlines():
+        field = line.split()[4]
+        yield re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), field)
+
+
+def prepare(root, raw, release, count):
+    verify_runtime(INSTALLED, release, 0, installed=True)
+    generation = root / f"generation-{uuid.uuid4().hex}"
+    pending = root / "preparing-v1"
+    pending.symlink_to(generation.name)
+    sync_directory(root)
+    generation.mkdir(mode=0o700)
+    (generation / "home").mkdir(mode=0o700)
+    copy_runtime(release, generation / "runtime")
+    verify_runtime(generation / "runtime", release, os.getuid())
+    if installed_release()[0] != raw:
+        raise ManagedError("Installed release changed during staging; retry after packaging is complete")
+    prepare_profile(generation, count)
+    verify_runtime(INSTALLED, release, 0, installed=True)
+    if installed_release()[0] != raw:
+        raise ManagedError("Installed release changed during preparation; retry after packaging is complete")
+    pair = pair_record(generation.name, raw, release)
+    write_record(generation / "ready.json", {"format": FORMAT, "pair": pair})
+    sync_generation(generation)
+    sync_directory(root)
+    replacement = root / f".{generation.name}.route"
+    write_record(replacement, {"format": FORMAT, "active": pair, "rollback": None})
+    os.replace(replacement, root / "route.json")
+    sync_directory(root)
+    pending.unlink()
+    sync_directory(root)
+    print(f"Activated pair {generation.name}.", flush=True)
+    return generation
+
+
+def service(data, desktop, args):
+    count = verify_controller()
+    if not data.is_absolute() or set(desktop) - set(DESKTOP_ENV):
+        raise ManagedError("Invalid managed launch request")
+    raw, release = installed_release()
+    data = data.resolve()
+    root = data / "wine-w4am-managed"
+    if not os.path.lexists(root) or (not root.is_symlink() and root.is_dir() and
+                                     "route.json" not in os.listdir(root)):
+        check_legacy(data)
+    make_data_root(data)
+    with contextlib.suppress(FileExistsError):
+        root.mkdir(mode=0o700)
+    require_directory(root, os.getuid(), private=True)
+    sync_directory(data)
+    generation = active_generation(root, raw, release)
+    if generation is None:
+        generation = prepare(root, raw, release, count)
+    env = wine_env(generation, desktop)
+    try:
+        run_wine(generation, env, args)
+    finally:
+        drain(generation / "runtime", generation / "prefix", env, count)
+
+
+def desktop_environment():
+    desktop = {key: os.environ[key] for key in DESKTOP_ENV if key in os.environ}
+    if desktop.get("DISPLAY"):
+        # Xau looks in the caller's HOME by default. Wine itself uses a
+        # generation-private HOME and a different working directory.
+        home = os.environ.get("HOME")
+        if "XAUTHORITY" not in desktop and home is not None:
+            desktop["XAUTHORITY"] = f"{home.rstrip('/')}/.Xauthority"
+        if desktop.get("XAUTHORITY") and not Path(desktop["XAUTHORITY"]).is_absolute():
+            desktop["XAUTHORITY"] = os.path.join(os.getcwd(), desktop["XAUTHORITY"])
+    return desktop
+
+
+def launch(args):
+    data = Path(os.environ.get("XDG_DATA_HOME", ""))
+    if not data.is_absolute():
+        data = Path(os.environ["HOME"]) / ".local/share"
+    if not data.is_absolute():
+        raise ManagedError("HOME must be absolute")
+    desktop = desktop_environment()
+    manager_env = {**SYSTEM_ENV, **{key: desktop[key] for key in
+                    ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS") if key in desktop}}
+    # StartTransientUnit is the admission decision. A status query before
+    # starting the unit would leave a race with another launcher.
+    command = ["/usr/bin/systemd-run", "--user", "--wait", "--collect", "--quiet",
+               f"--unit={UNIT}", "--description=Wine W4AM managed session",
+               "--expand-environment=no", "--service-type=exec",
+               "--property=ExitType=cgroup", "--property=KillMode=control-group",
+               "--property=TasksAccounting=yes", "--property=Restart=no",
+               "--property=Delegate=no", "--property=UMask=0077",
+               "--property=StandardInput=null",
+               "--property=StandardOutput=journal", "--property=StandardError=journal",
+               "--property=UnsetEnvironment=LD_PRELOAD LD_AUDIT LD_LIBRARY_PATH",
+               "--", str(Path(__file__).resolve()), "--service", str(data),
+               encode(desktop).decode(), *(args or ["winecfg.exe"])]
+    result = subprocess.run(command, env=manager_env)
+    if result.returncode:
+        print(f"Managed launch could not complete. If a session is already open, close it normally. "
+              f"See journalctl --user -u {UNIT} for details.", file=sys.stderr)
+    return result.returncode
+
+
+def main():
+    try:
+        args = sys.argv[1:]
+        if args[:1] == ["--service"]:
+            _, data, desktop, *command = args
+            service(Path(data), json.loads(desktop), command)
+            return 0
+        if args == ["--help"]:
+            print(__doc__ + "\nUsage: wine-w4am-managed [WINDOWS_PROGRAM [ARG ...]]")
+            return 0
+        return launch(args)
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.CalledProcessError) as error:
+        print(f"Managed Wine: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
