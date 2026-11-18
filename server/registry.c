@@ -1987,6 +1987,294 @@ static void save_all_subkeys( struct key *key, FILE *f )
     save_subkeys( key, key, f );
 }
 
+enum registry_publication
+{
+    REGISTRY_UNPUBLISHED,
+    REGISTRY_PUBLISHED_UNSYNCED,
+    REGISTRY_PUBLISHED_SYNCED,
+};
+
+static int stat_registry_target( const char *name, struct stat *st )
+{
+    int ret;
+
+    do ret = fstatat( config_dir_fd, name, st, AT_SYMLINK_NOFOLLOW );
+    while (ret == -1 && errno == EINTR);
+    if (ret == -1) return errno == ENOENT ? 0 : -1;
+    if (!S_ISREG(st->st_mode) || st->st_nlink != 1)
+    {
+        errno = EINVAL;
+        return -1;
+    }
+    return 1;
+}
+
+static int sync_registry_fd( int fd )
+{
+    int ret;
+
+    do ret = fsync( fd );
+    while (ret == -1 && errno == EINTR);
+    return ret;
+}
+
+/* Publish a resolved persistent branch. The caller owns in-memory state and
+ * interprets errno on either failure result. A successful rename is the
+ * publication point, even if the following directory sync fails. */
+static enum registry_publication save_branch_checked( struct key *key, const char *name )
+{
+    struct stat before, after;
+    unsigned int count;
+    char tmp[48];
+    int fd = -1, exists, current, error;
+    FILE *file;
+
+    if (!name[0] || strchr( name, '/' ) || !strcmp( name, "." ) || !strcmp( name, ".." ))
+    {
+        errno = EINVAL;
+        return REGISTRY_UNPUBLISHED;
+    }
+    if ((exists = stat_registry_target( name, &before )) == -1) return REGISTRY_UNPUBLISHED;
+
+    for (count = 0; count < 256; ++count)
+    {
+        snprintf( tmp, sizeof(tmp), "reg-checked-%lx-%02x.tmp", (unsigned long)getpid(), count );
+        if (!strcmp( tmp, name )) continue;
+        do fd = openat( config_dir_fd, tmp, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600 );
+        while (fd == -1 && errno == EINTR);
+        if (fd != -1) break;
+        if (errno != EEXIST) return REGISTRY_UNPUBLISHED;
+    }
+    if (fd == -1)
+    {
+        errno = EEXIST;
+        return REGISTRY_UNPUBLISHED;
+    }
+    /* A restrictive umask must not leave a successfully published hive
+     * unreadable on restart. */
+    if (fchmod( fd, 0600 ) == -1 || !(file = fdopen( fd, "w" )))
+    {
+        error = errno;
+        close( fd );
+        goto failed;
+    }
+
+    errno = 0;
+    save_all_subkeys( key, file );
+    error = ferror( file ) ? (errno ? errno : EIO) : 0;
+    if (!error && fflush( file ) == EOF) error = errno;
+    if (!error && sync_registry_fd( fd ) == -1) error = errno;
+    if (fclose( file ) == EOF && !error) error = errno;
+    if (error) goto failed;
+
+    /* Detect a changed target before rename. The prefix directory is owned
+     * by the caller; this check does not serialize outside Unix writers. */
+    if ((current = stat_registry_target( name, &after )) == -1)
+    {
+        error = errno;
+        goto failed;
+    }
+    if (current != exists || (exists && (before.st_dev != after.st_dev || before.st_ino != after.st_ino)))
+    {
+        error = EBUSY;
+        goto failed;
+    }
+    if (renameat( config_dir_fd, tmp, config_dir_fd, name ) == -1)
+    {
+        error = errno;
+        goto failed;
+    }
+
+    if (sync_registry_fd( config_dir_fd ) == -1) return REGISTRY_PUBLISHED_UNSYNCED;
+    return REGISTRY_PUBLISHED_SYNCED;
+
+failed:
+    unlinkat( config_dir_fd, tmp, 0 );
+    errno = error;
+    return REGISTRY_UNPUBLISHED;
+}
+
+struct registry_value_image
+{
+    unsigned int type;
+    data_size_t len;
+    const void *data;
+    bool present;
+};
+
+struct registry_value_change
+{
+    struct key *key;
+    struct unicode_str name;
+    struct registry_value_image before, after;
+};
+
+/* The newly allocated array initially shares all unchanged elements with the
+ * live key. Track ownership of the one changed element independently. */
+struct staged_value_change
+{
+    struct key *key;
+    struct key_value *values;
+    int nb_values, last_value;
+    timeout_t modif;
+    void *new_name, *new_data;
+    void *old_name, *old_data;
+};
+
+static bool registry_value_matches( const struct key_value *value, const struct registry_value_image *image )
+{
+    if (!value) return !image->present;
+    return image->present && value->type == image->type && value->len == image->len &&
+           (!image->len || !memcmp( value->data, image->data, image->len ));
+}
+
+static struct save_branch_info *find_user_save_branch( struct key *key )
+{
+    int i;
+
+    for (; key; key = get_parent( key ))
+    {
+        if (key->flags & (KEY_DELETED | KEY_VOLATILE | KEY_PREDEF | KEY_SYMLINK)) return NULL;
+        for (i = 0; i < save_branch_count; ++i)
+            if (key == save_branch_info[i].key)
+                return !strcmp( save_branch_info[i].filename, "user.reg" ) ? &save_branch_info[i] : NULL;
+    }
+    return NULL;
+}
+
+static NTSTATUS stage_registry_value( const struct registry_value_change *change, struct staged_value_change *stage )
+{
+    const struct registry_value_image *after = &change->after;
+    struct key *key = change->key;
+    struct key_value *value;
+    int count, index, tail;
+
+    if (change->name.len > MAX_VALUE_LEN * sizeof(WCHAR)) return STATUS_NAME_TOO_LONG;
+    if (change->name.len % sizeof(WCHAR)) return STATUS_INVALID_PARAMETER;
+    value = find_value( key, change->name, &index );
+    if (!registry_value_matches( value, &change->before )) return STATUS_TRANSACTIONAL_CONFLICT;
+    if (registry_value_matches( value, after )) return STATUS_SUCCESS;
+
+    count = key->last_value + 1 + after->present - (value != NULL);
+    stage->nb_values = max( MIN_VALUES, count );
+    if (!(stage->values = malloc( (size_t)stage->nb_values * sizeof(*stage->values) ))) return STATUS_NO_MEMORY;
+
+    if (after->present)
+    {
+        struct key_value next;
+
+        if (value) next.name = value->name;
+        else
+        {
+            if (change->name.len && !(stage->new_name = memdup( change->name.str, change->name.len )))
+                return STATUS_NO_MEMORY;
+            next.name = stage->new_name;
+        }
+        if (after->len && !(stage->new_data = memdup( after->data, after->len ))) return STATUS_NO_MEMORY;
+        next.namelen = change->name.len;
+        next.type = after->type;
+        next.len = after->len;
+        next.data = stage->new_data;
+        stage->values[index] = next;
+    }
+    if (index) memcpy( stage->values, key->values, index * sizeof(*stage->values) );
+    tail = key->last_value + 1 - index - (value != NULL);
+    if (tail)
+        memcpy( stage->values + index + after->present, key->values + index + (value != NULL),
+                tail * sizeof(*stage->values) );
+    if (value)
+    {
+        if (!after->present) stage->old_name = value->name;
+        stage->old_data = value->data;
+    }
+    stage->last_value = count - 1;
+    stage->modif = current_time;
+    stage->key = key;
+    return STATUS_SUCCESS;
+}
+
+static void swap_staged_value( struct staged_value_change *stage )
+{
+    struct key *key = stage->key;
+    struct key_value *values;
+    timeout_t modif;
+    int nb_values, last_value;
+
+    if (!key) return;
+    values = key->values;
+    nb_values = key->nb_values;
+    last_value = key->last_value;
+    modif = key->modif;
+    key->values = stage->values;
+    key->nb_values = stage->nb_values;
+    key->last_value = stage->last_value;
+    key->modif = stage->modif;
+    stage->values = values;
+    stage->nb_values = nb_values;
+    stage->last_value = last_value;
+    stage->modif = modif;
+}
+
+/* Called in one server request, with access to both distinct keys already
+ * checked. The resolver and save run without exposing the staged values
+ * through a notification or another request. */
+static NTSTATUS publish_registry_pair( const struct registry_value_change *first,
+                                       const struct registry_value_change *second,
+                                       enum registry_publication *publication )
+{
+    const struct registry_value_change *changes[] = {first, second};
+    struct staged_value_change staged[ARRAY_SIZE(changes)] = {{0}};
+    struct save_branch_info *branch;
+    unsigned int i;
+    int error;
+    NTSTATUS status;
+
+    *publication = REGISTRY_UNPUBLISHED;
+    if (first->key == second->key) return STATUS_INVALID_PARAMETER;
+    if (!(branch = find_user_save_branch( first->key )) || branch != find_user_save_branch( second->key ))
+        return STATUS_NOT_SUPPORTED;
+
+    for (i = 0; i < ARRAY_SIZE(changes); ++i)
+        if ((status = stage_registry_value( changes[i], &staged[i] ))) goto done;
+
+    for (i = 0; i < ARRAY_SIZE(staged); ++i) swap_staged_value( &staged[i] );
+    *publication = save_branch_checked( branch->key, branch->filename );
+    error = errno;
+    if (*publication == REGISTRY_UNPUBLISHED)
+        for (i = 0; i < ARRAY_SIZE(staged); ++i) swap_staged_value( &staged[i] );
+    else
+    {
+        /* Both assignments are already visible together to the next server
+         * request. Only a confirmed save may clear the branch dirty bits. */
+        for (i = 0; i < ARRAY_SIZE(staged); ++i)
+            if (staged[i].key) touch_key( staged[i].key, REG_NOTIFY_CHANGE_LAST_SET );
+        if (*publication == REGISTRY_PUBLISHED_SYNCED) make_clean( branch->key );
+    }
+    if (*publication != REGISTRY_PUBLISHED_SYNCED)
+    {
+        errno = error;
+        file_set_error();
+        status = get_error();
+    }
+
+done:
+    for (i = 0; i < ARRAY_SIZE(staged); ++i)
+    {
+        if (*publication == REGISTRY_UNPUBLISHED)
+        {
+            free( staged[i].new_name );
+            free( staged[i].new_data );
+        }
+        else
+        {
+            free( staged[i].old_name );
+            free( staged[i].old_data );
+        }
+        free( staged[i].values );
+    }
+    return status;
+}
+
 /* save a registry branch to a file handle */
 static void save_registry( struct key *key, obj_handle_t handle )
 {
