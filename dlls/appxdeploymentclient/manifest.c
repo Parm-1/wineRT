@@ -36,13 +36,21 @@ struct manifest_application
     WCHAR *id, *executable, *entry_point;
 };
 
+struct manifest_dependency
+{
+    struct manifest_dependency *next;
+    WCHAR *name, *publisher;
+    PACKAGE_VERSION minimum_version;
+};
+
 struct manifest
 {
     WCHAR *name, *publisher, *resource_id, *architecture_name;
     UINT32 architecture;
     PACKAGE_VERSION version;
     struct manifest_application *applications;
-    UINT32 application_count;
+    struct manifest_dependency *dependencies;
+    UINT32 application_count, dependency_count;
     BOOL framework, applications_present, capabilities_present;
 };
 
@@ -54,14 +62,27 @@ static void free_application( struct manifest_application *app )
     free( app );
 }
 
+static void free_dependency( struct manifest_dependency *dependency )
+{
+    free( dependency->name );
+    free( dependency->publisher );
+    free( dependency );
+}
+
 static void free_manifest( struct manifest *manifest )
 {
+    struct manifest_dependency *dependency;
     struct manifest_application *app;
 
     while ((app = manifest->applications))
     {
         manifest->applications = app->next;
         free_application( app );
+    }
+    while ((dependency = manifest->dependencies))
+    {
+        manifest->dependencies = dependency->next;
+        free_dependency( dependency );
     }
     free( manifest->name );
     free( manifest->publisher );
@@ -203,10 +224,80 @@ failed:
     return hr;
 }
 
+static HRESULT validate_dependency_attributes( IXmlReader *reader )
+{
+    HRESULT hr, move_hr;
+    const WCHAR *name, *ns;
+    UINT name_len, ns_len;
+
+    for (hr = IXmlReader_MoveToFirstAttribute( reader ); hr == S_OK;
+         hr = IXmlReader_MoveToNextAttribute( reader ))
+    {
+        if (FAILED(hr = IXmlReader_GetLocalName( reader, &name, &name_len )) ||
+            FAILED(hr = IXmlReader_GetNamespaceUri( reader, &ns, &ns_len ))) break;
+        if (xml_string_equal( ns, ns_len, L"http://www.w3.org/2000/xmlns/" )) continue;
+        if (ns_len || (!xml_string_equal( name, name_len, L"Name" ) &&
+            !xml_string_equal( name, name_len, L"Publisher" ) &&
+            !xml_string_equal( name, name_len, L"MinVersion" )))
+        {
+            FIXME( "Package dependency attribute %s is not supported.\n", debugstr_wn(name, name_len) );
+            hr = E_NOTIMPL;
+            break;
+        }
+    }
+    move_hr = IXmlReader_MoveToElement( reader );
+    return FAILED(hr) ? hr : move_hr;
+}
+
+static HRESULT read_dependency( IXmlReader *reader, struct manifest *manifest )
+{
+    struct manifest_dependency *dependency, **tail;
+    WCHAR *version = NULL;
+    HRESULT hr;
+
+    if (FAILED(hr = validate_dependency_attributes( reader ))) return hr;
+    if (!(dependency = calloc( 1, sizeof(*dependency) ))) return E_OUTOFMEMORY;
+    if (FAILED(hr = read_attribute( reader, L"Name", TRUE, &dependency->name )) ||
+        FAILED(hr = read_attribute( reader, L"Publisher", FALSE, &dependency->publisher )) ||
+        FAILED(hr = read_attribute( reader, L"MinVersion", TRUE, &version ))) goto done;
+    if (!wine_package_valid_string( dependency->name, PACKAGE_NAME_MIN_LENGTH, PACKAGE_NAME_MAX_LENGTH ) ||
+        !parse_version( version, &dependency->minimum_version ))
+    {
+        hr = APPX_E_INVALID_MANIFEST;
+        goto done;
+    }
+    if (!dependency->publisher)
+    {
+        FIXME( "Package dependencies without a publisher are not supported.\n" );
+        hr = E_NOTIMPL;
+        goto done;
+    }
+    if (wcslen( dependency->publisher ) < PACKAGE_PUBLISHER_MIN_LENGTH ||
+        wcslen( dependency->publisher ) > PACKAGE_PUBLISHER_MAX_LENGTH)
+    {
+        hr = APPX_E_INVALID_MANIFEST;
+        goto done;
+    }
+    for (tail = &manifest->dependencies; *tail; tail = &(*tail)->next)
+        if (!wcsicmp( (*tail)->name, dependency->name ))
+        {
+            hr = APPX_E_INVALID_MANIFEST;
+            goto done;
+        }
+    *tail = dependency;
+    ++manifest->dependency_count;
+    dependency = NULL;
+
+done:
+    free( version );
+    if (dependency) free_dependency( dependency );
+    return hr;
+}
+
 enum manifest_section { SECTION_NONE, SECTION_APPLICATIONS, SECTION_DEPENDENCIES, SECTION_PROPERTIES };
 
 static HRESULT read_element( IXmlReader *reader, struct manifest *manifest,
-                             BOOL *root, enum manifest_section *section )
+                             BOOL *root, enum manifest_section *section, BOOL *dependency_open )
 {
     const WCHAR *name, *ns;
     UINT name_len, ns_len;
@@ -253,6 +344,12 @@ static HRESULT read_element( IXmlReader *reader, struct manifest *manifest,
     }
     else if (depth == 2 && *section == SECTION_DEPENDENCIES)
     {
+        if (xml_string_equal( ns, ns_len, manifest_namespace ) &&
+            xml_string_equal( name, name_len, L"PackageDependency" ))
+        {
+            *dependency_open = !IXmlReader_IsEmptyElement( reader );
+            return read_dependency( reader, manifest );
+        }
         if (!xml_string_equal( ns, ns_len, manifest_namespace ) ||
             !xml_string_equal( name, name_len, L"TargetDeviceFamily" ))
         {
@@ -330,15 +427,22 @@ static HRESULT read_manifest( IXmlReader *reader, struct manifest *manifest, HRE
     enum manifest_section section = SECTION_NONE;
     struct framework_value framework = {0};
     HRESULT hr, validation = S_OK;
-    BOOL root = FALSE;
+    BOOL root = FALSE, dependency_open = FALSE;
     XmlNodeType type;
 
     while ((hr = IXmlReader_Read( reader, &type )) == S_OK)
     {
         if (FAILED(validation)) continue;
+        if (dependency_open)
+        {
+            if (type == XmlNodeType_EndElement) dependency_open = FALSE;
+            else if (type != XmlNodeType_Whitespace && type != XmlNodeType_Comment &&
+                     type != XmlNodeType_ProcessingInstruction) validation = APPX_E_INVALID_MANIFEST;
+            continue;
+        }
         validation = read_framework( reader, type, section, &framework, manifest );
         if (SUCCEEDED(validation) && type == XmlNodeType_Element)
-            validation = read_element( reader, manifest, &root, &section );
+            validation = read_element( reader, manifest, &root, &section, &dependency_open );
         if (validation == E_OUTOFMEMORY) return validation;
     }
     /* Report a malformed XML document before a schema error in an earlier node.
@@ -351,12 +455,14 @@ static HRESULT read_manifest( IXmlReader *reader, struct manifest *manifest, HRE
     }
     if (FAILED(validation)) return validation;
     if (!root || !manifest->name) return APPX_E_INVALID_MANIFEST;
-    /* Framework defaults to false. Even empty Applications/Capabilities nodes
-     * are prohibited for frameworks. PackageDependency is rejected by
-     * read_element(), rather than silently recording an unresolved graph. */
     if (manifest->framework)
     {
         if (manifest->applications_present || manifest->capabilities_present) return APPX_E_INVALID_MANIFEST;
+        if (manifest->dependency_count)
+        {
+            FIXME( "Dependencies of framework packages are not supported.\n" );
+            return E_NOTIMPL;
+        }
     }
     else if (!manifest->application_count) return APPX_E_INVALID_MANIFEST;
     return S_OK;
@@ -397,6 +503,8 @@ HRESULT package_manifest_read( const WCHAR *filename, WCHAR **full_name, struct 
 {
     WCHAR id[PACKAGE_PUBLISHERID_MAX_LENGTH + 1], fullname[PACKAGE_FULL_NAME_MAX_LENGTH + 1];
     struct manifest manifest = {0};
+    struct wine_package_dependency *dependencies = NULL;
+    struct manifest_dependency *dependency;
     struct wine_package_data *data;
     struct manifest_application *app;
     IXmlReader *reader = NULL;
@@ -432,10 +540,14 @@ HRESULT package_manifest_read( const WCHAR *filename, WCHAR **full_name, struct 
               manifest.architecture_name, manifest.resource_id, id );
     size = offsetof(struct wine_package_data, applications) +
            (manifest.framework ? sizeof(UINT32) : (UINT64)manifest.application_count * sizeof(data->applications[0]));
+    if (manifest.dependency_count)
+        size += sizeof(UINT32) + (UINT64)manifest.dependency_count * sizeof(*dependencies);
     size += (wcslen( manifest.name ) + wcslen( manifest.publisher ) + wcslen( id ) +
              wcslen( manifest.resource_id ) + wcslen( path ) + 5) * sizeof(WCHAR);
     for (app = manifest.applications; app; app = app->next)
         size += (wcslen( app->id ) + wcslen( app->executable ) + wcslen( app->entry_point ) + 3) * sizeof(WCHAR);
+    for (dependency = manifest.dependencies; dependency; dependency = dependency->next)
+        size += (wcslen( dependency->name ) + wcslen( dependency->publisher ) + 2) * sizeof(WCHAR);
     if (size > MAXDWORD || !(data = calloc( 1, size )))
     {
         hr = E_OUTOFMEMORY;
@@ -447,7 +559,9 @@ HRESULT package_manifest_read( const WCHAR *filename, WCHAR **full_name, struct 
         hr = E_OUTOFMEMORY;
         goto done;
     }
-    data->format = manifest.framework ? WINE_PACKAGE_DATA_VERSION_2 : WINE_PACKAGE_DATA_VERSION;
+    if (manifest.framework) data->format = WINE_PACKAGE_DATA_VERSION_2;
+    else if (manifest.dependency_count) data->format = WINE_PACKAGE_DATA_VERSION_3;
+    else data->format = WINE_PACKAGE_DATA_VERSION;
     data->size = size;
     data->architecture = manifest.architecture;
     data->version = manifest.version.Version;
@@ -460,6 +574,13 @@ HRESULT package_manifest_read( const WCHAR *filename, WCHAR **full_name, struct 
         offset += sizeof(flags);
     }
     else offset += manifest.application_count * sizeof(data->applications[0]);
+    if (manifest.dependency_count)
+    {
+        memcpy( (BYTE *)data + offset, &manifest.dependency_count, sizeof(manifest.dependency_count) );
+        offset += sizeof(manifest.dependency_count);
+        dependencies = (struct wine_package_dependency *)((BYTE *)data + offset);
+        offset += manifest.dependency_count * sizeof(*dependencies);
+    }
     data->name = append_string( data, &offset, manifest.name );
     data->publisher = append_string( data, &offset, manifest.publisher );
     data->publisher_id = append_string( data, &offset, id );
@@ -470,6 +591,13 @@ HRESULT package_manifest_read( const WCHAR *filename, WCHAR **full_name, struct 
         data->applications[i].id = append_string( data, &offset, app->id );
         data->applications[i].executable = append_string( data, &offset, app->executable );
         data->applications[i].entry_point = append_string( data, &offset, app->entry_point );
+    }
+    for (dependency = manifest.dependencies, i = 0; dependency; dependency = dependency->next, ++i)
+    {
+        dependencies[i].name = append_string( data, &offset, dependency->name );
+        dependencies[i].publisher = append_string( data, &offset, dependency->publisher );
+        dependencies[i].minimum_version_low = dependency->minimum_version.Version;
+        dependencies[i].minimum_version_high = dependency->minimum_version.Version >> 32;
     }
     *out = data;
     hr = S_OK;
