@@ -42,6 +42,7 @@
 #include "kernelbase.h"
 #include "wine/appmodel.h"
 #include "wine/debug.h"
+#include "wine/list.h"
 #include "wine/server.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(ver);
@@ -1903,6 +1904,227 @@ static BOOL valid_package_full_name( const WCHAR *name )
         if (*p++ != '.') return FALSE;
     }
     return FALSE;
+}
+
+struct package_info_reference
+{
+    struct list entry;
+    ULONG_PTR id;
+    struct wine_package_data *package;
+    struct wine_package_data **dependencies;
+    UINT32 dependency_count;
+};
+
+static SRWLOCK package_info_lock = SRWLOCK_INIT;
+static struct list package_info_references = LIST_INIT(package_info_references);
+static ULONG_PTR package_info_last_id;
+
+static void free_package_info_reference( struct package_info_reference *reference )
+{
+    if (reference->dependencies)
+        wine_package_release_dependencies( reference->dependencies, reference->dependency_count );
+    if (reference->package) HeapFree( GetProcessHeap(), 0, reference->package );
+    HeapFree( GetProcessHeap(), 0, reference );
+}
+
+static struct package_info_reference *find_package_info_reference( PACKAGE_INFO_REFERENCE reference )
+{
+    struct package_info_reference *entry;
+
+    LIST_FOR_EACH_ENTRY( entry, &package_info_references, struct package_info_reference, entry )
+        if (entry->id == (ULONG_PTR)reference) return entry;
+    return NULL;
+}
+
+static LONG read_package_info_reference( const WCHAR *name, struct package_info_reference *reference )
+{
+    HANDLE mutex;
+    DWORD wait;
+    HKEY user, key;
+    LONG status;
+
+    if (!(mutex = CreateMutexW( NULL, FALSE, WINE_PACKAGE_DEPLOYMENT_MUTEX ))) return GetLastError();
+    wait = WaitForSingleObject( mutex, INFINITE );
+    if (wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED)
+    {
+        status = wait == WAIT_FAILED ? GetLastError() : ERROR_GEN_FAILURE;
+        CloseHandle( mutex );
+        return status;
+    }
+    if (!(status = RegOpenCurrentUser( KEY_READ, &user )))
+    {
+        if (!(status = RegOpenKeyExW( user, WINE_PACKAGE_REGISTRY_KEY, 0, KEY_QUERY_VALUE, &key )))
+        {
+            status = wine_package_read( key, name, &reference->package );
+            if (!status) status = wine_package_resolve_dependencies( key, reference->package,
+                &reference->dependencies, &reference->dependency_count );
+            RegCloseKey( key );
+        }
+        RegCloseKey( user );
+    }
+    ReleaseMutex( mutex );
+    CloseHandle( mutex );
+    return status;
+}
+
+/***********************************************************************
+ *         OpenPackageInfoByFullName   (kernelbase.@)
+ */
+LONG WINAPI OpenPackageInfoByFullName( const WCHAR *name, UINT32 reserved, PACKAGE_INFO_REFERENCE *result )
+{
+    struct package_info_reference *reference;
+    LONG status;
+
+    TRACE( "(%s %#x %p)\n", debugstr_w(name), reserved, result );
+    if (!result) return ERROR_INVALID_PARAMETER;
+    *result = NULL;
+    if (!name || !*name || reserved > 1 || wcsnlen( name, PACKAGE_FULL_NAME_MAX_LENGTH + 1 ) > PACKAGE_FULL_NAME_MAX_LENGTH)
+        return ERROR_INVALID_PARAMETER;
+    if (!(reference = HeapAlloc( GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*reference) ))) return ERROR_OUTOFMEMORY;
+    if ((status = read_package_info_reference( name, reference )))
+    {
+        free_package_info_reference( reference );
+        if (status != ERROR_FILE_NOT_FOUND) return status;
+        /* Catalog validation preserves names written by older producers.
+         * Apply today's stricter syntax only when there is no record. */
+        if (!valid_package_full_name( name )) return ERROR_INVALID_PARAMETER;
+        SetLastError( ERROR_PATH_NOT_FOUND );
+        return ERROR_NOT_FOUND;
+    }
+
+    RtlAcquireSRWLockExclusive( &package_info_lock );
+    if (package_info_last_id == ~(ULONG_PTR)0) status = ERROR_TOO_MANY_OPEN_FILES;
+    else
+    {
+        reference->id = ++package_info_last_id;
+        list_add_head( &package_info_references, &reference->entry );
+        *result = (PACKAGE_INFO_REFERENCE)reference->id;
+    }
+    RtlReleaseSRWLockExclusive( &package_info_lock );
+    if (status) free_package_info_reference( reference );
+    else SetLastError( ERROR_SUCCESS );
+    return status;
+}
+
+/***********************************************************************
+ *         ClosePackageInfo   (kernelbase.@)
+ */
+LONG WINAPI ClosePackageInfo( PACKAGE_INFO_REFERENCE reference )
+{
+    struct package_info_reference *entry;
+
+    TRACE( "(%p)\n", reference );
+    RtlAcquireSRWLockExclusive( &package_info_lock );
+    if ((entry = find_package_info_reference( reference ))) list_remove( &entry->entry );
+    RtlReleaseSRWLockExclusive( &package_info_lock );
+    if (!entry) return ERROR_INVALID_HANDLE;
+    free_package_info_reference( entry );
+    return ERROR_SUCCESS;
+}
+
+static LONG pack_package_info( const struct package_info_reference *reference, BOOL head, UINT32 count,
+                               BYTE *buffer, SIZE_T *size )
+{
+    WCHAR full_name[PACKAGE_FULL_NAME_MAX_LENGTH + 1], family[PACKAGE_FAMILY_NAME_MAX_LENGTH + 1];
+    const struct wine_package_data *data;
+    const WCHAR *strings[7];
+    WCHAR *packed[ARRAY_SIZE(strings)];
+    PACKAGE_INFO info;
+    UINT32 i, j, chars;
+    SIZE_T bytes;
+    LONG status;
+
+    for (i = 0; i < count; ++i)
+    {
+        BOOL main = head && !i;
+        data = main ? reference->package : reference->dependencies[i - head];
+        memset( &info, 0, sizeof(info) );
+        if (wine_package_is_framework( data ))
+            info.flags = PACKAGE_PROPERTY_FRAMEWORK | (main ? PACKAGE_FILTER_HEAD : PACKAGE_FILTER_DIRECT);
+        else info.flags = PACKAGE_FILTER_HEAD;
+        info.packageId.processorArchitecture = data->architecture;
+        info.packageId.version.Version = data->version;
+        info.packageId.name = (WCHAR *)wine_package_string( data, data->name );
+        info.packageId.publisher = (WCHAR *)wine_package_string( data, data->publisher );
+        info.packageId.resourceId = (WCHAR *)wine_package_string( data, data->resource_id );
+        info.packageId.publisherId = (WCHAR *)wine_package_string( data, data->publisher_id );
+        chars = ARRAY_SIZE(full_name);
+        if ((status = PackageFullNameFromId( &info.packageId, &chars, full_name )) ||
+            (status = package_family_from_full_name( full_name, family ))) return status;
+
+        strings[0] = wine_package_string( data, data->path );
+        strings[1] = info.packageId.name;
+        strings[2] = *info.packageId.resourceId ? info.packageId.resourceId : NULL;
+        strings[3] = info.packageId.publisherId;
+        strings[4] = info.packageId.publisher;
+        strings[5] = full_name;
+        strings[6] = family;
+        for (j = 0; j < ARRAY_SIZE(strings); ++j)
+        {
+            packed[j] = NULL;
+            if (!strings[j]) continue;
+            bytes = (wcslen( strings[j] ) + 1) * sizeof(WCHAR);
+            if (bytes > UINT_MAX - *size) return ERROR_ARITHMETIC_OVERFLOW;
+            if (buffer)
+            {
+                packed[j] = (WCHAR *)(buffer + *size);
+                memcpy( packed[j], strings[j], bytes );
+            }
+            *size += bytes;
+        }
+        if (buffer)
+        {
+            info.path = packed[0];
+            info.packageId.name = packed[1];
+            info.packageId.resourceId = packed[2];
+            info.packageId.publisherId = packed[3];
+            info.packageId.publisher = packed[4];
+            info.packageFullName = packed[5];
+            info.packageFamilyName = packed[6];
+            memcpy( buffer + i * sizeof(info), &info, sizeof(info) );
+        }
+    }
+    return ERROR_SUCCESS;
+}
+
+/***********************************************************************
+ *         GetPackageInfo   (kernelbase.@)
+ */
+LONG WINAPI GetPackageInfo( PACKAGE_INFO_REFERENCE reference, UINT32 flags, UINT32 *length, BYTE *buffer, UINT32 *count )
+{
+    const UINT32 filters = PACKAGE_FILTER_HEAD | PACKAGE_FILTER_DIRECT | PACKAGE_FILTER_RESOURCE;
+    struct package_info_reference *entry;
+    UINT32 selected, entries, capacity;
+    SIZE_T start, size;
+    BOOL head;
+    LONG status;
+
+    TRACE( "(%p %#x %p %p %p)\n", reference, flags, length, buffer, count );
+    if (!length || (!buffer && *length) || (buffer && !count)) return ERROR_INVALID_PARAMETER;
+    if (flags & ~(filters | PACKAGE_FILTER_STATIC | PACKAGE_INFORMATION_FULL)) return ERROR_NOT_SUPPORTED;
+    capacity = *length;
+    if (!(selected = flags & filters)) selected = PACKAGE_FILTER_HEAD | PACKAGE_FILTER_DIRECT;
+
+    RtlAcquireSRWLockShared( &package_info_lock );
+    if (!(entry = find_package_info_reference( reference ))) status = ERROR_INVALID_HANDLE;
+    else
+    {
+        head = !!(selected & (wine_package_is_framework( entry->package ) ? PACKAGE_FILTER_DIRECT : PACKAGE_FILTER_HEAD));
+        entries = head + ((selected & PACKAGE_FILTER_DIRECT) ? entry->dependency_count : 0);
+        start = (SIZE_T)entries * sizeof(PACKAGE_INFO);
+        if (entries) start += (ULONG_PTR)buffer % sizeof(WCHAR);
+        size = start;
+        if (entries > (UINT_MAX - 1) / sizeof(PACKAGE_INFO)) status = ERROR_ARITHMETIC_OVERFLOW;
+        else if (!(status = pack_package_info( entry, head, entries, NULL, &size )))
+        {
+            *length = size;
+            if (count) *count = entries;
+            if (capacity < size) status = ERROR_INSUFFICIENT_BUFFER;
+            else if (size) status = pack_package_info( entry, head, entries, buffer, &start );
+        }
+    }
+    RtlReleaseSRWLockShared( &package_info_lock );
+    return status;
 }
 
 static LONG package_id_from_development_full_name( const WCHAR *full_name, UINT32 *length, BYTE *buffer )
