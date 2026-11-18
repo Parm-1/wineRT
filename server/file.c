@@ -1586,18 +1586,59 @@ static bool check_package_file_access( struct token *token, const struct securit
     return !status;
 }
 
-/* Both inputs must already have passed the wire descriptor validator. The
- * witness was obtained with OWNER|GROUP|DACL from the actual Windows object.
- * It can cause a conflict, but cannot grant access or authorize raw writes. */
-static bool prepare_package_file_update( obj_handle_t handle, const struct security_descriptor *witness,
-                                         const struct security_descriptor *assignment,
+/* Bound and align every typed read before using the common SD validator.
+ * The package plan carries one exact descriptor per slice and no SACL. */
+static unsigned int validate_package_file_descriptor( const void *data, data_size_t size )
+{
+    const struct security_descriptor *sd;
+    const struct acl *dacl;
+    const struct ace *ace;
+    data_size_t remaining;
+    unsigned int i;
+
+    if (size < sizeof(*sd) || !data || (ULONG_PTR)data % _Alignof(struct security_descriptor))
+        return STATUS_INVALID_SECURITY_DESCR;
+    sd = data;
+    if (sd->sacl_len || (sd->owner_len | sd->group_len) % sizeof(unsigned int))
+        return STATUS_INVALID_SECURITY_DESCR;
+    remaining = size - sizeof(*sd);
+    if (sd->owner_len > remaining) return STATUS_INVALID_SECURITY_DESCR;
+    remaining -= sd->owner_len;
+    if (sd->group_len > remaining) return STATUS_INVALID_SECURITY_DESCR;
+    remaining -= sd->group_len;
+    if (sd->dacl_len != remaining) return STATUS_INVALID_SECURITY_DESCR;
+
+    if (remaining)
+    {
+        if (!(sd->control & SE_DACL_PRESENT) || remaining < sizeof(*dacl) || remaining >= MAX_ACL_LEN)
+            return STATUS_INVALID_ACL;
+        dacl = (const struct acl *)((const char *)sd + (size - remaining));
+        if (dacl->size != remaining) return STATUS_INVALID_ACL;
+        remaining -= sizeof(*dacl);
+        for (i = 0, ace = ace_first( dacl ); i < dacl->count; ++i, ace = ace_next( ace ))
+        {
+            if (remaining < sizeof(*ace) || ace->size < sizeof(*ace) ||
+                ace->size > remaining || ace->size % sizeof(unsigned int))
+                return STATUS_INVALID_ACL;
+            remaining -= ace->size;
+        }
+    }
+    return sd_get_validation_status( sd, size );
+}
+
+/* The witness represents an OWNER|GROUP|DACL query from the actual Windows
+ * object. It can cause a conflict, but cannot grant access or authorize raw writes. */
+static bool prepare_package_file_update( obj_handle_t handle, const void *witness_data,
+                                         data_size_t witness_size, const void *assignment_data,
+                                         data_size_t assignment_size,
                                          struct package_file_preparation *out )
 {
     struct package_file_preparation prepared = {0};
     const struct security_descriptor *before = NULL, *after = NULL;
+    const struct security_descriptor *witness, *assignment;
     struct security_descriptor *fallback = NULL, *intermediate = NULL;
     struct token *token = current->process->token;
-    unsigned int access = READ_CONTROL | WRITE_DAC;
+    unsigned int access = READ_CONTROL | WRITE_DAC, status;
     int fd;
 
     if (current->token || !equal_sid( token_get_user( token ), &local_user_sid ))
@@ -1605,8 +1646,17 @@ static bool prepare_package_file_update( obj_handle_t handle, const struct secur
         set_error( STATUS_ACCESS_DENIED );
         return false;
     }
-    if (!witness || witness->sacl_len || !assignment || assignment->owner_len || assignment->group_len ||
-        assignment->sacl_len || (assignment->control & ~(PACKAGE_DACL_CONTROL | SE_SELF_RELATIVE)) ||
+    status = validate_package_file_descriptor( witness_data, witness_size );
+    if (!status) status = validate_package_file_descriptor( assignment_data, assignment_size );
+    if (status)
+    {
+        set_error( status );
+        return false;
+    }
+    witness = witness_data;
+    assignment = assignment_data;
+    if (assignment->owner_len || assignment->group_len ||
+        (assignment->control & ~(PACKAGE_DACL_CONTROL | SE_SELF_RELATIVE)) ||
         !(assignment->control & SE_DACL_PRESENT))
     {
         set_error( STATUS_INVALID_SECURITY_DESCR );
