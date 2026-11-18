@@ -632,7 +632,7 @@ HRESULT rpc_get_local_class_object(REFCLSID rclsid, REFIID riid, void **obj)
     int tries = 0;
     ULONG length;
     HRESULT hr;
-    static const int MAXTRIES = 30; /* 30 seconds */
+    static const int MAXTRIES = 31; /* 31 seconds */
 
     TRACE("clsid %s, riid %s\n", debugstr_guid(rclsid), debugstr_guid(riid));
 
