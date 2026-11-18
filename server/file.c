@@ -1547,7 +1547,7 @@ struct package_file_preparation
     struct package_file_image before;
     unsigned char *after;
     size_t after_size;
-    bool cuts_inheritance;
+    bool cuts_inheritance, protected_dacl;
 };
 
 static void release_package_file_preparation( struct package_file_preparation *prepared )
@@ -1744,6 +1744,15 @@ done:
     return ok;
 }
 
+static void set_package_file_cut( struct package_file_preparation *file, const struct security_descriptor *before )
+{
+    int present;
+    const struct acl *dacl = sd_get_dacl( before, &present );
+
+    file->protected_dacl = dacl && (before->control & SE_DACL_PROTECTED);
+    file->cuts_inheritance = !dacl || file->protected_dacl;
+}
+
 /* Admit one decoded plan entry, including unchanged children observed for
  * inheritance or inventory. Path and tree membership are checked separately.
  * A comparison witness can only constrain the admitted Windows handle. */
@@ -1757,7 +1766,6 @@ static bool prepare_package_file_entry( const struct appx_file_plan_entry *entry
     struct security_descriptor *fallback = NULL;
     struct token *token = current->process->token;
     unsigned int access = package_file_plan_access( header->flags, !!header->assignment_size ), status;
-    int present;
 
     if (current->token || !equal_sid( token_get_user( token ), &local_user_sid ))
     {
@@ -1793,7 +1801,7 @@ static bool prepare_package_file_entry( const struct appx_file_plan_entry *entry
         goto failed;
     }
     if (!check_package_file_access( token, before, access )) goto failed;
-    prepared.cuts_inheritance = (before->control & SE_DACL_PROTECTED) || !sd_get_dacl( before, &present );
+    set_package_file_cut( &prepared, before );
     if (!assignment) goto done;
     if (!project_package_file_dacl( &prepared.before, before, assignment, token,
                                     &prepared.after, &prepared.after_size )) goto failed;
@@ -1816,7 +1824,7 @@ struct package_file_tree_entry
     struct package_file_preparation file;
     const char *path, *name;
     unsigned int parent, flags, path_size, name_size, depth;
-    bool seen;
+    bool seen, bound_origin;
 };
 
 struct package_drive_binding
@@ -2192,14 +2200,28 @@ static bool set_package_tree_entry( struct package_file_tree *tree, unsigned int
     return true;
 }
 
-static bool check_package_tree_cut( const struct package_file_tree *tree, unsigned int index, bool changed )
+static bool package_projected_dacl_protected( const struct package_file_image *original, const unsigned char *image,
+                                               size_t size )
+{
+    const struct security_descriptor *after;
+    int present;
+
+    return unpack_file_sd_xattr( image, size, original->stat.st_mode, original->stat.st_uid, &after ) == 1 &&
+           (after->control & SE_DACL_PROTECTED) && sd_get_dacl( after, &present );
+}
+
+static bool check_package_tree_cut( const struct package_file_tree *tree, unsigned int index,
+                                    const struct package_file_image *original, const unsigned char *after,
+                                    size_t after_size )
 {
     const struct package_file_tree_entry *entry = &tree->entries[index];
-    const bool enumerated = entry->flags & APPX_FILE_PLAN_ENUMERATED;
+    const bool enumerated = entry->flags & APPX_FILE_PLAN_ENUMERATED, changed = !!after_size;
 
     if (index && entry->file.cuts_inheritance)
     {
-        if (changed || enumerated) goto invalid;
+        if (!changed && !enumerated) return true;
+        if (!enumerated || !entry->bound_origin || !entry->file.protected_dacl ||
+            (changed && !package_projected_dacl_protected( original, after, after_size ))) goto invalid;
     }
     else if ((entry->flags & APPX_FILE_PLAN_DIRECTORY) && !enumerated && (index || tree->count != 1 || changed))
         goto invalid;
@@ -2235,7 +2257,8 @@ conflict:
  * catalog_path is from the validated target catalog image. */
 static struct package_file_tree *prepare_package_file_tree_limited( const void *data, data_size_t size,
                                                                     const WCHAR *catalog_path, size_t path_length,
-                                                                    unsigned int *entries, size_t *images )
+                                                                    unsigned int *entries, size_t *images,
+                                                                    bool defer_cuts )
 {
     struct appx_file_plan_entry decoded;
     struct appx_file_plan_view plan;
@@ -2276,7 +2299,8 @@ static struct package_file_tree *prepare_package_file_tree_limited( const void *
                                      decoded.path, decoded.header.path_size ) ||
             !prepare_package_file_entry( &decoded, file ) ||
             !retain_package_tree_image( file, images ) ||
-            !check_package_tree_cut( tree, i, !!file->after )) goto failed;
+            (!defer_cuts && !check_package_tree_cut( tree, i, &file->before, file->after, file->after_size )))
+            goto failed;
     }
     if (!index_package_tree( tree ) || !verify_package_file_tree( tree, true )) goto failed;
     return tree;
@@ -2292,7 +2316,7 @@ struct package_file_tree *prepare_package_file_tree( const void *data, data_size
     unsigned int entries = APPX_FILE_PLAN_MAX_ENTRIES;
     size_t images = APPX_RECOVERY_MAX_BYTES;
 
-    return prepare_package_file_tree_limited( data, size, catalog_path, path_length, &entries, &images );
+    return prepare_package_file_tree_limited( data, size, catalog_path, path_length, &entries, &images, false );
 }
 
 static bool verify_package_file_image( int fd, const struct package_file_image *expected, bool present,
@@ -2616,7 +2640,6 @@ struct package_file_restore
     struct package_file_image original;
     const unsigned char *after;
     size_t after_size;
-    bool protected_dacl, bound_origin;
 };
 
 /* A decoded record borrows its images from the admitted private hive.
@@ -2633,7 +2656,6 @@ static bool prepare_package_file_restore( const struct package_file_record_entry
     struct token *token = current->process->token;
     unsigned int access = package_file_plan_access( entry->flags, !!entry->after_size );
     bool matched_before, matched_after, temporary;
-    int present;
 
     if (current->token || !equal_sid( token_get_user( token ), &local_user_sid ))
     {
@@ -2673,8 +2695,7 @@ static bool prepare_package_file_restore( const struct package_file_record_entry
             !check_package_file_update_access( original, before, restore.after, restore.after_size, token, access ))
             goto failed;
     }
-    restore.protected_dacl = (before->control & SE_DACL_PROTECTED) && sd_get_dacl( before, &present );
-    file.cuts_inheritance = (before->control & SE_DACL_PROTECTED) || !sd_get_dacl( before, &present );
+    set_package_file_cut( &file, before );
 
     free( original_fallback );
     free( live_fallback );
@@ -2845,7 +2866,9 @@ static struct package_tree_restore *prepare_package_tree_restore( const void *re
         if (!set_package_tree_entry( tree, i, entry.entry.parent, entry.entry.flags, entry.path, entry.entry.path_size ) ||
             !prepare_package_file_restore( &entry, handles[i], file, &restore->entries[i] ) ||
             !retain_package_tree_image( file, remaining ) ||
-            (!defer_cuts && !check_package_tree_cut( tree, i, !!restore->entries[i].after_size ))) goto done;
+            (!defer_cuts && !check_package_tree_cut( tree, i, &restore->entries[i].original,
+                                                      restore->entries[i].after, restore->entries[i].after_size )))
+            goto done;
     }
     if (!index_package_tree( tree ) || !verify_package_file_tree_state( tree, false )) goto done;
 
@@ -2965,15 +2988,32 @@ static bool check_package_tree_observations( struct package_tree_observation *ob
     return true;
 }
 
-bool prepare_package_file_trees( const struct package_file_plan_parcel *parcels, unsigned int count,
-                                 struct package_file_tree **trees )
+static bool verify_package_tree_binding( const struct package_file_tree *tree,
+                                         const struct package_file_restore_binding *binding,
+                                         struct package_file_identity *capture )
+{
+    return verify_package_file_tree_locator( tree, binding->node_index, binding->catalog_path,
+                                             binding->path_length, capture ? NULL : &binding->anchor, capture );
+}
+
+static bool valid_package_tree_binding_index( const struct package_file_restore_binding *binding, unsigned int count )
+{
+    if (binding->tree_index < count) return true;
+    set_error( STATUS_INVALID_PARAMETER );
+    return false;
+}
+
+bool prepare_contained_package_file_trees( const struct package_file_plan_parcel *parcels, unsigned int count,
+                                           struct package_file_restore_binding *bindings, unsigned int binding_count,
+                                           struct package_file_tree **trees )
 {
     size_t plan_remaining = APPX_RECOVERY_MAX_BYTES, image_remaining = APPX_RECOVERY_MAX_BYTES;
-    unsigned int prepared, i, observations = count, entry_remaining = APPX_FILE_PLAN_MAX_ENTRIES;
+    unsigned int prepared, i, observations = count + binding_count, entry_remaining = APPX_FILE_PLAN_MAX_ENTRIES;
     struct package_tree_observation *entries, *next;
     bool valid;
 
-    if (!parcels || !trees || !count || count > APPX_FILE_PLAN_MAX_ENTRIES)
+    if (!parcels || !trees || !count || count > APPX_FILE_PLAN_MAX_ENTRIES ||
+        binding_count > APPX_FILE_CONTAINED_MAX_COUNT || (binding_count && !bindings))
     {
         set_error( STATUS_INVALID_PARAMETER );
         return false;
@@ -2994,13 +3034,39 @@ bool prepare_package_file_trees( const struct package_file_plan_parcel *parcels,
 
         if (!(trees[prepared] = prepare_package_file_tree_limited( parcel->plan, parcel->size, parcel->catalog_path,
                                                                    parcel->path_length, &entry_remaining,
-                                                                   &image_remaining ))) goto failed;
+                                                                   &image_remaining, !!binding_count ))) goto failed;
         observations += trees[prepared]->count + !!trees[prepared]->outside.object;
+    }
+    for (i = 0; i < binding_count; ++i)
+    {
+        struct package_file_restore_binding *binding = &bindings[i];
+        struct package_file_tree *tree;
+
+        if (!valid_package_tree_binding_index( binding, count )) goto failed;
+        tree = trees[binding->tree_index];
+        if (!verify_package_tree_binding( tree, binding, &binding->anchor )) goto failed;
+        tree->entries[binding->node_index].bound_origin = true;
+    }
+    if (binding_count)
+    {
+        for (i = 0; i < count; ++i)
+        {
+            unsigned int j;
+            struct package_file_tree *tree = trees[i];
+
+            for (j = 0; j < tree->count; ++j)
+            {
+                const struct package_file_preparation *file = &tree->entries[j].file;
+                if (!check_package_tree_cut( tree, j, &file->before, file->after, file->after_size )) goto failed;
+            }
+        }
     }
     if (count == 1) return true;
     if (!(entries = mem_alloc( observations * sizeof(*entries) ))) goto failed;
     next = entries;
     for (i = 0; i < count; ++i) next = append_package_tree_observations( next, trees[i], NULL, i );
+    for (i = 0; i < binding_count; ++i)
+        *next++ = (struct package_tree_observation){&bindings[i].anchor, bindings[i].tree_index, false};
     valid = check_package_tree_observations( entries, observations );
     free( entries );
     if (valid) return true;
@@ -3014,22 +3080,51 @@ failed:
     return false;
 }
 
-bool apply_package_file_trees( struct package_file_tree * const *trees, unsigned int count )
+bool prepare_package_file_trees( const struct package_file_plan_parcel *parcels, unsigned int count,
+                                 struct package_file_tree **trees )
+{
+    return prepare_contained_package_file_trees( parcels, count, NULL, 0, trees );
+}
+
+static bool verify_package_tree_bindings( struct package_file_tree * const *trees, unsigned int count,
+                                          const struct package_file_restore_binding *bindings, unsigned int binding_count )
 {
     unsigned int i;
 
-    if (!trees || !count || count > APPX_FILE_PLAN_MAX_ENTRIES)
+    for (i = 0; i < binding_count; ++i)
+    {
+        const struct package_file_restore_binding *binding = &bindings[i];
+
+        if (!valid_package_tree_binding_index( binding, count ) ||
+            !verify_package_tree_binding( trees[binding->tree_index], binding, NULL )) return false;
+    }
+    return true;
+}
+
+bool apply_contained_package_file_trees( struct package_file_tree * const *trees, unsigned int count,
+                                         const struct package_file_restore_binding *bindings, unsigned int binding_count )
+{
+    unsigned int i;
+
+    if (!trees || !count || count > APPX_FILE_PLAN_MAX_ENTRIES ||
+        binding_count > APPX_FILE_CONTAINED_MAX_COUNT || (binding_count && !bindings))
     {
         set_error( STATUS_INVALID_PARAMETER );
         return false;
     }
     for (i = 0; i < count; ++i)
         if (!verify_package_file_tree_state( trees[i], false )) return false;
+    if (!verify_package_tree_bindings( trees, count, bindings, binding_count )) return false;
     for (i = 0; i < count; ++i)
         if (!apply_package_file_tree_dacls( trees[i] )) return false;
     for (i = 0; i < count; ++i)
         if (!verify_package_file_tree_state( trees[i], true )) return false;
-    return true;
+    return verify_package_tree_bindings( trees, count, bindings, binding_count );
+}
+
+bool apply_package_file_trees( struct package_file_tree * const *trees, unsigned int count )
+{
+    return apply_contained_package_file_trees( trees, count, NULL, 0 );
 }
 
 static bool verify_package_restore_bindings( struct package_tree_restore * const *restores, unsigned int count,
@@ -3043,41 +3138,23 @@ static bool verify_package_restore_bindings( struct package_tree_restore * const
         const struct package_file_restore_binding *binding = &bindings[i];
         struct package_tree_restore *restore;
 
-        if (binding->tree_index >= count)
-        {
-            set_error( STATUS_INVALID_PARAMETER );
-            return false;
-        }
+        if (!valid_package_tree_binding_index( binding, count )) return false;
         restore = restores[binding->tree_index];
-        if (!verify_package_file_tree_locator( restore->tree, binding->node_index, binding->catalog_path,
-                                               binding->path_length, &binding->anchor, NULL )) return false;
-        if (admit) restore->entries[binding->node_index].bound_origin = true;
+        if (!verify_package_tree_binding( restore->tree, binding, NULL )) return false;
+        if (admit) restore->tree->entries[binding->node_index].bound_origin = true;
     }
     return true;
 }
 
 static bool check_package_restore_cuts( const struct package_tree_restore *restore )
 {
-    const struct package_file_tree *tree = restore->tree;
     unsigned int i;
 
-    for (i = 0; i < tree->count; ++i)
+    for (i = 0; i < restore->tree->count; ++i)
     {
         const struct package_file_restore *file = &restore->entries[i];
-        const struct package_file_tree_entry *entry = &tree->entries[i];
-        const struct package_file_image *original = &file->original;
-        const struct security_descriptor *after;
-        int present;
 
-        if (i && entry->file.cuts_inheritance && file->bound_origin && file->protected_dacl &&
-            (entry->flags & APPX_FILE_PLAN_ENUMERATED))
-        {
-            if (!file->after_size) continue;
-            if (unpack_file_sd_xattr( file->after, file->after_size, original->stat.st_mode,
-                                      original->stat.st_uid, &after ) == 1 &&
-                (after->control & SE_DACL_PROTECTED) && sd_get_dacl( after, &present )) continue;
-        }
-        if (!check_package_tree_cut( tree, i, !!file->after_size )) return false;
+        if (!check_package_tree_cut( restore->tree, i, &file->original, file->after, file->after_size )) return false;
     }
     return true;
 }

@@ -295,6 +295,16 @@ extern bool restore_contained_package_file_trees( const struct package_file_rest
                                                   unsigned int count, const struct package_file_restore_binding *bindings,
                                                   unsigned int binding_count );
 
+/* Prepare captures the non-designated V3 anchors from the held locators.
+ * Discard the captured anchors on failure. Keep the bindings and their paths
+ * unchanged through apply, and persist the complete undo before applying. */
+extern bool prepare_contained_package_file_trees( const struct package_file_plan_parcel *parcels, unsigned int count,
+                                                  struct package_file_restore_binding *bindings, unsigned int binding_count,
+                                                  struct package_file_tree **trees );
+extern bool apply_contained_package_file_trees( struct package_file_tree * const *trees, unsigned int count,
+                                                const struct package_file_restore_binding *bindings,
+                                                unsigned int binding_count );
+
 /* file mapping functions */
 
 struct memory_view;
