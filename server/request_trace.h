@@ -21,6 +21,7 @@ static void dump_uint64( const char *prefix, const unsigned __int64 *val );
 static void dump_varargs_acl( const char *prefix, data_size_t size );
 static void dump_varargs_apc_call( const char *prefix, data_size_t size );
 static void dump_varargs_apc_result( const char *prefix, data_size_t size );
+static void dump_varargs_appx_recovery( const char *prefix, data_size_t size );
 static void dump_varargs_bytes( const char *prefix, data_size_t size );
 static void dump_varargs_class_info( const char *prefix, data_size_t size );
 static void dump_varargs_contexts( const char *prefix, data_size_t size );
@@ -3599,6 +3600,20 @@ static void dump_get_process_package_graph_reply( const struct get_process_packa
     dump_varargs_bytes( ", graph=", cur_size );
 }
 
+static void dump_package_registry_transaction_request( const struct package_registry_transaction_request *req )
+{
+    fprintf( stderr, " user=%04x", req->user );
+    fprintf( stderr, ", operation=%08x", req->operation );
+    dump_varargs_appx_recovery( ", record=", cur_size );
+}
+
+static void dump_package_registry_transaction_reply( const struct package_registry_transaction_reply *req )
+{
+    fprintf( stderr, " cookie=%08x", req->cookie );
+    fprintf( stderr, ", publication=%08x", req->publication );
+    fprintf( stderr, ", state=%08x", req->state );
+}
+
 typedef void (*dump_func)( const void *req );
 
 static const dump_func req_dumpers[REQ_NB_REQUESTS] =
@@ -3916,6 +3931,7 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_get_token_package_request,
     (dump_func)dump_set_fd_readonly_request,
     (dump_func)dump_get_process_package_graph_request,
+    (dump_func)dump_package_registry_transaction_request,
 };
 
 static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
@@ -4233,6 +4249,7 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_get_token_package_reply,
     NULL,
     (dump_func)dump_get_process_package_graph_reply,
+    (dump_func)dump_package_registry_transaction_reply,
 };
 
 static const char * const req_names[REQ_NB_REQUESTS] =
@@ -4550,6 +4567,7 @@ static const char * const req_names[REQ_NB_REQUESTS] =
     "get_token_package",
     "set_fd_readonly",
     "get_process_package_graph",
+    "package_registry_transaction",
 };
 
 static const struct
@@ -4700,6 +4718,7 @@ static const struct
     { "THREAD_WAS_SUSPENDED",        STATUS_THREAD_WAS_SUSPENDED },
     { "TIMEOUT",                     STATUS_TIMEOUT },
     { "TOO_MANY_OPENED_FILES",       STATUS_TOO_MANY_OPENED_FILES },
+    { "TRANSACTIONAL_CONFLICT",      STATUS_TRANSACTIONAL_CONFLICT },
     { "UNSUCCESSFUL",                STATUS_UNSUCCESSFUL },
     { "USER_APC",                    STATUS_USER_APC },
     { "USER_MAPPED_FILE",            STATUS_USER_MAPPED_FILE },

@@ -320,6 +320,7 @@ DECL_HANDLER(create_package_token);
 DECL_HANDLER(get_token_package);
 DECL_HANDLER(set_fd_readonly);
 DECL_HANDLER(get_process_package_graph);
+DECL_HANDLER(package_registry_transaction);
 
 typedef void (*req_handler)( const void *req, void *reply );
 static const req_handler req_handlers[REQ_NB_REQUESTS] =
@@ -637,6 +638,7 @@ static const req_handler req_handlers[REQ_NB_REQUESTS] =
     (req_handler)req_get_token_package,
     (req_handler)req_set_fd_readonly,
     (req_handler)req_get_process_package_graph,
+    (req_handler)req_package_registry_transaction,
 };
 
 C_ASSERT( sizeof(abstime_t) == 8 );
@@ -2434,3 +2436,10 @@ C_ASSERT( sizeof(struct set_fd_readonly_request) == 24 );
 C_ASSERT( sizeof(struct get_process_package_graph_request) == 16 );
 C_ASSERT( offsetof(struct get_process_package_graph_reply, size) == 8 );
 C_ASSERT( sizeof(struct get_process_package_graph_reply) == 16 );
+C_ASSERT( offsetof(struct package_registry_transaction_request, user) == 12 );
+C_ASSERT( offsetof(struct package_registry_transaction_request, operation) == 16 );
+C_ASSERT( sizeof(struct package_registry_transaction_request) == 24 );
+C_ASSERT( offsetof(struct package_registry_transaction_reply, cookie) == 8 );
+C_ASSERT( offsetof(struct package_registry_transaction_reply, publication) == 12 );
+C_ASSERT( offsetof(struct package_registry_transaction_reply, state) == 16 );
+C_ASSERT( sizeof(struct package_registry_transaction_reply) == 24 );

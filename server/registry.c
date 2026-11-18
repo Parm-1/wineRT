@@ -51,6 +51,9 @@
 #include "security.h"
 
 #include "winternl.h"
+#undef PACKAGE_VERSION
+#include "wine/appmodel.h"
+#include "wine/appx_recovery.h"
 
 struct notify
 {
@@ -132,8 +135,11 @@ static enum prefix_type { PREFIX_UNKNOWN, PREFIX_32BIT, PREFIX_64BIT } prefix_ty
 static const WCHAR wow6432node[] = {'W','o','w','6','4','3','2','N','o','d','e'};
 static const WCHAR symlink_value[] = {'S','y','m','b','o','l','i','c','L','i','n','k','V','a','l','u','e'};
 static const struct unicode_str symlink_str = { symlink_value, sizeof(symlink_value) };
+static const WCHAR appx_recovery_key[] = {'_','_','W','i','n','e','A','p','p','x','R','e','c','o','v','e','r','y'};
+static const struct unicode_str appx_recovery_key_name = { appx_recovery_key, sizeof(appx_recovery_key) };
 
 static void set_periodic_save_timer(void);
+static int stat_registry_target( const char *name, struct stat *st );
 static struct key_value *find_value( const struct key *key, struct unicode_str name, int *index );
 
 /* information about where to save a registry branch */
@@ -141,6 +147,9 @@ struct save_branch_info
 {
     struct key  *key;
     const char  *filename;
+    bool         checked_admitted;
+    bool         checked_adopted;
+    bool         sync_pending;
 };
 
 #define MAX_SAVE_BRANCH_INFO 3
@@ -1311,6 +1320,7 @@ static int read_next_line( struct file_load_info *info )
         if (!fgets( info->buffer + pos, info->len - pos, info->file ))
             return (pos != 0);  /* EOF */
         pos = strlen(info->buffer);
+        if (!pos) return -1;  /* malformed input beginning with NUL */
         if (info->buffer[pos-1] == '\n')
         {
             /* got a full line */
@@ -1495,7 +1505,11 @@ static int load_key_option( struct key *key, const char *buffer, struct file_loa
         len = info->tmplen;
         if (parse_strW( info->tmp, &len, p, '\"' ) == -1) return 0;
         free( key->class );
-        if (!(key->class = memdup( info->tmp, len ))) len = 0;
+        if (!(key->class = memdup( info->tmp, len )))
+        {
+            key->classlen = 0;
+            return 0;
+        }
         key->classlen = len;
     }
     if (!strncmp( buffer, "#link", 5 )) key->flags |= KEY_SYMLINK;
@@ -1657,23 +1671,25 @@ static int get_prefix_len( struct key *key, const char *name, struct file_load_i
 
 /* load all the keys from the input file */
 /* prefix_len is the number of key name prefixes to skip, or -1 for autodetection */
-static void load_keys( struct key *key, const char *filename, FILE *f, int prefix_len )
+static bool load_keys( struct key *key, const char *filename, FILE *f, int prefix_len )
 {
     struct key *subkey = NULL;
     struct file_load_info info;
     timeout_t modif = current_time;
+    bool valid = true, complete = false;
     char *p;
+    int ret;
 
     info.filename = filename;
     info.file   = f;
     info.len    = 4;
     info.tmplen = 4;
     info.line   = 0;
-    if (!(info.buffer = mem_alloc( info.len ))) return;
+    if (!(info.buffer = mem_alloc( info.len ))) return false;
     if (!(info.tmp = mem_alloc( info.tmplen )))
     {
         free( info.buffer );
-        return;
+        return false;
     }
 
     if ((read_next_line( &info ) != 1) ||
@@ -1683,7 +1699,7 @@ static void load_keys( struct key *key, const char *filename, FILE *f, int prefi
         goto done;
     }
 
-    while (read_next_line( &info ) == 1)
+    while ((ret = read_next_line( &info )) == 1)
     {
         p = info.buffer;
         while (*p && isspace(*p)) p++;
@@ -1697,15 +1713,28 @@ static void load_keys( struct key *key, const char *filename, FILE *f, int prefi
             }
             if (prefix_len == -1) prefix_len = get_prefix_len( key, p + 1, &info );
             if (!(subkey = load_key( key, p + 1, prefix_len, &info, &modif )))
+            {
                 file_read_error( "Error creating key", &info );
+                valid = false;
+            }
             break;
         case '@':   /* default value */
         case '\"':  /* value */
-            if (subkey) load_value( subkey, p, &info );
-            else file_read_error( "Value without key", &info );
+            if (subkey)
+            {
+                if (!load_value( subkey, p, &info )) valid = false;
+            }
+            else
+            {
+                file_read_error( "Value without key", &info );
+                valid = false;
+            }
             break;
         case '#':   /* option */
-            if (subkey) load_key_option( subkey, p, &info );
+            if (subkey)
+            {
+                if (!load_key_option( subkey, p, &info )) valid = false;
+            }
             else if (!load_global_option( p, &info )) goto done;
             break;
         case ';':   /* comment */
@@ -1713,9 +1742,11 @@ static void load_keys( struct key *key, const char *filename, FILE *f, int prefi
             break;
         default:
             file_read_error( "Unrecognized input", &info );
+            valid = false;
             break;
         }
     }
+    complete = !ret && !ferror( f );
 
  done:
     if (subkey)
@@ -1725,6 +1756,7 @@ static void load_keys( struct key *key, const char *filename, FILE *f, int prefi
     }
     free( info.buffer );
     free( info.tmp );
+    return valid && complete;
 }
 
 /* load a part of the registry from a file */
@@ -1751,24 +1783,46 @@ static void load_registry( struct key *key, obj_handle_t handle )
 /* load one of the initial registry files */
 static int load_init_registry_from_file( const char *filename, struct key *key )
 {
+    bool user_hive = !strcmp( filename, "user.reg" ), admitted = false;
+    struct save_branch_info *branch;
+    struct stat before, opened, after;
+    struct key *recovery;
+    int target = -1, index;
     FILE *f;
 
+    if (user_hive) target = stat_registry_target( filename, &before );
     if ((f = fopen( filename, "r" )))
     {
-        load_keys( key, filename, f, 0 );
-        fclose( f );
+        bool ordinary = target == 1 && !fstat( fileno(f), &opened ) && S_ISREG(opened.st_mode) &&
+                        opened.st_nlink == 1 && before.st_dev == opened.st_dev && before.st_ino == opened.st_ino;
+        bool valid = load_keys( key, filename, f, 0 );
+
+        if (fclose( f )) valid = false;
         if (get_error() == STATUS_NOT_REGISTRY_FILE)
         {
             fprintf( stderr, "%s is not a valid registry file\n", filename );
             return 1;
         }
+        admitted = ordinary && valid && stat_registry_target( filename, &after ) == 1 &&
+                   opened.st_dev == after.st_dev && opened.st_ino == after.st_ino;
     }
+    else if (!target && errno == ENOENT)
+        admitted = true;
 
     assert( save_branch_count < MAX_SAVE_BRANCH_INFO );
 
-    save_branch_info[save_branch_count].filename = filename;
-    save_branch_info[save_branch_count++].key = (struct key *)grab_object( key );
+    branch = &save_branch_info[save_branch_count++];
+    branch->filename = filename;
+    branch->key = (struct key *)grab_object( key );
     make_object_permanent( &key->obj );
+
+    if (user_hive)
+    {
+        recovery = find_subkey( key, appx_recovery_key_name, &index );
+        branch->checked_adopted = recovery != NULL;
+        branch->checked_admitted = admitted &&
+            (!recovery || !(recovery->flags & (KEY_VOLATILE | KEY_DELETED | KEY_SYMLINK | KEY_PREDEF)));
+    }
     return (f != NULL);
 }
 
@@ -2094,6 +2148,36 @@ failed:
     return REGISTRY_UNPUBLISHED;
 }
 
+/* A directory-only retry confirms the already published snapshot. Later
+ * changes may still need saving, so it must not clear the dirty flags. */
+static bool sync_registered_branch( struct save_branch_info *branch )
+{
+    if (!branch->sync_pending) return true;
+    if (sync_registry_fd( config_dir_fd ) == -1) return false;
+    branch->sync_pending = false;
+    return true;
+}
+
+static enum registry_publication publish_checked_branch( struct save_branch_info *branch )
+{
+    enum registry_publication publication;
+
+    if (!branch->checked_admitted)
+    {
+        errno = EINVAL;
+        return REGISTRY_UNPUBLISHED;
+    }
+    if (!sync_registered_branch( branch )) return REGISTRY_UNPUBLISHED;
+
+    publication = save_branch_checked( branch->key, branch->filename );
+    if (publication != REGISTRY_UNPUBLISHED)
+    {
+        branch->checked_adopted = true;
+        branch->sync_pending = publication == REGISTRY_PUBLISHED_UNSYNCED;
+    }
+    return publication;
+}
+
 struct registry_value_image
 {
     unsigned int type;
@@ -2231,14 +2315,16 @@ static NTSTATUS publish_registry_pair( const struct registry_value_change *first
 
     *publication = REGISTRY_UNPUBLISHED;
     if (first->key == second->key) return STATUS_INVALID_PARAMETER;
-    if (!(branch = find_user_save_branch( first->key )) || branch != find_user_save_branch( second->key ))
+    if (!first->key && (first->before.present || first->after.present)) return STATUS_TRANSACTIONAL_CONFLICT;
+    if (!(branch = find_user_save_branch( second->key )) ||
+        (first->key && branch != find_user_save_branch( first->key )) || !branch->checked_admitted)
         return STATUS_NOT_SUPPORTED;
 
     for (i = 0; i < ARRAY_SIZE(changes); ++i)
-        if ((status = stage_registry_value( changes[i], &staged[i] ))) goto done;
+        if (changes[i]->key && (status = stage_registry_value( changes[i], &staged[i] ))) goto done;
 
     for (i = 0; i < ARRAY_SIZE(staged); ++i) swap_staged_value( &staged[i] );
-    *publication = save_branch_checked( branch->key, branch->filename );
+    *publication = publish_checked_branch( branch );
     error = errno;
     if (*publication == REGISTRY_UNPUBLISHED)
         for (i = 0; i < ARRAY_SIZE(staged); ++i) swap_staged_value( &staged[i] );
@@ -2370,6 +2456,21 @@ done:
     return ret;
 }
 
+static bool save_registered_branch( struct save_branch_info *branch )
+{
+    if (!branch->checked_adopted) return save_branch( branch->key, branch->filename );
+    if (!branch->checked_admitted)
+    {
+        errno = EINVAL;
+        return false;
+    }
+    if (!sync_registered_branch( branch )) return false;
+    if (!(branch->key->flags & KEY_DIRTY)) return true;
+    if (publish_checked_branch( branch ) != REGISTRY_PUBLISHED_SYNCED) return false;
+    make_clean( branch->key );
+    return true;
+}
+
 /* periodic saving of the registry */
 static void periodic_save( void *arg )
 {
@@ -2378,7 +2479,7 @@ static void periodic_save( void *arg )
     if (fchdir( config_dir_fd ) == -1) return;
     save_timeout_user = NULL;
     for (i = 0; i < save_branch_count; i++)
-        save_branch( save_branch_info[i].key, save_branch_info[i].filename );
+        save_registered_branch( &save_branch_info[i] );
     if (fchdir( server_dir_fd ) == -1) fatal_error( "chdir to server dir: %s\n", strerror( errno ));
     set_periodic_save_timer();
 }
@@ -2398,7 +2499,7 @@ void flush_registry(void)
     if (fchdir( config_dir_fd ) == -1) return;
     for (i = 0; i < save_branch_count; i++)
     {
-        if (!save_branch( save_branch_info[i].key, save_branch_info[i].filename ))
+        if (!save_registered_branch( &save_branch_info[i] ))
         {
             fprintf( stderr, "wineserver: could not save registry branch to %s",
                      save_branch_info[i].filename );
@@ -2715,4 +2816,233 @@ DECL_HANDLER(rename_key)
         rename_key( key, name );
         release_object( key );
     }
+}
+
+
+/* Only these physical names can be modified by the package recovery request. */
+static const WCHAR appx_softwareW[] = {'S','o','f','t','w','a','r','e'};
+static const WCHAR appx_wineW[] = {'W','i','n','e'};
+static const WCHAR appx_appmodelW[] = {'A','p','p','M','o','d','e','l'};
+static const WCHAR appx_packagesW[] = {'P','a','c','k','a','g','e','s'};
+static const WCHAR appx_preparedW[] = {'P','r','e','p','a','r','e','d'};
+static const struct unicode_str appx_catalog_path[] =
+{
+    {appx_softwareW, sizeof(appx_softwareW)}, {appx_wineW, sizeof(appx_wineW)},
+    {appx_appmodelW, sizeof(appx_appmodelW)}, {appx_packagesW, sizeof(appx_packagesW)},
+};
+static const struct unicode_str appx_prepared = {appx_preparedW, sizeof(appx_preparedW)};
+
+struct appx_created_keys
+{
+    struct
+    {
+        struct key *key, *parent;
+        timeout_t parent_modif;
+    } entries[ARRAY_SIZE(appx_catalog_path) + 1];
+    unsigned int count;
+};
+
+static NTSTATUS find_appx_child( struct key *parent, struct unicode_str name, struct key **key )
+{
+    int index;
+
+    *key = find_subkey( parent, name, &index );
+    if (*key && ((*key)->flags & (KEY_DELETED | KEY_VOLATILE | KEY_PREDEF | KEY_SYMLINK)))
+        return STATUS_NOT_SUPPORTED;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS open_appx_catalog( struct key *user, struct key **catalog, unsigned int *depth )
+{
+    struct key *parent = user, *key;
+    NTSTATUS status;
+
+    for (*depth = 0; *depth < ARRAY_SIZE(appx_catalog_path); ++*depth)
+    {
+        if ((status = find_appx_child( parent, appx_catalog_path[*depth], &key ))) return status;
+        if (!key) break;
+        parent = key;
+    }
+    *catalog = parent;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS stage_appx_key( struct key *parent, struct unicode_str name, struct appx_created_keys *created,
+                               struct key **key )
+{
+    struct key_init_data data = {.modif = current_time};
+    struct object_params params = {.ops = &key_ops, .root = &parent->obj, .name = name,
+                                   .attr = OBJ_CASE_INSENSITIVE, .init_data = &data};
+    unsigned int access = KEY_CREATE_SUB_KEY, index = created->count;
+
+    if (!check_object_access( NULL, &parent->obj, &access )) return get_error();
+    if (!(*key = create_named_object( &params ))) return get_error();
+    assert( index < ARRAY_SIZE(created->entries) );
+    created->entries[index].key = *key;
+    created->entries[index].parent = parent;
+    created->entries[index].parent_modif = parent->modif;
+    ++created->count;
+    parent->modif = current_time;
+    return STATUS_SUCCESS;
+}
+
+static void finish_appx_keys( struct appx_created_keys *created, enum registry_publication publication )
+{
+    while (created->count)
+    {
+        unsigned int index = --created->count;
+        struct key *parent = created->entries[index].parent, *key = created->entries[index].key;
+
+        if (publication == REGISTRY_UNPUBLISHED)
+        {
+            parent->modif = created->entries[index].parent_modif;
+            unlink_named_object( &key->obj );
+        }
+        else touch_key( parent, REG_NOTIFY_CHANGE_NAME );
+        release_object( key );
+    }
+}
+
+static NTSTATUS validate_appx_catalog_image( const struct wine_appx_recovery_view *view )
+{
+    struct wine_package_data *value;
+    NTSTATUS status = STATUS_INVALID_PARAMETER;
+
+    if (!view->header.after_size) return STATUS_SUCCESS;
+    if (!(value = memdup( view->after, view->header.after_size ))) return STATUS_NO_MEMORY;
+    if (wine_package_validate( value, view->header.after_size ) &&
+        (value->format == WINE_PACKAGE_DATA_VERSION || value->format == WINE_PACKAGE_DATA_VERSION_2) &&
+        wine_package_value_identity( view->name, value )) status = STATUS_SUCCESS;
+    free( value );
+    return status;
+}
+
+static NTSTATUS transact_appx_catalog( struct key *user, struct key *recovery,
+                                      const struct package_registry_transaction_request *req,
+                                      enum registry_publication *publication )
+{
+    struct registry_value_change catalog = {0}, intent = {.key = recovery, .name = appx_prepared};
+    struct wine_appx_recovery_view view;
+    struct appx_created_keys created = {0};
+    struct key *parent, *next;
+    unsigned int depth, access;
+    bool catalog_exists, prepare = req->operation == APPX_REGISTRY_PREPARE;
+    bool commit = req->operation == APPX_REGISTRY_COMMIT;
+    struct key_value *prepared;
+    NTSTATUS status;
+    int index;
+
+    if (!wine_appx_recovery_decode( get_req_data(), get_req_data_size(), &view ))
+        return STATUS_INVALID_PARAMETER;
+    if ((status = open_appx_catalog( user, &parent, &depth ))) return status;
+    catalog_exists = depth == ARRAY_SIZE(appx_catalog_path);
+    if (catalog_exists != !!(view.header.flags & WINE_APPX_RECOVERY_BEFORE_KEY))
+        return STATUS_TRANSACTIONAL_CONFLICT;
+    if (catalog_exists)
+    {
+        access = KEY_QUERY_VALUE | (commit ? KEY_SET_VALUE : 0);
+        if (!check_object_access( NULL, &parent->obj, &access )) return get_error();
+        catalog.key = parent;
+    }
+
+    if (prepare)
+        intent.after = (struct registry_value_image){REG_BINARY, get_req_data_size(), get_req_data(), true};
+    else
+        intent.before = (struct registry_value_image){REG_BINARY, get_req_data_size(), get_req_data(), true};
+    if (recovery)
+    {
+        access = KEY_QUERY_VALUE | KEY_SET_VALUE;
+        if (!check_object_access( NULL, &recovery->obj, &access )) return get_error();
+        prepared = find_value( recovery, appx_prepared, &index );
+        if (!registry_value_matches( prepared, &intent.before )) return STATUS_TRANSACTIONAL_CONFLICT;
+    }
+    else if (!prepare) return STATUS_TRANSACTIONAL_CONFLICT;
+
+    if (prepare || commit)
+        if ((status = validate_appx_catalog_image( &view ))) return status;
+
+    catalog.name = (struct unicode_str){view.name, view.header.name_size};
+    catalog.before = (struct registry_value_image){view.header.before_type, view.header.before_size, view.before,
+                                                  !!(view.header.flags & WINE_APPX_RECOVERY_BEFORE_VALUE)};
+    catalog.after = catalog.before;
+    if (commit)
+        catalog.after = (struct registry_value_image){REG_BINARY, view.header.after_size, view.after,
+                                                     !!(view.header.flags & WINE_APPX_RECOVERY_AFTER_VALUE)};
+
+    if (!recovery && (status = stage_appx_key( user, appx_recovery_key_name, &created, &intent.key ))) goto done;
+    if (!catalog_exists && catalog.after.present)
+    {
+        for (; depth < ARRAY_SIZE(appx_catalog_path); ++depth)
+        {
+            if ((status = stage_appx_key( parent, appx_catalog_path[depth], &created, &next ))) goto done;
+            parent = next;
+        }
+        catalog.key = parent;
+    }
+    status = publish_registry_pair( &catalog, &intent, publication );
+
+done:
+    finish_appx_keys( &created, *publication );
+    if (*publication == REGISTRY_PUBLISHED_SYNCED) make_clean( user );
+    return status;
+}
+
+DECL_HANDLER(package_registry_transaction)
+{
+    enum registry_publication publication = REGISTRY_UNPUBLISHED;
+    bool query = req->operation == APPX_REGISTRY_QUERY;
+    struct key *user, *recovery;
+    struct save_branch_info *branch;
+    struct token *token;
+    unsigned int access = KEY_QUERY_VALUE;
+    NTSTATUS status;
+    int index;
+
+    reply->cookie = APPX_REGISTRY_REPLY_COOKIE;
+    reply->publication = APPX_REGISTRY_UNPUBLISHED;
+    reply->state = 0;
+
+    if (req->operation > APPX_REGISTRY_RETIRE || (query && get_req_data_size()) || get_reply_max_size())
+    {
+        set_error( STATUS_INVALID_PARAMETER );
+        return;
+    }
+    token = current->token ? current->token : current->process->token;
+    if (!equal_sid( token_get_user( token ), &local_user_sid ))
+    {
+        set_error( STATUS_ACCESS_DENIED );
+        return;
+    }
+    if (!query) access |= KEY_CREATE_SUB_KEY;
+    if (!(user = get_hkey_obj( req->user, access ))) return;
+    if (!(branch = find_user_save_branch( user )) || branch->key != user)
+    {
+        status = STATUS_NOT_SUPPORTED;
+        goto done;
+    }
+
+    status = find_appx_child( user, appx_recovery_key_name, &recovery );
+    if (status) goto done;
+    if (query)
+    {
+        access = KEY_QUERY_VALUE;
+        if (!branch->checked_admitted) status = STATUS_NOT_SUPPORTED;
+        else if (recovery && !check_object_access( NULL, &recovery->obj, &access )) status = get_error();
+    }
+    else status = transact_appx_catalog( user, recovery, req, &publication );
+
+    if (!status || publication != REGISTRY_UNPUBLISHED)
+    {
+        /* Staged creations can change the object link. Refresh, and gate on
+         * any value named Prepared even if its type or layout is unknown. */
+        if (!(find_appx_child( user, appx_recovery_key_name, &recovery )) &&
+            recovery && find_value( recovery, appx_prepared, &index )) reply->state |= APPX_REGISTRY_HAS_INTENT;
+    }
+    if (branch->sync_pending) reply->state |= APPX_REGISTRY_NEEDS_SYNC;
+    if (publication == REGISTRY_PUBLISHED_UNSYNCED) reply->publication = APPX_REGISTRY_PUBLISHED_UNSYNCED;
+    else if (publication == REGISTRY_PUBLISHED_SYNCED) reply->publication = APPX_REGISTRY_PUBLISHED_SYNCED;
+
+done:
+    release_object( user );
+    set_error( status );
 }

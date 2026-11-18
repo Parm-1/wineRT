@@ -76,6 +76,7 @@ extern unsigned int token_access_check( struct token *token, const struct securi
                                         unsigned int *priv_count, const struct generic_map *mapping,
                                         unsigned int *granted_access, unsigned int *status );
 extern const struct acl *token_get_default_dacl( struct token *token );
+extern const struct sid *token_get_user( const struct token *token );
 extern const struct sid *token_get_owner( struct token *token );
 extern const struct sid *token_get_primary_group( struct token *token );
 extern unsigned int token_get_session_id( struct token *token );

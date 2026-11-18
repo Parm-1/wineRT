@@ -6345,6 +6345,37 @@ struct get_process_package_graph_reply
 };
 
 
+
+struct package_registry_transaction_request
+{
+    struct request_header __header;
+    obj_handle_t        user;
+    unsigned int        operation;
+    /* VARARG(record,appx_recovery); */
+    char __pad_20[4];
+};
+struct package_registry_transaction_reply
+{
+    struct reply_header __header;
+    unsigned int        cookie;
+    unsigned int        publication;
+    unsigned int        state;
+    char __pad_20[4];
+};
+
+#define APPX_REGISTRY_QUERY             0
+#define APPX_REGISTRY_PREPARE           1
+#define APPX_REGISTRY_COMMIT            2
+#define APPX_REGISTRY_RETIRE            3
+#define APPX_REGISTRY_UNPUBLISHED       0
+#define APPX_REGISTRY_PUBLISHED_UNSYNCED 1
+#define APPX_REGISTRY_PUBLISHED_SYNCED  2
+#define APPX_REGISTRY_HAS_INTENT        0x01
+#define APPX_REGISTRY_NEEDS_SYNC        0x02
+#define APPX_REGISTRY_REPLY_COOKIE      0x58505041
+#define APPX_RECOVERY_MAX_BYTES         (16u * 1024u * 1024u)
+
+
 enum request
 {
     REQ_new_process,
@@ -6660,6 +6691,7 @@ enum request
     REQ_get_token_package,
     REQ_set_fd_readonly,
     REQ_get_process_package_graph,
+    REQ_package_registry_transaction,
     REQ_NB_REQUESTS
 };
 
@@ -6980,6 +7012,7 @@ union generic_request
     struct get_token_package_request get_token_package_request;
     struct set_fd_readonly_request set_fd_readonly_request;
     struct get_process_package_graph_request get_process_package_graph_request;
+    struct package_registry_transaction_request package_registry_transaction_request;
 };
 union generic_reply
 {
@@ -7298,8 +7331,9 @@ union generic_reply
     struct get_token_package_reply get_token_package_reply;
     struct set_fd_readonly_reply set_fd_readonly_reply;
     struct get_process_package_graph_reply get_process_package_graph_reply;
+    struct package_registry_transaction_reply package_registry_transaction_reply;
 };
 
-#define SERVER_PROTOCOL_VERSION 983
+#define SERVER_PROTOCOL_VERSION 984
 
 #endif /* __WINE_WINE_SERVER_PROTOCOL_H */
