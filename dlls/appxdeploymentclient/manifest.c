@@ -22,6 +22,7 @@
 #include "appmodel.h"
 #include "bcrypt.h"
 #include "shlwapi.h"
+#include "winternl.h"
 #include "xmllite.h"
 #include "wine/appmodel.h"
 #include "wine/debug.h"
@@ -30,12 +31,21 @@
 WINE_DEFAULT_DEBUG_CHANNEL(appx);
 
 static const WCHAR manifest_namespace[] = L"http://schemas.microsoft.com/appx/manifest/foundation/windows10";
+static const WCHAR com_namespace[] = L"http://schemas.microsoft.com/appx/manifest/com/windows10";
 static const WCHAR phone_namespace[] = L"http://schemas.microsoft.com/appx/2014/phone/manifest";
 
 struct manifest_application
 {
     struct manifest_application *next;
     WCHAR *id, *executable, *entry_point;
+    BOOL extra_attributes;
+};
+
+struct manifest_com_server
+{
+    UINT32 owner;
+    GUID clsid;
+    WCHAR *executable, *arguments, *server_display_name, *class_display_name;
 };
 
 struct manifest_dependency
@@ -65,9 +75,11 @@ struct manifest
     PACKAGE_VERSION version;
     struct manifest_application *applications;
     struct manifest_dependency *dependencies;
+    struct manifest_com_server com_server;
     struct rb_tree ignored_namespaces;
     UINT32 application_count, dependency_count;
     BOOL framework, applications_present, capabilities_present, phone_identity_present;
+    BOOL equivalent_application_ids;
 };
 
 static void free_application( struct manifest_application *app )
@@ -106,6 +118,10 @@ static void free_manifest( struct manifest *manifest )
         manifest->dependencies = dependency->next;
         free_dependency( dependency );
     }
+    free( manifest->com_server.executable );
+    free( manifest->com_server.arguments );
+    free( manifest->com_server.server_display_name );
+    free( manifest->com_server.class_display_name );
     rb_destroy( &manifest->ignored_namespaces, free_manifest_namespace, NULL );
     free( manifest->name );
     free( manifest->publisher );
@@ -165,7 +181,7 @@ static BOOL is_manifest_schema_namespace( const WCHAR *uri, UINT len )
         L"http://schemas.microsoft.com/appx/2018/bundle",
         L"http://schemas.microsoft.com/appx/2019/bundle",
         L"http://schemas.microsoft.com/appx/manifest/cloudfiles/windows10",
-        L"http://schemas.microsoft.com/appx/manifest/com/windows10",
+        com_namespace,
         L"http://schemas.microsoft.com/appx/manifest/com/windows10/2",
         L"http://schemas.microsoft.com/appx/manifest/com/windows10/3",
         L"http://schemas.microsoft.com/appx/manifest/com/windows10/4",
@@ -477,8 +493,32 @@ static HRESULT read_identity( IXmlReader *reader, struct manifest *manifest )
     return APPX_E_INVALID_MANIFEST;
 }
 
-static HRESULT read_application( IXmlReader *reader, struct manifest *manifest )
+/* Attributes in the admitted shape are unqualified. Namespace declarations
+ * can appear on any element and do not contribute declaration fields. */
+static HRESULT check_attributes( IXmlReader *reader, const WCHAR *const *allowed, unsigned int count )
 {
+    const WCHAR *name, *ns;
+    UINT name_len, ns_len, i;
+    HRESULT hr, move_hr;
+
+    for (hr = IXmlReader_MoveToFirstAttribute( reader ); hr == S_OK; hr = IXmlReader_MoveToNextAttribute( reader ))
+    {
+        if (FAILED(hr = IXmlReader_GetLocalName( reader, &name, &name_len )) ||
+            FAILED(hr = IXmlReader_GetNamespaceUri( reader, &ns, &ns_len ))) break;
+        if (xml_string_equal( ns, ns_len, L"http://www.w3.org/2000/xmlns/" )) continue;
+        for (i = 0; i < count; ++i)
+            if (xml_string_equal( name, name_len, allowed[i] )) break;
+        if (i == count) hr = E_NOTIMPL;
+        else if (ns_len) hr = APPX_E_INVALID_MANIFEST;
+        if (FAILED(hr)) break;
+    }
+    move_hr = IXmlReader_MoveToElement( reader );
+    return FAILED(hr) ? hr : FAILED(move_hr) ? move_hr : S_OK;
+}
+
+static HRESULT read_application( IXmlReader *reader, struct manifest *manifest, struct manifest_application **owner )
+{
+    static const WCHAR *const attributes[] = {L"Id", L"Executable", L"EntryPoint"};
     struct manifest_application *app, **tail;
     HRESULT hr;
 
@@ -499,13 +539,22 @@ static HRESULT read_application( IXmlReader *reader, struct manifest *manifest )
         goto failed;
     }
     for (tail = &manifest->applications; *tail; tail = &(*tail)->next)
+    {
         if (!wcscmp( (*tail)->id, app->id ))
         {
             hr = APPX_E_INVALID_MANIFEST;
             goto failed;
         }
+        if (manifest->application_count < WINE_PACKAGE_V4_MAX_APPLICATIONS && !manifest->equivalent_application_ids &&
+            wine_package_names_equal( (*tail)->id, app->id ))
+            manifest->equivalent_application_ids = TRUE;
+    }
+    /* An extension owner with additional launch attributes is outside this
+     * slice. Keep ordinary application attribute handling as before. */
+    app->extra_attributes = FAILED(check_attributes( reader, attributes, ARRAY_SIZE(attributes) ));
     *tail = app;
     ++manifest->application_count;
+    *owner = IXmlReader_IsEmptyElement( reader ) ? NULL : app;
     return S_OK;
 
 failed:
@@ -583,11 +632,165 @@ done:
     return hr;
 }
 
+static HRESULT read_com_server( IXmlReader *reader, struct manifest_com_server *server )
+{
+    static const WCHAR *const attributes[] = {L"Executable", L"Arguments", L"DisplayName"};
+    HRESULT hr;
+
+    if (FAILED(hr = read_attribute( reader, L"Executable", TRUE, &server->executable )) ||
+        FAILED(hr = read_attribute( reader, L"Arguments", FALSE, &server->arguments )) ||
+        FAILED(hr = read_attribute( reader, L"DisplayName", FALSE, &server->server_display_name ))) return hr;
+    if (!wine_package_valid_executable( server->executable ) ||
+        (server->arguments && !wine_package_valid_com_arguments( server->arguments )) ||
+        (server->server_display_name && !wine_package_valid_com_display_name( server->server_display_name )))
+        return APPX_E_INVALID_MANIFEST;
+    return check_attributes( reader, attributes, ARRAY_SIZE(attributes) );
+}
+
+static HRESULT read_com_class( IXmlReader *reader, struct manifest_com_server *server )
+{
+    static const WCHAR *const attributes[] = {L"Id", L"DisplayName"};
+    UNICODE_STRING guid;
+    WCHAR bracketed[39], *id;
+    HRESULT hr;
+
+    hr = read_attribute( reader, L"Id", TRUE, &id );
+    if (SUCCEEDED(hr))
+    {
+        if (wcslen( id ) != 36) hr = APPX_E_INVALID_MANIFEST;
+        else
+        {
+            bracketed[0] = L'{';
+            memcpy( bracketed + 1, id, 36 * sizeof(WCHAR) );
+            bracketed[37] = L'}';
+            bracketed[38] = 0;
+            RtlInitUnicodeString( &guid, bracketed );
+            if (RtlGUIDFromString( &guid, &server->clsid )) hr = APPX_E_INVALID_MANIFEST;
+        }
+    }
+    free( id );
+    if (FAILED(hr)) return hr;
+    if (FAILED(hr = read_attribute( reader, L"DisplayName", FALSE, &server->class_display_name ))) return hr;
+    if (server->class_display_name && !wine_package_valid_com_display_name( server->class_display_name ))
+        return APPX_E_INVALID_MANIFEST;
+    return check_attributes( reader, attributes, ARRAY_SIZE(attributes) );
+}
+
+enum application_extension_depth
+{
+    APPLICATION_DEPTH = 2,
+    EXTENSIONS_DEPTH,
+    EXTENSION_DEPTH,
+    COM_SERVER_DEPTH,
+    EXE_SERVER_DEPTH,
+    COM_CLASS_DEPTH,
+};
+
+struct application_extensions
+{
+    struct manifest_application *owner;
+    UINT last_depth;
+    BOOL open;
+};
+
+static HRESULT read_application_extensions( IXmlReader *reader, XmlNodeType type, struct manifest *manifest,
+                                            struct application_extensions *extensions )
+{
+    static const WCHAR *const names[] = {L"Extension", L"ComServer", L"ExeServer", L"Class"};
+    static const WCHAR *const category_attr[] = {L"Category"};
+    const WCHAR *name, *ns, *text;
+    UINT name_len, ns_len, depth, len, i;
+    WCHAR *category;
+    HRESULT hr;
+
+    if (type != XmlNodeType_Element && type != XmlNodeType_EndElement)
+    {
+        if (!extensions->open) return S_FALSE;
+        if (type == XmlNodeType_Text || type == XmlNodeType_CDATA || type == XmlNodeType_Whitespace)
+        {
+            if (FAILED(hr = IXmlReader_GetValue( reader, &text, &len ))) return hr;
+            for (i = 0; i < len; ++i) if (!xml_space( text[i] )) return APPX_E_INVALID_MANIFEST;
+        }
+        return S_OK;
+    }
+    if (FAILED(hr = IXmlReader_GetDepth( reader, &depth ))) return hr;
+    if (type == XmlNodeType_EndElement)
+    {
+        /* XmlLite counts the closing element until the next read. */
+        if (!depth) return APPX_E_INVALID_MANIFEST;
+        --depth;
+        if (depth == APPLICATION_DEPTH) extensions->owner = NULL;
+        if (!extensions->open) return S_FALSE;
+        /* Every node except Class must have reached its required child. */
+        if (depth < COM_CLASS_DEPTH && extensions->last_depth <= depth) return APPX_E_INVALID_MANIFEST;
+        if (depth == EXTENSIONS_DEPTH) extensions->open = FALSE;
+        return S_OK;
+    }
+    if (FAILED(hr = IXmlReader_GetLocalName( reader, &name, &name_len )) ||
+        FAILED(hr = IXmlReader_GetNamespaceUri( reader, &ns, &ns_len ))) return hr;
+    if (!extensions->open)
+    {
+        if (depth <= APPLICATION_DEPTH) return S_FALSE;
+        if (!xml_string_equal( name, name_len, L"Extensions" ))
+            return xml_string_equal( ns, ns_len, com_namespace ) ? APPX_E_INVALID_MANIFEST : S_FALSE;
+        if (depth != EXTENSIONS_DEPTH || !extensions->owner || extensions->last_depth ||
+            !xml_string_equal( ns, ns_len, manifest_namespace ) || IXmlReader_IsEmptyElement( reader ))
+            return APPX_E_INVALID_MANIFEST;
+        if (FAILED(hr = check_attributes( reader, NULL, 0 ))) return hr;
+        extensions->open = TRUE;
+        extensions->last_depth = depth;
+        return S_OK;
+    }
+
+    if (!xml_string_equal( ns, ns_len, com_namespace ))
+    {
+        if (depth == EXTENSION_DEPTH && xml_string_equal( name, name_len, L"Extension" ) &&
+            is_manifest_schema_namespace( ns, ns_len )) return E_NOTIMPL;
+        if (depth == EXE_SERVER_DEPTH &&
+            xml_string_equal( ns, ns_len, L"http://schemas.microsoft.com/appx/manifest/com/windows10/3" ))
+            return E_NOTIMPL;
+        return APPX_E_INVALID_MANIFEST;
+    }
+    if (depth == EXE_SERVER_DEPTH &&
+        (xml_string_equal( name, name_len, L"SurrogateServer" ) || xml_string_equal( name, name_len, L"TreatAsClass" ) ||
+         xml_string_equal( name, name_len, L"ProgId" ))) return E_NOTIMPL;
+    if (depth == COM_CLASS_DEPTH + 1 &&
+        (xml_string_equal( name, name_len, L"ImplementedCategories" ) || xml_string_equal( name, name_len, L"Conversion" ) ||
+         xml_string_equal( name, name_len, L"DataFormats" ) || xml_string_equal( name, name_len, L"MiscStatus" ) ||
+         xml_string_equal( name, name_len, L"Verbs" ) || xml_string_equal( name, name_len, L"DefaultIcon" ) ||
+         xml_string_equal( name, name_len, L"ToolboxBitmap32" ))) return E_NOTIMPL;
+    if (depth < EXTENSION_DEPTH || depth > COM_CLASS_DEPTH ||
+        !xml_string_equal( name, name_len, names[depth - EXTENSION_DEPTH] )) return APPX_E_INVALID_MANIFEST;
+    if (depth <= extensions->last_depth) return depth == COM_SERVER_DEPTH ? APPX_E_INVALID_MANIFEST : E_NOTIMPL;
+    if (depth != extensions->last_depth + 1 || (depth < COM_CLASS_DEPTH && IXmlReader_IsEmptyElement( reader )))
+        return APPX_E_INVALID_MANIFEST;
+    extensions->last_depth = depth;
+    switch (depth)
+    {
+    case EXTENSION_DEPTH:
+        hr = read_attribute( reader, L"Category", TRUE, &category );
+        if (SUCCEEDED(hr) && wcscmp( category, L"windows.comServer" ))
+            hr = !wcscmp( category, L"windows.comInterface" ) ? E_NOTIMPL : APPX_E_INVALID_MANIFEST;
+        free( category );
+        if (FAILED(hr)) return hr;
+        if (extensions->owner->extra_attributes || manifest->com_server.executable) return E_NOTIMPL;
+        manifest->com_server.owner = manifest->application_count - 1;
+        return check_attributes( reader, category_attr, ARRAY_SIZE(category_attr) );
+    case COM_SERVER_DEPTH:
+        return check_attributes( reader, NULL, 0 );
+    case EXE_SERVER_DEPTH:
+        return read_com_server( reader, &manifest->com_server );
+    case COM_CLASS_DEPTH:
+        return read_com_class( reader, &manifest->com_server );
+    }
+    return APPX_E_INVALID_MANIFEST;
+}
+
 enum manifest_section { SECTION_NONE, SECTION_APPLICATIONS, SECTION_DEPENDENCIES, SECTION_PROPERTIES };
 
 static HRESULT read_element( IXmlReader *reader, struct manifest *manifest,
                              BOOL *root, enum manifest_section *section, BOOL *dependency_open,
-                             BOOL *phone_open )
+                             BOOL *phone_open, struct application_extensions *extensions )
 {
     const WCHAR *name, *ns;
     UINT name_len, ns_len;
@@ -636,11 +839,15 @@ static HRESULT read_element( IXmlReader *reader, struct manifest *manifest,
                  !xml_string_equal( name, name_len, L"Capabilities" ))
             return E_NOTIMPL;
     }
+    else if (xml_string_equal( ns, ns_len, com_namespace ) ||
+             (xml_string_equal( ns, ns_len, manifest_namespace ) && xml_string_equal( name, name_len, L"Extensions" )))
+        return APPX_E_INVALID_MANIFEST;
     else if (depth == 2 && *section == SECTION_APPLICATIONS)
     {
         if (!xml_string_equal( ns, ns_len, manifest_namespace ) ||
             !xml_string_equal( name, name_len, L"Application" )) return APPX_E_INVALID_MANIFEST;
-        return read_application( reader, manifest );
+        extensions->last_depth = 0;
+        return read_application( reader, manifest, &extensions->owner );
     }
     else if (depth == 2 && *section == SECTION_DEPENDENCIES)
     {
@@ -657,7 +864,6 @@ static HRESULT read_element( IXmlReader *reader, struct manifest *manifest,
             return E_NOTIMPL;
         }
     }
-    else if (*section == SECTION_APPLICATIONS && xml_string_equal( name, name_len, L"Extensions" )) return E_NOTIMPL;
     return S_OK;
 }
 
@@ -726,6 +932,7 @@ static HRESULT read_manifest( IXmlReader *reader, struct manifest *manifest, HRE
 {
     enum manifest_section section = SECTION_NONE;
     struct framework_value framework = {0};
+    struct application_extensions extensions = {0};
     HRESULT hr, validation = S_OK;
     BOOL root = FALSE, dependency_open = FALSE, phone_open = FALSE, ignored;
     UINT depth, ignored_elements = 0;
@@ -740,7 +947,7 @@ static HRESULT read_manifest( IXmlReader *reader, struct manifest *manifest, HRE
             else if (type == XmlNodeType_EndElement) --ignored_elements;
             continue;
         }
-        if (type == XmlNodeType_Element && root)
+        if (type == XmlNodeType_Element && root && !extensions.open)
         {
             validation = is_ignored_namespace( reader, manifest, &ignored );
             if (FAILED(validation)) continue;
@@ -752,6 +959,16 @@ static HRESULT read_manifest( IXmlReader *reader, struct manifest *manifest, HRE
                     if (depth == 1) section = SECTION_NONE;
                     if (!IXmlReader_IsEmptyElement( reader )) ignored_elements = 1;
                 }
+                continue;
+            }
+        }
+        if (section == SECTION_APPLICATIONS)
+        {
+            hr = read_application_extensions( reader, type, manifest, &extensions );
+            if (hr != S_FALSE)
+            {
+                if (hr == E_OUTOFMEMORY) return hr;
+                validation = hr;
                 continue;
             }
         }
@@ -771,7 +988,7 @@ static HRESULT read_manifest( IXmlReader *reader, struct manifest *manifest, HRE
         }
         validation = read_framework( reader, type, section, &framework, manifest );
         if (SUCCEEDED(validation) && type == XmlNodeType_Element)
-            validation = read_element( reader, manifest, &root, &section, &dependency_open, &phone_open );
+            validation = read_element( reader, manifest, &root, &section, &dependency_open, &phone_open, &extensions );
         if (validation == E_OUTOFMEMORY) return validation;
     }
     /* Report a malformed XML document before a schema error in an earlier node.
@@ -794,6 +1011,13 @@ static HRESULT read_manifest( IXmlReader *reader, struct manifest *manifest, HRE
         }
     }
     else if (!manifest->application_count) return APPX_E_INVALID_MANIFEST;
+    if (manifest->com_server.executable)
+    {
+        if (manifest->architecture != PROCESSOR_ARCHITECTURE_AMD64) return E_NOTIMPL;
+        /* The application table in V4 assigns each case-insensitive ID a single owner. */
+        if (manifest->application_count > WINE_PACKAGE_V4_MAX_APPLICATIONS || manifest->equivalent_application_ids)
+            return APPX_E_INVALID_MANIFEST;
+    }
     return S_OK;
 }
 
@@ -834,6 +1058,8 @@ HRESULT package_manifest_read( const WCHAR *filename, WCHAR **full_name, struct 
     struct manifest manifest = {0};
     struct wine_package_dependency *dependencies = NULL;
     struct manifest_dependency *dependency;
+    struct wine_package_extension *extension = NULL;
+    const struct manifest_com_server *server = &manifest.com_server;
     struct wine_package_data *data;
     struct manifest_application *app;
     IXmlReader *reader = NULL;
@@ -869,8 +1095,15 @@ HRESULT package_manifest_read( const WCHAR *filename, WCHAR **full_name, struct 
               manifest.architecture_name, manifest.resource_id, id );
     size = offsetof(struct wine_package_data, applications) +
            (manifest.framework ? sizeof(UINT32) : (UINT64)manifest.application_count * sizeof(data->applications[0]));
-    if (manifest.dependency_count)
+    if (manifest.dependency_count || server->executable)
         size += sizeof(UINT32) + (UINT64)manifest.dependency_count * sizeof(*dependencies);
+    if (server->executable)
+    {
+        size += sizeof(*extension) + (wcslen( server->executable ) + 1) * sizeof(WCHAR);
+        if (server->arguments) size += (wcslen( server->arguments ) + 1) * sizeof(WCHAR);
+        if (server->server_display_name) size += (wcslen( server->server_display_name ) + 1) * sizeof(WCHAR);
+        if (server->class_display_name) size += (wcslen( server->class_display_name ) + 1) * sizeof(WCHAR);
+    }
     size += (wcslen( manifest.name ) + wcslen( manifest.publisher ) + wcslen( id ) +
              wcslen( manifest.resource_id ) + wcslen( path ) + 5) * sizeof(WCHAR);
     for (app = manifest.applications; app; app = app->next)
@@ -889,6 +1122,7 @@ HRESULT package_manifest_read( const WCHAR *filename, WCHAR **full_name, struct 
         goto done;
     }
     if (manifest.framework) data->format = WINE_PACKAGE_DATA_VERSION_2;
+    else if (server->executable) data->format = WINE_PACKAGE_DATA_VERSION_4;
     else if (manifest.dependency_count) data->format = WINE_PACKAGE_DATA_VERSION_3;
     else data->format = WINE_PACKAGE_DATA_VERSION;
     data->size = size;
@@ -903,12 +1137,17 @@ HRESULT package_manifest_read( const WCHAR *filename, WCHAR **full_name, struct 
         offset += sizeof(flags);
     }
     else offset += manifest.application_count * sizeof(data->applications[0]);
-    if (manifest.dependency_count)
+    if (wine_package_has_dependency_table( data ))
     {
         memcpy( (BYTE *)data + offset, &manifest.dependency_count, sizeof(manifest.dependency_count) );
         offset += sizeof(manifest.dependency_count);
         dependencies = (struct wine_package_dependency *)((BYTE *)data + offset);
         offset += manifest.dependency_count * sizeof(*dependencies);
+    }
+    if (server->executable)
+    {
+        extension = (struct wine_package_extension *)((BYTE *)data + offset);
+        offset += sizeof(*extension);
     }
     data->name = append_string( data, &offset, manifest.name );
     data->publisher = append_string( data, &offset, manifest.publisher );
@@ -927,6 +1166,19 @@ HRESULT package_manifest_read( const WCHAR *filename, WCHAR **full_name, struct 
         dependencies[i].publisher = append_string( data, &offset, dependency->publisher );
         dependencies[i].minimum_version_low = dependency->minimum_version.Version;
         dependencies[i].minimum_version_high = dependency->minimum_version.Version >> 32;
+    }
+    if (extension)
+    {
+        extension->type = WINE_PACKAGE_EXTENSION_COM_EXE_SERVER;
+        extension->application_index = server->owner;
+        extension->application_id = data->applications[server->owner].id;
+        extension->clsid = server->clsid;
+        extension->executable = append_string( data, &offset, server->executable );
+        if (server->arguments) extension->arguments = append_string( data, &offset, server->arguments );
+        if (server->server_display_name)
+            extension->server_display_name = append_string( data, &offset, server->server_display_name );
+        if (server->class_display_name)
+            extension->class_display_name = append_string( data, &offset, server->class_display_name );
     }
     *out = data;
     hr = S_OK;

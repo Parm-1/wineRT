@@ -580,7 +580,7 @@ static HRESULT package_init_dependencies( struct package *impl, const struct win
     struct dependency_state *state;
     LONG status;
 
-    if (graph ? graph->count == 1 : data->format != WINE_PACKAGE_DATA_VERSION_3) return S_OK;
+    if (graph ? graph->count == 1 : !wine_package_has_dependencies( data )) return S_OK;
     if (!(state = calloc( 1, sizeof(*state) ))) return E_OUTOFMEMORY;
     state->ref = 1;
     impl->dependencies = state;
