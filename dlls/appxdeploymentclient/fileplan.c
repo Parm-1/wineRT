@@ -539,12 +539,7 @@ static NTSTATUS describe_package_recovery( HKEY user, HANDLE root, void *data, d
     }
     SERVER_END_REQ;
 
-    if (status)
-    {
-        if (cookie == APPX_REGISTRY_REPLY_COOKIE && status == STATUS_NOT_SUPPORTED &&
-            (value.state & APPX_REGISTRY_HAS_INTENT)) return STATUS_RETRY;
-        return status;
-    }
+    if (status) return status;
     if (cookie != APPX_REGISTRY_REPLY_COOKIE || (value.state & ~(APPX_REGISTRY_HAS_INTENT | APPX_REGISTRY_NEEDS_SYNC)) ||
         value.count > APPX_FILE_PLAN_MAX_ENTRIES || value.has_outside > 1 || value.path_size > PACKAGE_RECOVERY_PATH_BYTES ||
         value.path_size % sizeof(WCHAR)) return STATUS_DATA_ERROR;
