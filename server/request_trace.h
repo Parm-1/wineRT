@@ -3645,6 +3645,7 @@ static void dump_rollback_appx_file_transaction_reply( const struct rollback_app
 static void dump_describe_appx_file_transaction_request( const struct describe_appx_file_transaction_request *req )
 {
     fprintf( stderr, " user=%04x", req->user );
+    fprintf( stderr, ", root=%04x", req->root );
 }
 
 static void dump_describe_appx_file_transaction_reply( const struct describe_appx_file_transaction_reply *req )
@@ -3653,7 +3654,9 @@ static void dump_describe_appx_file_transaction_reply( const struct describe_app
     fprintf( stderr, ", state=%08x", req->state );
     fprintf( stderr, ", count=%08x", req->count );
     fprintf( stderr, ", has_outside=%08x", req->has_outside );
-    dump_varargs_appx_recovery( ", path=", cur_size );
+    fprintf( stderr, ", path_size=%u", req->path_size );
+    fprintf( stderr, ", root_access=%08x", req->root_access );
+    dump_varargs_appx_recovery( ", data=", cur_size );
 }
 
 typedef void (*dump_func)( const void *req );

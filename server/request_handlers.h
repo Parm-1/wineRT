@@ -2464,9 +2464,12 @@ C_ASSERT( offsetof(struct rollback_appx_file_transaction_reply, publication) == 
 C_ASSERT( offsetof(struct rollback_appx_file_transaction_reply, state) == 16 );
 C_ASSERT( sizeof(struct rollback_appx_file_transaction_reply) == 24 );
 C_ASSERT( offsetof(struct describe_appx_file_transaction_request, user) == 12 );
-C_ASSERT( sizeof(struct describe_appx_file_transaction_request) == 16 );
+C_ASSERT( offsetof(struct describe_appx_file_transaction_request, root) == 16 );
+C_ASSERT( sizeof(struct describe_appx_file_transaction_request) == 24 );
 C_ASSERT( offsetof(struct describe_appx_file_transaction_reply, cookie) == 8 );
 C_ASSERT( offsetof(struct describe_appx_file_transaction_reply, state) == 12 );
 C_ASSERT( offsetof(struct describe_appx_file_transaction_reply, count) == 16 );
 C_ASSERT( offsetof(struct describe_appx_file_transaction_reply, has_outside) == 20 );
-C_ASSERT( sizeof(struct describe_appx_file_transaction_reply) == 24 );
+C_ASSERT( offsetof(struct describe_appx_file_transaction_reply, path_size) == 24 );
+C_ASSERT( offsetof(struct describe_appx_file_transaction_reply, root_access) == 28 );
+C_ASSERT( sizeof(struct describe_appx_file_transaction_reply) == 32 );

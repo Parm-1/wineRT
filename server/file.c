@@ -2262,6 +2262,7 @@ struct package_file_record_entry
 C_ASSERT( sizeof(struct package_file_identity) == 148 );
 C_ASSERT( sizeof(struct package_file_record_header) == 168 );
 C_ASSERT( sizeof(struct package_file_record_entry) == 188 );
+C_ASSERT( sizeof(struct appx_reopen_entry) == 16 );
 
 struct package_file_record_entry_view
 {
@@ -2459,23 +2460,6 @@ static bool match_package_file_record_path( const struct package_file_record_vie
     return true;
 }
 
-bool describe_package_file_record( const void *record, data_size_t size, const WCHAR *catalog_path,
-                                   size_t path_length, unsigned int *count, unsigned int *has_outside )
-{
-    struct package_file_record_view decoded;
-    struct package_drive_binding drive;
-
-    if (!read_package_file_record( record, size, &decoded ))
-    {
-        set_error( STATUS_DATA_ERROR );
-        return false;
-    }
-    if (!match_package_file_record_path( &decoded, catalog_path, path_length, &drive )) return false;
-    *count = decoded.header.count;
-    *has_outside = decoded.header.has_outside;
-    return true;
-}
-
 struct package_file_restore
 {
     struct package_file_image original;
@@ -2552,6 +2536,101 @@ failed:
     free( live_fallback );
     release_package_file_preparation( &file );
     return false;
+}
+
+struct package_reopen_item
+{
+    struct appx_reopen_entry entry;
+    const char *path;
+    unsigned int path_size;
+};
+
+static int compare_package_reopen_items( const void *left, const void *right )
+{
+    const struct package_reopen_item *a = left, *b = right;
+    int order;
+
+    if (a->entry.parent != b->entry.parent) return a->entry.parent < b->entry.parent ? -1 : 1;
+    order = memcmp( a->path, b->path, min( a->path_size, b->path_size ) );
+    if (order) return order;
+    return (a->path_size > b->path_size) - (a->path_size < b->path_size);
+}
+
+static struct appx_reopen_entry *get_package_reopen_entries( const struct package_file_record_view *record )
+{
+    const unsigned int count = record->header.count;
+    struct appx_file_plan_cursor cursor = record->entries;
+    struct package_file_record_entry_view view;
+    struct appx_reopen_entry *entries = NULL;
+    struct package_reopen_item *items;
+    unsigned int i;
+
+    if (!(items = mem_alloc( count * sizeof(*items) ))) return NULL;
+    for (i = 0; i < count; ++i)
+    {
+        if (!read_package_record_entry( &cursor, &view ))
+        {
+            set_error( STATUS_DATA_ERROR );
+            goto done;
+        }
+        items[i] = (struct package_reopen_item)
+        {
+            { i, view.entry.parent, view.entry.flags, package_file_plan_access( view.entry.flags, !!view.entry.after_size ) },
+            view.path, view.entry.path_size
+        };
+    }
+    qsort( items + 1, count - 1, sizeof(*items), compare_package_reopen_items );
+    if ((entries = mem_alloc( count * sizeof(*entries) )))
+        for (i = 0; i < count; ++i) entries[i] = items[i].entry;
+
+done:
+    free( items );
+    return entries;
+}
+
+bool describe_package_file_record( const void *record, data_size_t size, const WCHAR *catalog_path,
+                                   size_t path_length, obj_handle_t root, unsigned int *count,
+                                   unsigned int *has_outside, unsigned int *root_access,
+                                   struct appx_reopen_entry **entries )
+{
+    struct package_file_record_view decoded;
+    struct package_file_record_entry_view view;
+    struct package_file_restore restore;
+    struct package_drive_binding drive;
+    struct appx_file_plan_cursor cursor;
+    struct appx_reopen_entry *topology = NULL;
+    struct package_file_tree *tree;
+    bool valid;
+
+    if (!read_package_file_record( record, size, &decoded ))
+    {
+        set_error( STATUS_DATA_ERROR );
+        return false;
+    }
+    if (!match_package_file_record_path( &decoded, catalog_path, path_length, &drive )) return false;
+    cursor = decoded.entries;
+    if (!read_package_record_entry( &cursor, &view ))
+    {
+        set_error( STATUS_DATA_ERROR );
+        return false;
+    }
+    if (root)
+    {
+        /* Do not describe descendants until the caller has reopened the
+         * saved root with its ordinary Windows rights on the same drive. */
+        if (!(tree = alloc_package_file_tree( 1 ))) return false;
+        tree->drive = drive;
+        valid = prepare_package_file_restore( &view, root, &tree->entries[0].file, &restore ) &&
+                verify_package_tree_drive( tree, false );
+        release_package_file_tree( tree );
+        if (!valid || !(topology = get_package_reopen_entries( &decoded ))) return false;
+    }
+
+    *count = decoded.header.count;
+    *has_outside = decoded.header.has_outside;
+    *root_access = package_file_plan_access( view.entry.flags, !!view.entry.after_size );
+    *entries = topology;
+    return true;
 }
 
 /* The caller owns the admitted private record throughout this dispatch,
