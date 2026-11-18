@@ -147,6 +147,7 @@ struct save_branch_info
 {
     struct key  *key;
     const char  *filename;
+    bool         load_incomplete;
     bool         checked_admitted;
     bool         checked_adopted;
     bool         sync_pending;
@@ -1783,7 +1784,7 @@ static void load_registry( struct key *key, obj_handle_t handle )
 /* load one of the initial registry files */
 static int load_init_registry_from_file( const char *filename, struct key *key )
 {
-    bool user_hive = !strcmp( filename, "user.reg" ), admitted = false;
+    bool user_hive = !strcmp( filename, "user.reg" ), admitted = false, loaded = false;
     struct save_branch_info *branch;
     struct stat before, opened, after;
     struct key *recovery;
@@ -1803,11 +1804,12 @@ static int load_init_registry_from_file( const char *filename, struct key *key )
             fprintf( stderr, "%s is not a valid registry file\n", filename );
             return 1;
         }
-        admitted = ordinary && valid && stat_registry_target( filename, &after ) == 1 &&
+        loaded = valid;
+        admitted = ordinary && loaded && stat_registry_target( filename, &after ) == 1 &&
                    opened.st_dev == after.st_dev && opened.st_ino == after.st_ino;
     }
     else if (!target && errno == ENOENT)
-        admitted = true;
+        admitted = loaded = true;
 
     assert( save_branch_count < MAX_SAVE_BRANCH_INFO );
 
@@ -1819,6 +1821,9 @@ static int load_init_registry_from_file( const char *filename, struct key *key )
     if (user_hive)
     {
         recovery = find_subkey( key, appx_recovery_key_name, &index );
+        /* A partial load may have failed before reaching the adoption key.
+         * Never replace the unreadable prior user hive with that partial image. */
+        branch->load_incomplete = !loaded;
         branch->checked_adopted = recovery != NULL;
         branch->checked_admitted = admitted &&
             (!recovery || !(recovery->flags & (KEY_VOLATILE | KEY_DELETED | KEY_SYMLINK | KEY_PREDEF)));
@@ -2458,6 +2463,11 @@ done:
 
 static bool save_registered_branch( struct save_branch_info *branch )
 {
+    if (branch->load_incomplete)
+    {
+        errno = EIO;
+        return false;
+    }
     if (!branch->checked_adopted) return save_branch( branch->key, branch->filename );
     if (!branch->checked_admitted)
     {
@@ -2940,9 +2950,14 @@ static NTSTATUS transact_appx_catalog( struct key *user, struct key *recovery,
         return STATUS_TRANSACTIONAL_CONFLICT;
     if (catalog_exists)
     {
-        access = KEY_QUERY_VALUE | (commit ? KEY_SET_VALUE : 0);
+        access = KEY_QUERY_VALUE | (prepare || commit ? KEY_SET_VALUE : 0);
         if (!check_object_access( NULL, &parent->obj, &access )) return get_error();
         catalog.key = parent;
+    }
+    else if (prepare && (view.header.flags & WINE_APPX_RECOVERY_AFTER_VALUE))
+    {
+        access = KEY_CREATE_SUB_KEY;
+        if (!check_object_access( NULL, &parent->obj, &access )) return get_error();
     }
 
     if (prepare)
