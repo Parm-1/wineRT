@@ -2350,7 +2350,7 @@ struct package_file_record_entry
     struct package_file_identity identity;
 };
 
-C_ASSERT( sizeof(struct package_file_identity) == 148 );
+C_ASSERT( sizeof(struct package_file_identity) == APPX_FILE_CONTAINED_ANCHOR_SIZE );
 C_ASSERT( sizeof(struct package_file_record_header) == 168 );
 C_ASSERT( sizeof(struct package_file_record_entry) == 188 );
 C_ASSERT( sizeof(struct appx_reopen_entry) == 16 );
@@ -2499,7 +2499,8 @@ static bool read_package_record_entry( struct appx_file_plan_cursor *cursor,
 /* Validate the complete record before returning any slices. The replay
  * consumer must still compare every identity, mode and applicable live
  * image against this record before attempting to restore anything. */
-static bool read_package_file_record( const void *data, data_size_t size, struct package_file_record_view *view )
+static bool read_package_file_record( const void *data, data_size_t size, struct package_file_record_view *view,
+                                      unsigned char *directories, unsigned int capacity )
 {
     struct package_file_record_view decoded = {0};
     struct package_file_record_header *header = &decoded.header;
@@ -2518,6 +2519,7 @@ static bool read_package_file_record( const void *data, data_size_t size, struct
         header->path_size > APPX_FILE_PLAN_MAX_PATH ||
         !appx_file_plan_take( &cursor, header->path_size, &decoded.path ) ||
         memchr( decoded.path, 0, header->path_size )) return false;
+    if (directories && header->count > capacity) return false;
     if (header->has_outside &&
         (!read_package_record_entry( &cursor, &decoded.outside ) ||
          decoded.outside.entry.parent != APPX_FILE_PLAN_NO_PARENT ||
@@ -2530,6 +2532,11 @@ static bool read_package_file_record( const void *data, data_size_t size, struct
         if (i ? (file.entry.parent >= i || !file.entry.path_size) :
                 (file.entry.parent != APPX_FILE_PLAN_NO_PARENT || file.entry.path_size ||
                  !(file.entry.flags & APPX_FILE_PLAN_DIRECTORY))) return false;
+        if (directories)
+        {
+            if (i && !directories[file.entry.parent]) return false;
+            directories[i] = !!(file.entry.flags & APPX_FILE_PLAN_DIRECTORY);
+        }
     }
     if (cursor.remaining) return false;
     *view = decoded;
@@ -2548,6 +2555,24 @@ static bool match_package_file_record_path( const struct package_file_record_vie
         return false;
     }
     drive->identity = record->header.anchor;
+    return true;
+}
+
+bool inspect_contained_package_file_record( const void *record, data_size_t size, const WCHAR *catalog_path,
+                                            size_t path_length, unsigned char *directories, unsigned int capacity,
+                                            unsigned int *count )
+{
+    struct package_file_record_view decoded;
+    struct package_drive_binding drive;
+
+    if (!directories || !read_package_file_record( record, size, &decoded, directories, capacity ) ||
+        !valid_package_file_drive_anchor( &decoded.header.anchor ))
+    {
+        set_error( STATUS_DATA_ERROR );
+        return false;
+    }
+    if (!match_package_file_record_path( &decoded, catalog_path, path_length, &drive )) return false;
+    *count = decoded.header.count;
     return true;
 }
 
@@ -2693,7 +2718,7 @@ bool describe_package_file_record( const void *record, data_size_t size, const W
     struct package_file_tree *tree;
     bool valid;
 
-    if (!read_package_file_record( record, size, &decoded ))
+    if (!read_package_file_record( record, size, &decoded, NULL, 0 ))
     {
         set_error( STATUS_DATA_ERROR );
         return false;
@@ -2750,7 +2775,7 @@ static struct package_tree_restore *prepare_package_tree_restore( const void *re
     struct package_tree_restore *restore;
     unsigned int i;
 
-    if (!read_package_file_record( record, size, &decoded ))
+    if (!read_package_file_record( record, size, &decoded, NULL, 0 ))
     {
         set_error( STATUS_DATA_ERROR );
         return NULL;
