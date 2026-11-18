@@ -2147,11 +2147,31 @@ static struct package_file_tree *alloc_package_file_tree( unsigned int count )
     return tree;
 }
 
+struct package_tree_edge
+{
+    const char *path;
+    unsigned int path_size, flags, depth;
+};
+
+static bool get_package_tree_edge_offset( const struct package_tree_edge *parent, const char *path,
+                                          unsigned int path_size, unsigned int *offset )
+{
+    unsigned int start = parent->path_size ? parent->path_size + 1 : 0;
+
+    if (!(parent->flags & APPX_FILE_PLAN_ENUMERATED) || start >= path_size ||
+        (start && (memcmp( path, parent->path, parent->path_size ) || path[parent->path_size] != '/')) ||
+        parent->depth >= PACKAGE_LOCATOR_MAX_DEPTH || path_size - start > PACKAGE_LOCATOR_COMPONENT_MAX ||
+        memchr( path + start, '/', path_size - start )) return false;
+    *offset = start;
+    return true;
+}
+
 static bool set_package_tree_entry( struct package_file_tree *tree, unsigned int index, unsigned int parent_index,
                                     unsigned int flags, const char *path, unsigned int path_size )
 {
     struct package_file_tree_entry *entry = &tree->entries[index];
     const struct package_file_tree_entry *parent;
+    struct package_tree_edge edge;
     unsigned int offset;
 
     entry->parent = parent_index;
@@ -2160,19 +2180,16 @@ static bool set_package_tree_entry( struct package_file_tree *tree, unsigned int
     entry->path_size = path_size;
     if (!index) return true;
     parent = &tree->entries[parent_index];
-    offset = parent->path_size ? parent->path_size + 1 : 0;
-    if (!(parent->flags & APPX_FILE_PLAN_ENUMERATED) || offset >= path_size ||
-        (offset && (memcmp( path, parent->path, parent->path_size ) || path[parent->path_size] != '/'))) goto invalid;
+    edge = (struct package_tree_edge){ parent->path, parent->path_size, parent->flags, parent->depth };
+    if (!get_package_tree_edge_offset( &edge, path, path_size, &offset ))
+    {
+        set_error( STATUS_INVALID_PARAMETER );
+        return false;
+    }
     entry->name = path + offset;
     entry->name_size = path_size - offset;
     entry->depth = parent->depth + 1;
-    if (entry->depth > PACKAGE_LOCATOR_MAX_DEPTH || entry->name_size > PACKAGE_LOCATOR_COMPONENT_MAX ||
-        memchr( entry->name, '/', entry->name_size )) goto invalid;
     return true;
-
-invalid:
-    set_error( STATUS_INVALID_PARAMETER );
-    return false;
 }
 
 static bool check_package_tree_cut( const struct package_file_tree *tree, unsigned int index, bool changed )
@@ -2499,8 +2516,7 @@ static bool read_package_record_entry( struct appx_file_plan_cursor *cursor,
 /* Validate the complete record before returning any slices. The replay
  * consumer must still compare every identity, mode and applicable live
  * image against this record before attempting to restore anything. */
-static bool read_package_file_record( const void *data, data_size_t size, struct package_file_record_view *view,
-                                      unsigned char *directories, unsigned int capacity )
+static bool read_package_file_record( const void *data, data_size_t size, struct package_file_record_view *view )
 {
     struct package_file_record_view decoded = {0};
     struct package_file_record_header *header = &decoded.header;
@@ -2519,7 +2535,6 @@ static bool read_package_file_record( const void *data, data_size_t size, struct
         header->path_size > APPX_FILE_PLAN_MAX_PATH ||
         !appx_file_plan_take( &cursor, header->path_size, &decoded.path ) ||
         memchr( decoded.path, 0, header->path_size )) return false;
-    if (directories && header->count > capacity) return false;
     if (header->has_outside &&
         (!read_package_record_entry( &cursor, &decoded.outside ) ||
          decoded.outside.entry.parent != APPX_FILE_PLAN_NO_PARENT ||
@@ -2532,11 +2547,6 @@ static bool read_package_file_record( const void *data, data_size_t size, struct
         if (i ? (file.entry.parent >= i || !file.entry.path_size) :
                 (file.entry.parent != APPX_FILE_PLAN_NO_PARENT || file.entry.path_size ||
                  !(file.entry.flags & APPX_FILE_PLAN_DIRECTORY))) return false;
-        if (directories)
-        {
-            if (i && !directories[file.entry.parent]) return false;
-            directories[i] = !!(file.entry.flags & APPX_FILE_PLAN_DIRECTORY);
-        }
     }
     if (cursor.remaining) return false;
     *view = decoded;
@@ -2563,16 +2573,41 @@ bool inspect_contained_package_file_record( const void *record, data_size_t size
                                             unsigned int *count )
 {
     struct package_file_record_view decoded;
+    struct package_file_record_entry_view file;
     struct package_drive_binding drive;
+    struct package_tree_edge *edges;
+    unsigned int i, offset;
 
-    if (!directories || !read_package_file_record( record, size, &decoded, directories, capacity ) ||
-        !valid_package_file_drive_anchor( &decoded.header.anchor ))
+    if (!directories || !read_package_file_record( record, size, &decoded ) ||
+        decoded.header.count > capacity || !valid_package_file_drive_anchor( &decoded.header.anchor ))
     {
         set_error( STATUS_DATA_ERROR );
         return false;
     }
     if (!match_package_file_record_path( &decoded, catalog_path, path_length, &drive )) return false;
-    *count = decoded.header.count;
+    if (!(edges = mem_alloc( decoded.header.count * sizeof(*edges) ))) return false;
+    for (i = 0; i < decoded.header.count; ++i)
+    {
+        struct package_tree_edge *edge = &edges[i];
+
+        if (!read_package_record_entry( &decoded.entries, &file )) break;
+        *edge = (struct package_tree_edge){ file.path, file.entry.path_size, file.entry.flags, 0 };
+        if (i)
+        {
+            const struct package_tree_edge *parent = &edges[file.entry.parent];
+
+            if (!get_package_tree_edge_offset( parent, edge->path, edge->path_size, &offset )) break;
+            edge->depth = parent->depth + 1;
+        }
+        directories[i] = !!(file.entry.flags & APPX_FILE_PLAN_DIRECTORY);
+    }
+    free( edges );
+    if (i != decoded.header.count)
+    {
+        set_error( STATUS_DATA_ERROR );
+        return false;
+    }
+    *count = i;
     return true;
 }
 
@@ -2718,7 +2753,7 @@ bool describe_package_file_record( const void *record, data_size_t size, const W
     struct package_file_tree *tree;
     bool valid;
 
-    if (!read_package_file_record( record, size, &decoded, NULL, 0 ))
+    if (!read_package_file_record( record, size, &decoded ))
     {
         set_error( STATUS_DATA_ERROR );
         return false;
@@ -2775,7 +2810,7 @@ static struct package_tree_restore *prepare_package_tree_restore( const void *re
     struct package_tree_restore *restore;
     unsigned int i;
 
-    if (!read_package_file_record( record, size, &decoded, NULL, 0 ))
+    if (!read_package_file_record( record, size, &decoded ))
     {
         set_error( STATUS_DATA_ERROR );
         return NULL;
