@@ -1310,6 +1310,10 @@ static HRESULT register_package( HKEY user, const WCHAR *name, const struct wine
     HKEY key;
     HRESULT hr;
 
+    /* A declaration is not a resolved graph. Do not publish it until the
+     * resolver and graph consumers can use these records. */
+    if (data->format == WINE_PACKAGE_DATA_VERSION_3) return E_NOTIMPL;
+
     if (FAILED(hr = prepare_package_dacl( data, TRUE, NULL, &dacl ))) return hr;
     status = RegCreateKeyExW( user, WINE_PACKAGE_REGISTRY_KEY, 0, NULL, 0,
                               KEY_QUERY_VALUE | KEY_SET_VALUE, NULL, &key, &disposition );

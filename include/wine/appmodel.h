@@ -33,6 +33,7 @@
 #define WINE_PACKAGE_DEPLOYMENT_MUTEX L"__WINE_APPX_DEPLOYMENT_MUTEX__"
 #define WINE_PACKAGE_DATA_VERSION 1
 #define WINE_PACKAGE_DATA_VERSION_2 2
+#define WINE_PACKAGE_DATA_VERSION_3 3
 #define WINE_PACKAGE_FLAG_FRAMEWORK 0x1
 
 struct wine_package_application
@@ -40,6 +41,14 @@ struct wine_package_application
     unsigned int id;
     unsigned int executable;
     unsigned int entry_point;
+};
+
+struct wine_package_dependency
+{
+    UINT32 name;
+    UINT32 publisher;
+    UINT32 minimum_version_low;
+    UINT32 minimum_version_high;
 };
 
 struct wine_package_data
@@ -57,13 +66,33 @@ struct wine_package_data
     struct wine_package_application applications[1];
 };
 
-/* The v1 header and application table above are immutable. V2 is exclusively
- * a leaf framework: the common prefix ends at applications, followed by one
- * UINT32 flags word and then strings. No application table exists in v2.
- * An older reader rejects v2; ordinary packages continue to emit v1. */
+static inline const struct wine_package_dependency *wine_package_dependencies( const struct wine_package_data *data,
+                                                                               UINT32 *count )
+{
+    const BYTE *bytes = (const BYTE *)data;
+    SIZE_T offset = offsetof(struct wine_package_data, applications);
+    UINT32 entries;
+
+    *count = 0;
+    if (data->format != WINE_PACKAGE_DATA_VERSION_3 || data->size < offset + sizeof(entries) ||
+        !data->application_count || data->application_count > (data->size - offset - sizeof(entries)) /
+        sizeof(data->applications[0])) return NULL;
+    offset += data->application_count * sizeof(data->applications[0]);
+    memcpy( &entries, bytes + offset, sizeof(entries) );
+    offset += sizeof(entries);
+    if (!entries || entries > (data->size - offset) / sizeof(struct wine_package_dependency)) return NULL;
+    *count = entries;
+    return (const struct wine_package_dependency *)(bytes + offset);
+}
+
+/* V1 has an application table followed by strings. V2 stores only a flags word
+ * before the strings. V3 keeps the v1 application table and appends a UINT32
+ * dependency count and its four-byte-aligned entries before the strings. */
 static inline SIZE_T wine_package_strings_start( const struct wine_package_data *data )
 {
+    const struct wine_package_dependency *dependencies;
     SIZE_T start = offsetof(struct wine_package_data, applications);
+    UINT32 count;
     unsigned int flags;
 
     if (data->size < start) return 0;
@@ -77,6 +106,9 @@ static inline SIZE_T wine_package_strings_start( const struct wine_package_data 
         memcpy( &flags, (const BYTE *)data + start, sizeof(flags) );
         if (flags != WINE_PACKAGE_FLAG_FRAMEWORK) return 0;
         return start + sizeof(flags);
+    case WINE_PACKAGE_DATA_VERSION_3:
+        if (!(dependencies = wine_package_dependencies( data, &count ))) return 0;
+        return (const BYTE *)(dependencies + count) - (const BYTE *)data;
     default:
         return 0;
     }
@@ -171,11 +203,12 @@ static inline BOOL wine_package_valid_path( const WCHAR *path )
     return len >= 2 && (path[0] == '/' || path[0] == '\\') && (path[1] == '/' || path[1] == '\\');
 }
 
-static inline BOOL wine_package_validate( const struct wine_package_data *data, SIZE_T size )
+static inline BOOL wine_package_validate_data( const struct wine_package_data *data, SIZE_T size )
 {
+    const struct wine_package_dependency *dependencies;
     const WCHAR *name, *publisher, *publisher_id, *resource_id, *path;
     const WCHAR *id, *executable, *entry_point;
-    unsigned int i;
+    UINT32 dependency_count, i, j;
 
     if (size < offsetof(struct wine_package_data, applications) || data->size != size ||
         !(name = wine_package_string( data, data->name )) ||
@@ -183,10 +216,9 @@ static inline BOOL wine_package_validate( const struct wine_package_data *data, 
         !(publisher_id = wine_package_string( data, data->publisher_id )) ||
         !(resource_id = wine_package_string( data, data->resource_id )) ||
         !(path = wine_package_string( data, data->path ))) return FALSE;
-    /* Preserve the historical permissive v1 name validation exactly. V2 has
-     * never had that legacy contract and uses the current Package String rules. */
+    /* Preserve the historical permissive v1 name validation. */
     if ((data->format == WINE_PACKAGE_DATA_VERSION && !data->application_count) ||
-        (data->format == WINE_PACKAGE_DATA_VERSION_2 &&
+        (data->format != WINE_PACKAGE_DATA_VERSION &&
          (!wine_package_valid_string( name, PACKAGE_NAME_MIN_LENGTH, PACKAGE_NAME_MAX_LENGTH ) ||
           !wine_package_valid_string( resource_id, PACKAGE_RESOURCEID_MIN_LENGTH, PACKAGE_RESOURCEID_MAX_LENGTH ))) ||
         !wine_package_valid_name( name, PACKAGE_NAME_MIN_LENGTH, PACKAGE_NAME_MAX_LENGTH ) ||
@@ -215,7 +247,27 @@ static inline BOOL wine_package_validate( const struct wine_package_data *data, 
             !wine_package_valid_executable( executable ) ||
             wcscmp( entry_point, L"Windows.FullTrustApplication" )) return FALSE;
     }
+    dependencies = wine_package_dependencies( data, &dependency_count );
+    for (i = 0; i < dependency_count; ++i)
+    {
+        name = wine_package_string( data, dependencies[i].name );
+        publisher = wine_package_string( data, dependencies[i].publisher );
+        if (!name || !wine_package_valid_string( name, PACKAGE_NAME_MIN_LENGTH, PACKAGE_NAME_MAX_LENGTH ) ||
+            !publisher || wcslen( publisher ) < PACKAGE_PUBLISHER_MIN_LENGTH ||
+            wcslen( publisher ) > PACKAGE_PUBLISHER_MAX_LENGTH) return FALSE;
+        for (j = 0; j < i; ++j)
+            if (!wcsicmp( name, wine_package_string( data, dependencies[j].name ) )) return FALSE;
+    }
     return TRUE;
+}
+
+/* Dependency declarations are decoded before registration, but the catalog
+ * only accepts formats whose complete graph it can currently expose. */
+static inline BOOL wine_package_validate( const struct wine_package_data *data, SIZE_T size )
+{
+    return size >= offsetof(struct wine_package_data, applications) &&
+           (data->format == WINE_PACKAGE_DATA_VERSION || data->format == WINE_PACKAGE_DATA_VERSION_2) &&
+           wine_package_validate_data( data, size );
 }
 
 /* Bind a catalog value to the identity serialized by the manifest producer.
