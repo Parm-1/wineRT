@@ -1751,13 +1751,145 @@ struct package_file_tree_entry
     bool seen;
 };
 
+struct package_drive_binding
+{
+    struct package_file_identity identity;
+    unsigned int length, parent_length;
+    char drive[3], path[APPX_FILE_PLAN_MAX_PATH];
+};
+
 struct package_file_tree
 {
     unsigned int count;
     struct package_file_preparation outside;
+    struct package_drive_binding drive;
     struct package_file_tree_entry **links;
     struct package_file_tree_entry entries[];
 };
+
+static char package_ascii_lower( char c )
+{
+    return (c >= 'A' && c <= 'Z') ? c + ('a' - 'A') : c;
+}
+
+/* Reject DOS device aliases instead of treating their literal Unix
+ * spellings as ordinary package directory components. */
+static bool package_dos_device_component( const char *name, unsigned int size )
+{
+    const char *dot = memchr( name, '.', size );
+    char stem[8];
+    unsigned int i;
+
+    if (dot) size = dot - name;
+    while (size && name[size - 1] == ' ') --size;
+    if (size >= sizeof(stem)) return false;
+    for (i = 0; i < size; ++i) stem[i] = package_ascii_lower( name[i] );
+    stem[size] = 0;
+    if (!strcmp( stem, "aux" ) || !strcmp( stem, "con" ) || !strcmp( stem, "nul" ) ||
+        !strcmp( stem, "prn" ) || !strcmp( stem, "conin$" ) || !strcmp( stem, "conout$" )) return true;
+    return i == 4 && stem[3] >= '1' && stem[3] <= '9' &&
+           (!memcmp( stem, "com", 3 ) || !memcmp( stem, "lpt", 3 ));
+}
+
+/* This branch can independently resolve exact local-drive ASCII spellings.
+ * DOS normalization, 8.3 aliases and codepage lookup are client operations. */
+static bool set_package_drive_path( struct package_drive_binding *drive, const WCHAR *path, size_t length )
+{
+    size_t i, start = 0, parent = 0, depth = 0;
+    char letter;
+    WCHAR ch;
+
+    if (!path || length < 4 || length - 3 > sizeof(drive->path) ||
+        path[0] > 0x7f || path[1] != ':' || path[2] != '\\') goto unsupported;
+    letter = package_ascii_lower( path[0] );
+    if (letter < 'a' || letter > 'z') goto unsupported;
+    length -= 3;
+    path += 3;
+    for (i = 0; i <= length; ++i)
+    {
+        ch = i == length ? '\\' : path[i];
+        if (ch == '\\')
+        {
+            if (i == start || i - start > PACKAGE_LOCATOR_COMPONENT_MAX || ++depth > PACKAGE_LOCATOR_MAX_DEPTH ||
+                drive->path[i - 1] == '.' || drive->path[i - 1] == ' ' ||
+                package_dos_device_component( drive->path + start, i - start )) goto unsupported;
+            if (i == length) break;
+            parent = i;
+            start = i + 1;
+            drive->path[i] = '/';
+        }
+        else
+        {
+            if (ch < ' ' || ch > '~' || strchr( "\"*/:<>?|", ch )) goto unsupported;
+            drive->path[i] = ch;
+        }
+    }
+    drive->length = length;
+    drive->parent_length = parent;
+    drive->drive[0] = letter;
+    drive->drive[1] = ':';
+    drive->drive[2] = 0;
+    return true;
+
+unsupported:
+    set_error( STATUS_NOT_SUPPORTED );
+    return false;
+}
+
+static bool verify_package_tree_drive( struct package_file_tree *tree, bool initial )
+{
+#if defined(__linux__) && defined(SYS_name_to_handle_at) && defined(AT_EMPTY_PATH) && defined(O_PATH) && \
+    defined(HAVE_SYS_VFS_H) && defined(HAVE_FSTATFS) && defined(HAVE_SYS_XATTR_H) && defined(HAVE_STRUCT_STAT_ST_CTIM)
+    struct package_drive_binding *drive = &tree->drive;
+    const struct package_file_preparation *root = &tree->entries[0].file, *outside = &tree->outside;
+    struct package_file_image anchor = {0};
+    int dosdevices, fd, error;
+    bool ok = false;
+
+    dosdevices = openat( config_dir_fd, "dosdevices", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC );
+    if (dosdevices == -1)
+    {
+        file_set_error();
+        return false;
+    }
+    /* The configured drive mapping may be a symlink. The held anchor and
+     * all lookups beneath it use physical identity and no-follow walks. */
+    fd = openat( dosdevices, drive->drive, O_RDONLY | O_DIRECTORY | O_CLOEXEC );
+    error = errno;
+    close( dosdevices );
+    if (fd == -1)
+    {
+        errno = error;
+        file_set_error();
+        return false;
+    }
+    if (fstat( fd, &anchor.stat ) == -1)
+    {
+        file_set_error();
+        goto done;
+    }
+    if (!capture_package_file_identity( fd, &anchor )) goto done;
+    if (!initial && !package_file_identity_matches( &drive->identity, &anchor.identity ))
+    {
+        set_error( STATUS_FILE_LOCK_CONFLICT );
+        goto done;
+    }
+    if (!verify_package_file_locator( fd, &anchor, get_file_unix_fd( root->file ), &root->before,
+                                      drive->path, drive->length )) goto done;
+    if (outside->file &&
+        !verify_package_file_locator( fd, &anchor, get_file_unix_fd( outside->file ), &outside->before,
+                                      drive->path, drive->parent_length )) goto done;
+    if (initial) drive->identity = anchor.identity;
+    ok = true;
+
+done:
+    close( fd );
+    return ok;
+#else
+    set_error( STATUS_NOT_SUPPORTED );
+    return false;
+#endif
+}
 
 static void release_package_file_tree( struct package_file_tree *tree )
 {
@@ -1856,7 +1988,7 @@ static bool verify_package_tree_inventory( const struct package_file_tree_entry 
     return false;
 }
 
-static bool verify_package_file_tree( struct package_file_tree *tree )
+static bool verify_package_file_tree( struct package_file_tree *tree, bool initial )
 {
     struct package_file_tree_entry *entry, *parent;
     unsigned int i;
@@ -1882,13 +2014,13 @@ static bool verify_package_file_tree( struct package_file_tree *tree )
             set_error( STATUS_FILE_LOCK_CONFLICT );
             return false;
         }
-    return true;
+    return verify_package_tree_drive( tree, initial );
 }
 
-/* Paths borrow the plan buffer for the duration of this dispatch. The
- * receiver must independently prove the catalog-to-root and outside-parent
- * bindings before relying on this tree, and recheck the graph before publish. */
-static struct package_file_tree *prepare_package_file_tree( const void *data, data_size_t size )
+/* Entry paths borrow the plan buffer for the duration of this dispatch.
+ * catalog_path is from the validated target catalog image. */
+static struct package_file_tree *prepare_package_file_tree( const void *data, data_size_t size,
+                                                            const WCHAR *catalog_path, size_t path_length )
 {
     size_t remaining = APPX_RECOVERY_MAX_BYTES;
     struct package_file_tree_entry **links, *entry, *parent;
@@ -1909,6 +2041,7 @@ static struct package_file_tree *prepare_package_file_tree( const void *data, da
         return NULL;
     }
     tree->count = count;
+    if (!set_package_drive_path( &tree->drive, catalog_path, path_length )) goto failed;
     if (!(tree->links = links = mem_alloc( count * sizeof(*links) ))) goto failed;
     if (plan.header.outside_parent)
     {
@@ -1955,7 +2088,7 @@ static struct package_file_tree *prepare_package_file_tree( const void *data, da
     qsort( links, count - 1, sizeof(*links), compare_package_tree_name );
     for (i = 1; i < count - 1; ++i)
         if (!compare_package_tree_name( &links[i - 1], &links[i] )) goto conflict;
-    if (!verify_package_file_tree( tree )) goto failed;
+    if (!verify_package_file_tree( tree, true )) goto failed;
     return tree;
 
 conflict:
