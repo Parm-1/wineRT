@@ -1253,6 +1253,132 @@ static bool package_file_identity_matches( const struct package_file_identity *l
            !memcmp( left->handle, right->handle, left->handle_size );
 }
 
+#define PACKAGE_LOCATOR_MAX_BYTES 4095
+#define PACKAGE_LOCATOR_MAX_DEPTH 64
+#define PACKAGE_LOCATOR_COMPONENT_MAX 255
+
+#if defined(__linux__) && defined(SYS_name_to_handle_at) && defined(AT_EMPTY_PATH) && defined(O_PATH) && \
+    defined(HAVE_SYS_VFS_H) && defined(HAVE_FSTATFS) && defined(HAVE_SYS_XATTR_H) && defined(HAVE_STRUCT_STAT_ST_CTIM)
+static bool verify_package_locator_image( int fd, const struct package_file_image *root,
+                                          const struct package_file_image *expected )
+{
+    struct package_file_image actual = {0};
+
+    if (fstat( fd, &actual.stat ) == -1)
+    {
+        file_set_error();
+        return false;
+    }
+    if ((!S_ISREG(actual.stat.st_mode) && !S_ISDIR(actual.stat.st_mode)) ||
+        !actual.stat.st_nlink || (S_ISREG(actual.stat.st_mode) && actual.stat.st_nlink != 1))
+    {
+        set_error( STATUS_NOT_SUPPORTED );
+        return false;
+    }
+    if (!capture_package_file_identity( fd, &actual )) return false;
+    if (actual.mount_id != root->mount_id || actual.stat.st_dev != root->stat.st_dev ||
+        (expected && !package_file_identity_matches( &actual.identity, &expected->identity )))
+    {
+        set_error( STATUS_FILE_LOCK_CONFLICT );
+        return false;
+    }
+    return true;
+}
+static bool verify_package_no_reparse( int fd )
+{
+    if (query_package_xattr( fd, XATTR_REPARSE, NULL, 0 ) >= 0)
+    {
+        set_error( STATUS_NOT_SUPPORTED );
+        return false;
+    }
+    if (errno == ENODATA) return true;
+    file_set_xattr_error();
+    return false;
+}
+
+#endif
+
+/* Verify the current physical directory entry for a rights-checked file.
+ * root is an admitted, live directory image. Resolve every component from
+ * the held root, never from a cached pathname or the process directory.
+ * This does not prove that the root itself still occupies its absolute path. */
+static bool verify_package_file_locator( int root_fd, const struct package_file_image *root,
+                                         int file_fd, const struct package_file_image *file,
+                                         const char *relative, size_t length )
+{
+#if defined(__linux__) && defined(SYS_name_to_handle_at) && defined(AT_EMPTY_PATH) && defined(O_PATH) && \
+    defined(HAVE_SYS_VFS_H) && defined(HAVE_FSTATFS) && defined(HAVE_SYS_XATTR_H) && defined(HAVE_STRUCT_STAT_ST_CTIM)
+    int parent = root_fd, opened;
+    unsigned int depth = 0;
+    char component[PACKAGE_LOCATOR_COMPONENT_MAX + 1];
+    const char *end, *slash;
+    size_t size;
+    bool ok = false;
+
+    if (length > PACKAGE_LOCATOR_MAX_BYTES || (length && (!relative || memchr( relative, 0, length ))))
+    {
+        set_error( STATUS_INVALID_PARAMETER );
+        return false;
+    }
+    if (!S_ISDIR(root->stat.st_mode))
+    {
+        set_error( STATUS_NOT_A_DIRECTORY );
+        return false;
+    }
+    if (!verify_package_locator_image( root_fd, root, root )) return false;
+    if (!verify_package_locator_image( file_fd, root, file )) return false;
+    if (!verify_package_no_reparse( root_fd ) || !verify_package_no_reparse( file_fd )) return false;
+    if (!length)
+    {
+        if (package_file_identity_matches( &root->identity, &file->identity )) return true;
+        set_error( STATUS_FILE_LOCK_CONFLICT );
+        return false;
+    }
+
+    end = relative + length;
+    for (;;)
+    {
+        slash = memchr( relative, '/', end - relative );
+        size = slash ? slash - relative : end - relative;
+        if (++depth > PACKAGE_LOCATOR_MAX_DEPTH || !size || size > PACKAGE_LOCATOR_COMPONENT_MAX ||
+            (size == 1 && relative[0] == '.') || (size == 2 && relative[0] == '.' && relative[1] == '.') ||
+            (slash && slash + 1 == end))
+        {
+            set_error( STATUS_INVALID_PARAMETER );
+            break;
+        }
+        memcpy( component, relative, size );
+        component[size] = 0;
+
+        /* O_PATH on the leaf avoids opening disguised devices and FIFOs
+         * for I/O. A path fd on a symbolic link fails the type check. */
+        opened = openat( parent, component, O_NOFOLLOW | O_CLOEXEC |
+                         (slash ? O_RDONLY | O_DIRECTORY : O_PATH) );
+        if (opened == -1)
+        {
+            if (errno == ENOTDIR || errno == ELOOP || errno == ENOENT) set_error( STATUS_FILE_LOCK_CONFLICT );
+            else file_set_error();
+            break;
+        }
+        if (parent != root_fd) close( parent );
+        parent = opened;
+        if (!verify_package_locator_image( parent, root, slash ? NULL : file )) break;
+        if (!slash)
+        {
+            ok = true;
+            break;
+        }
+        if (!verify_package_no_reparse( parent )) break;
+        relative = slash + 1;
+    }
+    if (parent != root_fd) close( parent );
+    return ok;
+#else
+    set_error( STATUS_NOT_SUPPORTED );
+    return false;
+#endif
+}
+
 static bool package_file_owner_matches( const struct stat *left, const struct stat *right )
 {
     return left->st_uid == right->st_uid && left->st_gid == right->st_gid && left->st_nlink == right->st_nlink;
