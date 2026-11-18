@@ -438,7 +438,8 @@ class SealedConfigBoundary(unittest.TestCase):
             pkgdir.mkdir()
             env = {"PATH": "/usr/bin", "LC_ALL": "C",
                    "srcdir": str(work), "pkgdir": str(pkgdir)}
-            inspect_and_package = r'''source "$1"
+            inspect_and_package = r'''umask 022
+source "$1"
 printf 'source\0'; printf '%s\0' "${source[@]}"
 printf 'noextract\0'; printf '%s\0' "${noextract[@]}"
 printf 'sha256sums\0'; printf '%s\0' "${sha256sums[@]}"
