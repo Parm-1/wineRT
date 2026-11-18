@@ -2034,12 +2034,7 @@ static LONG pack_package_info( const struct package_info_reference *reference, c
         if (wine_package_is_framework( data ))
             info.flags = PACKAGE_PROPERTY_FRAMEWORK | (main ? PACKAGE_FILTER_HEAD : PACKAGE_FILTER_DIRECT);
         else info.flags = PACKAGE_FILTER_HEAD;
-        info.packageId.processorArchitecture = data->architecture;
-        info.packageId.version.Version = data->version;
-        info.packageId.name = (WCHAR *)wine_package_string( data, data->name );
-        info.packageId.publisher = (WCHAR *)wine_package_string( data, data->publisher );
-        info.packageId.resourceId = (WCHAR *)wine_package_string( data, data->resource_id );
-        info.packageId.publisherId = (WCHAR *)wine_package_string( data, data->publisher_id );
+        wine_package_fill_id( data, &info.packageId );
         chars = ARRAY_SIZE(full_name);
         if ((status = PackageFullNameFromId( &info.packageId, &chars, full_name )) ||
             (status = package_family_from_full_name( full_name, family ))) return status;

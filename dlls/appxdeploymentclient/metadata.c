@@ -296,13 +296,26 @@ struct package_id
     ProcessorArchitecture architecture;
 };
 
+struct dependency_state
+{
+    LONG64 revision;
+    LONG ref;
+};
+
 struct package
 {
     IPackage IPackage_iface;
     struct weak_reference_source weak_reference_source;
     struct package_id *id;
     struct wine_package_data *data;
+    const struct wine_package_graph *graph; /* validated snapshot, owned by the process */
+    struct dependency_state *dependencies;
 };
+
+static void dependency_state_release( struct dependency_state *state )
+{
+    if (state && !InterlockedDecrement( &state->ref )) free( state );
+}
 
 static struct package_id *impl_from_IPackageId( IPackageId *iface )
 {
@@ -462,6 +475,7 @@ static ULONG WINAPI package_Release( IPackage *iface )
     if (!ref)
     {
         IPackageId_Release( &impl->id->IPackageId_iface );
+        dependency_state_release( impl->dependencies );
         HeapFree( GetProcessHeap(), 0, impl->data );
         free( impl );
     }
@@ -522,7 +536,7 @@ static HRESULT WINAPI package_get_InstalledLocation( IPackage *iface, IStorageFo
     return S_OK;
 }
 
-static HRESULT packages_empty_view( IVectorView_Package **out );
+static HRESULT packages_dependency_view( struct package *package, IVectorView_Package **out );
 
 static HRESULT WINAPI package_get_IsFramework( IPackage *iface, boolean *value )
 {
@@ -533,9 +547,7 @@ static HRESULT WINAPI package_get_IsFramework( IPackage *iface, boolean *value )
 
 static HRESULT WINAPI package_get_Dependencies( IPackage *iface, IVectorView_Package **value )
 {
-    /* Every accepted manifest is dependency-free: PackageDependency remains
-     * unsupported. The returned immutable collection owns its lifetime. */
-    return packages_empty_view( value );
+    return packages_dependency_view( impl_from_IPackage( iface ), value );
 }
 
 static const struct IPackageVtbl package_vtbl =
@@ -554,7 +566,8 @@ static const struct IPackageVtbl package_vtbl =
 
 /* Transfers the registry snapshot on success. The Id object owns its strings
  * independently, so callers can retain it after releasing the Package. */
-static HRESULT package_create( const WCHAR *full_name, struct wine_package_data *data, IPackage **out )
+static HRESULT package_create( const WCHAR *full_name, struct wine_package_data *data,
+                               const struct wine_package_graph *graph, IPackage **out )
 {
     WCHAR family[PACKAGE_FAMILY_NAME_MAX_LENGTH + 1];
     const WCHAR *strings[ID_STRING_COUNT];
@@ -600,15 +613,71 @@ static HRESULT package_create( const WCHAR *full_name, struct wine_package_data 
     impl->IPackage_iface.lpVtbl = &package_vtbl;
     impl->id = id;
     impl->data = data;
+    impl->graph = graph;
+    if (graph && graph->count > 1)
+    {
+        if (!(impl->dependencies = calloc( 1, sizeof(*impl->dependencies) )))
+        {
+            IPackageId_Release( &id->IPackageId_iface );
+            free( impl );
+            return E_OUTOFMEMORY;
+        }
+        impl->dependencies->ref = 1;
+    }
     if (FAILED(hr = weak_reference_source_init( &impl->weak_reference_source,
             (IUnknown *)&impl->IPackage_iface )))
     {
         IPackageId_Release( &id->IPackageId_iface );
+        dependency_state_release( impl->dependencies );
         free( impl );
         return hr;
     }
     *out = &impl->IPackage_iface;
     return S_OK;
+}
+
+static LONG package_record_full_name( const struct wine_package_data *data, WCHAR *name )
+{
+    UINT32 length = PACKAGE_FULL_NAME_MAX_LENGTH + 1;
+    PACKAGE_ID id;
+
+    wine_package_fill_id( data, &id );
+    return PackageFullNameFromId( &id, &length, name );
+}
+
+static HRESULT package_from_graph_record( const struct wine_package_data *record,
+                                          const struct wine_package_graph *graph, IPackage **out )
+{
+    WCHAR name[PACKAGE_FULL_NAME_MAX_LENGTH + 1];
+    struct wine_package_data *data;
+    LONG status;
+    HRESULT hr;
+
+    if ((status = package_record_full_name( record, name ))) return HRESULT_FROM_WIN32( status );
+    if (!(data = HeapAlloc( GetProcessHeap(), 0, record->size ))) return E_OUTOFMEMORY;
+    memcpy( data, record, record->size );
+    if (FAILED(hr = package_create( name, data, graph, out ))) HeapFree( GetProcessHeap(), 0, data );
+    return hr;
+}
+
+HRESULT WINAPI __wine_get_current_package( IPackage **out )
+{
+    const struct wine_package_graph *graph = __wine_get_process_package_graph();
+
+    if (!out) return E_POINTER;
+    *out = NULL;
+    if (!graph) return HRESULT_FROM_WIN32( APPMODEL_ERROR_NO_PACKAGE );
+    return package_from_graph_record( wine_package_graph_entry( graph, 0 ), graph, out );
+}
+
+static const struct wine_package_graph *package_graph_for_name( const WCHAR *name )
+{
+    const struct wine_package_graph *graph = __wine_get_process_package_graph();
+    WCHAR current[PACKAGE_FULL_NAME_MAX_LENGTH + 1];
+
+    if (!graph || package_record_full_name( wine_package_graph_entry( graph, 0 ), current ) ||
+        wcsicmp( current, name )) return NULL;
+    return graph;
 }
 
 HRESULT package_lookup( HSTRING name, IPackage **out )
@@ -634,7 +703,7 @@ HRESULT package_lookup( HSTRING name, IPackage **out )
     RegCloseKey( key );
     if (status == ERROR_FILE_NOT_FOUND) return S_OK;
     if (status) return HRESULT_FROM_WIN32( status );
-    hr = package_create( full_name, data, out );
+    hr = package_create( full_name, data, package_graph_for_name( full_name ), out );
     if (FAILED(hr)) HeapFree( GetProcessHeap(), 0, data );
     return hr;
 }
@@ -646,7 +715,17 @@ struct packages
     LONG ref;
     UINT32 count;
     IPackage **items;
+    struct dependency_state *dependencies;
+    LONG64 revision;
 };
+
+static HRESULT packages_check_revision( const struct packages *impl )
+{
+    if (impl->dependencies &&
+        impl->revision != InterlockedCompareExchange64( &impl->dependencies->revision, 0, 0 ))
+        return E_CHANGED_STATE;
+    return S_OK;
+}
 
 struct package_iterator
 {
@@ -695,6 +774,7 @@ static ULONG WINAPI packages_Release( IIterable_Package *iface )
     if (!ref)
     {
         for (i = 0; i < impl->count; ++i) IPackage_Release( impl->items[i] );
+        dependency_state_release( impl->dependencies );
         free( impl->items );
         free( impl );
     }
@@ -780,6 +860,7 @@ static HRESULT WINAPI iterator_get_Current( IIterator_Package *iface, IPackage *
 
     if (!value) return E_POINTER;
     *value = NULL;
+    if (FAILED(hr = packages_check_revision( impl->packages ))) return hr;
     AcquireSRWLockShared( &impl->lock );
     if (impl->index == impl->packages->count) hr = E_BOUNDS;
     else IPackage_AddRef( (*value = impl->packages->items[impl->index]) );
@@ -790,8 +871,10 @@ static HRESULT WINAPI iterator_get_Current( IIterator_Package *iface, IPackage *
 static HRESULT WINAPI iterator_get_HasCurrent( IIterator_Package *iface, boolean *value )
 {
     struct package_iterator *impl = impl_from_IIterator_Package( iface );
+    HRESULT hr;
 
     if (!value) return E_POINTER;
+    if (FAILED(hr = packages_check_revision( impl->packages ))) return hr;
     AcquireSRWLockShared( &impl->lock );
     *value = impl->index < impl->packages->count;
     ReleaseSRWLockShared( &impl->lock );
@@ -801,8 +884,10 @@ static HRESULT WINAPI iterator_get_HasCurrent( IIterator_Package *iface, boolean
 static HRESULT WINAPI iterator_MoveNext( IIterator_Package *iface, boolean *value )
 {
     struct package_iterator *impl = impl_from_IIterator_Package( iface );
+    HRESULT hr;
 
     if (!value) return E_POINTER;
+    if (FAILED(hr = packages_check_revision( impl->packages ))) return hr;
     AcquireSRWLockExclusive( &impl->lock );
     if (impl->index < impl->packages->count) ++impl->index;
     *value = impl->index < impl->packages->count;
@@ -814,8 +899,10 @@ static HRESULT WINAPI iterator_GetMany( IIterator_Package *iface, UINT32 capacit
 {
     struct package_iterator *impl = impl_from_IIterator_Package( iface );
     UINT32 i;
+    HRESULT hr;
 
     if (!count || (capacity && !items)) return E_POINTER;
+    if (FAILED(hr = packages_check_revision( impl->packages ))) return hr;
     AcquireSRWLockExclusive( &impl->lock );
     *count = min( capacity, impl->packages->count - impl->index );
     for (i = 0; i < *count; ++i)
@@ -841,13 +928,16 @@ static const struct IIterator_PackageVtbl iterator_vtbl =
 static HRESULT WINAPI packages_First( IIterable_Package *iface, IIterator_Package **out )
 {
     struct package_iterator *iterator;
+    struct packages *impl = impl_from_IIterable_Package( iface );
+    HRESULT hr;
 
     if (!out) return E_POINTER;
     *out = NULL;
+    if (FAILED(hr = packages_check_revision( impl ))) return hr;
     if (!(iterator = calloc( 1, sizeof(*iterator) ))) return E_OUTOFMEMORY;
     iterator->IIterator_Package_iface.lpVtbl = &iterator_vtbl;
     iterator->ref = 1;
-    iterator->packages = impl_from_IIterable_Package( iface );
+    iterator->packages = impl;
     InitializeSRWLock( &iterator->lock );
     IIterable_Package_AddRef( iface );
     *out = &iterator->IIterator_Package_iface;
@@ -903,9 +993,11 @@ static HRESULT WINAPI view_GetTrustLevel( IVectorView_Package *iface, TrustLevel
 static HRESULT WINAPI view_GetAt( IVectorView_Package *iface, UINT32 index, IPackage **value )
 {
     struct packages *impl = impl_from_IVectorView_Package( iface );
+    HRESULT hr;
 
     if (!value) return E_POINTER;
     *value = NULL;
+    if (FAILED(hr = packages_check_revision( impl ))) return hr;
     if (index >= impl->count) return E_BOUNDS;
     IPackage_AddRef( (*value = impl->items[index]) );
     return S_OK;
@@ -913,8 +1005,12 @@ static HRESULT WINAPI view_GetAt( IVectorView_Package *iface, UINT32 index, IPac
 
 static HRESULT WINAPI view_get_Size( IVectorView_Package *iface, UINT32 *value )
 {
+    struct packages *impl = impl_from_IVectorView_Package( iface );
+    HRESULT hr;
+
     if (!value) return E_POINTER;
-    *value = impl_from_IVectorView_Package( iface )->count;
+    if (FAILED(hr = packages_check_revision( impl ))) return hr;
+    *value = impl->count;
     return S_OK;
 }
 
@@ -922,8 +1018,10 @@ static HRESULT WINAPI view_IndexOf( IVectorView_Package *iface, IPackage *value,
 {
     struct packages *impl = impl_from_IVectorView_Package( iface );
     UINT32 i;
+    HRESULT hr;
 
     if (!index || !found) return E_POINTER;
+    if (FAILED(hr = packages_check_revision( impl ))) return hr;
     *index = 0;
     *found = FALSE;
     for (i = 0; i < impl->count; ++i)
@@ -941,8 +1039,10 @@ static HRESULT WINAPI view_GetMany( IVectorView_Package *iface, UINT32 start, UI
 {
     struct packages *impl = impl_from_IVectorView_Package( iface );
     UINT32 i;
+    HRESULT hr;
 
     if (!count || (capacity && !items)) return E_POINTER;
+    if (FAILED(hr = packages_check_revision( impl ))) return hr;
     /* Match Wine's existing generic vector boundary, including leaving the
      * count/items untouched for an out-of-range starting index. Native Package
      * dependency-view ABI parity is not established by this local choice. */
@@ -966,9 +1066,12 @@ static const struct IVectorView_PackageVtbl view_vtbl =
     view_GetMany,
 };
 
-static HRESULT packages_empty_view( IVectorView_Package **out )
+static HRESULT packages_dependency_view( struct package *package, IVectorView_Package **out )
 {
+    const struct wine_package_graph *graph = package->graph;
+    UINT32 count = graph ? graph->count - 1 : 0;
     struct packages *impl;
+    HRESULT hr;
 
     if (!out) return E_POINTER;
     *out = NULL;
@@ -976,6 +1079,29 @@ static HRESULT packages_empty_view( IVectorView_Package **out )
     impl->IIterable_Package_iface.lpVtbl = &packages_vtbl;
     impl->IVectorView_Package_iface.lpVtbl = &view_vtbl;
     impl->ref = 1;
+    if (count && !(impl->items = calloc( count, sizeof(*impl->items) )))
+    {
+        free( impl );
+        return E_OUTOFMEMORY;
+    }
+    while (impl->count < count)
+    {
+        const struct wine_package_data *record = wine_package_graph_entry( graph, impl->count + 1 );
+
+        if (FAILED(hr = package_from_graph_record( record, NULL, &impl->items[impl->count] )))
+        {
+            IVectorView_Package_Release( &impl->IVectorView_Package_iface );
+            return hr;
+        }
+        ++impl->count;
+    }
+    /* Publish only after successful construction. Older views share the
+     * revision counter, while returned items keep their own references. */
+    if ((impl->dependencies = package->dependencies))
+    {
+        InterlockedIncrement( &impl->dependencies->ref );
+        impl->revision = InterlockedIncrement64( &impl->dependencies->revision );
+    }
     *out = &impl->IVectorView_Package_iface;
     return S_OK;
 }
@@ -1053,7 +1179,7 @@ HRESULT packages_enumerate( HSTRING name, HSTRING publisher, HSTRING family, IIt
             capacity = next_capacity;
             impl->items = items;
         }
-        if (FAILED(hr = package_create( full_name, data, &package ))) break;
+        if (FAILED(hr = package_create( full_name, data, package_graph_for_name( full_name ), &package ))) break;
         data = NULL;
         impl->items[impl->count++] = package;
     }
