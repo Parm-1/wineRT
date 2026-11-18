@@ -1522,15 +1522,26 @@ static bool prepare_package_file_update( obj_handle_t handle, const struct secur
     if (!(prepared.before.stat.st_mode & S_IWUSR) &&
         !package_xattr_matches( &prepared.before, true, prepared.after, prepared.after_size ))
     {
+        struct package_file_image temporary = prepared.before;
+        const struct security_descriptor *during;
+
         if (prepared.before.stat.st_uid != geteuid() || (prepared.before.stat.st_mode & (S_ISUID | S_ISGID)))
         {
             set_error( STATUS_NOT_SUPPORTED );
             goto failed;
         }
-        intermediate = mode_to_sd( prepared.before.stat.st_mode | S_IWUSR,
-                                   security_unix_uid_to_sid( prepared.before.stat.st_uid ),
-                                   token_get_primary_group( token ) );
-        if (!intermediate || !check_package_file_access( token, intermediate, access )) goto failed;
+        /* A stale before xattr may become effective under this mode. The
+         * projected image has the original sentinel and uses the fallback
+         * until the temporary write permission is removed. */
+        temporary.stat.st_mode |= S_IWUSR;
+        during = package_file_effective_sd( &temporary, token, &intermediate );
+        if (!during || !check_package_file_access( token, during, access )) goto failed;
+        if (!intermediate)
+        {
+            intermediate = mode_to_sd( temporary.stat.st_mode, security_unix_uid_to_sid( temporary.stat.st_uid ),
+                                       token_get_primary_group( token ) );
+            if (!intermediate || !check_package_file_access( token, intermediate, access )) goto failed;
+        }
     }
 
     free( intermediate );
