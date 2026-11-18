@@ -446,6 +446,9 @@ struct package_file_image
 #define PACKAGE_BTRFS_MAGIC  0x9123683e
 #define BTRFS_FID_TYPE       0x4d /* FILEID_BTRFS_WITHOUT_PARENT */
 #define BTRFS_FID_SIZE       20   /* object id, subvolume id and generation */
+#define PACKAGE_EXT4_MAGIC   0xef53
+#define EXT4_FID_TYPE        1    /* FILEID_INO32_GEN */
+#define EXT4_FID_SIZE        8    /* inode number and generation */
 
 static bool capture_package_file_identity( int fd, struct package_file_image *image )
 {
@@ -456,7 +459,8 @@ static bool capture_package_file_identity( int fd, struct package_file_image *im
         unsigned char bytes[PACKAGE_FILE_HANDLE_MAX];
     } handle = { .handle_bytes = sizeof(handle.bytes) };
     struct statfs fs;
-    int ret;
+    unsigned int expected_size;
+    int expected_type, ret;
 
     C_ASSERT( sizeof(fs.f_fsid) == sizeof(image->identity.fsid) );
 
@@ -465,8 +469,17 @@ static bool capture_package_file_identity( int fd, struct package_file_image *im
         file_set_error();
         return false;
     }
-    if ((unsigned int)fs.f_type != PACKAGE_BTRFS_MAGIC)
+    switch ((unsigned int)fs.f_type)
     {
+    case PACKAGE_BTRFS_MAGIC:
+        expected_type = BTRFS_FID_TYPE;
+        expected_size = BTRFS_FID_SIZE;
+        break;
+    case PACKAGE_EXT4_MAGIC:
+        expected_type = EXT4_FID_TYPE;
+        expected_size = EXT4_FID_SIZE;
+        break;
+    default:
         set_error( STATUS_NOT_SUPPORTED );
         return false;
     }
@@ -488,7 +501,7 @@ static bool capture_package_file_identity( int fd, struct package_file_image *im
         }
         return false;
     }
-    if (handle.handle_type != BTRFS_FID_TYPE || handle.handle_bytes != BTRFS_FID_SIZE || image->mount_id <= 0)
+    if (handle.handle_type != expected_type || handle.handle_bytes != expected_size || image->mount_id <= 0)
     {
         set_error( STATUS_NOT_SUPPORTED );
         return false;
