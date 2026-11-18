@@ -2463,6 +2463,21 @@ static void swap_staged_value( struct staged_value_change *stage )
     stage->modif = modif;
 }
 
+static void release_staged_value( struct staged_value_change *stage, enum registry_publication publication )
+{
+    if (publication == REGISTRY_UNPUBLISHED)
+    {
+        free( stage->new_name );
+        free( stage->new_data );
+    }
+    else
+    {
+        free( stage->old_name );
+        free( stage->old_data );
+    }
+    free( stage->values );
+}
+
 /* Called in one server request, with access to both distinct keys already
  * checked. The resolver and save run without exposing the staged values
  * through a notification or another request. */
@@ -2509,19 +2524,7 @@ static NTSTATUS publish_registry_pair( const struct registry_value_change *first
 
 done:
     for (i = 0; i < ARRAY_SIZE(staged); ++i)
-    {
-        if (*publication == REGISTRY_UNPUBLISHED)
-        {
-            free( staged[i].new_name );
-            free( staged[i].new_data );
-        }
-        else
-        {
-            free( staged[i].old_name );
-            free( staged[i].old_data );
-        }
-        free( staged[i].values );
-    }
+        release_staged_value( &staged[i], *publication );
     return status;
 }
 
@@ -3070,6 +3073,67 @@ static void finish_appx_keys( struct appx_created_keys *created, enum registry_p
         else touch_key( parent, REG_NOTIFY_CHANGE_NAME );
         release_object( key );
     }
+}
+
+/* Publish a server-owned pending record, or retire it with an optional
+ * staged catalog change. The caller has already checked the catalog and
+ * handle authority. A visible rename transfers next's allocation to the
+ * branch even when the directory sync subsequently fails. */
+static NTSTATUS publish_appx_hive_record( struct save_branch_info *branch, const struct registry_value_change *change,
+                                          struct appx_hive_record *next, enum registry_publication *publication )
+{
+    struct appx_hive_record old = branch->appx_record;
+    struct staged_value_change staged = {0};
+    struct key *legacy;
+    NTSTATUS status;
+    int index, error;
+
+    *publication = REGISTRY_UNPUBLISHED;
+    if (!branch->checked_admitted || branch->load_incomplete ||
+        branch != find_user_save_branch( branch->key ) ||
+        (old.state != APPX_HIVE_LEGACY && old.state != APPX_HIVE_ADOPTED)) return STATUS_NOT_SUPPORTED;
+    if (next->state != APPX_HIVE_ADOPTED || next->size > APPX_RECOVERY_MAX_BYTES ||
+        !!next->size != !!next->data || (change && next->size)) return STATUS_INVALID_PARAMETER;
+    if (!!old.size == !!next->size) return STATUS_TRANSACTIONAL_CONFLICT;
+    if (old.state == APPX_HIVE_LEGACY)
+    {
+        if ((status = find_appx_child( branch->key, appx_recovery_key_name, &legacy ))) return status;
+        if (legacy && find_value( legacy, appx_prepared, &index )) return STATUS_TRANSACTIONAL_CONFLICT;
+    }
+    if (change)
+    {
+        if (find_user_save_branch( change->key ) != branch) return STATUS_NOT_SUPPORTED;
+        if ((status = stage_registry_value( change, &staged ))) goto done;
+    }
+
+    branch->appx_record = *next;
+    swap_staged_value( &staged );
+    *publication = publish_checked_branch( branch );
+    error = errno;
+    if (*publication == REGISTRY_UNPUBLISHED)
+    {
+        branch->appx_record = old;
+        swap_staged_value( &staged );
+    }
+    else
+    {
+        *next = (struct appx_hive_record){0};
+        free( old.data );
+        if (staged.key) touch_key( staged.key, REG_NOTIFY_CHANGE_LAST_SET );
+        if (*publication == REGISTRY_PUBLISHED_SYNCED) make_clean( branch->key );
+    }
+
+    status = STATUS_SUCCESS;
+    if (*publication != REGISTRY_PUBLISHED_SYNCED)
+    {
+        errno = error;
+        file_set_error();
+        status = get_error();
+    }
+
+done:
+    release_staged_value( &staged, *publication );
+    return status;
 }
 
 static NTSTATUS validate_appx_catalog_image( const struct wine_appx_recovery_view *view )
