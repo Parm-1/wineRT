@@ -273,7 +273,7 @@ static NTSTATUS read_plan_child( HANDLE directory, FILE_DIRECTORY_INFORMATION *i
     }
 }
 
-static HRESULT collect_package_plan( const struct wine_package_data *data, HANDLE directory, BOOL add, BOOL edit_acl,
+static HRESULT collect_package_plan( const struct wine_package_data *data, HANDLE directory, enum package_file_acl action,
                                      struct package_plan *plan )
 {
     const size_t name_offset = offsetof(FILE_DIRECTORY_INFORMATION, FileName);
@@ -284,6 +284,7 @@ static HRESULT collect_package_plan( const struct wine_package_data *data, HANDL
     SECURITY_DESCRIPTOR_CONTROL control;
     PACL original, replacement = NULL;
     BOOL change = FALSE, present, defaulted;
+    BOOL edit = action == PACKAGE_FILE_ACL_ADD || action == PACKAGE_FILE_ACL_REMOVE;
     unsigned int i, first;
     NTSTATUS status, update_status = STATUS_SUCCESS;
     HRESULT hr = S_OK;
@@ -291,7 +292,7 @@ static HRESULT collect_package_plan( const struct wine_package_data *data, HANDL
     HANDLE handle;
 
     if (!path) return HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
-    if (edit_acl)
+    if (edit)
     {
         update_status = open_plan_root( path, directory, READ_CONTROL | WRITE_DAC | FILE_LIST_DIRECTORY |
                                                           FILE_TRAVERSE, &root.handle );
@@ -301,14 +302,21 @@ static HRESULT collect_package_plan( const struct wine_package_data *data, HANDL
     if (!root.handle && (status = open_plan_root( path, directory, READ_CONTROL, &root.handle )))
         return HRESULT_FROM_WIN32( RtlNtStatusToDosError( status ) );
     if ((status = query_plan_security( root.handle, &root.original, NULL ))) goto failed;
-    if (edit_acl)
+    if (action != PACKAGE_FILE_ACL_OBSERVE)
     {
         if (!GetSecurityDescriptorDacl( root.original, &present, &original, &defaulted ))
         {
             status = STATUS_INVALID_SECURITY_DESCR;
             goto failed;
         }
-        if (FAILED(hr = package_registration_acl( data, add, original, &replacement, &change ))) goto failed;
+        if (FAILED(hr = package_registration_acl( data, action != PACKAGE_FILE_ACL_REMOVE, original,
+                                                 &replacement, &change ))) goto failed;
+        if (action == PACKAGE_FILE_ACL_RETAIN && change)
+        {
+            /* Require the ACE on the descriptor sent as the server witness. */
+            hr = HRESULT_FROM_WIN32( ERROR_INVALID_ACL );
+            goto failed;
+        }
     }
     if (change)
     {
@@ -472,8 +480,7 @@ static NTSTATUS write_package_plan( const struct package_plan *plan, struct plan
 }
 
 HRESULT execute_package_file_plan( HKEY user, const struct wine_package_data *data, HANDLE directory,
-                                   BOOL add, BOOL edit_acl,
-                                   const void *catalog, UINT32 catalog_size )
+                                   enum package_file_acl action, const void *catalog, UINT32 catalog_size )
 {
     struct package_plan plan = {.max_entries = APPX_FILE_PLAN_MAX_ENTRIES,
                                 .max_retained_bytes = APPX_RECOVERY_MAX_BYTES};
@@ -481,7 +488,7 @@ HRESULT execute_package_file_plan( HKEY user, const struct wine_package_data *da
     NTSTATUS status;
     HRESULT hr;
 
-    if (FAILED(hr = collect_package_plan( data, directory, add, edit_acl, &plan )))
+    if (FAILED(hr = collect_package_plan( data, directory, action, &plan )))
     {
         release_plan( &plan );
         return hr;
@@ -541,7 +548,7 @@ HRESULT execute_package_file_batch( HKEY user, const struct package_file_edit *e
         }
         plan->max_entries = entries_left;
         plan->max_retained_bytes = retained_left;
-        if (FAILED(hr = collect_package_plan( edit->data, edit->directory, edit->add, edit->edit_acl, plan )))
+        if (FAILED(hr = collect_package_plan( edit->data, edit->directory, edit->action, plan )))
             goto done;
         entries_left -= plan->count;
         retained_left -= plan->retained_bytes;

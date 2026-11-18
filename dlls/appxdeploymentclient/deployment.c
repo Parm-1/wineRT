@@ -1317,16 +1317,16 @@ static HRESULT make_package_comparison( const WCHAR *name, const struct wine_pac
 }
 
 static HRESULT transact_package_registration( HKEY user, const WCHAR *name, const struct wine_package_data *data,
-                                              HANDLE directory, BOOL add, BOOL edit_acl, BOOL key_exists,
+                                              HANDLE directory, enum package_file_acl action, BOOL key_exists,
                                               const struct package_registry_value *before )
 {
     const void *comparison;
     UINT32 size;
     HRESULT hr;
 
-    if (FAILED(hr = make_package_comparison( name, add ? data : NULL, key_exists, before, &comparison, &size )))
+    if (FAILED(hr = make_package_comparison( name, data, key_exists, before, &comparison, &size )))
         return hr;
-    hr = execute_package_file_plan( user, data, directory, add, edit_acl, comparison, size );
+    hr = execute_package_file_plan( user, data, directory, action, comparison, size );
     free( (void *)comparison );
     return hr;
 }
@@ -1402,25 +1402,12 @@ static BOOL same_framework_identity( const struct wine_package_data *left, const
 static HRESULT transact_framework_state( HKEY user, const WCHAR *name, const struct wine_package_data *after,
                                          HANDLE retained, const struct package_registry_value *before )
 {
-    PSECURITY_DESCRIPTOR sd = NULL;
-    PACL original = NULL, replacement = NULL;
     HANDLE directory = retained;
-    BOOL changed;
     HRESULT hr;
-    DWORD status;
 
     if (!directory && FAILED(hr = open_package_directory( wine_package_string( after, after->path ), &directory )))
         return hr;
-    status = GetSecurityInfo( directory, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, &original, NULL, &sd );
-    hr = HRESULT_FROM_WIN32( status );
-    if (SUCCEEDED(hr) &&
-        SUCCEEDED(hr = package_registration_acl( after, TRUE, original, &replacement, &changed )))
-    {
-        if (changed) hr = HRESULT_FROM_WIN32( ERROR_INVALID_ACL );
-        else hr = transact_package_registration( user, name, after, directory, TRUE, FALSE, TRUE, before );
-    }
-    free( replacement );
-    LocalFree( sd );
+    hr = transact_package_registration( user, name, after, directory, PACKAGE_FILE_ACL_RETAIN, TRUE, before );
     if (!retained) CloseHandle( directory );
     return hr;
 }
@@ -1532,7 +1519,7 @@ static HRESULT register_package( HKEY user, const WCHAR *name, const struct wine
     if (FAILED(hr = check_package_registration( key, name, data, old, refresh ))) goto done;
     if (refresh) hr = refresh_framework_registration( user, name, old, data, &before );
     else if (old && wine_package_is_implicit( old )) hr = transact_framework_state( user, name, data, NULL, &before );
-    else hr = transact_package_registration( user, name, data, NULL, TRUE, TRUE, !!key, &before );
+    else hr = transact_package_registration( user, name, data, NULL, PACKAGE_FILE_ACL_ADD, !!key, &before );
 
 done:
     if (key) RegCloseKey( key );
@@ -1656,10 +1643,10 @@ static HRESULT transact_package_removals( HKEY user, struct package_removal *rem
                                                 &edit->catalog, &edit->catalog_size ))) goto done;
         edit->data = removal->data;
         edit->directory = removal->directory;
-        edit->edit_acl = removal->edit_acl;
+        edit->action = removal->edit_acl ? PACKAGE_FILE_ACL_REMOVE : PACKAGE_FILE_ACL_OBSERVE;
     }
     if (count == 1)
-        hr = execute_package_file_plan( user, edits->data, edits->directory, FALSE, edits->edit_acl,
+        hr = execute_package_file_plan( user, edits->data, edits->directory, edits->action,
                                         edits->catalog, edits->catalog_size );
     else hr = execute_package_file_batch( user, edits, count );
 
