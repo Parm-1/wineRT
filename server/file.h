@@ -21,6 +21,7 @@
 #ifndef __WINE_SERVER_FILE_H
 #define __WINE_SERVER_FILE_H
 
+#include <stdbool.h>
 #include <sys/types.h>
 
 #include "object.h"
@@ -30,6 +31,7 @@ struct mapping;
 struct async_queue;
 struct completion;
 struct reserve;
+struct package_file_tree;
 
 #ifndef XATTR_USER_PREFIX
 # define XATTR_USER_PREFIX "user."
@@ -204,6 +206,16 @@ extern int set_file_security_descriptor( struct object *obj, int unix_fd,
 extern struct security_descriptor *mode_to_sd( mode_t mode, const struct sid *user, const struct sid *group );
 extern mode_t sd_to_mode( const struct security_descriptor *sd, const struct sid *owner );
 extern int is_file_executable( const char *name );
+
+/* A prepared tree borrows its input plan through release. Persist the
+ * serialized record and confirm its sync before applying the tree. An
+ * apply failure can leave a partially applied tree for later recovery. */
+extern struct package_file_tree *prepare_package_file_tree( const void *data, data_size_t size,
+                                                           const WCHAR *catalog_path, size_t path_length );
+extern void release_package_file_tree( struct package_file_tree *tree );
+extern unsigned char *serialize_package_file_tree( const struct package_file_tree *tree, data_size_t maximum,
+                                                   data_size_t *size );
+extern bool apply_package_file_tree( struct package_file_tree *tree );
 
 /* file mapping functions */
 

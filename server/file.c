@@ -1891,7 +1891,7 @@ done:
 #endif
 }
 
-static void release_package_file_tree( struct package_file_tree *tree )
+void release_package_file_tree( struct package_file_tree *tree )
 {
     unsigned int i;
 
@@ -2019,8 +2019,8 @@ static bool verify_package_file_tree( struct package_file_tree *tree, bool initi
 
 /* Entry paths borrow the plan buffer for the duration of this dispatch.
  * catalog_path is from the validated target catalog image. */
-static struct package_file_tree *prepare_package_file_tree( const void *data, data_size_t size,
-                                                            const WCHAR *catalog_path, size_t path_length )
+struct package_file_tree *prepare_package_file_tree( const void *data, data_size_t size,
+                                                     const WCHAR *catalog_path, size_t path_length )
 {
     size_t remaining = APPX_RECOVERY_MAX_BYTES;
     struct package_file_tree_entry **links, *entry, *parent;
@@ -2101,6 +2101,51 @@ failed:
     return NULL;
 }
 
+static bool verify_package_file_state( const struct package_file_preparation *file, bool applied )
+{
+    const struct package_file_image *before = &file->before;
+    const bool projected = applied && file->after;
+    struct package_file_image current;
+    bool matches;
+
+    if (!capture_package_file_image( get_file_unix_fd( file->file ), &current )) return false;
+    matches = package_file_identity_matches( &current.identity, &before->identity ) &&
+              package_file_owner_matches( &current.stat, &before->stat ) &&
+              current.stat.st_mode == before->stat.st_mode &&
+              package_xattr_matches( &current, projected || before->xattr_present,
+                                     projected ? file->after : before->xattr,
+                                     projected ? file->after_size : before->xattr_size );
+    free( current.xattr );
+    if (!matches) set_error( STATUS_FILE_LOCK_CONFLICT );
+    return matches;
+}
+
+static bool verify_package_file_tree_state( struct package_file_tree *tree, bool applied )
+{
+    unsigned int i;
+
+    if (!verify_package_file_tree( tree, false )) return false;
+    if (tree->outside.file && !verify_package_file_state( &tree->outside, applied )) return false;
+    for (i = 0; i < tree->count; ++i)
+        if (!verify_package_file_state( &tree->entries[i].file, applied )) return false;
+    return true;
+}
+
+bool apply_package_file_tree( struct package_file_tree *tree )
+{
+    unsigned int i;
+
+    if (!verify_package_file_tree_state( tree, false )) return false;
+    for (i = 0; i < tree->count; ++i)
+    {
+        const struct package_file_preparation *file = &tree->entries[i].file;
+        const struct package_dacl_update update = {&file->before, file->after, file->after_size};
+
+        if (file->after && !update_package_file_dacl( get_file_unix_fd( file->file ), &update, false )) return false;
+    }
+    return verify_package_file_tree_state( tree, true );
+}
+
 #define PACKAGE_FILE_RECORD_VERSION 1u
 
 /* Server-private disk record. The native-endian version must match, just as
@@ -2178,8 +2223,8 @@ static bool package_record_stat_fits( const struct stat *st )
 
 /* Only preflighted, server-observed images may reach this encoder. The
  * enclosing checked hive transaction reserves space for its catalog data. */
-static unsigned char *serialize_package_file_tree( const struct package_file_tree *tree, data_size_t maximum,
-                                                    data_size_t *size )
+unsigned char *serialize_package_file_tree( const struct package_file_tree *tree, data_size_t maximum,
+                                            data_size_t *size )
 {
     const struct package_file_record_header header =
     {
