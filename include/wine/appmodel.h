@@ -135,6 +135,17 @@ static inline const WCHAR *wine_package_string( const struct wine_package_data *
     return NULL;
 }
 
+static inline void wine_package_fill_id( const struct wine_package_data *data, PACKAGE_ID *id )
+{
+    id->reserved = 0;
+    id->processorArchitecture = data->architecture;
+    id->version.Version = data->version;
+    id->name = (WCHAR *)wine_package_string( data, data->name );
+    id->publisher = (WCHAR *)wine_package_string( data, data->publisher );
+    id->resourceId = (WCHAR *)wine_package_string( data, data->resource_id );
+    id->publisherId = (WCHAR *)wine_package_string( data, data->publisher_id );
+}
+
 /* UTF-16 helpers also used by the Unix server transport validator. */
 static inline SIZE_T wine_package_strlen( const WCHAR *s )
 {
@@ -478,6 +489,8 @@ static inline BOOL wine_package_graph_valid( const struct wine_package_graph *gr
 
 #ifndef WINE_UNIX_LIB
 const struct wine_package_graph *WINAPI __wine_get_process_package_graph(void);
+struct __x_ABI_CWindows_CApplicationModel_CIPackage;
+HRESULT WINAPI __wine_get_current_package( struct __x_ABI_CWindows_CApplicationModel_CIPackage **out );
 
 /* The caller holds the deployment mutex and owns the catalog key. The result
  * owns one snapshot per declaration, in manifest order. */

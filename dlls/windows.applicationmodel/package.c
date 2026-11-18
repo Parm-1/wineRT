@@ -22,6 +22,7 @@
 
 #include "appmodel.h"
 #include "roapi.h"
+#include "wine/appmodel.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(model);
 
@@ -134,6 +135,8 @@ static HRESULT WINAPI package_statics_get_Current( IPackageStatics *iface, IPack
     TRACE( "iface %p, value %p.\n", iface, value );
     if (!value) return E_INVALIDARG;
     *value = NULL;
+    hr = __wine_get_current_package( value );
+    if (hr != HRESULT_FROM_WIN32( APPMODEL_ERROR_NO_PACKAGE )) return hr;
     if ((status = GetCurrentPackageFullName( &length, full_name ))) return HRESULT_FROM_WIN32( status );
     if (FAILED(hr = WindowsCreateString( full_name, length - 1, &package_name ))) return hr;
     if (SUCCEEDED(hr = WindowsCreateString( manager_name, ARRAY_SIZE(manager_name) - 1, &class_name )))
