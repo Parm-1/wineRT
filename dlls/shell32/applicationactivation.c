@@ -29,6 +29,7 @@
 #include "shlobj.h"
 #include "shell32_main.h"
 #include "wine/appmodel.h"
+#include "wine/appx_recovery.h"
 #include "wine/debug.h"
 #include "wine/server.h"
 
@@ -128,37 +129,24 @@ static HRESULT read_activation_graph( const WCHAR *family, WCHAR *name, struct w
     struct wine_package_data **dependencies = NULL, *data;
     UINT32 count = 0, i;
     SIZE_T size, offset;
-    HKEY user, key;
+    HKEY key;
     HANDLE mutex;
-    DWORD wait;
     LONG status;
     HRESULT hr;
 
     *package = NULL;
     *graph = NULL;
-    if (!(mutex = CreateMutexW( NULL, FALSE, WINE_PACKAGE_DEPLOYMENT_MUTEX ))) return HRESULT_FROM_WIN32( GetLastError() );
-    wait = WaitForSingleObject( mutex, INFINITE );
-    if (wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED)
-    {
-        status = wait == WAIT_FAILED ? GetLastError() : ERROR_GEN_FAILURE;
-        CloseHandle( mutex );
-        return HRESULT_FROM_WIN32( status );
-    }
-    hr = HRESULT_FROM_WIN32( status = RegOpenCurrentUser( KEY_READ, &user ) );
+    *graph_size = 0;
+    if ((status = wine_appx_lock_catalog( &mutex ))) return HRESULT_FROM_WIN32( status );
+    status = wine_appx_open_catalog( &key );
+    hr = HRESULT_FROM_WIN32( status == ERROR_FILE_NOT_FOUND ? ERROR_INSTALL_PACKAGE_NOT_FOUND : status );
     if (!status)
     {
-        status = RegOpenKeyExW( user, WINE_PACKAGE_REGISTRY_KEY, 0, KEY_QUERY_VALUE, &key );
-        hr = HRESULT_FROM_WIN32( status == ERROR_FILE_NOT_FOUND ? ERROR_INSTALL_PACKAGE_NOT_FOUND : status );
-        if (!status)
-        {
-            if (SUCCEEDED(hr = find_package( key, family, name, package )))
-                hr = HRESULT_FROM_WIN32( wine_package_resolve_dependencies( key, *package, &dependencies, &count ) );
-            RegCloseKey( key );
-        }
-        RegCloseKey( user );
+        if (SUCCEEDED(hr = find_package( key, family, name, package )))
+            hr = HRESULT_FROM_WIN32( wine_package_resolve_dependencies( key, *package, &dependencies, &count ) );
+        RegCloseKey( key );
     }
-    ReleaseMutex( mutex );
-    CloseHandle( mutex );
+    wine_appx_unlock_catalog( mutex );
     if (FAILED(hr)) goto done;
     if (count >= WINE_PACKAGE_GRAPH_MAX_COUNT)
     {
