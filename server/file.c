@@ -2164,10 +2164,10 @@ conflict:
 
 /* Entry paths borrow the plan buffer for the duration of this dispatch.
  * catalog_path is from the validated target catalog image. */
-struct package_file_tree *prepare_package_file_tree( const void *data, data_size_t size,
-                                                     const WCHAR *catalog_path, size_t path_length )
+static struct package_file_tree *prepare_package_file_tree_limited( const void *data, data_size_t size,
+                                                                    const WCHAR *catalog_path, size_t path_length,
+                                                                    unsigned int *entries, size_t *images )
 {
-    size_t remaining = APPX_RECOVERY_MAX_BYTES;
     struct appx_file_plan_entry decoded;
     struct appx_file_plan_view plan;
     struct package_file_tree *tree;
@@ -2178,6 +2178,12 @@ struct package_file_tree *prepare_package_file_tree( const void *data, data_size
         set_error( STATUS_INVALID_PARAMETER );
         return NULL;
     }
+    if (plan.header.count > *entries)
+    {
+        set_error( STATUS_BUFFER_OVERFLOW );
+        return NULL;
+    }
+    *entries -= plan.header.count;
     if (!(tree = alloc_package_file_tree( plan.header.count ))) return NULL;
     if (!set_package_drive_path( &tree->drive, catalog_path, path_length )) goto failed;
     if (plan.header.outside_parent)
@@ -2186,7 +2192,7 @@ struct package_file_tree *prepare_package_file_tree( const void *data, data_size
                    .flags = APPX_FILE_PLAN_DIRECTORY, .witness_size = plan.header.outside_witness_size},
                    .witness = plan.outside_witness};
         if (!prepare_package_file_entry( &decoded, &tree->outside ) ||
-            !retain_package_tree_image( &tree->outside, &remaining )) goto failed;
+            !retain_package_tree_image( &tree->outside, images )) goto failed;
     }
     for (i = 0; i < tree->count; ++i)
     {
@@ -2200,7 +2206,7 @@ struct package_file_tree *prepare_package_file_tree( const void *data, data_size
         if (!set_package_tree_entry( tree, i, decoded.header.parent, decoded.header.flags,
                                      decoded.path, decoded.header.path_size ) ||
             !prepare_package_file_entry( &decoded, file ) ||
-            !retain_package_tree_image( file, &remaining ) ||
+            !retain_package_tree_image( file, images ) ||
             !check_package_tree_cut( tree, i, !!file->after )) goto failed;
     }
     if (!index_package_tree( tree ) || !verify_package_file_tree( tree, true )) goto failed;
@@ -2209,6 +2215,15 @@ struct package_file_tree *prepare_package_file_tree( const void *data, data_size
 failed:
     release_package_file_tree( tree );
     return NULL;
+}
+
+struct package_file_tree *prepare_package_file_tree( const void *data, data_size_t size,
+                                                     const WCHAR *catalog_path, size_t path_length )
+{
+    unsigned int entries = APPX_FILE_PLAN_MAX_ENTRIES;
+    size_t images = APPX_RECOVERY_MAX_BYTES;
+
+    return prepare_package_file_tree_limited( data, size, catalog_path, path_length, &entries, &images );
 }
 
 static bool verify_package_file_image( int fd, const struct package_file_image *expected, bool present,
@@ -2246,11 +2261,10 @@ static bool verify_package_file_tree_state( struct package_file_tree *tree, bool
     return true;
 }
 
-bool apply_package_file_tree( struct package_file_tree *tree )
+static bool apply_package_file_tree_dacls( struct package_file_tree *tree )
 {
     unsigned int i;
 
-    if (!verify_package_file_tree_state( tree, false )) return false;
     for (i = 0; i < tree->count; ++i)
     {
         const struct package_file_preparation *file = &tree->entries[i].file;
@@ -2258,7 +2272,13 @@ bool apply_package_file_tree( struct package_file_tree *tree )
 
         if (file->after && !update_package_file_dacl( file->unix_fd, &update, false )) return false;
     }
-    return verify_package_file_tree_state( tree, true );
+    return true;
+}
+
+bool apply_package_file_tree( struct package_file_tree *tree )
+{
+    return verify_package_file_tree_state( tree, false ) && apply_package_file_tree_dacls( tree ) &&
+           verify_package_file_tree_state( tree, true );
 }
 
 #define PACKAGE_FILE_RECORD_VERSION 1u
@@ -2771,49 +2791,51 @@ bool restore_package_file_tree( const void *record, data_size_t size, const WCHA
     return ok;
 }
 
-struct package_restore_observation
+struct package_tree_observation
 {
     const struct package_file_identity *identity;
     unsigned int tree;
     bool writable;
 };
 
-static int compare_package_restore_observations( const void *left, const void *right )
+static int compare_package_tree_observations( const void *left, const void *right )
 {
-    const struct package_restore_observation *a = left, *b = right;
+    const struct package_tree_observation *a = left, *b = right;
 
     return compare_package_file_id( a->identity, b->identity );
 }
 
-static bool check_package_restore_observations( struct package_tree_restore * const *restores, unsigned int count,
-                                                unsigned int observation_count )
+static struct package_tree_observation *append_package_tree_observations( struct package_tree_observation *next,
+                                                                         const struct package_file_tree *tree,
+                                                                         const struct package_file_restore *restore,
+                                                                         unsigned int index )
 {
-    struct package_restore_observation *observations, *next, *first;
-    bool writable, shared;
+    unsigned int i;
+
+    *next++ = (struct package_tree_observation){&tree->drive.identity, index, false};
+    if (tree->outside.object)
+        *next++ = (struct package_tree_observation){&tree->outside.before.identity, index, false};
+    for (i = 0; i < tree->count; ++i)
+    {
+        const struct package_file_preparation *file = &tree->entries[i].file;
+        bool writable = restore ? !!restore[i].after_size : !!file->after;
+
+        *next++ = (struct package_tree_observation){&file->before.identity, index, writable};
+    }
+    return next;
+}
+
+static bool check_package_tree_observations( struct package_tree_observation *observations, unsigned int count )
+{
     unsigned int i, j;
 
-    if (!(observations = mem_alloc( observation_count * sizeof(*observations) ))) return false;
-    next = observations;
-    for (i = 0; i < count; ++i)
+    qsort( observations, count, sizeof(*observations), compare_package_tree_observations );
+    for (i = 0; i < count; i = j)
     {
-        const struct package_tree_restore *restore = restores[i];
-        const struct package_file_tree *tree = restore->tree;
+        const struct package_tree_observation *first = &observations[i];
+        bool writable = first->writable, shared = false;
 
-        *next++ = (struct package_restore_observation){&tree->drive.identity, i, false};
-        if (tree->outside.object)
-            *next++ = (struct package_restore_observation){&tree->outside.before.identity, i, false};
-        for (j = 0; j < tree->count; ++j)
-            *next++ = (struct package_restore_observation){&tree->entries[j].file.before.identity, i,
-                                                           !!restore->entries[j].after_size};
-    }
-
-    qsort( observations, observation_count, sizeof(*observations), compare_package_restore_observations );
-    for (i = 0; i < observation_count; i = j)
-    {
-        first = &observations[i];
-        writable = first->writable;
-        shared = false;
-        for (j = i + 1; j < observation_count; ++j)
+        for (j = i + 1; j < count; ++j)
         {
             if (!package_file_identity_matches( first->identity, observations[j].identity )) break;
             writable |= observations[j].writable;
@@ -2821,18 +2843,84 @@ static bool check_package_restore_observations( struct package_tree_restore * co
         }
         if (writable && shared)
         {
-            free( observations );
             set_error( STATUS_FILE_LOCK_CONFLICT );
             return false;
         }
     }
-    free( observations );
+    return true;
+}
+
+bool prepare_package_file_trees( const struct package_file_plan_parcel *parcels, unsigned int count,
+                                 struct package_file_tree **trees )
+{
+    size_t plan_remaining = APPX_RECOVERY_MAX_BYTES, image_remaining = APPX_RECOVERY_MAX_BYTES;
+    unsigned int prepared, i, observations = count, entry_remaining = APPX_FILE_PLAN_MAX_ENTRIES;
+    struct package_tree_observation *entries, *next;
+    bool valid;
+
+    if (!parcels || !trees || !count || count > APPX_FILE_PLAN_MAX_ENTRIES)
+    {
+        set_error( STATUS_INVALID_PARAMETER );
+        return false;
+    }
+    for (i = 0; i < count; ++i)
+    {
+        if (parcels[i].size > plan_remaining)
+        {
+            set_error( STATUS_BUFFER_OVERFLOW );
+            return false;
+        }
+        plan_remaining -= parcels[i].size;
+    }
+
+    for (prepared = 0; prepared < count; ++prepared)
+    {
+        const struct package_file_plan_parcel *parcel = &parcels[prepared];
+
+        if (!(trees[prepared] = prepare_package_file_tree_limited( parcel->plan, parcel->size, parcel->catalog_path,
+                                                                   parcel->path_length, &entry_remaining,
+                                                                   &image_remaining ))) goto failed;
+        observations += trees[prepared]->count + !!trees[prepared]->outside.object;
+    }
+    if (count == 1) return true;
+    if (!(entries = mem_alloc( observations * sizeof(*entries) ))) goto failed;
+    next = entries;
+    for (i = 0; i < count; ++i) next = append_package_tree_observations( next, trees[i], NULL, i );
+    valid = check_package_tree_observations( entries, observations );
+    free( entries );
+    if (valid) return true;
+
+failed:
+    while (prepared)
+    {
+        release_package_file_tree( trees[--prepared] );
+        trees[prepared] = NULL;
+    }
+    return false;
+}
+
+bool apply_package_file_trees( struct package_file_tree * const *trees, unsigned int count )
+{
+    unsigned int i;
+
+    if (!trees || !count || count > APPX_FILE_PLAN_MAX_ENTRIES)
+    {
+        set_error( STATUS_INVALID_PARAMETER );
+        return false;
+    }
+    for (i = 0; i < count; ++i)
+        if (!verify_package_file_tree_state( trees[i], false )) return false;
+    for (i = 0; i < count; ++i)
+        if (!apply_package_file_tree_dacls( trees[i] )) return false;
+    for (i = 0; i < count; ++i)
+        if (!verify_package_file_tree_state( trees[i], true )) return false;
     return true;
 }
 
 bool restore_package_file_trees( const struct package_file_restore_parcel *parcels, unsigned int count )
 {
     struct package_tree_restore **restores;
+    struct package_tree_observation *entries, *next;
     const struct package_file_restore_parcel *parcel;
     size_t record_remaining = APPX_RECOVERY_MAX_BYTES, image_remaining = APPX_RECOVERY_MAX_BYTES;
     unsigned int entry_remaining = APPX_FILE_PLAN_MAX_ENTRIES;
@@ -2871,7 +2959,14 @@ bool restore_package_file_trees( const struct package_file_restore_parcel *parce
                                                                  parcel->path_length, parcel->outside, parcel->handles,
                                                                  parcel->count, &image_remaining ))) goto done;
     }
-    if (!check_package_restore_observations( restores, count, observations )) goto done;
+    if (!(entries = mem_alloc( observations * sizeof(*entries) ))) goto done;
+    next = entries;
+    for (i = 0; i < count; ++i)
+        next = append_package_tree_observations( next, restores[i]->tree, restores[i]->entries, i );
+    ok = check_package_tree_observations( entries, observations );
+    free( entries );
+    if (!ok) goto done;
+    ok = false;
     for (i = count; i-- > 0;)
         if (!apply_package_tree_restore( restores[i] )) goto done;
     for (i = 0; i < count; ++i)

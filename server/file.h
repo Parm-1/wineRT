@@ -216,6 +216,22 @@ extern void release_package_file_tree( struct package_file_tree *tree );
 extern unsigned char *serialize_package_file_tree( const struct package_file_tree *tree, data_size_t maximum,
                                                    data_size_t *size );
 extern bool apply_package_file_tree( struct package_file_tree *tree );
+
+struct package_file_plan_parcel
+{
+    const void *plan;
+    data_size_t size;
+    const WCHAR *catalog_path;
+    size_t path_length;
+};
+
+/* On success, the caller owns one prepared tree per parcel. The plans
+ * must survive through release. Persist all trees in one intent before
+ * applying them, and leave that intent pending on failure. */
+extern bool prepare_package_file_trees( const struct package_file_plan_parcel *parcels, unsigned int count,
+                                        struct package_file_tree **trees );
+extern bool apply_package_file_trees( struct package_file_tree * const *trees, unsigned int count );
+
 extern bool describe_package_file_record( const void *record, data_size_t size, const WCHAR *catalog_path,
                                          size_t path_length, obj_handle_t root, unsigned int *count,
                                          unsigned int *has_outside, unsigned int *root_access,
