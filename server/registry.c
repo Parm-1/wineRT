@@ -3774,6 +3774,217 @@ done:
     return status;
 }
 
+struct appx_contained_file_edit
+{
+    struct wine_appx_recovery_view comparison;
+    struct appx_file_contained_binding row;
+    struct wine_package_data *target;
+};
+
+struct appx_contained_file_undo
+{
+    struct appx_file_contained_tree_header header;
+    unsigned char *record;
+};
+
+static bool is_appx_contained_file_frame( const void *data, data_size_t size )
+{
+    UINT32 version;
+
+    if (!data || size < sizeof(version)) return false;
+    memcpy( &version, data, sizeof(version) );
+    return version == APPX_FILE_CONTAINED_INTENT_VERSION;
+}
+
+static bool decode_appx_file_retirement( const struct appx_file_contained_binding *row,
+                                        struct wine_appx_recovery_view *comparison )
+{
+    return wine_appx_recovery_decode( row->comparison, row->header.comparison_size, comparison ) &&
+           comparison->header.flags == (WINE_APPX_RECOVERY_BEFORE_KEY | WINE_APPX_RECOVERY_BEFORE_VALUE) &&
+           comparison->header.before_type == REG_BINARY && comparison->header.before_size &&
+           !comparison->header.plan_size;
+}
+
+static NTSTATUS create_appx_contained_file_intent( const struct appx_file_contained_intent_header *header,
+                                                  const struct appx_contained_file_edit *edits,
+                                                  struct appx_contained_file_undo *undo,
+                                                  struct package_file_tree * const *trees,
+                                                  struct appx_hive_record *intent )
+{
+    data_size_t total = sizeof(*header) + header->tree_count * sizeof(undo->header), size, padded;
+    unsigned char *data, *p;
+    unsigned int i;
+
+    /* Reserve the binding table, including all server-captured anchors,
+     * before assigning a byte budget to the physical undo records. */
+    for (i = 0; i < header->retirement_count; ++i)
+    {
+        const struct appx_file_contained_binding_header *row = &edits[i].row.header;
+
+        padded = (row->comparison_size + 3) & ~3u;
+        size = sizeof(*row) + padded + row->anchor_size;
+        if (size > APPX_RECOVERY_MAX_BYTES - total) return STATUS_BUFFER_OVERFLOW;
+        total += size;
+    }
+    for (i = 0; i < header->tree_count; ++i)
+    {
+        if (!(undo[i].record = serialize_package_file_tree( trees[i], APPX_RECOVERY_MAX_BYTES - total,
+                                                            &undo[i].header.file_size ))) return get_error();
+        total += undo[i].header.file_size;
+    }
+    if (!(data = mem_alloc( total ))) return STATUS_NO_MEMORY;
+    memcpy( data, header, sizeof(*header) );
+    p = data + sizeof(*header);
+    for (i = 0; i < header->tree_count; ++i)
+    {
+        memcpy( p, &undo[i].header, sizeof(undo[i].header) );
+        p += sizeof(undo[i].header);
+        memcpy( p, undo[i].record, undo[i].header.file_size );
+        p += undo[i].header.file_size;
+    }
+    for (i = 0; i < header->retirement_count; ++i)
+    {
+        const struct appx_file_contained_binding *row = &edits[i].row;
+        const data_size_t comparison = row->header.comparison_size;
+
+        padded = (comparison + 3) & ~3u;
+        memcpy( p, &row->header, sizeof(row->header) );
+        p += sizeof(row->header);
+        memcpy( p, row->comparison, comparison );
+        memset( p + comparison, 0, padded - comparison );
+        p += padded;
+        if (row->header.anchor_size)
+        {
+            memcpy( p, row->anchor, row->header.anchor_size );
+            p += row->header.anchor_size;
+        }
+    }
+
+    *intent = (struct appx_hive_record){APPX_HIVE_ADOPTED, total, data};
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS execute_appx_contained_file_plan( struct save_branch_info *branch, const void *data, data_size_t size,
+                                                 enum registry_publication *publication )
+{
+    struct appx_file_contained_intent_header header;
+    struct appx_file_contained_view view;
+    struct appx_contained_file_edit *edits = NULL;
+    struct appx_contained_file_undo *undo = NULL;
+    struct package_file_plan_parcel *plans = NULL;
+    struct package_file_restore_binding *bindings = NULL;
+    struct package_file_tree **trees = NULL;
+    struct registry_value_change *catalog = NULL;
+    struct appx_hive_record intent = {0}, clear = {.state = APPX_HIVE_ADOPTED};
+    struct key *parent;
+    enum registry_publication prepared;
+    unsigned int i, depth, binding_count, next_binding = 0;
+    UINT16 *roots = NULL;
+    bool held = false;
+    NTSTATUS status;
+
+    *publication = REGISTRY_UNPUBLISHED;
+    if (!branch->checked_admitted || branch->load_incomplete || branch->appx_record.state == APPX_HIVE_MALFORMED)
+        return STATUS_NOT_SUPPORTED;
+    if (branch->appx_record.size) return STATUS_RETRY;
+    if (!appx_file_contained_read_header( data, size, &header )) return STATUS_INVALID_PARAMETER;
+
+    status = STATUS_NO_MEMORY;
+    if (!(roots = mem_alloc( header.tree_count * sizeof(*roots) ))) goto done;
+    status = STATUS_INVALID_PARAMETER;
+    if (!appx_file_contained_begin( data, size, APPX_FILE_CONTAINED_REQUEST, roots, header.tree_count, &view )) goto done;
+    binding_count = header.retirement_count - header.tree_count;
+    status = STATUS_NO_MEMORY;
+    if (!(plans = calloc( header.tree_count, sizeof(*plans) )) ||
+        !(trees = calloc( header.tree_count, sizeof(*trees) )) ||
+        !(undo = calloc( header.tree_count, sizeof(*undo) )) ||
+        !(edits = calloc( header.retirement_count, sizeof(*edits) )) ||
+        !(catalog = calloc( header.retirement_count, sizeof(*catalog) )) ||
+        (binding_count && !(bindings = calloc( binding_count, sizeof(*bindings) )))) goto done;
+
+    for (i = 0; i < header.tree_count; ++i)
+    {
+        struct appx_file_contained_tree frame;
+
+        status = STATUS_INVALID_PARAMETER;
+        if (!appx_file_contained_next_tree( &view.trees, &frame )) goto done;
+        plans[i].plan = frame.file;
+        plans[i].size = frame.header.file_size;
+        undo[i].header.root_binding = frame.header.root_binding;
+    }
+    for (i = 0; i < header.retirement_count; ++i)
+    {
+        struct appx_contained_file_edit *edit = &edits[i];
+        const WCHAR *path;
+        unsigned int index;
+
+        status = STATUS_INVALID_PARAMETER;
+        if (!appx_file_contained_next_binding( &view.bindings, &edit->row ) ||
+            !decode_appx_file_retirement( &edit->row, &edit->comparison )) goto done;
+        if ((status = compare_appx_file_catalog( branch->key, &edit->comparison, &catalog[i], &parent, &depth )))
+            goto done;
+        if (i && compare_registry_value_names( catalog[i - 1].name, catalog[i].name ) >= 0)
+        {
+            status = STATUS_INVALID_PARAMETER;
+            goto done;
+        }
+        if ((status = get_appx_file_target( &edit->comparison, &edit->target ))) goto done;
+        path = wine_package_string( edit->target, edit->target->path );
+        index = edit->row.header.tree_index;
+        if (i == roots[index])
+        {
+            plans[index].catalog_path = path;
+            plans[index].path_length = wine_package_strlen( path );
+        }
+        else
+        {
+            struct package_file_restore_binding *binding = &bindings[next_binding++];
+
+            binding->tree_index = index;
+            binding->node_index = edit->row.header.node_index;
+            binding->catalog_path = path;
+            binding->path_length = wine_package_strlen( path );
+            edit->row.header.anchor_size = sizeof(binding->anchor);
+            edit->row.anchor = &binding->anchor;
+        }
+    }
+    if (!(held = prepare_contained_package_file_trees( plans, header.tree_count, bindings, binding_count, trees )))
+    {
+        status = get_error();
+        goto done;
+    }
+    if ((status = create_appx_contained_file_intent( &header, edits, undo, trees, &intent )) ||
+        (status = publish_appx_hive_record( branch, NULL, 0, &intent, &prepared ))) goto done;
+    if (prepared != REGISTRY_PUBLISHED_SYNCED)
+    {
+        status = STATUS_UNSUCCESSFUL;
+        goto done;
+    }
+    if (!apply_contained_package_file_trees( trees, header.tree_count, bindings, binding_count ))
+    {
+        status = get_error();
+        goto done;
+    }
+    status = publish_appx_hive_record( branch, catalog, header.retirement_count, &clear, publication );
+
+done:
+    if (held)
+        for (i = 0; i < header.tree_count; ++i) release_package_file_tree( trees[i] );
+    if (undo)
+        for (i = 0; i < header.tree_count; ++i) free( undo[i].record );
+    if (edits)
+        for (i = 0; i < header.retirement_count; ++i) free( edits[i].target );
+    free( intent.data );
+    free( bindings );
+    free( catalog );
+    free( edits );
+    free( undo );
+    free( trees );
+    free( plans );
+    free( roots );
+    return status;
+}
+
 DECL_HANDLER(execute_appx_file_transaction)
 {
     enum registry_publication publication;
@@ -3791,6 +4002,8 @@ DECL_HANDLER(execute_appx_file_transaction)
     if (!(branch = get_appx_file_branch( req->user ))) return;
     if (req->plan_size)
         status = execute_appx_file_plan( branch, get_req_data(), get_req_data_size(), req->plan_size, &publication );
+    else if (is_appx_contained_file_frame( get_req_data(), get_req_data_size() ))
+        status = execute_appx_contained_file_plan( branch, get_req_data(), get_req_data_size(), &publication );
     else status = execute_appx_file_batch( branch, get_req_data(), get_req_data_size(), &publication );
     appx_file_reply_state( branch, publication, &reply->publication, &reply->state );
     set_error( status );
@@ -3925,15 +4138,6 @@ static void release_appx_file_recovery_bindings( struct appx_file_recovery_bindi
     free( bindings->entries );
 }
 
-static bool is_appx_contained_file_intent( const struct appx_hive_record *intent )
-{
-    UINT32 version;
-
-    if (!intent->data || intent->size < sizeof(version)) return false;
-    memcpy( &version, intent->data, sizeof(version) );
-    return version == APPX_FILE_CONTAINED_INTENT_VERSION;
-}
-
 /* Check every catalog row and physical record before exposing any tree.
  * Rollback also keeps independently owned non-designated paths and anchors. */
 static NTSTATUS read_appx_contained_file_intent( struct save_branch_info *branch,
@@ -3981,10 +4185,7 @@ static NTSTATUS read_appx_contained_file_intent( struct save_branch_info *branch
 
         status = STATUS_DATA_ERROR;
         if (!appx_file_contained_next_binding( &cursor, &binding ) ||
-            !wine_appx_recovery_decode( binding.comparison, binding.header.comparison_size, &comparison ) ||
-            comparison.header.flags != (WINE_APPX_RECOVERY_BEFORE_KEY | WINE_APPX_RECOVERY_BEFORE_VALUE) ||
-            comparison.header.before_type != REG_BINARY || !comparison.header.before_size ||
-            comparison.header.plan_size) goto done;
+            !decode_appx_file_retirement( &binding, &comparison )) goto done;
         if (i && compare_registry_value_names( (struct unicode_str){previous.name, previous.header.name_size},
                                                (struct unicode_str){comparison.name, comparison.header.name_size} ) >= 0)
             goto done;
@@ -4136,7 +4337,7 @@ static NTSTATUS rollback_appx_file_plan( struct save_branch_info *branch, const 
         return STATUS_SUCCESS;
     }
     if (!count) return STATUS_INVALID_PARAMETER;
-    contained = is_appx_contained_file_intent( intent );
+    contained = is_appx_contained_file_frame( intent->data, intent->size );
     if (contained) status = read_appx_contained_file_intent( branch, &trees, &tree_count, &bindings );
     else status = read_appx_file_intent( branch, &trees, &tree_count );
     if (status) return status;
@@ -4235,7 +4436,7 @@ static NTSTATUS describe_appx_file_plan( struct save_branch_info *branch, unsign
     if (!branch->appx_record.size) return open_appx_catalog( branch->key, &catalog, &depth );
 
     reply->state |= APPX_REGISTRY_HAS_INTENT;
-    if (is_appx_contained_file_intent( &branch->appx_record ))
+    if (is_appx_contained_file_frame( branch->appx_record.data, branch->appx_record.size ))
         status = read_appx_contained_file_intent( branch, &trees, &tree_count, NULL );
     else
         status = read_appx_file_intent( branch, &trees, &tree_count );
