@@ -326,4 +326,87 @@ static inline LONG wine_package_read( HKEY key, const WCHAR *name, struct wine_p
     return status;
 }
 
+static inline void wine_package_release_dependencies( struct wine_package_data **packages, UINT32 count )
+{
+    HANDLE heap = GetProcessHeap();
+    UINT32 i;
+
+    for (i = 0; i < count; ++i)
+        if (packages[i]) HeapFree( heap, 0, packages[i] );
+    HeapFree( heap, 0, packages );
+}
+
+/* The caller holds the deployment mutex and owns the catalog key. The result
+ * owns one snapshot per declaration, in manifest order. */
+static inline LONG wine_package_resolve_dependencies( HKEY key, const struct wine_package_data *package,
+                                                      struct wine_package_data ***out, UINT32 *count )
+{
+    WCHAR full_name[PACKAGE_FULL_NAME_MAX_LENGTH + 1];
+    const struct wine_package_dependency *dependencies;
+    struct wine_package_data *framework, **packages;
+    const WCHAR *name, *publisher;
+    UINT32 i, entries, resolved = 0;
+    DWORD index, length;
+    ULONGLONG minimum;
+    BOOL unsupported = FALSE;
+    LONG status;
+    HANDLE heap = GetProcessHeap();
+
+    *out = NULL;
+    *count = 0;
+    if (!(dependencies = wine_package_dependencies( package, &entries )))
+        return package->format == WINE_PACKAGE_DATA_VERSION_3 ? ERROR_INVALID_DATA : ERROR_SUCCESS;
+    if (package->architecture == PROCESSOR_ARCHITECTURE_NEUTRAL) return ERROR_NOT_SUPPORTED;
+    if (!(packages = HeapAlloc( heap, HEAP_ZERO_MEMORY, entries * sizeof(*packages) )))
+        return ERROR_OUTOFMEMORY;
+
+    for (index = 0;; ++index)
+    {
+        length = ARRAY_SIZE(full_name);
+        status = RegEnumValueW( key, index, full_name, &length, NULL, NULL, NULL, NULL );
+        if (status == ERROR_NO_MORE_ITEMS)
+        {
+            if (unsupported) status = ERROR_NOT_SUPPORTED;
+            else status = resolved == entries ? ERROR_SUCCESS : ERROR_INSTALL_RESOLVE_DEPENDENCY_FAILED;
+            break;
+        }
+        if (status) break;
+        status = wine_package_read( key, full_name, &framework );
+        if (status) break;
+        if (!wine_package_is_framework( framework ) || (framework->architecture != package->architecture &&
+            framework->architecture != PROCESSOR_ARCHITECTURE_NEUTRAL))
+        {
+            HeapFree( heap, 0, framework );
+            continue;
+        }
+        name = wine_package_string( framework, framework->name );
+        publisher = wine_package_string( framework, framework->publisher );
+        for (i = 0; i < entries; ++i)
+        {
+            minimum = ((ULONGLONG)dependencies[i].minimum_version_high << 32) | dependencies[i].minimum_version_low;
+            if (framework->version < minimum || wcsicmp( name, wine_package_string( package, dependencies[i].name ) ) ||
+                wcscmp( publisher, wine_package_string( package, dependencies[i].publisher ) )) continue;
+            /* Neutral and resource variants, and more than one eligible record,
+             * require graph selection rules beyond the concrete singleton. */
+            if (packages[i] || framework->architecture == PROCESSOR_ARCHITECTURE_NEUTRAL ||
+                *wine_package_string( framework, framework->resource_id )) unsupported = TRUE;
+            else
+            {
+                packages[i] = framework;
+                framework = NULL;
+                ++resolved;
+            }
+            break;
+        }
+        if (framework) HeapFree( heap, 0, framework );
+    }
+    if (status) wine_package_release_dependencies( packages, entries );
+    else
+    {
+        *out = packages;
+        *count = entries;
+    }
+    return status;
+}
+
 #endif
