@@ -1518,6 +1518,7 @@ struct package_file_preparation
     struct package_file_image before;
     unsigned char *after;
     size_t after_size;
+    bool cuts_inheritance;
 };
 
 static void release_package_file_preparation( struct package_file_preparation *prepared )
@@ -1626,60 +1627,68 @@ static unsigned int validate_package_file_descriptor( const void *data, data_siz
     return sd_get_validation_status( sd, size );
 }
 
-/* The witness represents an OWNER|GROUP|DACL query from the actual Windows
- * object. It can cause a conflict, but cannot grant access or authorize raw writes. */
-static bool prepare_package_file_update( obj_handle_t handle, const void *witness_data,
-                                         data_size_t witness_size, const void *assignment_data,
-                                         data_size_t assignment_size,
-                                         struct package_file_preparation *out )
+/* Admit one decoded plan entry, including unchanged children observed for
+ * inheritance or inventory. Path and tree membership are checked separately.
+ * A comparison witness can only constrain the admitted Windows handle. */
+static bool prepare_package_file_entry( const struct appx_file_plan_entry *entry,
+                                        struct package_file_preparation *out )
 {
+    const struct appx_file_plan_entry_header *header = &entry->header;
     struct package_file_preparation prepared = {0};
     const struct security_descriptor *before = NULL, *after = NULL;
-    const struct security_descriptor *witness, *assignment;
+    const struct security_descriptor *assignment = NULL;
     struct security_descriptor *fallback = NULL, *intermediate = NULL;
     struct token *token = current->process->token;
-    unsigned int access = READ_CONTROL | WRITE_DAC, status;
-    int fd;
+    unsigned int access = READ_CONTROL, status;
+    bool directory = header->flags & APPX_FILE_PLAN_DIRECTORY;
+    int fd, present;
 
     if (current->token || !equal_sid( token_get_user( token ), &local_user_sid ))
     {
         set_error( STATUS_ACCESS_DENIED );
         return false;
     }
-    status = validate_package_file_descriptor( witness_data, witness_size );
-    if (!status) status = validate_package_file_descriptor( assignment_data, assignment_size );
+    status = validate_package_file_descriptor( entry->witness, header->witness_size );
+    if (!status && header->assignment_size)
+        status = validate_package_file_descriptor( entry->assignment, header->assignment_size );
     if (status)
     {
         set_error( status );
         return false;
     }
-    witness = witness_data;
-    assignment = assignment_data;
-    if (assignment->owner_len || assignment->group_len ||
-        (assignment->control & ~(PACKAGE_DACL_CONTROL | SE_SELF_RELATIVE)) ||
-        !(assignment->control & SE_DACL_PRESENT))
+    if (header->assignment_size)
     {
-        set_error( STATUS_INVALID_SECURITY_DESCR );
-        return false;
+        assignment = entry->assignment;
+        if (assignment->owner_len || assignment->group_len ||
+            (assignment->control & ~(PACKAGE_DACL_CONTROL | SE_SELF_RELATIVE)) ||
+            !(assignment->control & SE_DACL_PRESENT))
+        {
+            set_error( STATUS_INVALID_SECURITY_DESCR );
+            return false;
+        }
+        access |= WRITE_DAC;
     }
-    if (!(prepared.file = get_file_obj( current->process, handle, access ))) return false;
+    if ((header->flags & APPX_FILE_PLAN_ENUMERATED) || (directory && assignment))
+        access |= FILE_LIST_DIRECTORY | FILE_TRAVERSE;
+    if (!(prepared.file = get_file_obj( current->process, header->file, access ))) return false;
     fd = get_file_unix_fd( prepared.file );
     if (!capture_package_file_image( fd, &prepared.before )) goto failed;
-    if (S_ISDIR(prepared.before.stat.st_mode)) access |= FILE_LIST_DIRECTORY | FILE_TRAVERSE;
-    if ((get_handle_access( current->process, handle ) & access) != access)
+    if (directory != !!S_ISDIR(prepared.before.stat.st_mode))
     {
-        set_error( STATUS_ACCESS_DENIED );
+        set_error( STATUS_FILE_LOCK_CONFLICT );
         goto failed;
     }
 
     before = package_file_effective_sd( &prepared.before, token, &fallback );
     if (!before) goto failed;
-    if (!package_descriptor_matches( before, witness, true ))
+    if (!package_descriptor_matches( before, entry->witness, true ))
     {
         set_error( STATUS_FILE_LOCK_CONFLICT );
         goto failed;
     }
     if (!check_package_file_access( token, before, access )) goto failed;
+    prepared.cuts_inheritance = (before->control & SE_DACL_PROTECTED) || !sd_get_dacl( before, &present );
+    if (!assignment) goto done;
     if (!project_package_file_dacl( &prepared.before, before, assignment, token,
                                     &prepared.after, &prepared.after_size )) goto failed;
     if (unpack_file_sd_xattr( prepared.after, prepared.after_size, prepared.before.stat.st_mode,
@@ -1720,6 +1729,7 @@ static bool prepare_package_file_update( obj_handle_t handle, const void *witnes
         }
     }
 
+done:
     free( intermediate );
     free( fallback );
     *out = prepared;
