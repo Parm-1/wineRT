@@ -1389,6 +1389,10 @@ static struct test_entry element_tests[] =
     { "<a/>", L"a", L"", S_OK },
     { "<a />", L"a", L"", S_OK },
     { "<a:b/>", L"a:b", L"", NC_E_UNDECLAREDPREFIX },
+    { "<a:b xmlns='urn:a'/>", NULL, NULL, NC_E_UNDECLAREDPREFIX },
+    { "<a b:c='1'/>", NULL, NULL, NC_E_UNDECLAREDPREFIX },
+    { "<a b='1' b='2'/>", NULL, NULL, WC_E_UNIQUEATTRIBUTE },
+    { "<a x:b='1' y:b='2' xmlns:x='urn:a' xmlns:y='urn:a'/>", NULL, NULL, WC_E_UNIQUEATTRIBUTE },
     { "<:a/>", NULL, NULL, NC_E_QNAMECHARACTER },
     { "< a/>", NULL, NULL, NC_E_QNAMECHARACTER },
     { "<a>", L"a", L"", S_OK },
@@ -1430,8 +1434,7 @@ static void test_read_element(void)
         if (test->hr_broken)
             ok(hr == test->hr || broken(hr == test->hr_broken), "Unexpected hr %#lx, for %s.\n", hr, test->xml);
         else
-            todo_wine_if(test->hr == NC_E_UNDECLAREDPREFIX)
-                ok(hr == test->hr, "Unexpected hr %#lx, for %s.\n", hr, test->xml);
+            ok(hr == test->hr, "Unexpected hr %#lx, for %s.\n", hr, test->xml);
         if (hr == S_OK)
         {
             const WCHAR *str;
