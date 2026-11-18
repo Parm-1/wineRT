@@ -6395,12 +6395,19 @@ struct execute_appx_file_transaction_reply
 };
 
 
+struct appx_reopen_group
+{
+    obj_handle_t outside;
+    unsigned int count;
+};
+
+
 struct rollback_appx_file_transaction_request
 {
     struct request_header __header;
     obj_handle_t        user;
-    obj_handle_t        outside;
-    /* VARARG(handles,appx_recovery); */
+    unsigned int        tree_count;
+    /* VARARG(groups,appx_recovery); */
     char __pad_20[4];
 };
 struct rollback_appx_file_transaction_reply
@@ -6426,18 +6433,20 @@ struct describe_appx_file_transaction_request
     struct request_header __header;
     obj_handle_t        user;
     obj_handle_t        root;
-    char __pad_20[4];
+    unsigned int        tree_index;
 };
 struct describe_appx_file_transaction_reply
 {
     struct reply_header __header;
     unsigned int        cookie;
     unsigned int        state;
+    unsigned int        tree_count;
     unsigned int        count;
     unsigned int        has_outside;
     data_size_t         path_size;
     unsigned int        root_access;
     /* VARARG(data,appx_recovery); */
+    char __pad_36[4];
 };
 
 
@@ -7408,6 +7417,6 @@ union generic_reply
     struct describe_appx_file_transaction_reply describe_appx_file_transaction_reply;
 };
 
-#define SERVER_PROTOCOL_VERSION 988
+#define SERVER_PROTOCOL_VERSION 989
 
 #endif /* __WINE_WINE_SERVER_PROTOCOL_H */

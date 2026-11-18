@@ -3430,6 +3430,20 @@ struct appx_file_intent_header
 
 C_ASSERT( sizeof(struct appx_file_intent_header) == 16 );
 
+#define APPX_FILE_BATCH_INTENT_VERSION 2u
+struct appx_file_batch_intent_header
+{
+    UINT32 version, tree_count, reserved0, reserved1;
+};
+
+struct appx_file_intent_frame
+{
+    UINT32 file_size, catalog_size;
+};
+
+C_ASSERT( sizeof(struct appx_file_batch_intent_header) == 16 );
+C_ASSERT( sizeof(struct appx_file_intent_frame) == 8 );
+
 static NTSTATUS create_appx_file_intent( const struct package_file_tree *tree, const void *catalog,
                                          data_size_t catalog_size, struct appx_hive_record *intent )
 {
@@ -3618,46 +3632,173 @@ DECL_HANDLER(execute_appx_file_transaction)
     set_error( status );
 }
 
-static NTSTATUS read_appx_file_intent( struct save_branch_info *branch, const unsigned char **file_data,
-                                        data_size_t *file_size, struct wine_package_data **target )
+struct appx_file_recovery_tree
+{
+    const unsigned char *file;
+    data_size_t file_size;
+    struct wine_package_data *target;
+};
+
+static void release_appx_file_intent( struct appx_file_recovery_tree *trees, unsigned int count )
+{
+    unsigned int i;
+
+    for (i = 0; i < count; ++i) free( trees[i].target );
+    free( trees );
+}
+
+/* The singleton has no trailing alignment. In a batch, every frame starts
+ * at a DWORD boundary and the catalog record is followed by zero padding. */
+static NTSTATUS read_appx_file_intent( struct save_branch_info *branch, struct appx_file_recovery_tree **out,
+                                        unsigned int *tree_count )
 {
     const struct appx_hive_record *intent = &branch->appx_record;
-    struct appx_file_intent_header header;
-    struct registry_value_change catalog = {0};
-    struct wine_appx_recovery_view view;
-    const unsigned char *file;
+    union
+    {
+        struct appx_file_intent_header single;
+        struct appx_file_batch_intent_header batch;
+    } header;
+    struct wine_appx_recovery_view view, previous;
+    struct appx_file_recovery_tree *trees;
+    unsigned int count, i, depth, entries_left = APPX_FILE_PLAN_MAX_ENTRIES;
+    data_size_t remaining, padding;
+    const unsigned char *p;
     struct key *parent;
-    data_size_t remaining;
-    unsigned int depth;
     NTSTATUS status;
+    bool batch;
 
     if (!intent->data || intent->size < sizeof(header) || intent->size > APPX_RECOVERY_MAX_BYTES)
         return STATUS_DATA_ERROR;
     memcpy( &header, intent->data, sizeof(header) );
+    p = intent->data + sizeof(header);
     remaining = intent->size - sizeof(header);
-    if (header.version != APPX_FILE_INTENT_VERSION || header.reserved || !header.file_size ||
-        header.file_size % 4 || header.file_size > remaining || header.catalog_size != remaining - header.file_size)
-        return STATUS_DATA_ERROR;
-    file = intent->data + sizeof(header);
-    if (!wine_appx_recovery_decode( file + header.file_size, header.catalog_size, &view ) || view.header.plan_size)
-        return STATUS_DATA_ERROR;
-    if ((status = compare_appx_file_catalog( branch->key, &view, &catalog, &parent, &depth ))) return status;
-    if ((status = get_appx_file_target( &view, target ))) return status;
-    *file_data = file;
-    *file_size = header.file_size;
+    batch = header.single.version == APPX_FILE_BATCH_INTENT_VERSION;
+    if (batch)
+    {
+        count = header.batch.tree_count;
+        if (header.batch.reserved0 || header.batch.reserved1 || count < 2 || count > APPX_FILE_PLAN_MAX_ENTRIES ||
+            count > remaining / sizeof(struct appx_file_intent_frame)) return STATUS_DATA_ERROR;
+    }
+    else
+    {
+        if (header.single.version != APPX_FILE_INTENT_VERSION || header.single.reserved) return STATUS_DATA_ERROR;
+        count = 1;
+    }
+    if (!(trees = mem_alloc( count * sizeof(*trees) ))) return STATUS_NO_MEMORY;
+    memset( trees, 0, count * sizeof(*trees) );
+
+    for (i = 0; i < count; ++i)
+    {
+        struct appx_file_intent_frame frame = {header.single.file_size, header.single.catalog_size};
+        struct registry_value_change catalog = {0};
+        struct appx_file_recovery_tree *tree = &trees[i];
+
+        status = STATUS_DATA_ERROR;
+        if (batch)
+        {
+            if (remaining < sizeof(frame)) goto failed;
+            memcpy( &frame, p, sizeof(frame) );
+            p += sizeof(frame);
+            remaining -= sizeof(frame);
+        }
+        if (!frame.file_size || frame.file_size % 4 || frame.file_size > remaining ||
+            frame.catalog_size > remaining - frame.file_size) goto failed;
+        tree->file = p;
+        tree->file_size = frame.file_size;
+        p += frame.file_size;
+        remaining -= frame.file_size;
+        if (!batch && frame.catalog_size != remaining) goto failed;
+        if (!wine_appx_recovery_decode( p, frame.catalog_size, &view ) || view.header.plan_size) goto failed;
+        padding = batch ? (4 - frame.catalog_size % 4) % 4 : 0;
+        p += frame.catalog_size;
+        remaining -= frame.catalog_size;
+        if (padding > remaining || memcmp( p, "\0\0\0", padding )) goto failed;
+        p += padding;
+        remaining -= padding;
+        if (i && compare_registry_value_names( (struct unicode_str){previous.name, previous.header.name_size},
+                                               (struct unicode_str){view.name, view.header.name_size} ) >= 0)
+            goto failed;
+        previous = view;
+        if ((status = compare_appx_file_catalog( branch->key, &view, &catalog, &parent, &depth ))) goto failed;
+        if ((status = get_appx_file_target( &view, &tree->target ))) goto failed;
+        if (batch)
+        {
+            const WCHAR *path = wine_package_string( tree->target, tree->target->path );
+            unsigned int entries_count, has_outside, access;
+            struct appx_reopen_entry *entries;
+
+            /* Validate the bound paths and complete file records even when
+             * the caller only asked for one tree's reopen description. */
+            if (!describe_package_file_record( tree->file, tree->file_size, path, wine_package_strlen( path ), 0,
+                                               &entries_count, &has_outside, &access, &entries ))
+            {
+                status = get_error();
+                goto failed;
+            }
+            if (entries_count > entries_left)
+            {
+                status = STATUS_DATA_ERROR;
+                goto failed;
+            }
+            entries_left -= entries_count;
+        }
+    }
+    if (remaining)
+    {
+        status = STATUS_DATA_ERROR;
+        goto failed;
+    }
+
+    *out = trees;
+    *tree_count = count;
     return STATUS_SUCCESS;
+
+failed:
+    release_appx_file_intent( trees, count );
+    return status;
 }
 
-static NTSTATUS rollback_appx_file_plan( struct save_branch_info *branch, obj_handle_t outside,
-                                         const obj_handle_t *handles, unsigned int count,
-                                         enum registry_publication *publication )
+/* The same walk validates the entire wire framing before actor admission,
+ * and later borrows each verified handle slice for the restore call. */
+static bool read_appx_reopen_groups( const void *data, data_size_t size, unsigned int count,
+                                    struct package_file_restore_parcel *parcels )
+{
+    unsigned int i, entries_left = APPX_FILE_PLAN_MAX_ENTRIES;
+    const unsigned char *p = data;
+
+    if (count > APPX_FILE_PLAN_MAX_ENTRIES) return false;
+    for (i = 0; i < count; ++i)
+    {
+        struct appx_reopen_group group;
+        data_size_t handles_size;
+
+        if (size < sizeof(group)) return false;
+        memcpy( &group, p, sizeof(group) );
+        p += sizeof(group);
+        size -= sizeof(group);
+        if (!group.count || group.count > entries_left || group.count > size / sizeof(obj_handle_t)) return false;
+        if (parcels)
+        {
+            parcels[i].outside = group.outside;
+            parcels[i].handles = (const obj_handle_t *)p;
+            parcels[i].count = group.count;
+        }
+        handles_size = group.count * sizeof(obj_handle_t);
+        p += handles_size;
+        size -= handles_size;
+        entries_left -= group.count;
+    }
+    return !size;
+}
+
+static NTSTATUS rollback_appx_file_plan( struct save_branch_info *branch, const void *groups, data_size_t groups_size,
+                                         unsigned int count, enum registry_publication *publication )
 {
     const struct appx_hive_record *intent = &branch->appx_record;
     struct appx_hive_record clear = {.state = APPX_HIVE_ADOPTED};
-    struct wine_package_data *target;
-    const unsigned char *file;
-    const WCHAR *path;
-    data_size_t file_size;
+    struct package_file_restore_parcel *parcels = NULL;
+    struct appx_file_recovery_tree *trees;
+    unsigned int tree_count, i;
     NTSTATUS status;
 
     *publication = REGISTRY_UNPUBLISHED;
@@ -3665,7 +3806,7 @@ static NTSTATUS rollback_appx_file_plan( struct save_branch_info *branch, obj_ha
         return STATUS_NOT_SUPPORTED;
     if (!intent->size)
     {
-        if (outside || count) return STATUS_TRANSACTIONAL_CONFLICT;
+        if (count) return STATUS_TRANSACTIONAL_CONFLICT;
         /* This settles a previously visible final decision without
          * claiming any publication for this request. */
         if (!sync_registered_branch( branch ))
@@ -3676,17 +3817,42 @@ static NTSTATUS rollback_appx_file_plan( struct save_branch_info *branch, obj_ha
         return STATUS_SUCCESS;
     }
     if (!count) return STATUS_INVALID_PARAMETER;
-    if ((status = read_appx_file_intent( branch, &file, &file_size, &target ))) return status;
-    path = wine_package_string( target, target->path );
+    if ((status = read_appx_file_intent( branch, &trees, &tree_count ))) return status;
+    if (count != tree_count)
+    {
+        status = STATUS_INVALID_PARAMETER;
+        goto done;
+    }
+    if (!(parcels = mem_alloc( count * sizeof(*parcels) )))
+    {
+        status = STATUS_NO_MEMORY;
+        goto done;
+    }
+    if (!read_appx_reopen_groups( groups, groups_size, count, parcels ))
+    {
+        status = STATUS_INVALID_PARAMETER;
+        goto done;
+    }
+    for (i = 0; i < count; ++i)
+    {
+        const struct wine_package_data *target = trees[i].target;
+
+        parcels[i].record = trees[i].file;
+        parcels[i].size = trees[i].file_size;
+        parcels[i].catalog_path = wine_package_string( target, target->path );
+        parcels[i].path_length = wine_package_strlen( parcels[i].catalog_path );
+    }
     if (!sync_registered_branch( branch ))
     {
         file_set_error();
         status = get_error();
     }
-    else if (!restore_package_file_tree( file, file_size, path, wine_package_strlen( path ),
-                                         outside, handles, count )) status = get_error();
+    else if (!restore_package_file_trees( parcels, count )) status = get_error();
     else status = publish_appx_hive_record( branch, NULL, 0, &clear, publication );
-    free( target );
+
+done:
+    free( parcels );
+    release_appx_file_intent( trees, tree_count );
     return status;
 }
 
@@ -3700,28 +3866,27 @@ DECL_HANDLER(rollback_appx_file_transaction)
     reply->cookie = APPX_REGISTRY_REPLY_COOKIE;
     reply->publication = APPX_REGISTRY_UNPUBLISHED;
     reply->state = 0;
-    if (get_reply_max_size() || size % sizeof(obj_handle_t) ||
-        size > APPX_FILE_PLAN_MAX_ENTRIES * sizeof(obj_handle_t))
+    if (get_reply_max_size() || !read_appx_reopen_groups( get_req_data(), size, req->tree_count, NULL ))
     {
         set_error( STATUS_INVALID_PARAMETER );
         return;
     }
     if (!(branch = get_appx_file_branch( req->user ))) return;
-    status = rollback_appx_file_plan( branch, req->outside, get_req_data(), size / sizeof(obj_handle_t), &publication );
+    status = rollback_appx_file_plan( branch, get_req_data(), size, req->tree_count, &publication );
     appx_file_reply_state( branch, publication, &reply->publication, &reply->state );
     set_error( status );
 }
 
-static NTSTATUS describe_appx_file_plan( struct save_branch_info *branch, obj_handle_t root,
+static NTSTATUS describe_appx_file_plan( struct save_branch_info *branch, unsigned int tree_index, obj_handle_t root,
                                          struct describe_appx_file_transaction_reply *reply )
 {
-    struct wine_package_data *target;
+    const struct wine_package_data *target;
+    struct appx_file_recovery_tree *trees, *tree;
     struct appx_reopen_entry *entries;
-    const unsigned char *file;
     const WCHAR *path;
     unsigned char *data;
-    data_size_t file_size, path_size, entries_offset, size;
-    unsigned int count, has_outside, root_access, access = KEY_QUERY_VALUE;
+    data_size_t path_size, entries_offset, size;
+    unsigned int tree_count, count, has_outside, root_access, access = KEY_QUERY_VALUE;
     struct key *legacy, *catalog;
     size_t path_length;
     NTSTATUS status;
@@ -3746,10 +3911,17 @@ static NTSTATUS describe_appx_file_plan( struct save_branch_info *branch, obj_ha
     if (!branch->appx_record.size) return open_appx_catalog( branch->key, &catalog, &depth );
 
     reply->state |= APPX_REGISTRY_HAS_INTENT;
-    if ((status = read_appx_file_intent( branch, &file, &file_size, &target ))) return status;
+    if ((status = read_appx_file_intent( branch, &trees, &tree_count ))) return status;
+    if (tree_index >= tree_count)
+    {
+        status = STATUS_INVALID_PARAMETER;
+        goto done;
+    }
+    tree = &trees[tree_index];
+    target = tree->target;
     path = wine_package_string( target, target->path );
     path_length = wine_package_strlen( path );
-    if (!describe_package_file_record( file, file_size, path, path_length, root, &count, &has_outside,
+    if (!describe_package_file_record( tree->file, tree->file_size, path, path_length, root, &count, &has_outside,
                                        &root_access, &entries ))
         status = get_error();
     else
@@ -3768,6 +3940,7 @@ static NTSTATUS describe_appx_file_plan( struct save_branch_info *branch, obj_ha
                 memset( data + path_size, 0, entries_offset - path_size );
                 memcpy( data + entries_offset, entries, count * sizeof(*entries) );
             }
+            reply->tree_count = tree_count;
             reply->count = count;
             reply->has_outside = has_outside;
             reply->path_size = path_size;
@@ -3775,7 +3948,8 @@ static NTSTATUS describe_appx_file_plan( struct save_branch_info *branch, obj_ha
         }
         free( entries );
     }
-    free( target );
+done:
+    release_appx_file_intent( trees, tree_count );
     return status;
 }
 
@@ -3784,7 +3958,7 @@ DECL_HANDLER(describe_appx_file_transaction)
     struct save_branch_info *branch;
 
     reply->cookie = APPX_REGISTRY_REPLY_COOKIE;
-    reply->state = reply->count = reply->has_outside = 0;
+    reply->state = reply->tree_count = reply->count = reply->has_outside = 0;
     reply->path_size = reply->root_access = 0;
     if (get_req_data_size())
     {
@@ -3792,5 +3966,5 @@ DECL_HANDLER(describe_appx_file_transaction)
         return;
     }
     if (!(branch = get_appx_file_branch( req->user ))) return;
-    set_error( describe_appx_file_plan( branch, req->root, reply ) );
+    set_error( describe_appx_file_plan( branch, req->tree_index, req->root, reply ) );
 }

@@ -3631,8 +3631,8 @@ static void dump_execute_appx_file_transaction_reply( const struct execute_appx_
 static void dump_rollback_appx_file_transaction_request( const struct rollback_appx_file_transaction_request *req )
 {
     fprintf( stderr, " user=%04x", req->user );
-    fprintf( stderr, ", outside=%04x", req->outside );
-    dump_varargs_appx_recovery( ", handles=", cur_size );
+    fprintf( stderr, ", tree_count=%08x", req->tree_count );
+    dump_varargs_appx_recovery( ", groups=", cur_size );
 }
 
 static void dump_rollback_appx_file_transaction_reply( const struct rollback_appx_file_transaction_reply *req )
@@ -3646,12 +3646,14 @@ static void dump_describe_appx_file_transaction_request( const struct describe_a
 {
     fprintf( stderr, " user=%04x", req->user );
     fprintf( stderr, ", root=%04x", req->root );
+    fprintf( stderr, ", tree_index=%08x", req->tree_index );
 }
 
 static void dump_describe_appx_file_transaction_reply( const struct describe_appx_file_transaction_reply *req )
 {
     fprintf( stderr, " cookie=%08x", req->cookie );
     fprintf( stderr, ", state=%08x", req->state );
+    fprintf( stderr, ", tree_count=%08x", req->tree_count );
     fprintf( stderr, ", count=%08x", req->count );
     fprintf( stderr, ", has_outside=%08x", req->has_outside );
     fprintf( stderr, ", path_size=%u", req->path_size );

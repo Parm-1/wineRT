@@ -511,12 +511,18 @@ HRESULT execute_package_file_plan( HKEY user, const struct wine_package_data *da
 
 struct package_recovery_description
 {
-    unsigned int state, count, has_outside, root_access;
+    unsigned int state, tree_count, count, has_outside, root_access;
     data_size_t path_size;
 };
 
-static NTSTATUS describe_package_recovery( HKEY user, HANDLE root, void *data, data_size_t capacity,
-                                           struct package_recovery_description *description )
+struct package_recovery_tree
+{
+    HANDLE *handles, outside;
+    unsigned int count;
+};
+
+static NTSTATUS describe_package_recovery( HKEY user, unsigned int tree_index, HANDLE root, void *data,
+                                           data_size_t capacity, struct package_recovery_description *description )
 {
     struct package_recovery_description value;
     data_size_t size, expected;
@@ -527,11 +533,13 @@ static NTSTATUS describe_package_recovery( HKEY user, HANDLE root, void *data, d
     {
         req->user = wine_server_obj_handle( user );
         req->root = wine_server_obj_handle( root );
+        req->tree_index = tree_index;
         wine_server_set_reply( req, data, capacity );
         status = wine_server_call( req );
         cookie = reply->cookie;
         size = wine_server_reply_size( reply );
         value.state = reply->state;
+        value.tree_count = reply->tree_count;
         value.count = reply->count;
         value.has_outside = reply->has_outside;
         value.root_access = reply->root_access;
@@ -545,38 +553,53 @@ static NTSTATUS describe_package_recovery( HKEY user, HANDLE root, void *data, d
         value.path_size % sizeof(WCHAR)) return STATUS_DATA_ERROR;
     if (value.state & APPX_REGISTRY_HAS_INTENT)
     {
-        if (!value.count || !value.path_size || !(value.root_access & READ_CONTROL) ||
+        if (tree_index >= value.tree_count || value.tree_count > APPX_FILE_PLAN_MAX_ENTRIES ||
+            !value.count || !value.path_size || !(value.root_access & READ_CONTROL) ||
             (value.root_access & ~(READ_CONTROL | WRITE_DAC | FILE_LIST_DIRECTORY | FILE_TRAVERSE)))
             return STATUS_DATA_ERROR;
         expected = value.path_size;
         if (root) expected = ((expected + 3) & ~3u) + value.count * sizeof(struct appx_reopen_entry);
         if (size != expected) return STATUS_DATA_ERROR;
     }
-    else if (size || value.path_size || value.count || value.has_outside || value.root_access)
+    else if (size || value.path_size || value.tree_count || value.count || value.has_outside || value.root_access)
         return STATUS_DATA_ERROR;
     *description = value;
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS restore_package_recovery( HKEY user, HANDLE outside, const HANDLE *handles, unsigned int count )
+static NTSTATUS restore_package_recovery( HKEY user, const struct package_recovery_tree *trees,
+                                          unsigned int tree_count, unsigned int count )
 {
-    obj_handle_t *wire = NULL;
-    unsigned int i;
+    data_size_t size = tree_count * sizeof(struct appx_reopen_group) + count * sizeof(obj_handle_t);
+    BYTE *wire = NULL, *next;
+    unsigned int i, j;
     NTSTATUS status;
 
-    if (count)
+    if (size && !(wire = malloc( size ))) return STATUS_NO_MEMORY;
+    next = wire;
+    for (i = 0; i < tree_count; ++i)
     {
-        if (!(wire = malloc( count * sizeof(*wire) ))) return STATUS_NO_MEMORY;
-        for (i = 0; i < count; ++i) wire[i] = wine_server_obj_handle( handles[i] );
+        const struct package_recovery_tree *tree = &trees[i];
+        const struct appx_reopen_group group = {wine_server_obj_handle( tree->outside ), tree->count};
+
+        memcpy( next, &group, sizeof(group) );
+        next += sizeof(group);
+        for (j = 0; j < tree->count; ++j)
+        {
+            obj_handle_t handle = wine_server_obj_handle( tree->handles[j] );
+
+            memcpy( next, &handle, sizeof(handle) );
+            next += sizeof(handle);
+        }
     }
     SERVER_START_REQ( rollback_appx_file_transaction )
     {
         req->user = wine_server_obj_handle( user );
-        req->outside = wine_server_obj_handle( outside );
-        if (count) wine_server_add_data( req, wire, count * sizeof(*wire) );
+        req->tree_count = tree_count;
+        if (size) wine_server_add_data( req, wire, size );
         status = wine_server_call( req );
         if (!status && (reply->cookie != APPX_REGISTRY_REPLY_COOKIE || reply->state ||
-                        reply->publication != (count ? APPX_REGISTRY_PUBLISHED_SYNCED : APPX_REGISTRY_UNPUBLISHED)))
+                        reply->publication != (tree_count ? APPX_REGISTRY_PUBLISHED_SYNCED : APPX_REGISTRY_UNPUBLISHED)))
             status = STATUS_UNSUCCESSFUL;
     }
     SERVER_END_REQ;
@@ -730,63 +753,106 @@ done:
     return status;
 }
 
-HRESULT recover_package_files( HKEY user )
+static NTSTATUS reopen_package_recovery_tree( HKEY user, unsigned int tree_index, WCHAR *path,
+                                              const struct package_recovery_description *initial,
+                                              struct package_recovery_tree *tree )
 {
-    struct package_recovery_description initial, topology;
-    WCHAR path[PACKAGE_RECOVERY_PATH_BYTES / sizeof(WCHAR) + 1];
-    HANDLE *handles = NULL, outside = NULL;
-    BYTE *bytes = NULL;
+    struct package_recovery_description topology;
     data_size_t offset, size;
     NTSTATUS status;
     unsigned int i;
+    BYTE *bytes;
 
-    status = describe_package_recovery( user, NULL, path, PACKAGE_RECOVERY_PATH_BYTES, &initial );
-    if (status) goto done;
-    if (!(initial.state & APPX_REGISTRY_HAS_INTENT))
-    {
-        if (initial.state & APPX_REGISTRY_NEEDS_SYNC) status = restore_package_recovery( user, NULL, NULL, 0 );
-        goto done;
-    }
-    for (i = 0; i < initial.path_size / sizeof(WCHAR); ++i)
-        if (!path[i])
-        {
-            status = STATUS_DATA_ERROR;
-            goto done;
-        }
+    for (i = 0; i < initial->path_size / sizeof(WCHAR); ++i)
+        if (!path[i]) return STATUS_DATA_ERROR;
     path[i] = 0;
-    offset = (initial.path_size + 3) & ~3u;
-    size = offset + initial.count * sizeof(struct appx_reopen_entry);
-    if (!(bytes = malloc( size )) || !(handles = calloc( initial.count, sizeof(*handles) )))
+    offset = (initial->path_size + 3) & ~3u;
+    size = offset + initial->count * sizeof(struct appx_reopen_entry);
+    if (!(bytes = malloc( size ))) return STATUS_NO_MEMORY;
+    tree->count = initial->count;
+    if (!(tree->handles = calloc( tree->count, sizeof(*tree->handles) )))
     {
         status = STATUS_NO_MEMORY;
         goto done;
     }
-    if ((status = open_package_directory_path( path, initial.root_access, FALSE, &handles[0] )) ||
-        (status = describe_package_recovery( user, handles[0], bytes, size, &topology ))) goto done;
-    if (!(topology.state & APPX_REGISTRY_HAS_INTENT) || topology.count != initial.count ||
-        topology.path_size != initial.path_size || topology.root_access != initial.root_access ||
-        topology.has_outside != initial.has_outside || memcmp( bytes, path, initial.path_size ))
+    if ((status = open_package_directory_path( path, initial->root_access, FALSE, &tree->handles[0] )) ||
+        (status = describe_package_recovery( user, tree_index, tree->handles[0], bytes, size, &topology ))) goto done;
+    if (!(topology.state & APPX_REGISTRY_HAS_INTENT) || topology.tree_count != initial->tree_count ||
+        topology.count != initial->count || topology.path_size != initial->path_size ||
+        topology.root_access != initial->root_access || topology.has_outside != initial->has_outside ||
+        memcmp( bytes, path, initial->path_size ))
     {
         status = STATUS_TRANSACTIONAL_CONFLICT;
         goto done;
     }
-    for (i = initial.path_size; i < offset; ++i)
+    for (i = initial->path_size; i < offset; ++i)
         if (bytes[i])
         {
             status = STATUS_DATA_ERROR;
             goto done;
         }
-    if (initial.has_outside && (status = open_outside_parent( path, &outside ))) goto done;
-    if ((status = reopen_package_tree( (const struct appx_reopen_entry *)(bytes + offset), initial.count,
-                                      initial.root_access, handles ))) goto done;
-    status = restore_package_recovery( user, outside, handles, initial.count );
+    if (initial->has_outside && (status = open_outside_parent( path, &tree->outside ))) goto done;
+    status = reopen_package_tree( (const struct appx_reopen_entry *)(bytes + offset), tree->count,
+                                  initial->root_access, tree->handles );
 
 done:
-    if (outside) NtClose( outside );
-    if (handles)
-        for (i = 0; i < initial.count; ++i)
-            if (handles[i]) NtClose( handles[i] );
-    free( handles );
     free( bytes );
+    return status;
+}
+
+HRESULT recover_package_files( HKEY user )
+{
+    struct package_recovery_description initial, description;
+    WCHAR path[PACKAGE_RECOVERY_PATH_BYTES / sizeof(WCHAR) + 1];
+    struct package_recovery_tree *trees = NULL;
+    unsigned int i, j, count = 0;
+    NTSTATUS status;
+
+    status = describe_package_recovery( user, 0, NULL, path, PACKAGE_RECOVERY_PATH_BYTES, &initial );
+    if (status) goto done;
+    if (!(initial.state & APPX_REGISTRY_HAS_INTENT))
+    {
+        if (initial.state & APPX_REGISTRY_NEEDS_SYNC) status = restore_package_recovery( user, NULL, 0, 0 );
+        goto done;
+    }
+    if (!(trees = calloc( initial.tree_count, sizeof(*trees) )))
+    {
+        status = STATUS_NO_MEMORY;
+        goto done;
+    }
+    description = initial;
+    for (i = 0; i < initial.tree_count; ++i)
+    {
+        if (i && (status = describe_package_recovery( user, i, NULL, path, PACKAGE_RECOVERY_PATH_BYTES,
+                                                      &description ))) goto done;
+        /* Registry directory sync can settle independently of the pending intent. */
+        if (!(description.state & APPX_REGISTRY_HAS_INTENT) || description.tree_count != initial.tree_count)
+        {
+            status = STATUS_TRANSACTIONAL_CONFLICT;
+            goto done;
+        }
+        if (description.count > APPX_FILE_PLAN_MAX_ENTRIES - count)
+        {
+            status = STATUS_DATA_ERROR;
+            goto done;
+        }
+        count += description.count;
+        if ((status = reopen_package_recovery_tree( user, i, path, &description, &trees[i] ))) goto done;
+    }
+    status = restore_package_recovery( user, trees, initial.tree_count, count );
+
+done:
+    if (trees)
+        for (i = 0; i < initial.tree_count; ++i)
+        {
+            struct package_recovery_tree *tree = &trees[i];
+
+            if (tree->outside) NtClose( tree->outside );
+            if (tree->handles)
+                for (j = 0; j < tree->count; ++j)
+                    if (tree->handles[j]) NtClose( tree->handles[j] );
+            free( tree->handles );
+        }
+    free( trees );
     return HRESULT_FROM_WIN32( RtlNtStatusToDosError( status ) );
 }

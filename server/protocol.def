@@ -4449,11 +4449,18 @@ enum inproc_sync_type
     unsigned int        state;          /* pending recovery or directory sync */
 @END
 
+/* Fixed header for each rollback group, followed by count object handles. */
+struct appx_reopen_group
+{
+    obj_handle_t outside;   /* reopened outside parent, when recorded */
+    unsigned int count;
+};
+
 /* Restore the current checked AppX intent using freshly reopened handles. */
 @REQ(rollback_appx_file_transaction)
     obj_handle_t        user;           /* handle to the real user hive root */
-    obj_handle_t        outside;        /* reopened outside parent, when recorded */
-    VARARG(handles,appx_recovery);      /* object handles in recorded order */
+    unsigned int        tree_count;    /* zero for sync-only settlement */
+    VARARG(groups,appx_recovery);       /* packed groups in intent order */
 @REPLY
     unsigned int        cookie;
     unsigned int        publication;    /* intent retirement publication */
@@ -4472,10 +4479,12 @@ struct appx_reopen_entry
 @REQ(describe_appx_file_transaction)
     obj_handle_t        user;           /* handle to the real user hive root */
     obj_handle_t        root;           /* optional reopened package directory */
+    unsigned int        tree_index;    /* index in intent order */
 @REPLY
     unsigned int        cookie;
     unsigned int        state;
-    unsigned int        count;          /* number of handles needed for rollback */
+    unsigned int        tree_count;    /* number of pending recovery trees */
+    unsigned int        count;          /* number of handles for this tree */
     unsigned int        has_outside;    /* whether the outside parent is needed */
     data_size_t         path_size;      /* unpadded UTF-16 path bytes, without NUL */
     unsigned int        root_access;    /* exact Windows access for root */
