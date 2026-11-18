@@ -45,9 +45,21 @@ jobs:
         run: ./tools/w4am-build "$RUNNER_TEMP/w4am-build" 4
       - name: Package the completed build
         run: ./tools/w4am-package "$RUNNER_TEMP/w4am-build" "$RUNNER_TEMP/w4am-package"
-      - name: Verify candidate files before retention
+      - name: Verify and collect candidate files before retention
         working-directory: ${{ runner.temp }}/w4am-package
-        run: sha256sum -c SHA256SUMS
+        shell: bash
+        run: |
+          mkdir retained
+          while read -r checksum name; do
+            if [[ ! "$checksum" =~ ^[a-f0-9]{64}$ || ! "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+              echo "Unexpected candidate checksum entry" >&2
+              exit 1
+            fi
+            ln -- "$name" "retained/$name"
+          done < SHA256SUMS
+          ln -- SHA256SUMS retained/SHA256SUMS
+          cd retained
+          sha256sum --check --strict SHA256SUMS
       - name: Retain candidate and corresponding source
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -55,22 +67,7 @@ jobs:
           retention-days: 14
           compression-level: 0
           if-no-files-found: error
-          path: |
-            ${{ runner.temp }}/w4am-package/*.pkg.tar.zst
-            ${{ runner.temp }}/w4am-package/source.tar.gz
-            ${{ runner.temp }}/w4am-package/binary.tar.gz
-            ${{ runner.temp }}/w4am-package/build-info.txt
-            ${{ runner.temp }}/w4am-package/sdk-packages.lock
-            ${{ runner.temp }}/w4am-package/source.sha256
-            ${{ runner.temp }}/w4am-package/runtime-dependencies.json
-            ${{ runner.temp }}/w4am-package/PKGBUILD
-            ${{ runner.temp }}/w4am-package/config.h
-            ${{ runner.temp }}/w4am-package/makepkg.conf
-            ${{ runner.temp }}/w4am-package/package-input.json
-            ${{ runner.temp }}/w4am-package/wine-w4am
-            ${{ runner.temp }}/w4am-package/wineserver-w4am
-            ${{ runner.temp }}/w4am-package/w4am-package
-            ${{ runner.temp }}/w4am-package/SHA256SUMS
+          path: ${{ runner.temp }}/w4am-package/retained/
       - name: Retain build and packaging diagnostics
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
