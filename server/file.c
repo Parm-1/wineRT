@@ -71,6 +71,7 @@ static const unsigned char file_sd_xattr_magic[8] =
 };
 
 #define FILE_SD_XATTR_HEADER_SIZE (sizeof(file_sd_xattr_magic) + 3 * sizeof(unsigned int))
+C_ASSERT( FILE_SD_XATTR_HEADER_SIZE % _Alignof(struct security_descriptor) == 0 );
 
 struct type_descr file_type =
 {
@@ -606,18 +607,63 @@ static size_t security_descriptor_size( const struct security_descriptor *sd )
     return sizeof(*sd) + sd->owner_len + sd->group_len + sd->sacl_len + sd->dacl_len;
 }
 
+/* A valid image may be stale after a host chmod or ownership change. */
+static int unpack_file_sd_xattr( const unsigned char *buffer, size_t size, mode_t mode, uid_t uid,
+                                 const struct security_descriptor **ret )
+{
+    const size_t header_size = FILE_SD_XATTR_HEADER_SIZE;
+    const struct security_descriptor *sd;
+    unsigned int stored_mode, uid_low, uid_high, status;
+    unsigned long long stored_uid;
+
+    *ret = NULL;
+    if (size < header_size + sizeof(*sd))
+    {
+        set_error( STATUS_INVALID_SECURITY_DESCR );
+        return -1;
+    }
+    if (memcmp( buffer, file_sd_xattr_magic, sizeof(file_sd_xattr_magic) ))
+    {
+        set_error( STATUS_REVISION_MISMATCH );
+        return -1;
+    }
+    memcpy( &stored_mode, buffer + sizeof(file_sd_xattr_magic), sizeof(stored_mode) );
+    memcpy( &uid_low, buffer + sizeof(file_sd_xattr_magic) + sizeof(stored_mode), sizeof(uid_low) );
+    memcpy( &uid_high, buffer + sizeof(file_sd_xattr_magic) + sizeof(stored_mode) + sizeof(uid_low),
+            sizeof(uid_high) );
+    stored_uid = uid_low | ((unsigned long long)uid_high << 32);
+    if (stored_mode & ~FILE_SD_MODE_MASK)
+    {
+        set_error( STATUS_INVALID_SECURITY_DESCR );
+        return -1;
+    }
+    if (stored_mode != ((unsigned int)mode & FILE_SD_MODE_MASK) || stored_uid != (unsigned long long)uid) return 0;
+
+    sd = (const struct security_descriptor *)(buffer + header_size);
+    size -= header_size;
+    if ((status = sd_get_validation_status( sd, size )))
+    {
+        set_error( status );
+        return -1;
+    }
+    if (security_descriptor_size( sd ) != size)
+    {
+        set_error( STATUS_INVALID_SECURITY_DESCR );
+        return -1;
+    }
+    *ret = sd;
+    return 1;
+}
+
 /* Return 1 for a descriptor, 0 when the filesystem has none, and -1 on error. */
 static int read_file_sd_xattr( int unix_fd, mode_t mode, uid_t uid,
                                struct security_descriptor **ret )
 {
-    const size_t header_size = FILE_SD_XATTR_HEADER_SIZE;
-    unsigned int stored_mode, uid_low, uid_high;
-    unsigned long long stored_uid;
-    unsigned int status;
+    const struct security_descriptor *sd;
     unsigned char *buffer;
     ssize_t size, read_size;
-    size_t sd_size;
     unsigned int attempt;
+    int result;
 
     *ret = NULL;
     for (attempt = 0; attempt < 3; attempt++)
@@ -628,7 +674,7 @@ static int read_file_sd_xattr( int unix_fd, mode_t mode, uid_t uid,
             file_set_error();
             return -1;
         }
-        if ((size_t)size < header_size + sizeof(struct security_descriptor))
+        if ((size_t)size < FILE_SD_XATTR_HEADER_SIZE + sizeof(struct security_descriptor))
         {
             set_error( STATUS_INVALID_SECURITY_DESCR );
             return -1;
@@ -645,56 +691,10 @@ static int read_file_sd_xattr( int unix_fd, mode_t mode, uid_t uid,
             file_set_error();
             return -1;
         }
-        if ((size_t)read_size < header_size + sizeof(struct security_descriptor))
-        {
-            free( buffer );
-            set_error( STATUS_INVALID_SECURITY_DESCR );
-            return -1;
-        }
-        if (memcmp( buffer, file_sd_xattr_magic, sizeof(file_sd_xattr_magic) ))
-        {
-            free( buffer );
-            set_error( STATUS_REVISION_MISMATCH );
-            return -1;
-        }
-
-        memcpy( &stored_mode, buffer + sizeof(file_sd_xattr_magic), sizeof(stored_mode) );
-        memcpy( &uid_low, buffer + sizeof(file_sd_xattr_magic) + sizeof(stored_mode), sizeof(uid_low) );
-        memcpy( &uid_high, buffer + sizeof(file_sd_xattr_magic) + sizeof(stored_mode) + sizeof(uid_low),
-                sizeof(uid_high) );
-        stored_uid = uid_low | ((unsigned long long)uid_high << 32);
-        if (stored_mode & ~FILE_SD_MODE_MASK)
-        {
-            free( buffer );
-            set_error( STATUS_INVALID_SECURITY_DESCR );
-            return -1;
-        }
-        if (stored_mode != ((unsigned int)mode & FILE_SD_MODE_MASK) ||
-            stored_uid != (unsigned long long)uid)
-        {
-            free( buffer );
-            return 0;
-        }
-
-        size = read_size - header_size;
-        memmove( buffer, buffer + header_size, size );
-        *ret = (struct security_descriptor *)buffer;
-        if ((status = sd_get_validation_status( *ret, size )))
-        {
-            free( buffer );
-            *ret = NULL;
-            set_error( status );
-            return -1;
-        }
-        sd_size = security_descriptor_size( *ret );
-        if (sd_size != (size_t)size)
-        {
-            free( buffer );
-            *ret = NULL;
-            set_error( STATUS_INVALID_SECURITY_DESCR );
-            return -1;
-        }
-        return 1;
+        result = unpack_file_sd_xattr( buffer, read_size, mode, uid, &sd );
+        if (result > 0) *ret = memmove( buffer, sd, read_size - FILE_SD_XATTR_HEADER_SIZE );
+        else free( buffer );
+        return result;
     }
     set_error( STATUS_FILE_LOCK_CONFLICT );
     return -1;
@@ -1141,31 +1141,13 @@ mode_t sd_to_mode( const struct security_descriptor *sd, const struct sid *owner
     return new_mode;
 }
 
-int set_file_security_descriptor( struct object *obj, int unix_fd,
-                                  const struct security_descriptor *sd, unsigned int set_info,
-                                  mode_t *cached_mode, uid_t *cached_uid )
+static struct security_descriptor *project_file_security_descriptor( const struct security_descriptor *old,
+                                                                      const struct security_descriptor *sd,
+                                                                      unsigned int set_info, struct token *token )
 {
     struct security_descriptor *new_sd;
-    unsigned char *xattr;
-    struct stat st;
-    size_t xattr_size;
 
-    set_info &= OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION |
-                SACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION;
-    if (!set_info) return 1;
-    if (unix_fd == -1)
-    {
-        set_error( STATUS_INVALID_HANDLE );
-        return 0;
-    }
-    get_file_security_descriptor( obj, unix_fd, cached_mode, cached_uid );
-    if (get_error()) return 0;
-    if (fstat( unix_fd, &st ) == -1)
-    {
-        file_set_error();
-        return 0;
-    }
-    if (!(new_sd = merge_security_descriptor( obj->sd, sd, set_info, current->process->token ))) return 0;
+    if (!(new_sd = merge_security_descriptor( old, sd, set_info, token ))) return NULL;
     if (set_info & DACL_SECURITY_INFORMATION)
     {
         struct acl *dacl;
@@ -1182,7 +1164,7 @@ int set_file_security_descriptor( struct object *obj, int unix_fd,
             {
                 free( new_sd );
                 set_error( status );
-                return 0;
+                return NULL;
             }
             new_sd->dacl_len -= size - dacl->size;
         }
@@ -1209,8 +1191,74 @@ int set_file_security_descriptor( struct object *obj, int unix_fd,
     {
         free( new_sd );
         set_error( STATUS_INVALID_SECURITY_DESCR );
+        return NULL;
+    }
+
+    return new_sd;
+}
+
+/* Plan a DACL assignment against the exact before image. The caller supplies
+ * a validated descriptor and retains the image and handle for comparison. */
+static bool project_package_file_dacl( const struct package_file_image *image, const struct security_descriptor *sd,
+                                       struct token *token, unsigned char **data, size_t *size )
+{
+    struct security_descriptor *fallback = NULL, *projected;
+    const struct security_descriptor *before = NULL;
+    unsigned char *xattr;
+    size_t len;
+
+    if (image->xattr_present && unpack_file_sd_xattr( image->xattr, image->xattr_size, image->stat.st_mode,
+                                                     image->stat.st_uid, &before ) < 0) return false;
+    if (!before)
+    {
+        fallback = mode_to_sd( image->stat.st_mode, security_unix_uid_to_sid( image->stat.st_uid ),
+                               token_get_primary_group( token ) );
+        if (!fallback) return false;
+        before = fallback;
+    }
+    projected = project_file_security_descriptor( before, sd, DACL_SECURITY_INFORMATION, token );
+    free( fallback );
+    if (!projected) return false;
+
+    if (security_descriptor_size( projected ) > PACKAGE_FILE_XATTR_MAX - FILE_SD_XATTR_HEADER_SIZE)
+    {
+        free( projected );
+        set_error( STATUS_EA_TOO_LARGE );
+        return false;
+    }
+    xattr = pack_file_sd_xattr( projected, image->stat.st_mode, image->stat.st_uid, &len );
+    free( projected );
+    if (!xattr) return false;
+    *data = xattr;
+    *size = len;
+    return true;
+}
+
+int set_file_security_descriptor( struct object *obj, int unix_fd,
+                                  const struct security_descriptor *sd, unsigned int set_info,
+                                  mode_t *cached_mode, uid_t *cached_uid )
+{
+    struct security_descriptor *new_sd;
+    unsigned char *xattr;
+    struct stat st;
+    size_t xattr_size;
+
+    set_info &= OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION |
+                SACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION;
+    if (!set_info) return 1;
+    if (unix_fd == -1)
+    {
+        set_error( STATUS_INVALID_HANDLE );
         return 0;
     }
+    get_file_security_descriptor( obj, unix_fd, cached_mode, cached_uid );
+    if (get_error()) return 0;
+    if (fstat( unix_fd, &st ) == -1)
+    {
+        file_set_error();
+        return 0;
+    }
+    if (!(new_sd = project_file_security_descriptor( obj->sd, sd, set_info, current->process->token ))) return 0;
 
     /* Persist the Windows DACL without changing data permissions or the DOS
      * read-only attribute. File opens check the persisted descriptor. */
