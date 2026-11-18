@@ -666,6 +666,10 @@ HRESULT rpc_get_local_class_object(REFCLSID rclsid, REFIID riid, void **obj)
         if (process) CloseHandle(process);
     }
 
+    if (!objref && tries > MAXTRIES &&
+        SUCCEEDED(hr = rpcss_get_class_object(rclsid, &objref)) && objref)
+        tries = MAXTRIES;
+
     if (!objref || tries > MAXTRIES)
         return E_NOINTERFACE;
 
