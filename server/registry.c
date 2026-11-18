@@ -3040,9 +3040,13 @@ DECL_HANDLER(package_registry_transaction)
     if (status) goto done;
     if (query)
     {
+        struct key *catalog;
+        unsigned int depth;
+
         access = KEY_QUERY_VALUE;
         if (!branch->checked_admitted) status = STATUS_NOT_SUPPORTED;
         else if (recovery && !check_object_access( NULL, &recovery->obj, &access )) status = get_error();
+        else status = open_appx_catalog( user, &catalog, &depth );
     }
     else status = transact_appx_catalog( user, recovery, req, &publication );
 
