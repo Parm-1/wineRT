@@ -30,6 +30,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdarg.h>
 #include <string.h>
@@ -1089,20 +1090,24 @@ static int grow_values( struct key *key )
     return 1;
 }
 
+static int compare_registry_value_names( struct unicode_str first, struct unicode_str second )
+{
+    int ret = memicmp_strW( first.str, second.str, min( first.len, second.len ) );
+
+    return ret ? ret : (first.len > second.len) - (first.len < second.len);
+}
+
 /* find the named value of a given key and return its index in the array */
 static struct key_value *find_value( const struct key *key, struct unicode_str name, int *index )
 {
     int i, min, max, res;
-    data_size_t len;
 
     min = 0;
     max = key->last_value;
     while (min <= max)
     {
-        i = (min + max) / 2;
-        len = min( key->values[i].namelen, name.len );
-        res = memicmp_strW( key->values[i].name, name.str, len );
-        if (!res) res = key->values[i].namelen - name.len;
+        i = min + (max - min) / 2;
+        res = compare_registry_value_names( (struct unicode_str){key->values[i].name, key->values[i].namelen}, name );
         if (!res)
         {
             *index = i;
@@ -2528,6 +2533,112 @@ done:
     return status;
 }
 
+/* Unchanged values and the names of replacements are borrowed from the live
+ * array. Keep explicit ownership of allocated names/data and retired payloads. */
+struct staged_catalog_entry
+{
+    const struct key_value *old;
+    int index;
+    bool changed;
+    void *new_name, *new_data;
+    void *old_name, *old_data;
+};
+
+static NTSTATUS stage_appx_catalog_batch( const struct registry_value_change *changes, unsigned int count,
+                                         struct staged_value_change *stage, struct staged_catalog_entry *entries )
+{
+    struct key *key = changes[0].key;
+    struct key_value *next;
+    size_t value_count = key->last_value + 1;
+    unsigned int i;
+    int source = 0, span;
+    bool changed = false;
+
+    /* Indices refer to the original array throughout. Strict ordering also
+     * excludes two changes to the same case-insensitive registry name. */
+    for (i = 0; i < count; ++i)
+    {
+        const struct registry_value_change *change = &changes[i];
+        struct staged_catalog_entry *entry = &entries[i];
+
+        if (change->key != key) return STATUS_INVALID_PARAMETER;
+        if (change->name.len > MAX_VALUE_LEN * sizeof(WCHAR)) return STATUS_NAME_TOO_LONG;
+        if (change->name.len % sizeof(WCHAR) || (change->name.len && !change->name.str) ||
+            (change->before.present && change->before.len && !change->before.data) ||
+            (change->after.present && change->after.len && !change->after.data)) return STATUS_INVALID_PARAMETER;
+        if (i && compare_registry_value_names( changes[i - 1].name, change->name ) >= 0)
+            return STATUS_INVALID_PARAMETER;
+        entry->old = find_value( key, change->name, &entry->index );
+        if (!registry_value_matches( entry->old, &change->before )) return STATUS_TRANSACTIONAL_CONFLICT;
+        if (registry_value_matches( entry->old, &change->after )) continue;
+
+        entry->changed = changed = true;
+        if (!entry->old) ++value_count;
+        else if (!change->after.present) --value_count;
+    }
+
+    if (!changed) return STATUS_SUCCESS;
+    if (value_count > INT_MAX || max( MIN_VALUES, value_count ) > SIZE_MAX / sizeof(*stage->values))
+        return STATUS_NO_MEMORY;
+    stage->nb_values = max( MIN_VALUES, value_count );
+    if (!(stage->values = malloc( (size_t)stage->nb_values * sizeof(*stage->values) ))) return STATUS_NO_MEMORY;
+
+    next = stage->values;
+    for (i = 0; i < count; ++i)
+    {
+        const struct registry_value_change *change = &changes[i];
+        const struct registry_value_image *after = &change->after;
+        struct staged_catalog_entry *entry = &entries[i];
+
+        if (!entry->changed) continue;
+        span = entry->index - source;
+        if (span) memcpy( next, key->values + source, span * sizeof(*next) );
+        next += span;
+        source = entry->index + (entry->old != NULL);
+
+        if (entry->old)
+        {
+            if (!after->present) entry->old_name = entry->old->name;
+            entry->old_data = entry->old->data;
+        }
+        if (!after->present) continue;
+        if (!entry->old && change->name.len &&
+            !(entry->new_name = memdup( change->name.str, change->name.len ))) return STATUS_NO_MEMORY;
+        if (after->len && !(entry->new_data = memdup( after->data, after->len ))) return STATUS_NO_MEMORY;
+        *next++ = (struct key_value){.name = entry->old ? entry->old->name : entry->new_name,
+                                     .namelen = change->name.len, .type = after->type,
+                                     .len = after->len, .data = entry->new_data};
+    }
+    span = key->last_value + 1 - source;
+    if (span) memcpy( next, key->values + source, span * sizeof(*next) );
+    stage->last_value = (int)value_count - 1;
+    stage->modif = current_time;
+    stage->key = key;
+    return STATUS_SUCCESS;
+}
+
+static void release_appx_catalog_entries( struct staged_catalog_entry *entries, unsigned int count,
+                                          enum registry_publication publication )
+{
+    unsigned int i;
+
+    if (!entries) return;
+    for (i = 0; i < count; ++i)
+    {
+        if (publication == REGISTRY_UNPUBLISHED)
+        {
+            free( entries[i].new_name );
+            free( entries[i].new_data );
+        }
+        else
+        {
+            free( entries[i].old_name );
+            free( entries[i].old_data );
+        }
+    }
+    free( entries );
+}
+
 /* save a registry branch to a file handle */
 static void save_registry( struct key *key, obj_handle_t handle )
 {
@@ -3076,14 +3187,16 @@ static void finish_appx_keys( struct appx_created_keys *created, enum registry_p
 }
 
 /* Publish a server-owned pending record, or retire it with an optional
- * staged catalog change. The caller has already checked the catalog and
+ * batch of changes to the same catalog key. The caller has checked the catalog and
  * handle authority. A visible rename transfers next's allocation to the
  * branch even when the directory sync subsequently fails. */
-static NTSTATUS publish_appx_hive_record( struct save_branch_info *branch, const struct registry_value_change *change,
-                                          struct appx_hive_record *next, enum registry_publication *publication )
+static NTSTATUS publish_appx_hive_record( struct save_branch_info *branch, const struct registry_value_change *changes,
+                                          unsigned int count, struct appx_hive_record *next,
+                                          enum registry_publication *publication )
 {
     struct appx_hive_record old = branch->appx_record;
     struct staged_value_change staged = {0};
+    struct staged_catalog_entry *entries = NULL;
     struct key *legacy;
     NTSTATUS status;
     int index, error;
@@ -3093,17 +3206,23 @@ static NTSTATUS publish_appx_hive_record( struct save_branch_info *branch, const
         branch != find_user_save_branch( branch->key ) ||
         (old.state != APPX_HIVE_LEGACY && old.state != APPX_HIVE_ADOPTED)) return STATUS_NOT_SUPPORTED;
     if (next->state != APPX_HIVE_ADOPTED || next->size > APPX_RECOVERY_MAX_BYTES ||
-        !!next->size != !!next->data || (change && next->size)) return STATUS_INVALID_PARAMETER;
+        !!next->size != !!next->data || (count && (!changes || next->size))) return STATUS_INVALID_PARAMETER;
     if (!!old.size == !!next->size) return STATUS_TRANSACTIONAL_CONFLICT;
     if (old.state == APPX_HIVE_LEGACY)
     {
         if ((status = find_appx_child( branch->key, appx_recovery_key_name, &legacy ))) return status;
         if (legacy && find_value( legacy, appx_prepared, &index )) return STATUS_TRANSACTIONAL_CONFLICT;
     }
-    if (change)
+    if (count)
     {
-        if (find_user_save_branch( change->key ) != branch) return STATUS_NOT_SUPPORTED;
-        if ((status = stage_registry_value( change, &staged ))) goto done;
+        if (find_user_save_branch( changes[0].key ) != branch) return STATUS_NOT_SUPPORTED;
+        if (count == 1) status = stage_registry_value( changes, &staged );
+        else
+        {
+            if (!(entries = calloc( count, sizeof(*entries) ))) return STATUS_NO_MEMORY;
+            status = stage_appx_catalog_batch( changes, count, &staged, entries );
+        }
+        if (status) goto done;
     }
 
     branch->appx_record = *next;
@@ -3132,6 +3251,7 @@ static NTSTATUS publish_appx_hive_record( struct save_branch_info *branch, const
     }
 
 done:
+    release_appx_catalog_entries( entries, count, *publication );
     release_staged_value( &staged, *publication );
     return status;
 }
@@ -3417,7 +3537,7 @@ static NTSTATUS execute_appx_file_plan( struct save_branch_info *branch, const v
         goto done;
     }
     if ((status = create_appx_file_intent( tree, catalog_data, catalog_size, &intent ))) goto done;
-    if ((status = publish_appx_hive_record( branch, NULL, &intent, &prepared ))) goto done;
+    if ((status = publish_appx_hive_record( branch, NULL, 0, &intent, &prepared ))) goto done;
     if (prepared != REGISTRY_PUBLISHED_SYNCED)
     {
         status = STATUS_UNSUCCESSFUL;
@@ -3438,7 +3558,7 @@ static NTSTATUS execute_appx_file_plan( struct save_branch_info *branch, const v
         status = get_error();
         goto done;
     }
-    status = publish_appx_hive_record( branch, &catalog, &clear, publication );
+    status = publish_appx_hive_record( branch, &catalog, 1, &clear, publication );
 
 done:
     finish_appx_keys( &created, *publication );
@@ -3565,7 +3685,7 @@ static NTSTATUS rollback_appx_file_plan( struct save_branch_info *branch, obj_ha
     }
     else if (!restore_package_file_tree( file, file_size, path, wine_package_strlen( path ),
                                          outside, handles, count )) status = get_error();
-    else status = publish_appx_hive_record( branch, NULL, &clear, publication );
+    else status = publish_appx_hive_record( branch, NULL, 0, &clear, publication );
     free( target );
     return status;
 }
