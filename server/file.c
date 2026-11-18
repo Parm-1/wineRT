@@ -1197,28 +1197,31 @@ static struct security_descriptor *project_file_security_descriptor( const struc
     return new_sd;
 }
 
-/* Plan a DACL assignment against the exact before image. The caller supplies
- * a validated descriptor and retains the image and handle for comparison. */
-static bool project_package_file_dacl( const struct package_file_image *image, const struct security_descriptor *sd,
-                                       struct token *token, unsigned char **data, size_t *size )
+static const struct security_descriptor *package_file_effective_sd( const struct package_file_image *image,
+                                                                     struct token *token,
+                                                                     struct security_descriptor **allocated )
 {
-    struct security_descriptor *fallback = NULL, *projected;
     const struct security_descriptor *before = NULL;
+
+    *allocated = NULL;
+    if (image->xattr_present && unpack_file_sd_xattr( image->xattr, image->xattr_size, image->stat.st_mode,
+                                                     image->stat.st_uid, &before ) < 0) return NULL;
+    if (before) return before;
+    *allocated = mode_to_sd( image->stat.st_mode, security_unix_uid_to_sid( image->stat.st_uid ),
+                             token_get_primary_group( token ) );
+    return *allocated;
+}
+
+static bool project_package_file_dacl( const struct package_file_image *image,
+                                       const struct security_descriptor *before,
+                                       const struct security_descriptor *sd, struct token *token,
+                                       unsigned char **data, size_t *size )
+{
+    struct security_descriptor *projected;
     unsigned char *xattr;
     size_t len;
 
-    if (image->xattr_present && unpack_file_sd_xattr( image->xattr, image->xattr_size, image->stat.st_mode,
-                                                     image->stat.st_uid, &before ) < 0) return false;
-    if (!before)
-    {
-        fallback = mode_to_sd( image->stat.st_mode, security_unix_uid_to_sid( image->stat.st_uid ),
-                               token_get_primary_group( token ) );
-        if (!fallback) return false;
-        before = fallback;
-    }
-    projected = project_file_security_descriptor( before, sd, DACL_SECURITY_INFORMATION, token );
-    free( fallback );
-    if (!projected) return false;
+    if (!(projected = project_file_security_descriptor( before, sd, DACL_SECURITY_INFORMATION, token ))) return false;
 
     if (security_descriptor_size( projected ) > PACKAGE_FILE_XATTR_MAX - FILE_SD_XATTR_HEADER_SIZE)
     {
@@ -1380,6 +1383,165 @@ static bool update_package_file_dacl( int fd, const struct package_dacl_update *
 
 conflict:
     set_error( STATUS_FILE_LOCK_CONFLICT );
+    return false;
+}
+
+struct package_file_preparation
+{
+    struct file *file;
+    struct package_file_image before;
+    unsigned char *after;
+    size_t after_size;
+};
+
+static void release_package_file_preparation( struct package_file_preparation *prepared )
+{
+    free( prepared->before.xattr );
+    free( prepared->after );
+    if (prepared->file) release_object( prepared->file );
+}
+
+#define PACKAGE_DACL_CONTROL (SE_DACL_PRESENT | SE_DACL_DEFAULTED | SE_DACL_AUTO_INHERIT_REQ | \
+                              SE_DACL_AUTO_INHERITED | SE_DACL_PROTECTED)
+
+static bool package_sid_matches( const struct sid *left, const struct sid *right )
+{
+    return left && right ? equal_sid( left, right ) : left == right;
+}
+
+/* Ignore unused ACL tail space and header padding. The ACE records, their
+ * revision and order, and the distinction between null and empty remain. */
+static bool package_acl_matches( const struct acl *left, const struct acl *right )
+{
+    size_t left_size, right_size;
+
+    if (!left || !right) return left == right;
+    left_size = acl_size_used( left );
+    right_size = acl_size_used( right );
+    return left->revision == right->revision && left->count == right->count && left_size == right_size &&
+           !memcmp( left + 1, right + 1, left_size - sizeof(*left) );
+}
+
+static bool package_descriptor_matches( const struct security_descriptor *before,
+                                        const struct security_descriptor *other, bool witness )
+{
+    const unsigned int owner_group = SE_OWNER_DEFAULTED | SE_GROUP_DEFAULTED;
+    const unsigned int sacl = SE_SACL_PRESENT | SE_SACL_DEFAULTED | SE_SACL_AUTO_INHERIT_REQ |
+                              SE_SACL_AUTO_INHERITED | SE_SACL_PROTECTED | SE_RM_CONTROL_VALID;
+    const unsigned int control = owner_group | (witness ? PACKAGE_DACL_CONTROL : sacl);
+    const struct acl *before_acl, *other_acl;
+    int present;
+
+    if ((before->control ^ other->control) & control) return false;
+    if (!package_sid_matches( sd_get_owner( before ), sd_get_owner( other ) ) ||
+        !package_sid_matches( sd_get_group( before ), sd_get_group( other ) )) return false;
+    if (witness)
+    {
+        before_acl = sd_get_dacl( before, &present );
+        other_acl = sd_get_dacl( other, &present );
+    }
+    else
+    {
+        before_acl = sd_get_sacl( before, &present );
+        other_acl = sd_get_sacl( other, &present );
+    }
+    return package_acl_matches( before_acl, other_acl );
+}
+
+static bool check_package_file_access( struct token *token, const struct security_descriptor *sd,
+                                       unsigned int access )
+{
+    unsigned int ret, granted = 0, status;
+
+    ret = token_access_check( token, sd, access, NULL, NULL, &file_type.mapping, &granted, &status );
+    if (ret) status = ret;
+    if (!status && (granted & access) != access) status = STATUS_ACCESS_DENIED;
+    if (status) set_error( status );
+    return !status;
+}
+
+/* Both inputs must already have passed the wire descriptor validator. The
+ * witness was obtained with OWNER|GROUP|DACL from the actual Windows object.
+ * It can cause a conflict, but cannot grant access or authorize raw writes. */
+static bool prepare_package_file_update( obj_handle_t handle, const struct security_descriptor *witness,
+                                         const struct security_descriptor *assignment,
+                                         struct package_file_preparation *out )
+{
+    struct package_file_preparation prepared = {0};
+    const struct security_descriptor *before = NULL, *after = NULL;
+    struct security_descriptor *fallback = NULL, *intermediate = NULL;
+    struct token *token = current->process->token;
+    unsigned int access = READ_CONTROL | WRITE_DAC;
+    int fd;
+
+    if (current->token || !equal_sid( token_get_user( token ), &local_user_sid ))
+    {
+        set_error( STATUS_ACCESS_DENIED );
+        return false;
+    }
+    if (!witness || witness->sacl_len || !assignment || assignment->owner_len || assignment->group_len ||
+        assignment->sacl_len || (assignment->control & ~(PACKAGE_DACL_CONTROL | SE_SELF_RELATIVE)) ||
+        !(assignment->control & SE_DACL_PRESENT))
+    {
+        set_error( STATUS_INVALID_SECURITY_DESCR );
+        return false;
+    }
+    if (!(prepared.file = get_file_obj( current->process, handle, access ))) return false;
+    fd = get_file_unix_fd( prepared.file );
+    if (!capture_package_file_image( fd, &prepared.before )) goto failed;
+    if (S_ISDIR(prepared.before.stat.st_mode)) access |= FILE_LIST_DIRECTORY | FILE_TRAVERSE;
+    if ((get_handle_access( current->process, handle ) & access) != access)
+    {
+        set_error( STATUS_ACCESS_DENIED );
+        goto failed;
+    }
+
+    before = package_file_effective_sd( &prepared.before, token, &fallback );
+    if (!before) goto failed;
+    if (!package_descriptor_matches( before, witness, true ))
+    {
+        set_error( STATUS_FILE_LOCK_CONFLICT );
+        goto failed;
+    }
+    if (!check_package_file_access( token, before, access )) goto failed;
+    if (!project_package_file_dacl( &prepared.before, before, assignment, token,
+                                    &prepared.after, &prepared.after_size )) goto failed;
+    if (unpack_file_sd_xattr( prepared.after, prepared.after_size, prepared.before.stat.st_mode,
+                              prepared.before.stat.st_uid, &after ) != 1)
+    {
+        set_error( STATUS_INVALID_SECURITY_DESCR );
+        goto failed;
+    }
+    if (!package_descriptor_matches( before, after, false ))
+    {
+        set_error( STATUS_INVALID_SECURITY_DESCR );
+        goto failed;
+    }
+    if (!check_package_file_access( token, after, access )) goto failed;
+
+    if (!(prepared.before.stat.st_mode & S_IWUSR) &&
+        !package_xattr_matches( &prepared.before, true, prepared.after, prepared.after_size ))
+    {
+        if (prepared.before.stat.st_uid != geteuid() || (prepared.before.stat.st_mode & (S_ISUID | S_ISGID)))
+        {
+            set_error( STATUS_NOT_SUPPORTED );
+            goto failed;
+        }
+        intermediate = mode_to_sd( prepared.before.stat.st_mode | S_IWUSR,
+                                   security_unix_uid_to_sid( prepared.before.stat.st_uid ),
+                                   token_get_primary_group( token ) );
+        if (!intermediate || !check_package_file_access( token, intermediate, access )) goto failed;
+    }
+
+    free( intermediate );
+    free( fallback );
+    *out = prepared;
+    return true;
+
+failed:
+    free( intermediate );
+    free( fallback );
+    release_package_file_preparation( &prepared );
     return false;
 }
 
