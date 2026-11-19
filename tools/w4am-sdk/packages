@@ -33,6 +33,7 @@ libxrender
 libxxf86vm
 mesa
 mingw-w64-gcc
+minizip-ng
 mpg123
 ocl-icd
 openal
