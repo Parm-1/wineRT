@@ -103,8 +103,9 @@ static HRESULT WINAPI package_manager_GetTrustLevel( IPackageManager *iface, Tru
 static HRESULT WINAPI package_manager_AddPackageAsync( IPackageManager *iface, IUriRuntimeClass *uri,
     IIterable_Uri *dependencies, DeploymentOptions options, IAsyncOperationWithProgress_DeploymentResult_DeploymentProgress **operation )
 {
+    if (options != DeploymentOptions_None && options != DeploymentOptions_ForceApplicationShutdown)
+        return E_INVALIDARG;
     FIXME( "iface %p, uri %p, dependencies %p, options %d, operation %p stub!\n", iface, uri, dependencies, options, operation );
-    if (options & DeploymentOptions_DevelopmentMode) return E_INVALIDARG;
     return E_NOTIMPL;
 }
 
