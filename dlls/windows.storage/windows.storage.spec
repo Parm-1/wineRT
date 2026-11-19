@@ -322,3 +322,5 @@
 @ stub Storage_Internal_GetAccessListForPackage
 @ stub _CleanRecentDocs
 @ stub _PredictReasonableImpact
+
+@ stdcall -private __wine_create_storage_folder(ptr ptr)
