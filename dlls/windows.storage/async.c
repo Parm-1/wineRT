@@ -541,46 +541,49 @@ DEFINE_IASYNCOPERATIONWITHPROGRESS( IAsyncOperationWithProgress_UINT32_UINT32, \
         IAsyncOperationWithProgressCompletedHandler_UINT32_UINT32, \
         "UInt32,UInt32", async_uint32_uint32, UINT32, VT_UI4, ulVal, async_operation_uint32_uint32_create )
 
-struct async_storage_folder
+struct object_async
 {
-    IAsyncOperation_StorageFolder IAsyncOperation_StorageFolder_iface;
     IAsyncInfoImpl *inner;
     LONG ref;
 };
 
-struct storage_folder_completed_handler
+typedef HRESULT (*completed_invoke)( IUnknown *handler, IInspectable *operation, AsyncStatus status );
+
+struct object_async_handler
 {
     IAsyncOperationCompletedHandlerImpl IAsyncOperationCompletedHandlerImpl_iface;
+    const IID *iid;
+    completed_invoke invoke;
     IAgileReference *reference;
     LONG ref;
 };
 
-static struct storage_folder_completed_handler *impl_from_IAsyncOperationCompletedHandlerImpl(
+static struct object_async_handler *impl_from_IAsyncOperationCompletedHandlerImpl(
         IAsyncOperationCompletedHandlerImpl *iface )
 {
-    return CONTAINING_RECORD( iface, struct storage_folder_completed_handler, IAsyncOperationCompletedHandlerImpl_iface );
+    return CONTAINING_RECORD( iface, struct object_async_handler, IAsyncOperationCompletedHandlerImpl_iface );
 }
 
-static ULONG WINAPI storage_folder_handler_AddRef( IAsyncOperationCompletedHandlerImpl *iface )
+static ULONG WINAPI object_async_handler_AddRef( IAsyncOperationCompletedHandlerImpl *iface )
 {
-    struct storage_folder_completed_handler *impl = impl_from_IAsyncOperationCompletedHandlerImpl( iface );
+    struct object_async_handler *impl = impl_from_IAsyncOperationCompletedHandlerImpl( iface );
     return InterlockedIncrement( &impl->ref );
 }
 
-static HRESULT WINAPI storage_folder_handler_QueryInterface( IAsyncOperationCompletedHandlerImpl *iface, REFIID iid,
+static HRESULT WINAPI object_async_handler_QueryInterface( IAsyncOperationCompletedHandlerImpl *iface, REFIID iid,
         void **out )
 {
     if (!out) return E_POINTER;
     *out = NULL;
     if (!IsEqualIID( iid, &IID_IUnknown ) && !IsEqualIID( iid, &IID_IAgileObject )) return E_NOINTERFACE;
-    storage_folder_handler_AddRef( iface );
+    object_async_handler_AddRef( iface );
     *out = iface;
     return S_OK;
 }
 
-static ULONG WINAPI storage_folder_handler_Release( IAsyncOperationCompletedHandlerImpl *iface )
+static ULONG WINAPI object_async_handler_Release( IAsyncOperationCompletedHandlerImpl *iface )
 {
-    struct storage_folder_completed_handler *impl = impl_from_IAsyncOperationCompletedHandlerImpl( iface );
+    struct object_async_handler *impl = impl_from_IAsyncOperationCompletedHandlerImpl( iface );
     ULONG ref = InterlockedDecrement( &impl->ref );
 
     if (!ref)
@@ -591,148 +594,98 @@ static ULONG WINAPI storage_folder_handler_Release( IAsyncOperationCompletedHand
     return ref;
 }
 
-static HRESULT storage_folder_handler_resolve( IAsyncOperationCompletedHandlerImpl *iface,
-        IAsyncOperationCompletedHandler_StorageFolder **out )
+static HRESULT object_async_handler_resolve( IAsyncOperationCompletedHandlerImpl *iface, void **out )
 {
-    struct storage_folder_completed_handler *impl = impl_from_IAsyncOperationCompletedHandlerImpl( iface );
+    struct object_async_handler *impl = impl_from_IAsyncOperationCompletedHandlerImpl( iface );
 
-    return IAgileReference_Resolve( impl->reference, &IID_IAsyncOperationCompletedHandler_StorageFolder, (void **)out );
+    return IAgileReference_Resolve( impl->reference, impl->iid, out );
 }
 
-static HRESULT WINAPI storage_folder_handler_Invoke( IAsyncOperationCompletedHandlerImpl *iface,
+static HRESULT WINAPI object_async_handler_Invoke( IAsyncOperationCompletedHandlerImpl *iface,
         IInspectable *operation, AsyncStatus status )
 {
-    IAsyncOperationCompletedHandler_StorageFolder *handler;
+    struct object_async_handler *impl = impl_from_IAsyncOperationCompletedHandlerImpl( iface );
     HRESULT hr, init_hr;
+    IUnknown *handler;
 
     /* The shared engine may call us on its threadpool worker or on the setter's apartment. */
     init_hr = CoInitializeEx( NULL, COINIT_MULTITHREADED );
     if (FAILED(init_hr) && init_hr != RPC_E_CHANGED_MODE) return init_hr;
 
-    if (SUCCEEDED(hr = storage_folder_handler_resolve( iface, &handler )))
+    if (SUCCEEDED(hr = object_async_handler_resolve( iface, (void **)&handler )))
     {
-        hr = IAsyncOperationCompletedHandler_StorageFolder_Invoke( handler, (IAsyncOperation_StorageFolder *)operation,
-                                                                 status );
-        IAsyncOperationCompletedHandler_StorageFolder_Release( handler );
+        hr = impl->invoke( handler, operation, status );
+        IUnknown_Release( handler );
     }
 
     if (SUCCEEDED(init_hr)) CoUninitialize();
     return hr;
 }
 
-static const IAsyncOperationCompletedHandlerImplVtbl storage_folder_handler_vtbl =
+static const IAsyncOperationCompletedHandlerImplVtbl object_async_handler_vtbl =
 {
-    storage_folder_handler_QueryInterface,
-    storage_folder_handler_AddRef,
-    storage_folder_handler_Release,
-    storage_folder_handler_Invoke,
+    object_async_handler_QueryInterface,
+    object_async_handler_AddRef,
+    object_async_handler_Release,
+    object_async_handler_Invoke,
 };
 
-static struct async_storage_folder *impl_from_IAsyncOperation_StorageFolder( IAsyncOperation_StorageFolder *iface )
+static HRESULT object_async_query( struct object_async *impl, IInspectable *outer, REFIID operation_iid,
+        REFIID iid, void **out )
 {
-    return CONTAINING_RECORD( iface, struct async_storage_folder, IAsyncOperation_StorageFolder_iface );
-}
-
-static HRESULT WINAPI async_storage_folder_QueryInterface( IAsyncOperation_StorageFolder *iface, REFIID iid,
-        void **out )
-{
-    struct async_storage_folder *impl = impl_from_IAsyncOperation_StorageFolder( iface );
-
     if (!out) return E_POINTER;
     *out = NULL;
     if (IsEqualIID( iid, &IID_IUnknown ) || IsEqualIID( iid, &IID_IInspectable ) ||
-        IsEqualIID( iid, &IID_IAgileObject ) || IsEqualIID( iid, &IID_IAsyncOperation_StorageFolder ))
-    {
-        IAsyncOperation_StorageFolder_AddRef( iface );
-        *out = iface;
-        return S_OK;
-    }
-    if (IsEqualIID( iid, &IID_IAsyncInfo ))
-    {
-        IAsyncOperation_StorageFolder_AddRef( iface );
+        IsEqualIID( iid, &IID_IAgileObject ) || IsEqualIID( iid, operation_iid ))
+        *out = outer;
+    else if (IsEqualIID( iid, &IID_IAsyncInfo ))
         *out = &impl_from_IAsyncInfoImpl( impl->inner )->IAsyncInfo_iface;
-        return S_OK;
-    }
-    return E_NOINTERFACE;
+    else return E_NOINTERFACE;
+    IInspectable_AddRef( outer );
+    return S_OK;
 }
 
-static ULONG WINAPI async_storage_folder_AddRef( IAsyncOperation_StorageFolder *iface )
-{
-    struct async_storage_folder *impl = impl_from_IAsyncOperation_StorageFolder( iface );
-    return InterlockedIncrement( &impl->ref );
-}
-
-static ULONG WINAPI async_storage_folder_Release( IAsyncOperation_StorageFolder *iface )
-{
-    struct async_storage_folder *impl = impl_from_IAsyncOperation_StorageFolder( iface );
-    ULONG ref = InterlockedDecrement( &impl->ref );
-
-    if (!ref)
-    {
-        IAsyncInfoImpl_Release( impl->inner );
-        free( impl );
-    }
-    return ref;
-}
-
-static HRESULT WINAPI async_storage_folder_GetIids( IAsyncOperation_StorageFolder *iface, ULONG *count, IID **iids )
+static HRESULT object_async_get_iids( REFIID iid, ULONG *count, IID **iids )
 {
     if (!count || !iids) return E_POINTER;
     *count = 0;
     if (!(*iids = CoTaskMemAlloc( 2 * sizeof(**iids) ))) return E_OUTOFMEMORY;
-    (*iids)[0] = IID_IAsyncOperation_StorageFolder;
+    (*iids)[0] = *iid;
     (*iids)[1] = IID_IAsyncInfo;
     *count = 2;
     return S_OK;
 }
 
-static HRESULT WINAPI async_storage_folder_GetRuntimeClassName( IAsyncOperation_StorageFolder *iface, HSTRING *name )
+static HRESULT object_async_put_completed( struct object_async *impl, IInspectable *outer, IUnknown *handler,
+        const IID *iid, completed_invoke invoke )
 {
-    static const WCHAR class_name[] = L"Windows.Foundation.IAsyncOperation`1<Windows.Storage.StorageFolder>";
-
-    if (!name) return E_POINTER;
-    return WindowsCreateString( class_name, ARRAY_SIZE(class_name) - 1, name );
-}
-
-static HRESULT WINAPI async_storage_folder_GetTrustLevel( IAsyncOperation_StorageFolder *iface, TrustLevel *level )
-{
-    if (!level) return E_POINTER;
-    *level = BaseTrust;
-    return S_OK;
-}
-
-static HRESULT WINAPI async_storage_folder_put_Completed( IAsyncOperation_StorageFolder *iface,
-        IAsyncOperationCompletedHandler_StorageFolder *handler )
-{
-    struct async_storage_folder *impl = impl_from_IAsyncOperation_StorageFolder( iface );
-    struct storage_folder_completed_handler *wrapper;
+    struct object_async_handler *wrapper;
     HRESULT hr;
 
     /* Delegate marshaling and immediate completion can call back into the caller. */
-    IAsyncOperation_StorageFolder_AddRef( iface );
+    IInspectable_AddRef( outer );
     if (!handler) hr = IAsyncInfoImpl_put_Completed( impl->inner, NULL );
     else if (!(wrapper = calloc( 1, sizeof(*wrapper) ))) hr = E_OUTOFMEMORY;
     else
     {
-        hr = RoGetAgileReference( AGILEREFERENCE_DEFAULT, &IID_IAsyncOperationCompletedHandler_StorageFolder,
-                                 (IUnknown *)handler, &wrapper->reference );
+        hr = RoGetAgileReference( AGILEREFERENCE_DEFAULT, iid, handler, &wrapper->reference );
         if (FAILED(hr)) free( wrapper );
         else
         {
-            wrapper->IAsyncOperationCompletedHandlerImpl_iface.lpVtbl = &storage_folder_handler_vtbl;
+            wrapper->IAsyncOperationCompletedHandlerImpl_iface.lpVtbl = &object_async_handler_vtbl;
+            wrapper->iid = iid;
+            wrapper->invoke = invoke;
             wrapper->ref = 1;
             hr = IAsyncInfoImpl_put_Completed( impl->inner, &wrapper->IAsyncOperationCompletedHandlerImpl_iface );
-            storage_folder_handler_Release( &wrapper->IAsyncOperationCompletedHandlerImpl_iface );
+            object_async_handler_Release( &wrapper->IAsyncOperationCompletedHandlerImpl_iface );
         }
     }
-    IAsyncOperation_StorageFolder_Release( iface );
+    IInspectable_Release( outer );
     return hr;
 }
 
-static HRESULT WINAPI async_storage_folder_get_Completed( IAsyncOperation_StorageFolder *iface,
-        IAsyncOperationCompletedHandler_StorageFolder **out )
+static HRESULT object_async_get_completed( struct object_async *impl, void **out )
 {
-    struct async_storage_folder *impl = impl_from_IAsyncOperation_StorageFolder( iface );
     IAsyncOperationCompletedHandlerImpl *handler = NULL;
     HRESULT hr;
 
@@ -741,60 +694,141 @@ static HRESULT WINAPI async_storage_folder_get_Completed( IAsyncOperation_Storag
     hr = IAsyncInfoImpl_get_Completed( impl->inner, &handler );
     if (handler)
     {
-        if (SUCCEEDED(hr)) hr = storage_folder_handler_resolve( handler, out );
+        if (SUCCEEDED(hr)) hr = object_async_handler_resolve( handler, out );
         IAsyncOperationCompletedHandlerImpl_Release( handler );
     }
     return hr;
 }
 
-static HRESULT WINAPI async_storage_folder_GetResults( IAsyncOperation_StorageFolder *iface, IStorageFolder **out )
+static HRESULT object_async_get_results( struct object_async *impl, REFIID iid, void **out )
 {
-    struct async_storage_folder *impl = impl_from_IAsyncOperation_StorageFolder( iface );
     PROPVARIANT result = {0};
     HRESULT hr;
 
     if (!out) return E_POINTER;
     *out = NULL;
     if (SUCCEEDED(hr = IAsyncInfoImpl_get_Result( impl->inner, &result )))
-        hr = result.vt == VT_UNKNOWN ? IUnknown_QueryInterface( result.punkVal, &IID_IStorageFolder, (void **)out )
-                                     : E_UNEXPECTED;
+        hr = result.vt == VT_UNKNOWN && result.punkVal ? IUnknown_QueryInterface( result.punkVal, iid, out )
+                                                       : E_UNEXPECTED;
     PropVariantClear( &result );
     return hr;
 }
 
-static const IAsyncOperation_StorageFolderVtbl async_storage_folder_vtbl =
-{
-    async_storage_folder_QueryInterface,
-    async_storage_folder_AddRef,
-    async_storage_folder_Release,
-    async_storage_folder_GetIids,
-    async_storage_folder_GetRuntimeClassName,
-    async_storage_folder_GetTrustLevel,
-    async_storage_folder_put_Completed,
-    async_storage_folder_get_Completed,
-    async_storage_folder_GetResults,
-};
-
-HRESULT async_operation_storage_folder_create( IUnknown *param, async_operation_callback callback,
-        IAsyncOperation_StorageFolder **out )
-{
-    struct async_storage_folder *impl;
-    HRESULT hr;
-
-    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
-    impl->IAsyncOperation_StorageFolder_iface.lpVtbl = &async_storage_folder_vtbl;
-    impl->ref = 1;
-
-    if (FAILED(hr = async_info_create( NULL, param, callback, (IInspectable *)&impl->IAsyncOperation_StorageFolder_iface,
-                                       &impl->inner )))
-    {
-        free( impl );
-        return hr;
-    }
-
-    if (FAILED(hr = IAsyncInfoImpl_Start( impl->inner )))
-        IAsyncOperation_StorageFolder_Release( &impl->IAsyncOperation_StorageFolder_iface );
-    else
-        *out = &impl->IAsyncOperation_StorageFolder_iface;
-    return hr;
+#define DEFINE_OBJECT_ASYNC( prefix, operation_type, completed_type, result_type, class_name, progress_methods )  \
+struct prefix                                                                                                     \
+{                                                                                                                 \
+    operation_type iface;                                                                                         \
+    struct object_async async;                                                                                    \
+};                                                                                                                \
+static struct object_async *prefix##_impl( operation_type *iface )                                                \
+{                                                                                                                 \
+    return &CONTAINING_RECORD( iface, struct prefix, iface )->async;                                              \
+}                                                                                                                 \
+static HRESULT WINAPI prefix##_QueryInterface( operation_type *iface, REFIID iid, void **out )                    \
+{                                                                                                                 \
+    return object_async_query( prefix##_impl( iface ), (IInspectable *)iface, &IID_##operation_type, iid, out );  \
+}                                                                                                                 \
+static ULONG WINAPI prefix##_AddRef( operation_type *iface )                                                      \
+{                                                                                                                 \
+    return InterlockedIncrement( &prefix##_impl( iface )->ref );                                                  \
+}                                                                                                                 \
+static ULONG WINAPI prefix##_Release( operation_type *iface )                                                     \
+{                                                                                                                 \
+    struct prefix *impl = CONTAINING_RECORD( iface, struct prefix, iface );                                       \
+    ULONG ref = InterlockedDecrement( &impl->async.ref );                                                         \
+    if (!ref)                                                                                                     \
+    {                                                                                                             \
+        IAsyncInfoImpl_Release( impl->async.inner );                                                              \
+        free( impl );                                                                                             \
+    }                                                                                                             \
+    return ref;                                                                                                   \
+}                                                                                                                 \
+static HRESULT WINAPI prefix##_GetIids( operation_type *iface, ULONG *count, IID **iids )                         \
+{                                                                                                                 \
+    return object_async_get_iids( &IID_##operation_type, count, iids );                                           \
+}                                                                                                                 \
+static HRESULT WINAPI prefix##_GetRuntimeClassName( operation_type *iface, HSTRING *out )                         \
+{                                                                                                                 \
+    if (!out) return E_POINTER;                                                                                   \
+    return WindowsCreateString( class_name, ARRAY_SIZE(class_name) - 1, out );                                    \
+}                                                                                                                 \
+static HRESULT WINAPI prefix##_GetTrustLevel( operation_type *iface, TrustLevel *level )                          \
+{                                                                                                                 \
+    if (!level) return E_POINTER;                                                                                 \
+    *level = BaseTrust;                                                                                           \
+    return S_OK;                                                                                                  \
+}                                                                                                                 \
+static HRESULT prefix##_invoke( IUnknown *handler, IInspectable *operation, AsyncStatus status )                  \
+{                                                                                                                 \
+    return completed_type##_Invoke( (completed_type *)handler, (operation_type *)operation, status );             \
+}                                                                                                                 \
+static HRESULT WINAPI prefix##_put_Completed( operation_type *iface, completed_type *handler )                    \
+{                                                                                                                 \
+    return object_async_put_completed( prefix##_impl( iface ), (IInspectable *)iface, (IUnknown *)handler,        \
+                                       &IID_##completed_type, prefix##_invoke );                                  \
+}                                                                                                                 \
+static HRESULT WINAPI prefix##_get_Completed( operation_type *iface, completed_type **out )                       \
+{                                                                                                                 \
+    return object_async_get_completed( prefix##_impl( iface ), (void **)out );                                    \
+}                                                                                                                 \
+static HRESULT WINAPI prefix##_GetResults( operation_type *iface, result_type **out )                             \
+{                                                                                                                 \
+    return object_async_get_results( prefix##_impl( iface ), &IID_##result_type, (void **)out );                  \
+}                                                                                                                 \
+static const operation_type##Vtbl prefix##_vtbl =                                                                 \
+{                                                                                                                 \
+    prefix##_QueryInterface, prefix##_AddRef, prefix##_Release,                                                   \
+    prefix##_GetIids, prefix##_GetRuntimeClassName, prefix##_GetTrustLevel,                                       \
+    progress_methods                                                                                              \
+    prefix##_put_Completed, prefix##_get_Completed, prefix##_GetResults,                                          \
+};                                                                                                                \
+HRESULT prefix##_create( IUnknown *invoker, IUnknown *param, async_operation_callback callback,                   \
+        operation_type **out )                                                                                    \
+{                                                                                                                 \
+    struct prefix *impl;                                                                                          \
+    HRESULT hr;                                                                                                   \
+    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;                                               \
+    impl->iface.lpVtbl = &prefix##_vtbl;                                                                          \
+    impl->async.ref = 1;                                                                                          \
+    if (FAILED(hr = async_info_create( invoker, param, callback, (IInspectable *)&impl->iface, &impl->async.inner )))\
+    {                                                                                                             \
+        free( impl );                                                                                             \
+        return hr;                                                                                                \
+    }                                                                                                             \
+    if (FAILED(hr = IAsyncInfoImpl_Start( impl->async.inner ))) prefix##_Release( &impl->iface );                 \
+    else *out = &impl->iface;                                                                                     \
+    return hr;                                                                                                    \
 }
+
+DEFINE_OBJECT_ASYNC( async_operation_storage_folder, IAsyncOperation_StorageFolder,
+        IAsyncOperationCompletedHandler_StorageFolder, IStorageFolder,
+        L"Windows.Foundation.IAsyncOperation`1<Windows.Storage.StorageFolder>", )
+
+DEFINE_OBJECT_ASYNC( async_operation_storage_file, IAsyncOperation_StorageFile,
+        IAsyncOperationCompletedHandler_StorageFile, IStorageFile,
+        L"Windows.Foundation.IAsyncOperation`1<Windows.Storage.StorageFile>", )
+
+DEFINE_OBJECT_ASYNC( async_operation_input_stream, IAsyncOperation_IInputStream,
+        IAsyncOperationCompletedHandler_IInputStream, IInputStream,
+        L"Windows.Foundation.IAsyncOperation`1<Windows.Storage.Streams.IInputStream>", )
+
+static HRESULT WINAPI async_read_put_Progress( IAsyncOperationWithProgress_IBuffer_UINT32 *iface,
+        IAsyncOperationProgressHandler_IBuffer_UINT32 *handler )
+{
+    FIXME( "iface %p, handler %p stub!\n", iface, handler );
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI async_read_get_Progress( IAsyncOperationWithProgress_IBuffer_UINT32 *iface,
+        IAsyncOperationProgressHandler_IBuffer_UINT32 **out )
+{
+    FIXME( "iface %p, out %p stub!\n", iface, out );
+    if (out) *out = NULL;
+    return E_NOTIMPL;
+}
+
+#define ASYNC_READ_PROGRESS_METHODS async_read_put_Progress, async_read_get_Progress,
+DEFINE_OBJECT_ASYNC( async_operation_file_read, IAsyncOperationWithProgress_IBuffer_UINT32,
+        IAsyncOperationWithProgressCompletedHandler_IBuffer_UINT32, IBuffer,
+        L"Windows.Foundation.IAsyncOperationWithProgress`2<Windows.Storage.Streams.IBuffer,UInt32>",
+        ASYNC_READ_PROGRESS_METHODS )

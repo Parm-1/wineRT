@@ -43,6 +43,7 @@ struct folder_lookup_params
     IUnknown IUnknown_iface;
     LONG ref;
     HSTRING path;
+    HRESULT path_status;
 };
 
 static void folder_lookup_params_destroy( struct folder_lookup_params *impl )
@@ -72,7 +73,7 @@ static BOOL is_absolute_path( const WCHAR *path, UINT32 len )
     return share && share[1] && share[1] != '\\';
 }
 
-static BOOL is_relative_folder_path( const WCHAR *path )
+static BOOL is_relative_path( const WCHAR *path )
 {
     const WCHAR *end, *component = path;
 
@@ -93,55 +94,68 @@ static BOOL is_relative_folder_path( const WCHAR *path )
     return TRUE;
 }
 
-static HRESULT folder_lookup_start( HSTRING parent, HSTRING input, IAsyncOperation_StorageFolder **out )
+static HRESULT join_path( HSTRING parent, const WCHAR *path, UINT32 len, HSTRING *out )
 {
-    UINT32 len, parent_len, separator;
+    UINT32 parent_len, separator;
     UINT64 combined_len;
-    const WCHAR *path, *parent_path;
-    struct folder_lookup_params *params;
+    const WCHAR *parent_path;
     HSTRING_BUFFER buffer;
     WCHAR *combined;
-    HANDLE token;
     HRESULT hr;
+
+    parent_path = WindowsGetStringRawBuffer( parent, &parent_len );
+    separator = parent_path[parent_len - 1] != '\\';
+    combined_len = (UINT64)parent_len + separator + len;
+    /* The allocator adds the terminator to the UINT32 length and stores a header and refcount. */
+    if (combined_len >= MAXDWORD ||
+        combined_len + 1 > (SIZE_MAX - sizeof(HSTRING_HEADER) - sizeof(LONG)) / sizeof(*combined))
+        return E_OUTOFMEMORY;
+
+    if (FAILED(hr = WindowsPreallocateStringBuffer( combined_len, &combined, &buffer ))) return hr;
+    memcpy( combined, parent_path, parent_len * sizeof(WCHAR) );
+    if (separator) combined[parent_len] = '\\';
+    memcpy( combined + parent_len + separator, path, len * sizeof(WCHAR) );
+    if (FAILED(hr = WindowsPromoteStringBuffer( buffer, out ))) WindowsDeleteStringBuffer( buffer );
+    return hr;
+}
+
+HRESULT storage_check_thread_token(void)
+{
+    HANDLE token;
     DWORD error;
+
+    /* A threadpool thread will use the process token, not a caller's impersonation token. */
+    if (OpenThreadToken( GetCurrentThread(), TOKEN_QUERY, TRUE, &token ))
+    {
+        CloseHandle( token );
+        FIXME( "Storage operations under impersonation are not implemented.\n" );
+        return E_NOTIMPL;
+    }
+    error = GetLastError();
+    return error == ERROR_NO_TOKEN ? S_OK : HRESULT_FROM_WIN32( error );
+}
+
+static HRESULT folder_lookup_start( HSTRING parent, HSTRING input, IAsyncOperation_StorageFolder **out )
+{
+    struct folder_lookup_params *params;
+    const WCHAR *path;
+    HRESULT hr;
+    UINT32 len;
 
     if (!out) return E_POINTER;
     *out = NULL;
 
     path = WindowsGetStringRawBuffer( input, &len );
     if (wcslen( path ) != len || wcschr( path, '/' )) return E_INVALIDARG;
-    if (parent ? !is_relative_folder_path( path ) : !is_absolute_path( path, len )) return E_INVALIDARG;
-
-    /* A threadpool thread will use the process token, not a caller's impersonation token. */
-    if (OpenThreadToken( GetCurrentThread(), TOKEN_QUERY, TRUE, &token ))
-    {
-        CloseHandle( token );
-        FIXME( "Folder lookup under impersonation is not implemented.\n" );
-        return E_NOTIMPL;
-    }
-    if ((error = GetLastError()) != ERROR_NO_TOKEN) return HRESULT_FROM_WIN32( error );
+    if (parent ? !is_relative_path( path ) : !is_absolute_path( path, len )) return E_INVALIDARG;
+    if (FAILED(hr = storage_check_thread_token())) return hr;
 
     if (!(params = folder_lookup_params_alloc())) return E_OUTOFMEMORY;
-    if (!parent) hr = WindowsDuplicateString( input, &params->path );
-    else
-    {
-        parent_path = WindowsGetStringRawBuffer( parent, &parent_len );
-        separator = parent_path[parent_len - 1] != '\\';
-        combined_len = (UINT64)parent_len + separator + len;
-        /* The allocator adds the terminator to the UINT32 length and stores a header and refcount. */
-        if (combined_len >= MAXDWORD ||
-            combined_len + 1 > (SIZE_MAX - sizeof(HSTRING_HEADER) - sizeof(LONG)) / sizeof(*combined))
-            hr = E_OUTOFMEMORY;
-        else if (SUCCEEDED(hr = WindowsPreallocateStringBuffer( combined_len, &combined, &buffer )))
-        {
-            memcpy( combined, parent_path, parent_len * sizeof(WCHAR) );
-            if (separator) combined[parent_len] = '\\';
-            memcpy( combined + parent_len + separator, path, len * sizeof(WCHAR) );
-            if (FAILED(hr = WindowsPromoteStringBuffer( buffer, &params->path ))) WindowsDeleteStringBuffer( buffer );
-        }
-    }
+    if (parent) hr = join_path( parent, path, len, &params->path );
+    else hr = WindowsDuplicateString( input, &params->path );
 
-    if (SUCCEEDED(hr)) hr = async_operation_storage_folder_create( &params->IUnknown_iface, folder_lookup_callback, out );
+    if (SUCCEEDED(hr))
+        hr = async_operation_storage_folder_create( NULL, &params->IUnknown_iface, folder_lookup_callback, out );
     IUnknown_Release( &params->IUnknown_iface );
     return hr;
 }
@@ -244,11 +258,46 @@ static HRESULT WINAPI storage_folder_CreateFolderAsync( IStorageFolder *iface, H
     return E_NOTIMPL;
 }
 
+static HRESULT file_lookup_callback( IUnknown *invoker, IUnknown *param, PROPVARIANT *result, BOOL called_async )
+{
+    struct folder_lookup_params *params = folder_lookup_params_from_IUnknown( param );
+    IStorageFile *file;
+    HRESULT hr;
+
+    if (!called_async) return STATUS_PENDING;
+    if (FAILED(params->path_status)) return params->path_status;
+    if (FAILED(hr = storage_file_create( params->path, &file ))) return hr;
+
+    result->vt = VT_UNKNOWN;
+    result->punkVal = (IUnknown *)file;
+    return S_OK;
+}
+
 static HRESULT WINAPI storage_folder_GetFileAsync( IStorageFolder *iface, HSTRING name, IAsyncOperation_StorageFile **out )
 {
-    FIXME( "iface %p, name %s, out %p stub!\n", iface, debugstr_hstring( name ), out );
-    if (out) *out = NULL;
-    return E_NOTIMPL;
+    struct storage_folder *impl = impl_from_IStorageFolder( iface );
+    struct folder_lookup_params *params;
+    const WCHAR *path;
+    HRESULT hr;
+    UINT32 len;
+
+    TRACE( "iface %p, name %s, out %p.\n", iface, debugstr_hstring( name ), out );
+
+    if (!out) return E_POINTER;
+    *out = NULL;
+    if (FAILED(hr = storage_check_thread_token())) return hr;
+    if (!(params = folder_lookup_params_alloc())) return E_OUTOFMEMORY;
+
+    path = WindowsGetStringRawBuffer( name, &len );
+    if (wcslen( path ) != len || wcschr( path, '/' ) || !is_relative_path( path ))
+        params->path_status = E_INVALIDARG;
+    else
+        hr = join_path( impl->path, path, len, &params->path );
+
+    if (SUCCEEDED(hr))
+        hr = async_operation_storage_file_create( NULL, &params->IUnknown_iface, file_lookup_callback, out );
+    IUnknown_Release( &params->IUnknown_iface );
+    return hr;
 }
 
 static HRESULT WINAPI storage_folder_GetFolderAsync( IStorageFolder *iface, HSTRING name,
