@@ -229,7 +229,7 @@ static HRESULT check_block(IXmlReader *reader, BCRYPT_ALG_HANDLE alg, const BYTE
 }
 
 static HRESULT check_manifest_file(IXmlReader *reader, BCRYPT_ALG_HANDLE alg, const WCHAR *ns,
-                                   const BYTE *data, UINT length)
+                                   const BYTE *data, UINT length, UINT header_size)
 {
     static const HRESULT invalid = APPX_E_INVALID_BLOCKMAP;
     struct xml_attribute attrs[] = {{L"Name"}, {L"Size"}, {L"LfhSize"}};
@@ -241,15 +241,13 @@ static HRESULT check_manifest_file(IXmlReader *reader, BCRYPT_ALG_HANDLE alg, co
     {
         if (wcscmp(attrs[0].value, L"AppxMetadata\\AppxBundleManifest.xml") ||
             !parse_uint(attrs[1].value, &size) || size != length ||
-            !parse_uint(attrs[2].value, &lfh_size) || lfh_size < 30 || lfh_size > 65536 ||
+            !parse_uint(attrs[2].value, &lfh_size) || lfh_size < 30 || lfh_size > 65536 || lfh_size != header_size ||
             IXmlReader_IsEmptyElement(reader))
             hr = invalid;
     }
     free_attributes(attrs, ARRAY_SIZE(attrs));
     if (FAILED(hr)) return hr;
 
-    /* The current ZIP backend proves the payload range, but does not expose
-     * the local header start. LfhSize is checked as a declaration only. */
     while ((hr = next_node(reader, &node, invalid)) == S_OK && node == XmlNodeType_Element)
     {
         UINT block_size = min(length - pos, APPX_BLOCK_SIZE);
@@ -263,7 +261,7 @@ static HRESULT check_manifest_file(IXmlReader *reader, BCRYPT_ALG_HANDLE alg, co
            pos == length ? S_OK : invalid;
 }
 
-static HRESULT check_block_map(IXmlReader *reader, const BYTE *data, UINT length)
+static HRESULT check_block_map(IXmlReader *reader, const BYTE *data, UINT length, UINT header_size)
 {
     static const HRESULT invalid = APPX_E_INVALID_BLOCKMAP;
     static const WCHAR ns[] = L"http://schemas.microsoft.com/appx/2010/blockmap";
@@ -283,7 +281,7 @@ static HRESULT check_block_map(IXmlReader *reader, const BYTE *data, UINT length
     if (node != XmlNodeType_Element || !element_is(reader, ns, L"File")) return invalid;
 
     if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, NULL, 0)) return E_FAIL;
-    hr = check_manifest_file(reader, alg, ns, data, length);
+    hr = check_manifest_file(reader, alg, ns, data, length, header_size);
     BCryptCloseAlgorithmProvider(alg, 0);
     if (FAILED(hr)) return hr;
     if ((hr = next_node(reader, &node, invalid)) != S_OK) return FAILED(hr) ? hr : invalid;
@@ -297,14 +295,15 @@ HRESULT appx_archive_validate_bundle_footprint(const struct appx_archive *archiv
 {
     BYTE *types = NULL, *map = NULL, *xml = NULL;
     SIZE_T types_length, map_length, xml_length;
+    UINT header_size;
     IXmlReader *reader;
     HRESULT hr;
 
     *manifest = NULL;
     *length = 0;
-    if (FAILED(hr = appx_archive_read_bundle_part(archive, APPX_BUNDLE_CONTENT_TYPES, limit, &types, &types_length)) ||
-        FAILED(hr = appx_archive_read_bundle_part(archive, APPX_BUNDLE_BLOCK_MAP, limit, &map, &map_length)) ||
-        FAILED(hr = appx_archive_read_bundle_part(archive, APPX_BUNDLE_MANIFEST, limit, &xml, &xml_length)))
+    if (FAILED(hr = appx_archive_read_bundle_part(archive, APPX_BUNDLE_CONTENT_TYPES, limit, &types, &types_length, NULL)) ||
+        FAILED(hr = appx_archive_read_bundle_part(archive, APPX_BUNDLE_BLOCK_MAP, limit, &map, &map_length, NULL)) ||
+        FAILED(hr = appx_archive_read_bundle_part(archive, APPX_BUNDLE_MANIFEST, limit, &xml, &xml_length, &header_size)))
         goto done;
 
     if (FAILED(hr = create_reader(types, types_length, &reader))) goto done;
@@ -313,7 +312,7 @@ HRESULT appx_archive_validate_bundle_footprint(const struct appx_archive *archiv
     if (FAILED(hr)) goto done;
 
     if (FAILED(hr = create_reader(map, map_length, &reader))) goto done;
-    hr = check_block_map(reader, xml, xml_length);
+    hr = check_block_map(reader, xml, xml_length, header_size);
     IXmlReader_Release(reader);
     if (FAILED(hr)) goto done;
 

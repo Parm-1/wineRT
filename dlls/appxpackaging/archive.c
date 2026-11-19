@@ -7,6 +7,24 @@
 #include "ntstatus.h"
 #include "archive_private.h"
 
+static HRESULT archive_error(NTSTATUS status);
+
+static HRESULT open_catalogue(unixlib_handle_t unixlib, const BYTE *data, SIZE_T size, UINT64 *catalogue)
+{
+    struct archive_request args = {.input = (ULONG_PTR)data, .input_size = size};
+    NTSTATUS status = __wine_unix_call(unixlib, archive_unix_open, &args);
+
+    *catalogue = args.catalogue;
+    return archive_error(status);
+}
+
+static void close_catalogue(unixlib_handle_t unixlib, UINT64 catalogue)
+{
+    struct archive_request args = {.catalogue = catalogue};
+
+    if (catalogue) __wine_unix_call(unixlib, archive_unix_close, &args);
+}
+
 HRESULT appx_archive_open(unixlib_handle_t unixlib, IStream *input, SIZE_T limit, struct appx_archive *archive)
 {
     LARGE_INTEGER origin = {0};
@@ -18,7 +36,8 @@ HRESULT appx_archive_open(unixlib_handle_t unixlib, IStream *input, SIZE_T limit
     *archive = (struct appx_archive){0};
     if (!unixlib) return E_NOTIMPL;
     if (FAILED(hr = IStream_Stat(input, &stat, STATFLAG_NONAME))) return hr;
-    if (!stat.cbSize.QuadPart || stat.cbSize.QuadPart > limit) return APPX_E_INVALID_PACKAGING_LAYOUT;
+    if (!stat.cbSize.QuadPart || stat.cbSize.QuadPart > limit || stat.cbSize.QuadPart > INT_MAX)
+        return APPX_E_INVALID_PACKAGING_LAYOUT;
     size = stat.cbSize.QuadPart;
     if (FAILED(hr = IStream_Seek(input, origin, STREAM_SEEK_SET, NULL))) return hr;
     if (!(data = malloc(size))) return E_OUTOFMEMORY;
@@ -34,6 +53,7 @@ HRESULT appx_archive_open(unixlib_handle_t unixlib, IStream *input, SIZE_T limit
         }
         pos += got;
     }
+    if (FAILED(hr = open_catalogue(unixlib, data, size, &archive->catalogue))) goto failed;
     archive->data = data;
     archive->size = size;
     archive->unixlib = unixlib;
@@ -46,6 +66,7 @@ failed:
 
 void appx_archive_close(struct appx_archive *archive)
 {
+    close_catalogue(archive->unixlib, archive->catalogue);
     free(archive->data);
     *archive = (struct appx_archive){0};
 }
@@ -67,8 +88,7 @@ static HRESULT match_child(const struct appx_archive *archive, LPCWSTR name,
 {
     struct archive_request args =
     {
-        .input = (ULONG_PTR)archive->data,
-        .input_size = archive->size,
+        .catalogue = archive->catalogue,
         .offset = declared->offset,
         .size = declared->size,
     };
@@ -94,13 +114,12 @@ static HRESULT match_child(const struct appx_archive *archive, LPCWSTR name,
 }
 
 static HRESULT read_archive_part(unixlib_handle_t unixlib, enum archive_unix_call call,
-                                 const BYTE *input, SIZE_T input_size, const char *name,
-                                 SIZE_T limit, BYTE **data, SIZE_T *length)
+                                 UINT64 catalogue, const char *name, SIZE_T limit,
+                                 BYTE **data, SIZE_T *length, UINT *header_size)
 {
     struct archive_request args =
     {
-        .input = (ULONG_PTR)input,
-        .input_size = input_size,
+        .catalogue = catalogue,
         .name = (ULONG_PTR)name,
     };
     NTSTATUS status;
@@ -121,11 +140,12 @@ static HRESULT read_archive_part(unixlib_handle_t unixlib, enum archive_unix_cal
     }
     *data = buffer;
     *length = args.size;
+    if (header_size) *header_size = args.header_size;
     return S_OK;
 }
 
 HRESULT appx_archive_read_bundle_part(const struct appx_archive *archive, enum appx_bundle_part part,
-                                     SIZE_T limit, BYTE **data, SIZE_T *length)
+                                     SIZE_T limit, BYTE **data, SIZE_T *length, UINT *header_size)
 {
     static const char *const names[] =
     {
@@ -135,18 +155,20 @@ HRESULT appx_archive_read_bundle_part(const struct appx_archive *archive, enum a
 
     *data = NULL;
     *length = 0;
+    if (header_size) *header_size = 0;
     if ((unsigned int)part >= ARRAY_SIZE(names)) return E_INVALIDARG;
     if (!archive->unixlib) return E_NOTIMPL;
     /* This footprint validator supports a stored bundle manifest. */
     hr = read_archive_part(archive->unixlib,
                            part == APPX_BUNDLE_MANIFEST ? archive_unix_read_stored_entry : archive_unix_read_entry,
-                           archive->data, archive->size, names[part], limit, data, length);
+                           archive->catalogue, names[part], limit, data, length, header_size);
     return hr == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) ? APPX_E_MISSING_REQUIRED_FILE : hr;
 }
 
 HRESULT appx_archive_read_manifest(const struct appx_archive *archive, LPCWSTR child_name,
                                    const struct appx_archive_range *child, SIZE_T limit, BYTE **xml, SIZE_T *length)
 {
+    UINT64 catalogue;
     HRESULT hr;
 
     *xml = NULL;
@@ -154,9 +176,12 @@ HRESULT appx_archive_read_manifest(const struct appx_archive *archive, LPCWSTR c
     if (!archive->unixlib) return E_NOTIMPL;
     if (!!child_name != !!child) return E_INVALIDARG;
     if (!child)
-        return read_archive_part(archive->unixlib, archive_unix_read_entry, archive->data, archive->size,
-                                 "AppxMetadata/AppxBundleManifest.xml", limit, xml, length);
-    if (FAILED(hr = match_child(archive, child_name, child))) return hr;
-    return read_archive_part(archive->unixlib, archive_unix_read_entry, archive->data + child->offset, child->size,
-                             "AppxManifest.xml", limit, xml, length);
+        return read_archive_part(archive->unixlib, archive_unix_read_entry, archive->catalogue,
+                                 "AppxMetadata/AppxBundleManifest.xml", limit, xml, length, NULL);
+    if (FAILED(hr = match_child(archive, child_name, child)) ||
+        FAILED(hr = open_catalogue(archive->unixlib, archive->data + child->offset, child->size, &catalogue))) return hr;
+    hr = read_archive_part(archive->unixlib, archive_unix_read_entry, catalogue,
+                           "AppxManifest.xml", limit, xml, length, NULL);
+    close_catalogue(archive->unixlib, catalogue);
+    return hr;
 }
