@@ -109,21 +109,197 @@ static void free_attributes(struct xml_attribute *attrs, unsigned int count)
     while (count) free(attrs[--count].value);
 }
 
-static HRESULT content_types_valid(IXmlReader *reader)
+static const WCHAR content_types_name[] = L"[Content_Types].xml";
+static const WCHAR relationships_type[] = L"application/vnd.openxmlformats-package.relationships+xml";
+
+static const struct
+{
+    const WCHAR *name, *type;
+} bundle_roles[] =
+{
+    [PART_PAYLOAD] = {NULL, L"application/vnd.ms-appx"},
+    [PART_CONTENT_TYPES] = {content_types_name, NULL},
+    [PART_MANIFEST] = {L"AppxMetadata/AppxBundleManifest.xml", L"application/vnd.ms-appx.bundlemanifest+xml"},
+    [PART_BLOCK_MAP] = {L"AppxBlockMap.xml", L"application/vnd.ms-appx.blockmap+xml"},
+    [PART_SIGNATURE] = {L"AppxSignature.p7x", L"application/vnd.ms-appx.signature"},
+    [PART_CODE_INTEGRITY] = {L"AppxMetadata/CodeIntegrity.cat", L"application/vnd.ms-pkiseccat"},
+};
+
+struct opc_type
+{
+    WCHAR *key, *type;
+};
+
+static int compare_name(const WCHAR *a, const WCHAR *b)
+{
+    int order;
+
+    while (!(order = archive_ascii_lower(*a) - archive_ascii_lower(*b)) && *a)
+    {
+        ++a;
+        ++b;
+    }
+    return order;
+}
+
+static BOOL name_equal_n(const WCHAR *a, const WCHAR *b, size_t length)
+{
+    size_t i;
+
+    for (i = 0; i < length; ++i)
+        if (archive_ascii_lower(a[i]) != archive_ascii_lower(b[i])) return FALSE;
+    return TRUE;
+}
+
+static BOOL part_char(WCHAR c)
+{
+    c = archive_ascii_lower(c);
+    return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || (c && wcschr(L"-._~!$&'()+,;=@", c));
+}
+
+/* Support unescaped ASCII OPC names with Windows-compatible separators.
+ * Every segment must be nonempty and no segment may end with a period. */
+static BOOL valid_part_name(const WCHAR *name, size_t length)
+{
+    size_t i, start = 0;
+
+    for (i = 0; i < length; ++i)
+    {
+        if (name[i] != '/')
+        {
+            if (!part_char(name[i])) return FALSE;
+        }
+        else
+        {
+            if (i == start || name[i - 1] == '.') return FALSE;
+            start = i + 1;
+        }
+    }
+    return length > start && name[length - 1] != '.';
+}
+
+static BOOL is_relationship(const WCHAR *name)
+{
+    const WCHAR *file = wcsrchr(name, '/'), *rel, *dot;
+
+    if (!file) return FALSE;
+    for (rel = file; rel != name && rel[-1] != '/'; --rel) {}
+    dot = wcsrchr(file + 1, '.');
+    return dot && !compare_name(dot, L".rels") &&
+           file - rel == 5 && name_equal_n(rel, L"_rels", 5);
+}
+
+static BOOL is_interleaved(const WCHAR *name)
+{
+    const WCHAR *slash = wcsrchr(name, '/'), *number;
+
+    if (!slash || slash[1] != '[') return FALSE;
+    number = slash + 2;
+    if (*number == '0') ++number;
+    else if (*number >= '1' && *number <= '9')
+        do { ++number; } while (*number >= '0' && *number <= '9');
+    else return FALSE;
+    return (!compare_name(number, L"].piece") || !compare_name(number, L"].last.piece")) &&
+           (valid_part_name(name, slash - name) || (slash - name == ARRAY_SIZE(content_types_name) - 1 &&
+            name_equal_n(name, content_types_name, slash - name)));
+}
+
+static int compare_part(const void *key, const void *entry)
+{
+    const struct appx_bundle_member *part = entry;
+    return compare_name(key, part->name);
+}
+
+static struct appx_bundle_member *find_part(struct appx_bundle_member *parts, size_t count, const WCHAR *name)
+{
+    /* The native catalogue enumerates names in the same ASCII-folded order. */
+    return bsearch(name, parts, count, sizeof(*parts), compare_part);
+}
+
+HRESULT appx_bundle_classify_members(struct appx_bundle_member *parts, SIZE_T count)
+{
+    BOOL present[ARRAY_SIZE(bundle_roles)] = {0};
+    SIZE_T i;
+    WCHAR *slash;
+
+    for (i = 0; i < count; ++i)
+    {
+        struct appx_bundle_member *part = parts + i;
+        enum appx_part_role role;
+
+        if (i && compare_name(parts[i - 1].name, part->name) >= 0)
+            return APPX_E_INVALID_PACKAGING_LAYOUT;
+        if (is_interleaved(part->name)) return APPX_E_INTERLEAVING_NOT_ALLOWED;
+        for (role = PART_CONTENT_TYPES; role < ARRAY_SIZE(bundle_roles); ++role)
+            if (!compare_name(part->name, bundle_roles[role].name)) break;
+        if (role == ARRAY_SIZE(bundle_roles)) role = PART_PAYLOAD;
+        if (role != PART_CONTENT_TYPES && !valid_part_name(part->name, wcslen(part->name)))
+            return APPX_E_INVALID_PACKAGING_LAYOUT;
+        if (is_relationship(part->name)) return APPX_E_RELATIONSHIPS_NOT_ALLOWED;
+        part->role = role;
+        present[role] = TRUE;
+        part->bound = role != PART_PAYLOAD;
+    }
+
+    if (!present[PART_CONTENT_TYPES] || !present[PART_MANIFEST] || !present[PART_BLOCK_MAP] ||
+        (present[PART_CODE_INTEGRITY] && !present[PART_SIGNATURE])) return APPX_E_MISSING_REQUIRED_FILE;
+
+    for (i = 0; i < count; ++i)
+    {
+        for (slash = wcschr(parts[i].name, '/'); slash; slash = wcschr(slash + 1, '/'))
+        {
+            struct appx_bundle_member *prefix;
+
+            /* A prefix sorts before its descendant, so exclude the shortened key. */
+            *slash = 0;
+            prefix = find_part(parts, i, parts[i].name);
+            *slash = '/';
+            if (prefix) return APPX_E_INVALID_PACKAGING_LAYOUT;
+        }
+    }
+    return S_OK;
+}
+
+static BOOL valid_extension(const WCHAR *extension)
+{
+    for (; *extension; ++extension)
+        if (*extension == '.' || !part_char(*extension)) return FALSE;
+    return TRUE;
+}
+
+static BOOL valid_media_type(const WCHAR *type)
+{
+    /* Recognized bundle types are bare ASCII MIME types without parameters. */
+    static const WCHAR token[] = L"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!#$%&'*+-.^_`|~";
+    size_t length = wcsspn(type, token);
+
+    if (!length || type[length] != '/') return FALSE;
+    type += length + 1;
+    length = wcsspn(type, token);
+    return length && !type[length];
+}
+
+static int compare_type(const void *left, const void *right)
+{
+    const struct opc_type *a = left, *b = right;
+    return compare_name(a->key, b->key);
+}
+
+static int compare_extension(const void *name, const void *entry)
+{
+    const struct opc_type *type = entry;
+    return compare_name(name, type->key);
+}
+
+static HRESULT read_content_types(IXmlReader *reader, struct appx_bundle_member *parts, size_t part_count,
+                                  struct opc_type **out, size_t *out_count)
 {
     static const HRESULT invalid = APPX_E_INVALID_PACKAGING_LAYOUT;
     static const WCHAR ns[] = L"http://schemas.openxmlformats.org/package/2006/content-types";
-    static const WCHAR *const expected_parts[] = {L"/AppxMetadata/AppxBundleManifest.xml", L"/AppxBlockMap.xml"};
-    static const WCHAR *const expected_types[] =
-    {
-        L"application/vnd.ms-appx.bundlemanifest+xml", L"application/vnd.ms-appx.blockmap+xml"
-    };
-    BOOL found[ARRAY_SIZE(expected_parts)] = {0};
-    BOOL matching[ARRAY_SIZE(expected_parts)] = {0};
-    BOOL xml_default_seen = FALSE, xml_default[ARRAY_SIZE(expected_parts)] = {0};
+    size_t capacity = 0, count = 0, i;
+    struct opc_type *types = NULL;
     XmlNodeType node;
     HRESULT hr;
-    unsigned int i;
 
     if ((hr = next_node(reader, &node, invalid)) != S_OK) return FAILED(hr) ? hr : invalid;
     if (node != XmlNodeType_Element || !element_is(reader, ns, L"Types") || IXmlReader_IsEmptyElement(reader))
@@ -134,39 +310,201 @@ static HRESULT content_types_valid(IXmlReader *reader)
     {
         BOOL override = element_is(reader, ns, L"Override");
         struct xml_attribute attrs[] = {{override ? L"PartName" : L"Extension"}, {L"ContentType"}};
+        struct appx_bundle_member *part;
+        WCHAR *key;
 
-        if (!override && !element_is(reader, ns, L"Default")) return invalid;
-        if (SUCCEEDED(hr = read_attributes(reader, attrs, ARRAY_SIZE(attrs), invalid)))
+        if (!override && !element_is(reader, ns, L"Default"))
         {
-            if (override)
+            hr = invalid;
+            goto failed;
+        }
+        if (SUCCEEDED(hr = read_attributes(reader, attrs, ARRAY_SIZE(attrs), invalid)) &&
+            SUCCEEDED(hr = close_leaf(reader, invalid)))
+        {
+            key = attrs[0].value;
+            if (!valid_media_type(attrs[1].value)) hr = invalid;
+            else if (override)
             {
-                for (i = 0; i < ARRAY_SIZE(expected_parts); ++i)
+                if (*key != '/' || !(part = find_part(parts, part_count, key + 1)) ||
+                    part->role == PART_CONTENT_TYPES || part->media_type) hr = invalid;
+                else
                 {
-                    if (wcscmp(attrs[0].value, expected_parts[i])) continue;
-                    if (found[i]) hr = invalid;
-                    found[i] = TRUE;
-                    matching[i] = !wcsicmp(attrs[1].value, expected_types[i]);
-                    break;
+                    part->media_type = attrs[1].value;
+                    attrs[1].value = NULL;
                 }
             }
-            else if (!wcsicmp(attrs[0].value, L"xml"))
+            else if (!valid_extension(key)) hr = invalid;
+            else
             {
-                if (xml_default_seen) hr = invalid;
-                xml_default_seen = TRUE;
-                for (i = 0; i < ARRAY_SIZE(expected_parts); ++i)
-                    xml_default[i] = !wcsicmp(attrs[1].value, expected_types[i]);
+                if (count == capacity)
+                {
+                    struct opc_type *grown;
+
+                    if (capacity > SIZE_MAX / sizeof(*types) / 2)
+                        hr = E_OUTOFMEMORY;
+                    else
+                    {
+                        capacity = capacity ? capacity * 2 : 8;
+                        if (!(grown = realloc(types, capacity * sizeof(*types)))) hr = E_OUTOFMEMORY;
+                        else types = grown;
+                    }
+                }
+                if (SUCCEEDED(hr))
+                {
+                    types[count++] = (struct opc_type){key, attrs[1].value};
+                    attrs[0].value = attrs[1].value = NULL;
+                }
             }
-            if (SUCCEEDED(hr)) hr = close_leaf(reader, invalid);
         }
         free_attributes(attrs, ARRAY_SIZE(attrs));
-        if (FAILED(hr)) return hr;
+        if (FAILED(hr)) goto failed;
     }
+    if (FAILED(hr)) goto failed;
     if (hr != S_OK || node != XmlNodeType_EndElement || !element_is(reader, ns, L"Types"))
-        return FAILED(hr) ? hr : invalid;
-    for (i = 0; i < ARRAY_SIZE(expected_parts); ++i)
-        if (!(found[i] ? matching[i] : xml_default[i])) return invalid;
-    hr = next_node(reader, &node, invalid);
-    return hr == S_FALSE ? S_OK : FAILED(hr) ? hr : invalid;
+    {
+        hr = invalid;
+        goto failed;
+    }
+    if ((hr = next_node(reader, &node, invalid)) != S_FALSE)
+    {
+        if (SUCCEEDED(hr)) hr = invalid;
+        goto failed;
+    }
+    if (count) qsort(types, count, sizeof(*types), compare_type);
+    for (i = 1; i < count; ++i)
+    {
+        if (compare_type(types + i - 1, types + i)) continue;
+        hr = invalid;
+        goto failed;
+    }
+    *out = types;
+    *out_count = count;
+    return S_OK;
+
+failed:
+    while (count)
+    {
+        free(types[--count].key);
+        free(types[count].type);
+    }
+    free(types);
+    return hr;
+}
+
+static const WCHAR *part_media_type(const struct appx_bundle_member *part, const struct opc_type *types, size_t count)
+{
+    const struct opc_type *type;
+    const WCHAR *base, *dot;
+
+    if (part->media_type) return part->media_type;
+    base = wcsrchr(part->name, '/');
+    dot = wcsrchr(base ? base + 1 : part->name, '.');
+    if (!dot || !count) return NULL;
+    type = bsearch(dot + 1, types, count, sizeof(*type), compare_extension);
+    return type ? type->type : NULL;
+}
+
+static HRESULT bind_packages(const struct appx_archive *archive, struct appx_bundle_member *parts,
+                             const struct bundle_manifest *manifest)
+{
+    ULONG i;
+    HRESULT hr;
+
+    for (i = 0; i < manifest->package_count; ++i)
+    {
+        const struct bundle_package *package = manifest->packages + i;
+        struct appx_archive_range range = {package->offset, package->size};
+        struct appx_bundle_member *part = find_part(parts, archive->count, package->filename);
+
+        if (!part) return APPX_E_MISSING_REQUIRED_FILE;
+        if (part->bound) return APPX_E_INVALID_PACKAGING_LAYOUT;
+        if (FAILED(hr = appx_archive_match_child(archive, part->name, &range))) return hr;
+        part->bound = TRUE;
+    }
+    return S_OK;
+}
+
+static void free_inventory(struct appx_bundle_member *parts, size_t count)
+{
+    size_t i;
+
+    for (i = 0; i < count; ++i)
+    {
+        free(parts[i].media_type);
+        free(parts[i].name);
+    }
+    free(parts);
+}
+
+static HRESULT capture_inventory(const struct appx_archive *archive, struct appx_bundle_member **out)
+{
+    struct appx_bundle_member *parts;
+    SIZE_T i;
+    HRESULT hr;
+
+    if (!archive->unixlib) return E_NOTIMPL;
+    if (!archive->count) return APPX_E_INVALID_PACKAGING_LAYOUT;
+    if (!(parts = calloc(archive->count, sizeof(*parts)))) return E_OUTOFMEMORY;
+    for (i = 0; i < archive->count; ++i)
+        if (FAILED(hr = appx_archive_get_member_name(archive, i, &parts[i].name))) break;
+    if (i == archive->count) hr = appx_bundle_classify_members(parts, archive->count);
+    if (FAILED(hr)) free_inventory(parts, archive->count);
+    else *out = parts;
+    return hr;
+}
+
+static HRESULT check_bundle_parts(const struct appx_archive *archive, struct appx_bundle_member *parts,
+                                  const struct bundle_manifest *manifest, const BYTE *types_xml, UINT types_length)
+{
+    struct opc_type *types = NULL;
+    size_t type_count = 0, i;
+    IXmlReader *reader;
+    HRESULT hr;
+
+    if (FAILED(hr = create_reader(types_xml, types_length, &reader))) return hr;
+    hr = read_content_types(reader, parts, archive->count, &types, &type_count);
+    IXmlReader_Release(reader);
+    if (FAILED(hr)) return hr;
+
+    for (i = 0; i < archive->count; ++i)
+    {
+        const WCHAR *type;
+
+        if (parts[i].role == PART_CONTENT_TYPES) continue;
+        type = part_media_type(parts + i, types, type_count);
+        if (type && !compare_name(type, relationships_type))
+        {
+            hr = APPX_E_RELATIONSHIPS_NOT_ALLOWED;
+            break;
+        }
+        if (!type || compare_name(type, bundle_roles[parts[i].role].type))
+        {
+            hr = APPX_E_INVALID_PACKAGING_LAYOUT;
+            break;
+        }
+    }
+    for (i = 0; i < type_count; ++i)
+    {
+        free(types[i].key);
+        free(types[i].type);
+    }
+    free(types);
+    if (FAILED(hr) || FAILED(hr = bind_packages(archive, parts, manifest))) return hr;
+    for (i = 0; i < archive->count; ++i)
+        if (!parts[i].bound) return APPX_E_INVALID_PACKAGING_LAYOUT;
+    return S_OK;
+}
+
+HRESULT appx_archive_check_bundle_parts(const struct appx_archive *archive, const struct bundle_manifest *manifest,
+                                        const BYTE *types_xml, UINT types_length)
+{
+    struct appx_bundle_member *parts;
+    HRESULT hr;
+
+    if (FAILED(hr = capture_inventory(archive, &parts))) return hr;
+    hr = check_bundle_parts(archive, parts, manifest, types_xml, types_length);
+    free_inventory(parts, archive->count);
+    return hr;
 }
 
 static BOOL parse_uint(const WCHAR *text, UINT *number)
@@ -290,37 +628,48 @@ static HRESULT check_block_map(IXmlReader *reader, const BYTE *data, UINT length
     return hr == S_FALSE ? S_OK : FAILED(hr) ? hr : invalid;
 }
 
-HRESULT appx_archive_validate_bundle_footprint(const struct appx_archive *archive, UINT limit,
-                                               BYTE **manifest, SIZE_T *length)
+HRESULT appx_archive_validate_bundle(const struct appx_archive *archive, UINT limit,
+                                     IAppxBundleManifestReader **manifest)
 {
     BYTE *types = NULL, *map = NULL, *xml = NULL;
     SIZE_T types_length, map_length, xml_length;
+    IAppxBundleManifestReader *snapshot;
+    struct appx_bundle_member *parts;
+    struct bundle_manifest *bundle;
     UINT header_size;
     IXmlReader *reader;
+    IStream *stream;
     HRESULT hr;
 
     *manifest = NULL;
-    *length = 0;
+    if (FAILED(hr = capture_inventory(archive, &parts))) return hr;
     if (FAILED(hr = appx_archive_read_bundle_part(archive, APPX_BUNDLE_CONTENT_TYPES, limit, &types, &types_length, NULL)) ||
         FAILED(hr = appx_archive_read_bundle_part(archive, APPX_BUNDLE_BLOCK_MAP, limit, &map, &map_length, NULL)) ||
         FAILED(hr = appx_archive_read_bundle_part(archive, APPX_BUNDLE_MANIFEST, limit, &xml, &xml_length, &header_size)))
         goto done;
-
-    if (FAILED(hr = create_reader(types, types_length, &reader))) goto done;
-    hr = content_types_valid(reader);
-    IXmlReader_Release(reader);
-    if (FAILED(hr)) goto done;
 
     if (FAILED(hr = create_reader(map, map_length, &reader))) goto done;
     hr = check_block_map(reader, xml, xml_length, header_size);
     IXmlReader_Release(reader);
     if (FAILED(hr)) goto done;
 
-    *manifest = xml;
-    *length = xml_length;
-    xml = NULL;
+    if (!(stream = SHCreateMemStream(xml, xml_length)))
+    {
+        hr = E_OUTOFMEMORY;
+        goto done;
+    }
+    hr = bundle_manifest_create(stream, &snapshot);
+    IStream_Release(stream);
+    if (FAILED(hr)) goto done;
+
+    bundle = CONTAINING_RECORD(snapshot, struct bundle_manifest, IAppxBundleManifestReader_iface);
+    if (FAILED(hr = check_bundle_parts(archive, parts, bundle, types, types_length)))
+        IAppxBundleManifestReader_Release(snapshot);
+    else
+        *manifest = snapshot;
 
 done:
+    free_inventory(parts, archive->count);
     free(xml);
     free(map);
     free(types);

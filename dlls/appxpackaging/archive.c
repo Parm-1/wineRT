@@ -6,15 +6,17 @@
 #undef WIN32_NO_STATUS
 #include "ntstatus.h"
 #include "archive_private.h"
+#include <stdint.h>
 
 static HRESULT archive_error(NTSTATUS status);
 
-static HRESULT open_catalogue(unixlib_handle_t unixlib, const BYTE *data, SIZE_T size, UINT64 *catalogue)
+static HRESULT open_catalogue(unixlib_handle_t unixlib, const BYTE *data, SIZE_T size, UINT64 *catalogue, SIZE_T *count)
 {
     struct archive_request args = {.input = (ULONG_PTR)data, .input_size = size};
     NTSTATUS status = __wine_unix_call(unixlib, archive_unix_open, &args);
 
     *catalogue = args.catalogue;
+    if (count) *count = args.size;
     return archive_error(status);
 }
 
@@ -53,7 +55,7 @@ HRESULT appx_archive_open(unixlib_handle_t unixlib, IStream *input, SIZE_T limit
         }
         pos += got;
     }
-    if (FAILED(hr = open_catalogue(unixlib, data, size, &archive->catalogue))) goto failed;
+    if (FAILED(hr = open_catalogue(unixlib, data, size, &archive->catalogue, &archive->count))) goto failed;
     archive->data = data;
     archive->size = size;
     archive->unixlib = unixlib;
@@ -83,8 +85,8 @@ static HRESULT archive_error(NTSTATUS status)
     }
 }
 
-static HRESULT match_child(const struct appx_archive *archive, LPCWSTR name,
-                           const struct appx_archive_range *declared)
+HRESULT appx_archive_match_child(const struct appx_archive *archive, const WCHAR *name,
+                                 const struct appx_archive_range *declared)
 {
     struct archive_request args =
     {
@@ -111,6 +113,33 @@ static HRESULT match_child(const struct appx_archive *archive, LPCWSTR name,
     status = __wine_unix_call(archive->unixlib, archive_unix_match_stored, &args);
     free(encoded);
     return archive_error(status);
+}
+
+/* The Unix catalogue is immutable. The two calls carry an ordinal and then
+ * copy a NUL-terminated name into caller storage, with capacity in WCHARs. */
+HRESULT appx_archive_get_member_name(const struct appx_archive *archive, SIZE_T index, WCHAR **name)
+{
+    struct archive_request args = {.catalogue = archive->catalogue, .offset = index};
+    NTSTATUS status;
+    WCHAR *copy;
+
+    *name = NULL;
+    if (!archive->unixlib) return E_NOTIMPL;
+    if (index >= archive->count) return E_INVALIDARG;
+    status = __wine_unix_call(archive->unixlib, archive_unix_get_member_name, &args);
+    if (status != STATUS_BUFFER_TOO_SMALL || args.size < 2 || args.size > (UINT64)UINT16_MAX + 1)
+        return APPX_E_INVALID_PACKAGING_LAYOUT;
+    if (!(copy = malloc(args.size * sizeof(*copy)))) return E_OUTOFMEMORY;
+    args.output = (ULONG_PTR)copy;
+    args.capacity = args.size;
+    status = __wine_unix_call(archive->unixlib, archive_unix_get_member_name, &args);
+    if (status || args.size != args.capacity)
+    {
+        free(copy);
+        return status ? archive_error(status) : APPX_E_INVALID_PACKAGING_LAYOUT;
+    }
+    *name = copy;
+    return S_OK;
 }
 
 static HRESULT read_archive_part(unixlib_handle_t unixlib, enum archive_unix_call call,
@@ -178,8 +207,8 @@ HRESULT appx_archive_read_manifest(const struct appx_archive *archive, LPCWSTR c
     if (!child)
         return read_archive_part(archive->unixlib, archive_unix_read_entry, archive->catalogue,
                                  "AppxMetadata/AppxBundleManifest.xml", limit, xml, length, NULL);
-    if (FAILED(hr = match_child(archive, child_name, child)) ||
-        FAILED(hr = open_catalogue(archive->unixlib, archive->data + child->offset, child->size, &catalogue))) return hr;
+    if (FAILED(hr = appx_archive_match_child(archive, child_name, child)) ||
+        FAILED(hr = open_catalogue(archive->unixlib, archive->data + child->offset, child->size, &catalogue, NULL))) return hr;
     hr = read_archive_part(archive->unixlib, archive_unix_read_entry, catalogue,
                            "AppxManifest.xml", limit, xml, length, NULL);
     close_catalogue(archive->unixlib, catalogue);
