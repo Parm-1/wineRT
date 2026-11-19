@@ -23,8 +23,14 @@ enum archive_unix_call
     archive_unix_match_stored,
     archive_unix_read_entry,
     archive_unix_read_stored_entry,
+    archive_unix_get_member_name,
     archive_unix_count
 };
+
+static inline int archive_ascii_lower(unsigned int c)
+{
+    return c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c;
+}
 
 #ifndef WINE_UNIX_LIB
 
@@ -32,7 +38,7 @@ struct appx_archive
 {
     unixlib_handle_t unixlib;
     BYTE *data;
-    SIZE_T size;
+    SIZE_T size, count;
     UINT64 catalogue;
 };
 
@@ -48,11 +54,36 @@ enum appx_bundle_part
     APPX_BUNDLE_MANIFEST
 };
 
+enum appx_part_role
+{
+    PART_PAYLOAD,
+    PART_CONTENT_TYPES,
+    PART_MANIFEST,
+    PART_BLOCK_MAP,
+    PART_SIGNATURE,
+    PART_CODE_INTEGRITY,
+};
+
+struct appx_bundle_member
+{
+    WCHAR *name, *media_type;
+    enum appx_part_role role;
+    BOOL bound;
+};
+
+/* Check the names in native catalogue order and assign their outer roles. */
+HRESULT appx_bundle_classify_members(struct appx_bundle_member *parts, SIZE_T count);
 HRESULT appx_archive_read_bundle_part(const struct appx_archive *archive, enum appx_bundle_part part,
                                      SIZE_T limit, BYTE **data, SIZE_T *length, UINT *header_size);
-/* Returns owned manifest bytes after the supported footprint checks succeed. */
-HRESULT appx_archive_validate_bundle_footprint(const struct appx_archive *archive, UINT limit,
-                                               BYTE **manifest, SIZE_T *length);
+HRESULT appx_archive_get_member_name(const struct appx_archive *archive, SIZE_T index, WCHAR **name);
+HRESULT appx_archive_match_child(const struct appx_archive *archive, const WCHAR *name,
+                                 const struct appx_archive_range *declared);
+/* Bind all held parts before returning the verified outer manifest snapshot. */
+HRESULT appx_archive_validate_bundle(const struct appx_archive *archive, UINT limit,
+                                     IAppxBundleManifestReader **manifest);
+struct bundle_manifest;
+HRESULT appx_archive_check_bundle_parts(const struct appx_archive *archive, const struct bundle_manifest *manifest,
+                                        const BYTE *types, UINT types_length);
 
 HRESULT appx_archive_open(unixlib_handle_t unixlib, IStream *input, SIZE_T limit, struct appx_archive *archive);
 void appx_archive_close(struct appx_archive *archive);

@@ -161,8 +161,14 @@ static int compare_offset(const void *left, const void *right)
 static int compare_name(const void *left, const void *right)
 {
     const struct zip_member *a = left, *b = right;
-    int order = memcmp(a->name, b->name, min(a->name_size, b->name_size));
-    return order ? order : (a->name_size > b->name_size) - (a->name_size < b->name_size);
+    unsigned int i, size = min(a->name_size, b->name_size);
+
+    for (i = 0; i < size; ++i)
+    {
+        int order = archive_ascii_lower((BYTE)a->name[i]) - archive_ascii_lower((BYTE)b->name[i]);
+        if (order) return order;
+    }
+    return (a->name_size > b->name_size) - (a->name_size < b->name_size);
 }
 
 static NTSTATUS zip_error(int result)
@@ -396,6 +402,7 @@ static NTSTATUS open_archive(void *params)
 
     status = create_catalogue((const BYTE *)(ULONG_PTR)args->input, args->input_size, &catalogue);
     args->catalogue = (ULONG_PTR)catalogue;
+    args->size = catalogue ? catalogue->count : 0;
     return status;
 }
 
@@ -451,6 +458,25 @@ static NTSTATUS read_stored_archive_entry(void *args)
     return find_entry(args, copy_stored_entry);
 }
 
+static NTSTATUS get_member_name(void *params)
+{
+    struct archive_request *args = params;
+    const struct zip_catalogue *catalogue = (const struct zip_catalogue *)(ULONG_PTR)args->catalogue;
+    WCHAR *output = (WCHAR *)(ULONG_PTR)args->output;
+    const struct zip_member *member;
+    unsigned int i;
+
+    if (!catalogue || args->offset >= catalogue->count) return STATUS_INVALID_PARAMETER;
+    member = catalogue->members + args->offset;
+    args->size = member->name_size + 1;
+    if (!output || args->capacity < args->size) return STATUS_BUFFER_TOO_SMALL;
+    for (i = 0; i < member->name_size; ++i)
+        if ((BYTE)member->name[i] > 0x7f) return STATUS_NOT_SUPPORTED;
+    for (i = 0; i < member->name_size; ++i) output[i] = (BYTE)member->name[i];
+    output[i] = 0;
+    return STATUS_SUCCESS;
+}
+
 const unixlib_entry_t __wine_unix_call_funcs[] =
 {
     open_archive,
@@ -458,6 +484,7 @@ const unixlib_entry_t __wine_unix_call_funcs[] =
     match_stored_entry,
     read_archive_entry,
     read_stored_archive_entry,
+    get_member_name,
 };
 C_ASSERT(ARRAY_SIZE(__wine_unix_call_funcs) == archive_unix_count);
 C_ASSERT(sizeof(struct archive_request) == 9 * sizeof(UINT64));
@@ -470,6 +497,7 @@ const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
     match_stored_entry,
     read_archive_entry,
     read_stored_archive_entry,
+    get_member_name,
 };
 C_ASSERT(ARRAY_SIZE(__wine_unix_call_wow64_funcs) == archive_unix_count);
 #endif
