@@ -74,7 +74,8 @@ epoch=$(git -C "$source_dir" show -s --format=%ct "$revision")
 
 mkdir -- "$output_dir"
 mkdir -- "$output_dir/source" "$output_dir/build" "$output_dir/stage"
-git -C "$source_dir" archive --format=tar --output="$output_dir/source.tar" "$revision"
+# Keep the archive permissions independent of the builder's Git configuration.
+git -C "$source_dir" -c tar.umask=0002 archive --format=tar --output="$output_dir/source.tar" "$revision"
 tar -xf "$output_dir/source.tar" -C "$output_dir/source"
 gzip -n "$output_dir/source.tar"
 printf '%s\n' "Wine release: $wine_release" "Wine release tag: $wine_tag" \
