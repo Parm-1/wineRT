@@ -79,6 +79,7 @@ struct deployment_operation
     AsyncStatus status;
     HRESULT error;
     BOOL closed, completed_assigned, completed_invoked, cancel_requested, remove;
+    RemovalOptions removal_options;
     IAgileReference *completed, *progress;
     struct deployment_result *result;
     HKEY user;
@@ -1685,7 +1686,7 @@ done:
     return hr;
 }
 
-static HRESULT remove_package( HKEY user, const WCHAR *name )
+static HRESULT remove_package( HKEY user, const WCHAR *name, RemovalOptions options )
 {
     struct package_registry_value before = {0};
     const struct wine_package_data *data;
@@ -1713,7 +1714,9 @@ static HRESULT remove_package( HKEY user, const WCHAR *name )
         hr = HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
         goto done;
     }
-    if (wine_package_is_implicit( data ))
+    /* Preserve is supported for ordinary loose development applications. */
+    if (wine_package_is_implicit( data ) ||
+        (options == RemovalOptions_PreserveApplicationData && wine_package_is_framework( data )))
     {
         hr = E_NOTIMPL;
         goto done;
@@ -1828,7 +1831,7 @@ static void CALLBACK deployment_callback( TP_CALLBACK_INSTANCE *instance, void *
                 hr = recover_package_files( impl->user );
                 if (SUCCEEDED(hr))
                 {
-                    if (impl->remove) hr = remove_package( impl->user, impl->path );
+                    if (impl->remove) hr = remove_package( impl->user, impl->path, impl->removal_options );
                     else hr = register_package( impl->user, name, data );
                 }
                 wine_appx_unlock_catalog( deployment_mutex );
@@ -1848,7 +1851,7 @@ static void CALLBACK deployment_callback( TP_CALLBACK_INSTANCE *instance, void *
     operation_Release( &impl->IAsyncOperationWithProgress_DeploymentResult_DeploymentProgress_iface );
 }
 
-HRESULT deployment_operation_create( const WCHAR *path, BOOL remove, deployment_async **out )
+HRESULT deployment_operation_create( const WCHAR *path, BOOL remove, RemovalOptions options, deployment_async **out )
 {
     static LONG next_id;
     struct deployment_operation *impl;
@@ -1881,6 +1884,7 @@ HRESULT deployment_operation_create( const WCHAR *path, BOOL remove, deployment_
     do impl->id = InterlockedIncrement( &next_id ); while (!impl->id);
     impl->status = Started;
     impl->remove = remove;
+    impl->removal_options = options;
     InitializeCriticalSectionEx( &impl->cs, 0, 0 );
     hr = CoCreateGuid( &impl->result->activity_id );
     if (SUCCEEDED(hr) && (status = wine_appx_open_user( KEY_READ | KEY_WRITE, &impl->user ))) hr = HRESULT_FROM_WIN32( status );
