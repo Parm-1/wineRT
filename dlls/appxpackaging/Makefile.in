@@ -11,6 +11,7 @@ SOURCES = \
 	appxpackaging_classes.idl \
 	blockmap.c \
 	bundle.c \
+	bundle_reader.c \
 	footprint.c \
 	main.c \
 	manifest.c \

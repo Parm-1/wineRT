@@ -149,7 +149,7 @@ struct opc_type
     WCHAR *key, *type;
 };
 
-static int compare_name(const WCHAR *a, const WCHAR *b)
+int appx_archive_compare_name(const WCHAR *a, const WCHAR *b)
 {
     int order;
 
@@ -204,7 +204,7 @@ static BOOL is_relationship(const WCHAR *name)
     if (!file) return FALSE;
     for (rel = file; rel != name && rel[-1] != '/'; --rel) {}
     dot = wcsrchr(file + 1, '.');
-    return dot && !compare_name(dot, L".rels") &&
+    return dot && !appx_archive_compare_name(dot, L".rels") &&
            file - rel == 5 && name_equal_n(rel, L"_rels", 5);
 }
 
@@ -218,7 +218,7 @@ static BOOL is_interleaved(const WCHAR *name)
     else if (*number >= '1' && *number <= '9')
         do { ++number; } while (*number >= '0' && *number <= '9');
     else return FALSE;
-    return (!compare_name(number, L"].piece") || !compare_name(number, L"].last.piece")) &&
+    return (!appx_archive_compare_name(number, L"].piece") || !appx_archive_compare_name(number, L"].last.piece")) &&
            (valid_part_name(name, slash - name) || (slash - name == ARRAY_SIZE(content_types_name) - 1 &&
             name_equal_n(name, content_types_name, slash - name)));
 }
@@ -226,7 +226,7 @@ static BOOL is_interleaved(const WCHAR *name)
 static int compare_part(const void *key, const void *entry)
 {
     const struct appx_opc_member *part = entry;
-    return compare_name(key, part->name);
+    return appx_archive_compare_name(key, part->name);
 }
 
 static struct appx_opc_member *find_part(struct appx_opc_member *parts, size_t count, const WCHAR *name)
@@ -235,7 +235,7 @@ static struct appx_opc_member *find_part(struct appx_opc_member *parts, size_t c
     return bsearch(name, parts, count, sizeof(*parts), compare_part);
 }
 
-static HRESULT classify_members(struct appx_opc_member *parts, SIZE_T count, BOOL bundle)
+static HRESULT classify_members(struct appx_opc_member *parts, SIZE_T count, BOOL bundle, BOOL unsigned_only)
 {
     BOOL present[ARRAY_SIZE(part_roles)] = {0};
     SIZE_T i;
@@ -246,11 +246,11 @@ static HRESULT classify_members(struct appx_opc_member *parts, SIZE_T count, BOO
         struct appx_opc_member *part = parts + i;
         enum appx_part_role role;
 
-        if (i && compare_name(parts[i - 1].name, part->name) >= 0)
+        if (i && appx_archive_compare_name(parts[i - 1].name, part->name) >= 0)
             return APPX_E_INVALID_PACKAGING_LAYOUT;
         if (is_interleaved(part->name)) return APPX_E_INTERLEAVING_NOT_ALLOWED;
         for (role = PART_CONTENT_TYPES; role < ARRAY_SIZE(part_roles); ++role)
-            if (!compare_name(part->name, part_role(role, bundle)->name)) break;
+            if (!appx_archive_compare_name(part->name, part_role(role, bundle)->name)) break;
         if (role == ARRAY_SIZE(part_roles)) role = PART_PAYLOAD;
         if (role != PART_CONTENT_TYPES && !valid_part_name(part->name, wcslen(part->name)))
             return APPX_E_INVALID_PACKAGING_LAYOUT;
@@ -260,6 +260,7 @@ static HRESULT classify_members(struct appx_opc_member *parts, SIZE_T count, BOO
         part->bound = bundle && role != PART_PAYLOAD;
     }
 
+    if (unsigned_only && (present[PART_SIGNATURE] || present[PART_CODE_INTEGRITY])) return E_NOTIMPL;
     if (!present[PART_CONTENT_TYPES] || !present[PART_MANIFEST] || !present[PART_BLOCK_MAP] ||
         (bundle && present[PART_CODE_INTEGRITY] && !present[PART_SIGNATURE])) return APPX_E_MISSING_REQUIRED_FILE;
 
@@ -281,7 +282,12 @@ static HRESULT classify_members(struct appx_opc_member *parts, SIZE_T count, BOO
 
 HRESULT appx_bundle_classify_members(struct appx_opc_member *parts, SIZE_T count)
 {
-    return classify_members(parts, count, TRUE);
+    return classify_members(parts, count, TRUE, FALSE);
+}
+
+HRESULT appx_bundle_classify_unsigned_members(struct appx_opc_member *parts, SIZE_T count)
+{
+    return classify_members(parts, count, TRUE, TRUE);
 }
 
 static BOOL valid_extension(const WCHAR *extension)
@@ -306,13 +312,13 @@ static BOOL valid_media_type(const WCHAR *type)
 static int compare_type(const void *left, const void *right)
 {
     const struct opc_type *a = left, *b = right;
-    return compare_name(a->key, b->key);
+    return appx_archive_compare_name(a->key, b->key);
 }
 
 static int compare_extension(const void *name, const void *entry)
 {
     const struct opc_type *type = entry;
-    return compare_name(name, type->key);
+    return appx_archive_compare_name(name, type->key);
 }
 
 static void free_types(struct opc_type *types, size_t count)
@@ -440,7 +446,8 @@ static HRESULT visit_child_parts(const struct appx_archive *parent, const WCHAR 
                                  appx_child_parts_callback callback, void *context);
 
 static HRESULT bind_packages(const struct appx_archive *archive, struct appx_opc_member *parts,
-                             const struct bundle_manifest *manifest, UINT limit, BOOL verify_children)
+                             const struct bundle_manifest *manifest, UINT limit, BOOL verify_children,
+                             struct appx_bundle_view *view)
 {
     ULONG i;
     HRESULT hr;
@@ -458,6 +465,15 @@ static HRESULT bind_packages(const struct appx_archive *archive, struct appx_opc
         else
             hr = appx_archive_match_child(archive, part->name, &range);
         if (FAILED(hr)) return hr;
+        if (view)
+        {
+            /* The STORE match proved this exact range in the outer snapshot. */
+            view->payloads[i] = (struct appx_bundle_file)
+            {
+                package->filename, part->media_type, archive->data + range.offset, range.size, APPX_COMPRESSION_STORE,
+            };
+            part->media_type = NULL;
+        }
         part->bound = TRUE;
     }
     return S_OK;
@@ -475,7 +491,8 @@ static void free_inventory(struct appx_opc_member *parts, size_t count)
     free(parts);
 }
 
-static HRESULT capture_inventory(const struct appx_archive *archive, BOOL bundle, struct appx_opc_member **out)
+static HRESULT capture_inventory(const struct appx_archive *archive, BOOL bundle, BOOL unsigned_only,
+                                 struct appx_opc_member **out)
 {
     struct appx_opc_member *parts;
     SIZE_T i;
@@ -486,14 +503,18 @@ static HRESULT capture_inventory(const struct appx_archive *archive, BOOL bundle
     if (!(parts = calloc(archive->count, sizeof(*parts)))) return E_OUTOFMEMORY;
     for (i = 0; i < archive->count; ++i)
         if (FAILED(hr = appx_archive_get_member_name(archive, i, &parts[i].name))) break;
-    if (i == archive->count) hr = classify_members(parts, archive->count, bundle);
+    if (i == archive->count)
+    {
+        if (unsigned_only) hr = appx_bundle_classify_unsigned_members(parts, archive->count);
+        else hr = classify_members(parts, archive->count, bundle, FALSE);
+    }
     if (FAILED(hr)) free_inventory(parts, archive->count);
     else *out = parts;
     return hr;
 }
 
 static HRESULT resolve_part_types(struct appx_opc_member *parts, size_t count, BOOL bundle,
-                                  const BYTE *types_xml, UINT types_length)
+                                  const BYTE *types_xml, UINT types_length, BOOL keep_media_types)
 {
     struct opc_type *types = NULL;
     size_t type_count = 0, i;
@@ -512,17 +533,17 @@ static HRESULT resolve_part_types(struct appx_opc_member *parts, size_t count, B
         if (parts[i].role == PART_CONTENT_TYPES) continue;
         expected = part_role(parts[i].role, bundle)->type;
         type = part_media_type(parts + i, types, type_count);
-        if (type && !compare_name(type, relationships_type))
+        if (type && !appx_archive_compare_name(type, relationships_type))
         {
             hr = APPX_E_RELATIONSHIPS_NOT_ALLOWED;
             break;
         }
-        if (!type || (expected && compare_name(type, expected)))
+        if (!type || (expected && appx_archive_compare_name(type, expected)))
         {
             hr = APPX_E_INVALID_PACKAGING_LAYOUT;
             break;
         }
-        if (!bundle && !parts[i].media_type && !(parts[i].media_type = wcsdup(type)))
+        if (keep_media_types && !parts[i].media_type && !(parts[i].media_type = wcsdup(type)))
         {
             hr = E_OUTOFMEMORY;
             break;
@@ -534,13 +555,18 @@ static HRESULT resolve_part_types(struct appx_opc_member *parts, size_t count, B
 
 static HRESULT check_bundle_parts(const struct appx_archive *archive, struct appx_opc_member *parts,
                                   const struct bundle_manifest *manifest, const BYTE *types_xml, UINT types_length,
-                                  UINT limit, BOOL verify_children)
+                                  UINT limit, BOOL verify_children, struct appx_bundle_view *view)
 {
     size_t i;
     HRESULT hr;
 
-    hr = resolve_part_types(parts, archive->count, TRUE, types_xml, types_length);
-    if (FAILED(hr) || FAILED(hr = bind_packages(archive, parts, manifest, limit, verify_children))) return hr;
+    if (FAILED(hr = resolve_part_types(parts, archive->count, TRUE, types_xml, types_length, !!view))) return hr;
+    if (view)
+    {
+        if (!(view->payloads = calloc(manifest->package_count, sizeof(*view->payloads)))) return E_OUTOFMEMORY;
+        view->payload_count = manifest->package_count;
+    }
+    if (FAILED(hr = bind_packages(archive, parts, manifest, limit, verify_children, view))) return hr;
     for (i = 0; i < archive->count; ++i)
         if (!parts[i].bound) return APPX_E_INVALID_PACKAGING_LAYOUT;
     return S_OK;
@@ -552,8 +578,8 @@ HRESULT appx_archive_check_bundle_parts(const struct appx_archive *archive, cons
     struct appx_opc_member *parts;
     HRESULT hr;
 
-    if (FAILED(hr = capture_inventory(archive, TRUE, &parts))) return hr;
-    hr = check_bundle_parts(archive, parts, manifest, types_xml, types_length, 0, FALSE);
+    if (FAILED(hr = capture_inventory(archive, TRUE, FALSE, &parts))) return hr;
+    hr = check_bundle_parts(archive, parts, manifest, types_xml, types_length, 0, FALSE, NULL);
     free_inventory(parts, archive->count);
     return hr;
 }
@@ -996,10 +1022,10 @@ static HRESULT visit_child_parts(const struct appx_archive *parent, const WCHAR 
     HRESULT hr;
 
     if (FAILED(hr = appx_archive_open_child(parent, name, range, &child))) return hr;
-    if (SUCCEEDED(hr = capture_inventory(&child, FALSE, &parts)))
+    if (SUCCEEDED(hr = capture_inventory(&child, FALSE, FALSE, &parts)))
     {
         if (SUCCEEDED(hr = appx_archive_read_child_part(&child, PART_CONTENT_TYPES, limit, &types, &length, NULL)) &&
-            SUCCEEDED(hr = resolve_part_types(parts, child.count, FALSE, types, length)) &&
+            SUCCEEDED(hr = resolve_part_types(parts, child.count, FALSE, types, length, TRUE)) &&
             SUCCEEDED(hr = validate_child_block_map(&child, parts, limit)) && callback)
             hr = callback(&child, parts, context);
         free(types);
@@ -1017,11 +1043,47 @@ HRESULT appx_archive_visit_child_parts(const struct appx_archive *parent, const 
     return visit_child_parts(parent, name, range, limit, callback, context);
 }
 
-HRESULT appx_archive_validate_bundle_with_map(const struct appx_archive *archive, UINT limit,
-                                              IAppxBundleManifestReader **manifest,
-                                              IAppxBlockMapReader **block_map)
+static HRESULT describe_footprints(const struct appx_archive *archive, struct appx_opc_member *parts,
+                                   const struct bundle_manifest *manifest, const struct outer_block_map *map,
+                                   struct appx_bundle_view *view)
+{
+    struct appx_opc_member *manifest_part, *map_part;
+    struct appx_member_span span;
+    HRESULT hr;
+
+    manifest_part = find_part(parts, archive->count, part_role(PART_MANIFEST, TRUE)->name);
+    map_part = find_part(parts, archive->count, part_role(PART_BLOCK_MAP, TRUE)->name);
+    if (FAILED(hr = appx_archive_get_member_span(archive, map_part - parts, &span))) return hr;
+    view->manifest_file = (struct appx_bundle_file)
+    {
+        map->name, manifest_part->media_type, manifest->xml, manifest->xml_size, APPX_COMPRESSION_STORE,
+    };
+    view->block_map_file = (struct appx_bundle_file)
+    {
+        part_role(PART_BLOCK_MAP, TRUE)->name, map_part->media_type, map->xml, map->xml_size, span.method,
+    };
+    manifest_part->media_type = map_part->media_type = NULL;
+    return S_OK;
+}
+
+void appx_bundle_view_clear(struct appx_bundle_view *view)
+{
+    ULONG i;
+
+    for (i = 0; i < view->payload_count; ++i) free(view->payloads[i].media_type);
+    free(view->payloads);
+    free(view->manifest_file.media_type);
+    free(view->block_map_file.media_type);
+    if (view->manifest) IAppxBundleManifestReader_Release(view->manifest);
+    if (view->block_map) IAppxBlockMapReader_Release(view->block_map);
+}
+
+static HRESULT validate_bundle(const struct appx_archive *archive, UINT limit,
+                               IAppxBundleManifestReader **manifest, IAppxBlockMapReader **block_map,
+                               struct appx_bundle_view *public_view)
 {
     struct outer_block_map verified = {0};
+    struct appx_bundle_view view = {0};
     BYTE *types = NULL, *map = NULL, *xml = NULL;
     SIZE_T types_length, map_length, xml_length;
     IAppxBundleManifestReader *snapshot;
@@ -1034,7 +1096,7 @@ HRESULT appx_archive_validate_bundle_with_map(const struct appx_archive *archive
 
     *manifest = NULL;
     if (block_map) *block_map = NULL;
-    if (FAILED(hr = capture_inventory(archive, TRUE, &parts))) return hr;
+    if (FAILED(hr = capture_inventory(archive, TRUE, !!public_view, &parts))) return hr;
     if (FAILED(hr = appx_archive_read_bundle_part(archive, APPX_BUNDLE_CONTENT_TYPES, limit, &types, &types_length, NULL)) ||
         FAILED(hr = appx_archive_read_bundle_part(archive, APPX_BUNDLE_BLOCK_MAP, limit, &map, &map_length, NULL)) ||
         FAILED(hr = appx_archive_read_bundle_part(archive, APPX_BUNDLE_MANIFEST, limit, &xml, &xml_length, &header_size)))
@@ -1055,18 +1117,33 @@ HRESULT appx_archive_validate_bundle_with_map(const struct appx_archive *archive
     if (FAILED(hr)) goto done;
 
     bundle = CONTAINING_RECORD(snapshot, struct bundle_manifest, IAppxBundleManifestReader_iface);
-    hr = check_bundle_parts(archive, parts, bundle, types, types_length, limit, TRUE);
+    hr = check_bundle_parts(archive, parts, bundle, types, types_length, limit, TRUE, public_view ? &view : NULL);
     if (SUCCEEDED(hr) && block_map)
     {
         verified.xml = map;
         verified.xml_size = map_length;
-        hr = appx_outer_block_map_create(&verified, block_map);
-        if (SUCCEEDED(hr)) map = NULL;
+        if (public_view) hr = describe_footprints(archive, parts, bundle, &verified, &view);
+        if (SUCCEEDED(hr))
+        {
+            hr = appx_outer_block_map_create(&verified, block_map);
+            if (SUCCEEDED(hr)) map = NULL;
+        }
     }
     if (FAILED(hr)) IAppxBundleManifestReader_Release(snapshot);
-    else *manifest = snapshot;
+    else
+    {
+        *manifest = snapshot;
+        if (public_view)
+        {
+            view.manifest = snapshot;
+            view.block_map = *block_map;
+            *public_view = view;
+            view = (struct appx_bundle_view){0};
+        }
+    }
 
 done:
+    appx_bundle_view_clear(&view);
     free(verified.blocks);
     free(verified.name);
     free_inventory(parts, archive->count);
@@ -1074,6 +1151,23 @@ done:
     free(map);
     free(types);
     return hr;
+}
+
+HRESULT appx_archive_validate_public_bundle(const struct appx_archive *archive, UINT limit,
+                                            struct appx_bundle_view *view)
+{
+    IAppxBundleManifestReader *manifest;
+    IAppxBlockMapReader *block_map;
+
+    *view = (struct appx_bundle_view){0};
+    return validate_bundle(archive, limit, &manifest, &block_map, view);
+}
+
+HRESULT appx_archive_validate_bundle_with_map(const struct appx_archive *archive, UINT limit,
+                                              IAppxBundleManifestReader **manifest,
+                                              IAppxBlockMapReader **block_map)
+{
+    return validate_bundle(archive, limit, manifest, block_map, NULL);
 }
 
 HRESULT appx_archive_validate_bundle(const struct appx_archive *archive, UINT limit,

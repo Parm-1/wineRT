@@ -30,7 +30,7 @@ static void close_catalogue(unixlib_handle_t unixlib, UINT64 catalogue)
 HRESULT appx_archive_open(unixlib_handle_t unixlib, IStream *input, SIZE_T limit, struct appx_archive *archive)
 {
     LARGE_INTEGER origin = {0};
-    STATSTG stat;
+    STATSTG stat = {0};
     SIZE_T pos = 0, size;
     BYTE *data;
     HRESULT hr;
@@ -132,19 +132,20 @@ HRESULT appx_archive_open_child(const struct appx_archive *parent, const WCHAR *
     return S_OK;
 }
 
-HRESULT appx_archive_get_member_span(const struct appx_archive *child, SIZE_T index, struct appx_member_span *span)
+HRESULT appx_archive_get_member_span(const struct appx_archive *archive, SIZE_T index, struct appx_member_span *span)
 {
-    struct archive_member_request args = {.catalogue = child->catalogue, .index = index};
+    struct archive_member_request args = {.catalogue = archive->catalogue, .index = index};
+    const BYTE *data = archive->data ? archive->data : archive->view;
     NTSTATUS status;
 
     *span = (struct appx_member_span){0};
-    if (!child->view || index >= child->count) return E_INVALIDARG;
-    status = __wine_unix_call(child->unixlib, archive_unix_get_member_span, &args);
+    if (!data || index >= archive->count) return E_INVALIDARG;
+    status = __wine_unix_call(archive->unixlib, archive_unix_get_member_span, &args);
     if (status) return archive_error(status);
-    if (args.offset > child->size || args.compressed > child->size - args.offset ||
+    if (args.offset > archive->size || args.compressed > archive->size - args.offset ||
         args.size > SIZE_MAX || args.header_size > UINT_MAX || args.crc > UINT_MAX ||
         args.method > APPX_COMPRESSION_DEFLATE) return APPX_E_INVALID_PACKAGING_LAYOUT;
-    span->data = child->view + args.offset;
+    span->data = data + args.offset;
     span->compressed = args.compressed;
     span->size = args.size;
     span->header_size = args.header_size;

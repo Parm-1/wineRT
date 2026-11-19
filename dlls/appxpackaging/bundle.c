@@ -5,8 +5,6 @@
 #include <string.h>
 #include <wchar.h>
 
-#define MAX_BUNDLE_MANIFEST_SIZE (16 * 1024 * 1024)
-
 struct package_enum
 {
     IAppxBundleManifestPackageInfoEnumerator IAppxBundleManifestPackageInfoEnumerator_iface;
