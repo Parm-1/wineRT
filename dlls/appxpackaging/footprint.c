@@ -1,7 +1,10 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
 
 #define COBJMACROS
+#define WIN32_NO_STATUS
 #include "private.h"
+#undef WIN32_NO_STATUS
+#include "ntstatus.h"
 #include <stdint.h>
 #include <string.h>
 #include <wchar.h>
@@ -602,11 +605,18 @@ static BOOL decode_hash(const WCHAR *value, BYTE *hash)
            size == 32;
 }
 
+static HRESULT block_crypto_failure(NTSTATUS status)
+{
+    return status == STATUS_NO_MEMORY ? E_OUTOFMEMORY : E_FAIL;
+}
+
 static HRESULT check_block_hash(BCRYPT_ALG_HANDLE alg, const BYTE *data, UINT size, const BYTE *expected)
 {
     BYTE digest[32];
+    NTSTATUS status;
 
-    if (BCryptHash(alg, NULL, 0, (BYTE *)data, size, digest, sizeof(digest))) return E_FAIL;
+    if ((status = BCryptHash(alg, NULL, 0, (BYTE *)data, size, digest, sizeof(digest))))
+        return block_crypto_failure(status);
     return memcmp(digest, expected, sizeof(digest)) ? APPX_E_BLOCK_HASH_INVALID : S_OK;
 }
 
@@ -621,7 +631,11 @@ static HRESULT check_block(IXmlReader *reader, BCRYPT_ALG_HANDLE alg, const BYTE
     {
         if (!decode_hash(attrs[0].value, expected)) hr = invalid;
         else if (SUCCEEDED(hr = close_leaf(reader, invalid)))
+        {
             hr = check_block_hash(alg, data, size, expected);
+            /* Preserve the outer manifest verifier's BCrypt error mapping. */
+            if (hr == E_OUTOFMEMORY) hr = E_FAIL;
+        }
     }
     free_attributes(attrs, ARRAY_SIZE(attrs));
     return hr;
@@ -893,11 +907,13 @@ static HRESULT check_child_block_map(IXmlReader *reader, const struct appx_archi
     XmlNodeType node;
     SIZE_T i;
     HRESULT hr;
+    NTSTATUS status;
 
     for (i = 0; i < child->count; ++i)
         if (parts[i].role == PART_SIGNATURE || parts[i].role == PART_CODE_INTEGRITY) return E_NOTIMPL;
     if (FAILED(hr = read_block_map_root(reader))) return hr;
-    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, NULL, 0)) return E_FAIL;
+    if ((status = BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, NULL, 0)))
+        return block_crypto_failure(status);
     if (!(seen = calloc(child->count, sizeof(*seen))) || !(buffer = malloc(APPX_BLOCK_SIZE + 1)))
     {
         hr = E_OUTOFMEMORY;
