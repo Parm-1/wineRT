@@ -7,13 +7,18 @@ outside the preview package.
 
 ## Build from source
 
-Check out the exact distribution revision you mean to build. Install Git,
-the archive tools and rootless Podman. Packaging also requires Python 3.12
-or later. Run both commands from the clean checkout, using new output
-directories outside it.
+Use a full Git checkout at the exact distribution commit listed with the
+preview. Install Git, the archive tools and rootless Podman. Packaging also
+requires Python 3.12 or later.
+
+From the clean checkout, recover the pinned Wine release tag before
+building. The helper verifies the exact annotated tag object and fetches
+it from WineHQ if your checkout lacks it. Use new output directories
+outside the checkout for the build and package.
 
 ```sh
-./tools/w4am-build /absolute/path/to/new-build 2
+./tools/w4am-fetch-wine-tag &&
+./tools/w4am-build /absolute/path/to/new-build 2 &&
 ./tools/w4am-package /absolute/path/to/new-build /absolute/path/to/new-package-output
 ```
 
