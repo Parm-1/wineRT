@@ -20,6 +20,7 @@
 #include <stdint.h>
 
 #include "private.h"
+#include "wine/storage.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(storage);
 
@@ -459,11 +460,30 @@ static const IStorageItemVtbl storage_item_vtbl =
     storage_item_IsOfType,
 };
 
+HRESULT WINAPI __wine_create_storage_folder( HSTRING path, IStorageFolder **out )
+{
+    struct storage_folder *impl;
+    HRESULT hr;
+
+    *out = NULL;
+    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
+    if (FAILED(hr = WindowsDuplicateString( path, &impl->path )))
+    {
+        free( impl );
+        return hr;
+    }
+    impl->IStorageFolder_iface.lpVtbl = &storage_folder_vtbl;
+    impl->IStorageItem_iface.lpVtbl = &storage_item_vtbl;
+    impl->ref = 1;
+    *out = &impl->IStorageFolder_iface;
+    return S_OK;
+}
+
 static HRESULT folder_lookup_callback( IUnknown *invoker, IUnknown *param, PROPVARIANT *result, BOOL called_async )
 {
     struct folder_lookup_params *params = folder_lookup_params_from_IUnknown( param );
     BY_HANDLE_FILE_INFORMATION info;
-    struct storage_folder *impl;
+    IStorageFolder *folder;
     HANDLE file;
     DWORD error;
     HRESULT hr;
@@ -485,18 +505,9 @@ static HRESULT folder_lookup_callback( IUnknown *invoker, IUnknown *param, PROPV
     if (FAILED(hr)) return hr;
     if (!(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) return HRESULT_FROM_WIN32( ERROR_DIRECTORY );
 
-    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
-    if (FAILED(hr = WindowsDuplicateString( params->path, &impl->path )))
-    {
-        free( impl );
-        return hr;
-    }
-    impl->IStorageFolder_iface.lpVtbl = &storage_folder_vtbl;
-    impl->IStorageItem_iface.lpVtbl = &storage_item_vtbl;
-    impl->ref = 1;
-
+    if (FAILED(hr = __wine_create_storage_folder( params->path, &folder ))) return hr;
     result->vt = VT_UNKNOWN;
-    result->punkVal = (IUnknown *)&impl->IStorageFolder_iface;
+    result->punkVal = (IUnknown *)folder;
     return S_OK;
 }
 

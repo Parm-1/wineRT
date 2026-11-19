@@ -25,6 +25,7 @@
 #include "sddl.h"
 #include "wine/appmodel.h"
 #include "wine/appx_recovery.h"
+#include "wine/storage.h"
 #include "wine/debug.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(appx);
@@ -522,15 +523,56 @@ static HRESULT WINAPI package_get_Id( IPackage *iface, IPackageId **out )
     return S_OK;
 }
 
+static wine_create_storage_folder *get_storage_folder_constructor(void)
+{
+    static const WCHAR suffix[] = L"\\windows.storage.dll";
+    static void *constructor;
+    WCHAR path[MAX_PATH];
+    HMODULE storage, owner;
+    FARPROC proc;
+    void *cached;
+    UINT length;
+
+    if ((cached = ReadPointerAcquire( &constructor ))) return (wine_create_storage_folder *)cached;
+
+    length = GetSystemDirectoryW( path, ARRAY_SIZE(path) );
+    if (!length || length > ARRAY_SIZE(path) - ARRAY_SIZE(suffix)) return NULL;
+    memcpy( path + length, suffix, sizeof(suffix) );
+
+    if (!(storage = LoadLibraryExW( path, NULL, LOAD_LIBRARY_SEARCH_SYSTEM32 ))) return NULL;
+    proc = GetProcAddress( storage, "__wine_create_storage_folder" );
+    if (proc && GetModuleHandleExW( GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                    GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (const WCHAR *)proc, &owner )
+        && owner == storage &&
+        GetModuleHandleExW( GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                            (const WCHAR *)proc, &owner ))
+    {
+        /* Derived file and stream objects can outlive the package and folder. */
+        if ((cached = InterlockedCompareExchangePointer( &constructor, proc, NULL ))) proc = cached;
+    }
+    else proc = NULL;
+    FreeLibrary( storage );
+    return (wine_create_storage_folder *)proc;
+}
+
 static HRESULT WINAPI package_get_InstalledLocation( IPackage *iface, IStorageFolder **out )
 {
     struct package *impl = impl_from_IPackage( iface );
     const WCHAR *path = wine_package_string( impl->data, impl->data->path );
+    wine_create_storage_folder *create_folder;
     struct storage_folder *folder;
+    HSTRING_HEADER header;
+    HSTRING string;
     HRESULT hr;
 
     if (!out) return E_POINTER;
     *out = NULL;
+    if ((create_folder = get_storage_folder_constructor()))
+    {
+        if (FAILED(hr = WindowsCreateStringReference( path, wcslen( path ), &header, &string ))) return hr;
+        return create_folder( string, out );
+    }
+
     if (!(folder = calloc( 1, sizeof(*folder) ))) return E_OUTOFMEMORY;
     if (FAILED(hr = WindowsCreateString( path, wcslen( path ), &folder->path )))
     {
