@@ -44,8 +44,8 @@ printf '%s  %s\n' "$package_sha256" "$package" |
     sudo pacman -U "$package"
 ```
 
-The package uses `/opt/wine-w4am` and supplies distinct commands. The
-installer leaves Wine and your existing profiles inactive.
+The package installs the runtime under `/opt/wine-w4am`. Start Wine
+using one of the commands below.
 
 ## Run the managed preview
 
@@ -75,22 +75,36 @@ an unfamiliar existing prefix, or a damaged runtime requires recovery
 before launch. Managed migration and rollback are still under
 development.
 
-## Direct Wine and removal
+## Update or roll back a direct Wine profile
 
-The separate `wine-w4am` and `wineserver-w4am` wrappers use the default
-prefix `wine-w4am` under the same data-location rule.
-An explicit `WINEPREFIX` overrides that direct-wrapper prefix.
-Before changing this runtime, close its applications, wait with
-`wineserver-w4am -w` using the saved prefix selection, and back up its
-closed prefix. A direct package rollback may require restoring the
-matching prefix backup.
+The `wine-w4am` and `wineserver-w4am` wrappers default to
+`$XDG_DATA_HOME/wine-w4am` for an absolute data directory, or
+`$HOME/.local/share/wine-w4am` otherwise. An explicit `WINEPREFIX`
+selects another prefix.
+
+1. Close applications in that profile normally and run
+   `wineserver-w4am -w` with the same prefix selection. Back up the
+   closed prefix and keep the previous package and its authenticated
+   checksum.
+2. Follow [Install a preview](#install-a-preview) with the new
+   package and checksum. Pacman upgrades the installed runtime.
+3. To roll back, close Wine again and repeat the same verified
+   Pacman installation with the earlier package. If the earlier
+   runtime needs its original prefix, restore the matching backup
+   to a separate directory and select it with `WINEPREFIX`.
+
+## Remove the preview
+
+Close the profile and wait for its Wine server as described above.
+For a managed session, close the application normally and wait for
+the launcher to return.
 
 ```sh
 sudo pacman -R wine-w4am-candidate
 ```
 
-Package removal leaves the prefixes and managed runtime data in your
-home directory. Keep any data you want to recover private.
+The prefixes and managed runtime data stay in your home directory.
+Keep any data you want to recover private.
 
 ## Apple Music
 
