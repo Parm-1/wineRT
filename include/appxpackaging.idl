@@ -1,0 +1,135 @@
+/*
+ * App package bundle interfaces
+ *
+ * SPDX-License-Identifier: LGPL-2.1-or-later
+ */
+
+import "objidl.idl";
+
+interface IAppxBundleReader;
+interface IAppxBundleWriter;
+
+typedef enum APPX_PACKAGE_ARCHITECTURE
+{
+    APPX_PACKAGE_ARCHITECTURE_X86 = 0,
+    APPX_PACKAGE_ARCHITECTURE_ARM = 5,
+    APPX_PACKAGE_ARCHITECTURE_X64 = 9,
+    APPX_PACKAGE_ARCHITECTURE_NEUTRAL = 11,
+    APPX_PACKAGE_ARCHITECTURE_ARM64 = 12
+} APPX_PACKAGE_ARCHITECTURE;
+
+typedef enum APPX_BUNDLE_PAYLOAD_PACKAGE_TYPE
+{
+    APPX_BUNDLE_PAYLOAD_PACKAGE_TYPE_APPLICATION = 0,
+    APPX_BUNDLE_PAYLOAD_PACKAGE_TYPE_RESOURCE
+} APPX_BUNDLE_PAYLOAD_PACKAGE_TYPE;
+
+typedef enum DX_FEATURE_LEVEL
+{
+    DX_FEATURE_LEVEL_UNSPECIFIED = 0,
+    DX_FEATURE_LEVEL_9,
+    DX_FEATURE_LEVEL_10,
+    DX_FEATURE_LEVEL_11
+} DX_FEATURE_LEVEL;
+
+[
+    local,
+    object,
+    uuid(283ce2d7-7153-4a91-9649-7a0f7240945f)
+]
+interface IAppxManifestPackageId : IUnknown
+{
+    HRESULT GetName([out, retval, string] LPWSTR *name);
+    HRESULT GetArchitecture([out, retval] APPX_PACKAGE_ARCHITECTURE *architecture);
+    HRESULT GetPublisher([out, retval, string] LPWSTR *publisher);
+    HRESULT GetVersion([out, retval] UINT64 *version);
+    HRESULT GetResourceId([out, retval, string] LPWSTR *resource_id);
+    HRESULT ComparePublisher([in, string] LPCWSTR other, [out, retval] BOOL *same);
+    HRESULT GetPackageFullName([out, retval, string] LPWSTR *full_name);
+    HRESULT GetPackageFamilyName([out, retval, string] LPWSTR *family_name);
+}
+
+[
+    local,
+    object,
+    uuid(3b53a497-3c5c-48d1-9ea3-bb7eac8cd7d4)
+]
+interface IAppxManifestQualifiedResource : IUnknown
+{
+    HRESULT GetLanguage([out, retval, string] LPWSTR *language);
+    HRESULT GetScale([out, retval] UINT32 *scale);
+    HRESULT GetDXFeatureLevel([out, retval] DX_FEATURE_LEVEL *level);
+}
+
+[
+    local,
+    object,
+    uuid(8ef6adfe-3762-4a8f-9373-2fc5d444c8d2)
+]
+interface IAppxManifestQualifiedResourcesEnumerator : IUnknown
+{
+    HRESULT GetCurrent([out, retval] IAppxManifestQualifiedResource **resource);
+    HRESULT GetHasCurrent([out, retval] BOOL *has_current);
+    HRESULT MoveNext([out, retval] BOOL *has_next);
+}
+
+[
+    local,
+    object,
+    uuid(54cd06c1-268f-40bb-8ed2-757a9ebaec8d)
+]
+interface IAppxBundleManifestPackageInfo : IUnknown
+{
+    HRESULT GetPackageType([out, retval] APPX_BUNDLE_PAYLOAD_PACKAGE_TYPE *type);
+    HRESULT GetPackageId([out, retval] IAppxManifestPackageId **package_id);
+    HRESULT GetFileName([out, retval, string] LPWSTR *filename);
+    HRESULT GetOffset([out, retval] UINT64 *offset);
+    HRESULT GetSize([out, retval] UINT64 *size);
+    HRESULT GetResources([out, retval] IAppxManifestQualifiedResourcesEnumerator **resources);
+}
+
+[
+    local,
+    object,
+    uuid(f9b856ee-49a6-4e19-b2b0-6a2406d63a32)
+]
+interface IAppxBundleManifestPackageInfoEnumerator : IUnknown
+{
+    HRESULT GetCurrent([out, retval] IAppxBundleManifestPackageInfo **package_info);
+    HRESULT GetHasCurrent([out, retval] BOOL *has_current);
+    HRESULT MoveNext([out, retval] BOOL *has_next);
+}
+
+[
+    local,
+    object,
+    uuid(cf0ebbc1-cc99-4106-91eb-e67462e04fb0)
+]
+interface IAppxBundleManifestReader : IUnknown
+{
+    HRESULT GetPackageId([out, retval] IAppxManifestPackageId **package_id);
+    HRESULT GetPackageInfoItems([out, retval] IAppxBundleManifestPackageInfoEnumerator **package_infos);
+    HRESULT GetStream([out, retval] IStream **stream);
+}
+
+[
+    local,
+    object,
+    uuid(bba65864-965f-4a5f-855f-f074bdbf3a7b)
+]
+interface IAppxBundleFactory : IUnknown
+{
+    HRESULT CreateBundleWriter([in] IStream *stream, [in] UINT64 version,
+                               [out, retval] IAppxBundleWriter **writer);
+    HRESULT CreateBundleReader([in] IStream *stream, [out, retval] IAppxBundleReader **reader);
+    HRESULT CreateBundleManifestReader([in] IStream *stream, [out, retval] IAppxBundleManifestReader **reader);
+}
+
+[
+    threading(both),
+    uuid(378e0446-5384-43b7-8877-e7dbdd883446)
+]
+coclass AppxBundleFactory
+{
+    [default] interface IAppxBundleFactory;
+}
