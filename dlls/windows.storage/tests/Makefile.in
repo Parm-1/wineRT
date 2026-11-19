@@ -1,5 +1,6 @@
 TESTDLL = windows.storage.dll
-IMPORTS = combase
+IMPORTS = combase advapi32
 
 SOURCES = \
+	folder.c \
 	storage.c

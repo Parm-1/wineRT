@@ -1,11 +1,12 @@
 MODULE  = windows.storage.dll
-IMPORTS = shell32 combase
+IMPORTS = shell32 combase advapi32
 
 SOURCES = \
 	async.c \
 	async_private.idl \
 	classes.idl \
 	data_reader.c \
+	folder.c \
 	main.c \
 	streams.c \
 	weakref.c

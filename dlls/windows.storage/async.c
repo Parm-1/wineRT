@@ -540,3 +540,258 @@ DEFINE_IASYNCOPERATIONWITHPROGRESS( IAsyncOperationWithProgress_UINT32_UINT32, \
         IAsyncOperationProgressHandler_UINT32_UINT32, \
         IAsyncOperationWithProgressCompletedHandler_UINT32_UINT32, \
         "UInt32,UInt32", async_uint32_uint32, UINT32, VT_UI4, ulVal, async_operation_uint32_uint32_create )
+
+struct async_storage_folder
+{
+    IAsyncOperation_StorageFolder IAsyncOperation_StorageFolder_iface;
+    IAsyncInfoImpl *inner;
+    LONG ref;
+};
+
+struct storage_folder_completed_handler
+{
+    IAsyncOperationCompletedHandlerImpl IAsyncOperationCompletedHandlerImpl_iface;
+    IAgileReference *reference;
+    LONG ref;
+};
+
+static struct storage_folder_completed_handler *impl_from_IAsyncOperationCompletedHandlerImpl(
+        IAsyncOperationCompletedHandlerImpl *iface )
+{
+    return CONTAINING_RECORD( iface, struct storage_folder_completed_handler, IAsyncOperationCompletedHandlerImpl_iface );
+}
+
+static ULONG WINAPI storage_folder_handler_AddRef( IAsyncOperationCompletedHandlerImpl *iface )
+{
+    struct storage_folder_completed_handler *impl = impl_from_IAsyncOperationCompletedHandlerImpl( iface );
+    return InterlockedIncrement( &impl->ref );
+}
+
+static HRESULT WINAPI storage_folder_handler_QueryInterface( IAsyncOperationCompletedHandlerImpl *iface, REFIID iid,
+        void **out )
+{
+    if (!out) return E_POINTER;
+    *out = NULL;
+    if (!IsEqualIID( iid, &IID_IUnknown ) && !IsEqualIID( iid, &IID_IAgileObject )) return E_NOINTERFACE;
+    storage_folder_handler_AddRef( iface );
+    *out = iface;
+    return S_OK;
+}
+
+static ULONG WINAPI storage_folder_handler_Release( IAsyncOperationCompletedHandlerImpl *iface )
+{
+    struct storage_folder_completed_handler *impl = impl_from_IAsyncOperationCompletedHandlerImpl( iface );
+    ULONG ref = InterlockedDecrement( &impl->ref );
+
+    if (!ref)
+    {
+        IAgileReference_Release( impl->reference );
+        free( impl );
+    }
+    return ref;
+}
+
+static HRESULT storage_folder_handler_resolve( IAsyncOperationCompletedHandlerImpl *iface,
+        IAsyncOperationCompletedHandler_StorageFolder **out )
+{
+    struct storage_folder_completed_handler *impl = impl_from_IAsyncOperationCompletedHandlerImpl( iface );
+
+    return IAgileReference_Resolve( impl->reference, &IID_IAsyncOperationCompletedHandler_StorageFolder, (void **)out );
+}
+
+static HRESULT WINAPI storage_folder_handler_Invoke( IAsyncOperationCompletedHandlerImpl *iface,
+        IInspectable *operation, AsyncStatus status )
+{
+    IAsyncOperationCompletedHandler_StorageFolder *handler;
+    HRESULT hr, init_hr;
+
+    /* The shared engine may call us on its threadpool worker or on the setter's apartment. */
+    init_hr = CoInitializeEx( NULL, COINIT_MULTITHREADED );
+    if (FAILED(init_hr) && init_hr != RPC_E_CHANGED_MODE) return init_hr;
+
+    if (SUCCEEDED(hr = storage_folder_handler_resolve( iface, &handler )))
+    {
+        hr = IAsyncOperationCompletedHandler_StorageFolder_Invoke( handler, (IAsyncOperation_StorageFolder *)operation,
+                                                                 status );
+        IAsyncOperationCompletedHandler_StorageFolder_Release( handler );
+    }
+
+    if (SUCCEEDED(init_hr)) CoUninitialize();
+    return hr;
+}
+
+static const IAsyncOperationCompletedHandlerImplVtbl storage_folder_handler_vtbl =
+{
+    storage_folder_handler_QueryInterface,
+    storage_folder_handler_AddRef,
+    storage_folder_handler_Release,
+    storage_folder_handler_Invoke,
+};
+
+static struct async_storage_folder *impl_from_IAsyncOperation_StorageFolder( IAsyncOperation_StorageFolder *iface )
+{
+    return CONTAINING_RECORD( iface, struct async_storage_folder, IAsyncOperation_StorageFolder_iface );
+}
+
+static HRESULT WINAPI async_storage_folder_QueryInterface( IAsyncOperation_StorageFolder *iface, REFIID iid,
+        void **out )
+{
+    struct async_storage_folder *impl = impl_from_IAsyncOperation_StorageFolder( iface );
+
+    if (!out) return E_POINTER;
+    *out = NULL;
+    if (IsEqualIID( iid, &IID_IUnknown ) || IsEqualIID( iid, &IID_IInspectable ) ||
+        IsEqualIID( iid, &IID_IAgileObject ) || IsEqualIID( iid, &IID_IAsyncOperation_StorageFolder ))
+    {
+        IAsyncOperation_StorageFolder_AddRef( iface );
+        *out = iface;
+        return S_OK;
+    }
+    if (IsEqualIID( iid, &IID_IAsyncInfo ))
+    {
+        IAsyncOperation_StorageFolder_AddRef( iface );
+        *out = &impl_from_IAsyncInfoImpl( impl->inner )->IAsyncInfo_iface;
+        return S_OK;
+    }
+    return E_NOINTERFACE;
+}
+
+static ULONG WINAPI async_storage_folder_AddRef( IAsyncOperation_StorageFolder *iface )
+{
+    struct async_storage_folder *impl = impl_from_IAsyncOperation_StorageFolder( iface );
+    return InterlockedIncrement( &impl->ref );
+}
+
+static ULONG WINAPI async_storage_folder_Release( IAsyncOperation_StorageFolder *iface )
+{
+    struct async_storage_folder *impl = impl_from_IAsyncOperation_StorageFolder( iface );
+    ULONG ref = InterlockedDecrement( &impl->ref );
+
+    if (!ref)
+    {
+        IAsyncInfoImpl_Release( impl->inner );
+        free( impl );
+    }
+    return ref;
+}
+
+static HRESULT WINAPI async_storage_folder_GetIids( IAsyncOperation_StorageFolder *iface, ULONG *count, IID **iids )
+{
+    if (!count || !iids) return E_POINTER;
+    *count = 0;
+    if (!(*iids = CoTaskMemAlloc( 2 * sizeof(**iids) ))) return E_OUTOFMEMORY;
+    (*iids)[0] = IID_IAsyncOperation_StorageFolder;
+    (*iids)[1] = IID_IAsyncInfo;
+    *count = 2;
+    return S_OK;
+}
+
+static HRESULT WINAPI async_storage_folder_GetRuntimeClassName( IAsyncOperation_StorageFolder *iface, HSTRING *name )
+{
+    static const WCHAR class_name[] = L"Windows.Foundation.IAsyncOperation`1<Windows.Storage.StorageFolder>";
+
+    if (!name) return E_POINTER;
+    return WindowsCreateString( class_name, ARRAY_SIZE(class_name) - 1, name );
+}
+
+static HRESULT WINAPI async_storage_folder_GetTrustLevel( IAsyncOperation_StorageFolder *iface, TrustLevel *level )
+{
+    if (!level) return E_POINTER;
+    *level = BaseTrust;
+    return S_OK;
+}
+
+static HRESULT WINAPI async_storage_folder_put_Completed( IAsyncOperation_StorageFolder *iface,
+        IAsyncOperationCompletedHandler_StorageFolder *handler )
+{
+    struct async_storage_folder *impl = impl_from_IAsyncOperation_StorageFolder( iface );
+    struct storage_folder_completed_handler *wrapper;
+    HRESULT hr;
+
+    if (!handler) return IAsyncInfoImpl_put_Completed( impl->inner, NULL );
+    if (!(wrapper = calloc( 1, sizeof(*wrapper) ))) return E_OUTOFMEMORY;
+
+    hr = RoGetAgileReference( AGILEREFERENCE_DEFAULT, &IID_IAsyncOperationCompletedHandler_StorageFolder,
+                             (IUnknown *)handler, &wrapper->reference );
+    if (FAILED(hr))
+    {
+        free( wrapper );
+        return hr;
+    }
+
+    wrapper->IAsyncOperationCompletedHandlerImpl_iface.lpVtbl = &storage_folder_handler_vtbl;
+    wrapper->ref = 1;
+    hr = IAsyncInfoImpl_put_Completed( impl->inner, &wrapper->IAsyncOperationCompletedHandlerImpl_iface );
+    storage_folder_handler_Release( &wrapper->IAsyncOperationCompletedHandlerImpl_iface );
+    return hr;
+}
+
+static HRESULT WINAPI async_storage_folder_get_Completed( IAsyncOperation_StorageFolder *iface,
+        IAsyncOperationCompletedHandler_StorageFolder **out )
+{
+    struct async_storage_folder *impl = impl_from_IAsyncOperation_StorageFolder( iface );
+    IAsyncOperationCompletedHandlerImpl *handler = NULL;
+    HRESULT hr;
+
+    if (!out) return E_POINTER;
+    *out = NULL;
+    hr = IAsyncInfoImpl_get_Completed( impl->inner, &handler );
+    if (handler)
+    {
+        if (SUCCEEDED(hr)) hr = storage_folder_handler_resolve( handler, out );
+        IAsyncOperationCompletedHandlerImpl_Release( handler );
+    }
+    return hr;
+}
+
+static HRESULT WINAPI async_storage_folder_GetResults( IAsyncOperation_StorageFolder *iface, IStorageFolder **out )
+{
+    struct async_storage_folder *impl = impl_from_IAsyncOperation_StorageFolder( iface );
+    PROPVARIANT result = {0};
+    HRESULT hr;
+
+    if (!out) return E_POINTER;
+    *out = NULL;
+    if (SUCCEEDED(hr = IAsyncInfoImpl_get_Result( impl->inner, &result )))
+        hr = result.vt == VT_UNKNOWN ? IUnknown_QueryInterface( result.punkVal, &IID_IStorageFolder, (void **)out )
+                                     : E_UNEXPECTED;
+    PropVariantClear( &result );
+    return hr;
+}
+
+static const IAsyncOperation_StorageFolderVtbl async_storage_folder_vtbl =
+{
+    async_storage_folder_QueryInterface,
+    async_storage_folder_AddRef,
+    async_storage_folder_Release,
+    async_storage_folder_GetIids,
+    async_storage_folder_GetRuntimeClassName,
+    async_storage_folder_GetTrustLevel,
+    async_storage_folder_put_Completed,
+    async_storage_folder_get_Completed,
+    async_storage_folder_GetResults,
+};
+
+HRESULT async_operation_storage_folder_create( IUnknown *param, async_operation_callback callback,
+        IAsyncOperation_StorageFolder **out )
+{
+    struct async_storage_folder *impl;
+    HRESULT hr;
+
+    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
+    impl->IAsyncOperation_StorageFolder_iface.lpVtbl = &async_storage_folder_vtbl;
+    impl->ref = 1;
+
+    if (FAILED(hr = async_info_create( NULL, param, callback, (IInspectable *)&impl->IAsyncOperation_StorageFolder_iface,
+                                       &impl->inner )))
+    {
+        free( impl );
+        return hr;
+    }
+
+    if (FAILED(hr = IAsyncInfoImpl_Start( impl->inner )))
+        IAsyncOperation_StorageFolder_Release( &impl->IAsyncOperation_StorageFolder_iface );
+    else
+        *out = &impl->IAsyncOperation_StorageFolder_iface;
+    return hr;
+}
