@@ -116,18 +116,24 @@ static HRESULT WINAPI package_manager_UpdatePackageAsync( IPackageManager *iface
     return E_NOTIMPL;
 }
 
-static HRESULT WINAPI package_manager_RemovePackageAsync( IPackageManager *iface, HSTRING name,
-    IAsyncOperationWithProgress_DeploymentResult_DeploymentProgress **operation )
+static HRESULT remove_package_async( HSTRING name, RemovalOptions options,
+                                     IAsyncOperationWithProgress_DeploymentResult_DeploymentProgress **operation )
 {
     const WCHAR *buffer;
     UINT32 length;
 
+    buffer = WindowsGetStringRawBuffer( name, &length );
+    if (!length || wcslen( buffer ) != length) return E_INVALIDARG;
+    return deployment_operation_create( buffer, TRUE, options, operation );
+}
+
+static HRESULT WINAPI package_manager_RemovePackageAsync( IPackageManager *iface, HSTRING name,
+    IAsyncOperationWithProgress_DeploymentResult_DeploymentProgress **operation )
+{
     TRACE( "iface %p, name %s, operation %p.\n", iface, debugstr_hstring(name), operation );
     if (!operation) return E_POINTER;
     *operation = NULL;
-    buffer = WindowsGetStringRawBuffer( name, &length );
-    if (!length || wcslen( buffer ) != length) return E_INVALIDARG;
-    return deployment_operation_create( buffer, TRUE, operation );
+    return remove_package_async( name, RemovalOptions_None, operation );
 }
 
 static HRESULT WINAPI package_manager_StagePackageAsync( IPackageManager *iface, IUriRuntimeClass *uri, IIterable_Uri *dependencies,
@@ -167,7 +173,7 @@ static HRESULT WINAPI package_manager_RegisterPackageAsync( IPackageManager *ifa
         CoTaskMemFree( path );
         return E_INVALIDARG;
     }
-    hr = deployment_operation_create( path, FALSE, operation );
+    hr = deployment_operation_create( path, FALSE, RemovalOptions_None, operation );
     CoTaskMemFree( path );
     return hr;
 }
@@ -291,8 +297,17 @@ DEFINE_IINSPECTABLE( package_manager2, IPackageManager2, struct package_manager,
 static HRESULT WINAPI package_manager2_RemovePackageWithOptionsAsync( IPackageManager2 *iface, HSTRING name, RemovalOptions options,
     IAsyncOperationWithProgress_DeploymentResult_DeploymentProgress **operation )
 {
-    FIXME( "iface %p, name %s, options %d, operation %p stub!\n", iface, debugstr_hstring(name), options, operation );
-    return E_NOTIMPL;
+    TRACE( "iface %p, name %s, options %#x, operation %p.\n", iface, debugstr_hstring(name), options, operation );
+    if (!operation) return E_POINTER;
+    *operation = NULL;
+    if (options == (RemovalOptions_PreserveApplicationData | RemovalOptions_PreserveRoamableApplicationData))
+        return HRESULT_FROM_WIN32( ERROR_NOT_SUPPORTED );
+    if (options != RemovalOptions_PreserveApplicationData)
+    {
+        FIXME( "Unsupported removal options %#x.\n", options );
+        return E_NOTIMPL;
+    }
+    return remove_package_async( name, options, operation );
 }
 
 static HRESULT WINAPI package_manager2_StagePackageWithOptionsAsync( IPackageManager2 *iface, IUriRuntimeClass *uri, IIterable_Uri *dependencies,

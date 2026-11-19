@@ -74,7 +74,7 @@ extern HRESULT package_manifest_read_stream( IStream *stream, const WCHAR *path,
                                              struct wine_package_data **data, HRESULT *extended_error );
 extern HRESULT package_manifest_read( const WCHAR *filename, WCHAR **full_name, struct wine_package_data **data,
                                       HRESULT *extended_error );
-extern HRESULT deployment_operation_create( const WCHAR *path, BOOL remove,
+extern HRESULT deployment_operation_create( const WCHAR *path, BOOL remove, RemovalOptions options,
         IAsyncOperationWithProgress_DeploymentResult_DeploymentProgress **out );
 extern HRESULT package_lookup( HSTRING full_name, IPackage **out );
 extern HRESULT packages_enumerate( HSTRING name, HSTRING publisher, HSTRING family, IIterable_Package **out );

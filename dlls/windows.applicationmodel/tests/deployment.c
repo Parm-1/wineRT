@@ -1634,6 +1634,25 @@ static void test_package_registration( IPackageManager *manager )
     }
 
     WindowsCreateString( full_name, ARRAY_SIZE(full_name) - 1, &full );
+    {
+        deployment_async *invalid = (void *)0xdeadbeef;
+        IPackageManager2 *manager2;
+        hr = IPackageManager_QueryInterface( manager, &IID_IPackageManager2, (void **)&manager2 );
+        ok( hr == S_OK, "Got hr %#lx.\n", hr );
+        if (SUCCEEDED(hr))
+        {
+            hr = IPackageManager2_RemovePackageWithOptionsAsync( manager2, full,
+                    RemovalOptions_PreserveApplicationData | RemovalOptions_PreserveRoamableApplicationData, &invalid );
+            ok( hr == HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED), "Got hr %#lx.\n", hr );
+            ok( !invalid, "Got operation %p.\n", invalid );
+            if (invalid && invalid != (void *)0xdeadbeef)
+                IAsyncOperationWithProgress_DeploymentResult_DeploymentProgress_Release( invalid );
+            length = 0;
+            ret = get_path( full_name, &length, NULL );
+            ok( ret == ERROR_INSUFFICIENT_BUFFER, "Invalid removal options changed the catalog, ret %ld.\n", ret );
+            IPackageManager2_Release( manager2 );
+        }
+    }
     hr = IPackageManager_RemovePackageAsync( manager, full, &operation );
     ok( hr == S_OK && operation, "Got hr %#lx, operation %p.\n", hr, operation );
     if (SUCCEEDED(hr) && operation)
