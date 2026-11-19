@@ -19,6 +19,7 @@
  */
 
 #include "private.h"
+#include "localstate.h"
 #include "aclapi.h"
 #include "roapi.h"
 #include "userenv.h"
@@ -1318,7 +1319,7 @@ static HRESULT make_package_comparison( const WCHAR *name, const struct wine_pac
 
 static HRESULT transact_package_registration( HKEY user, const WCHAR *name, const struct wine_package_data *data,
                                               HANDLE directory, enum package_file_acl action, BOOL key_exists,
-                                              const struct package_registry_value *before )
+                                              const struct package_registry_value *before, BOOL *submitted )
 {
     const void *comparison;
     UINT32 size;
@@ -1326,7 +1327,7 @@ static HRESULT transact_package_registration( HKEY user, const WCHAR *name, cons
 
     if (FAILED(hr = make_package_comparison( name, data, key_exists, before, &comparison, &size )))
         return hr;
-    hr = execute_package_file_plan( user, data, directory, action, comparison, size );
+    hr = execute_package_file_plan( user, data, directory, action, comparison, size, submitted );
     free( (void *)comparison );
     return hr;
 }
@@ -1407,7 +1408,7 @@ static HRESULT transact_framework_state( HKEY user, const WCHAR *name, const str
 
     if (!directory && FAILED(hr = open_package_directory( wine_package_string( after, after->path ), &directory )))
         return hr;
-    hr = transact_package_registration( user, name, after, directory, PACKAGE_FILE_ACL_RETAIN, TRUE, before );
+    hr = transact_package_registration( user, name, after, directory, PACKAGE_FILE_ACL_RETAIN, TRUE, before, NULL );
     if (!retained) CloseHandle( directory );
     return hr;
 }
@@ -1479,6 +1480,32 @@ static HRESULT check_package_registration( HKEY key, const WCHAR *name, const st
     return S_OK;
 }
 
+static HRESULT register_application( HKEY user, const WCHAR *name,
+                                     const struct wine_package_data *data, BOOL key_exists,
+                                     const struct package_registry_value *before )
+{
+    struct package_local_state local_state = {0};
+    WCHAR family[PACKAGE_FAMILY_NAME_MAX_LENGTH + 1], *local_appdata;
+    BOOL submitted = FALSE;
+    HANDLE install;
+    PACKAGE_ID id;
+    HRESULT hr;
+
+    wine_package_fill_id( data, &id );
+    if (!package_local_state_family( &id, family )) return HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
+    if (FAILED(hr = open_package_directory( wine_package_string( data, data->path ), &install ))) return hr;
+    if (SUCCEEDED(hr = package_local_state_get_profile( user, &local_appdata )) &&
+        SUCCEEDED(hr = package_local_state_open( local_appdata, family, install, &local_state )))
+        hr = transact_package_registration( user, name, data, install, PACKAGE_FILE_ACL_ADD,
+                                            key_exists, before, &submitted );
+    /* A submitted plan can publish before reporting a failure. Leave any
+     * provisioned state in place for catalog recovery in that case. */
+    package_local_state_close( &local_state, FAILED(hr) && !submitted );
+    free( local_appdata );
+    NtClose( install );
+    return hr;
+}
+
 static HRESULT register_package( HKEY user, const WCHAR *name, const struct wine_package_data *data )
 {
     struct package_registry_value before = {0};
@@ -1519,7 +1546,9 @@ static HRESULT register_package( HKEY user, const WCHAR *name, const struct wine
     if (FAILED(hr = check_package_registration( key, name, data, old, refresh ))) goto done;
     if (refresh) hr = refresh_framework_registration( user, name, old, data, &before );
     else if (old && wine_package_is_implicit( old )) hr = transact_framework_state( user, name, data, NULL, &before );
-    else hr = transact_package_registration( user, name, data, NULL, PACKAGE_FILE_ACL_ADD, !!key, &before );
+    else if (wine_package_is_framework( data ))
+        hr = transact_package_registration( user, name, data, NULL, PACKAGE_FILE_ACL_ADD, !!key, &before, NULL );
+    else hr = register_application( user, name, data, !!key, &before );
 
 done:
     if (key) RegCloseKey( key );
@@ -1647,7 +1676,7 @@ static HRESULT transact_package_removals( HKEY user, struct package_removal *rem
     }
     if (count == 1)
         hr = execute_package_file_plan( user, edits->data, edits->directory, edits->action,
-                                        edits->catalog, edits->catalog_size );
+                                        edits->catalog, edits->catalog_size, NULL );
     else hr = execute_package_file_batch( user, edits, count );
 
 done:

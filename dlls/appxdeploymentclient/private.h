@@ -55,7 +55,7 @@ enum package_file_acl
 };
 
 extern HRESULT execute_package_file_plan( HKEY user, const struct wine_package_data *data, HANDLE directory,
-                                          enum package_file_acl action, const void *catalog, UINT32 catalog_size );
+                                          enum package_file_acl action, const void *catalog, UINT32 catalog_size, BOOL *submitted );
 struct package_file_edit
 {
     const struct wine_package_data *data;

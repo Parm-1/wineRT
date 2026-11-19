@@ -1,7 +1,9 @@
 MODULE  = windows.storage.applicationdata.dll
-IMPORTS = combase kernelbase
+IMPORTS = combase kernelbase ntdll advapi32
+PARENTSRC = ../appxdeploymentclient
 
 SOURCES = \
 	applicationdata.c \
 	classes.idl \
+	localstate.c \
 	main.c

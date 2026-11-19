@@ -6,6 +6,7 @@ SOURCES = \
 	classes.idl \
 	deployment.c \
 	fileplan.c \
+	localstate.c \
 	main.c \
 	manifest.c \
 	metadata.c \
