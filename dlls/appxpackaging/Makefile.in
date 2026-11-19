@@ -1,7 +1,12 @@
 MODULE = appxpackaging.dll
+UNIXLIB = $(APPXPACKAGING_UNIXLIB)
+UNIX_CFLAGS = $(ARCHIVE_CFLAGS)
+UNIX_LIBS = $(ARCHIVE_LIBS)
 IMPORTS = bcrypt ole32 xmllite uuid
 
 SOURCES = \
+	archive.c \
+	archive_unix.c \
 	appxpackaging_classes.idl \
 	bundle.c \
 	main.c \

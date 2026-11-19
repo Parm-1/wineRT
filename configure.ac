@@ -1642,6 +1642,13 @@ WINE_NOTICE_WITH(gphoto,[test "$ac_cv_func_gp_port_info_list_new" != "yes"],
                  [libgphoto2_port ${notice_platform}development files not found, digital cameras won't be auto-detected.])
 
 
+dnl **** Check for the optional AppX archive backend ****
+WINE_PACKAGE_FLAGS(ARCHIVE,[libarchive],[-larchive],,,
+    [AC_LINK_IFELSE([AC_LANG_PROGRAM([[#include <archive.h>
+#include <archive_entry.h>]],[[archive_read_support_format_zip_seekable(0); archive_entry_pathname_utf8(0);]])],
+        [APPXPACKAGING_UNIXLIB=appxpackaging.so],[ARCHIVE_CFLAGS=""; ARCHIVE_LIBS=""])])
+AC_SUBST(APPXPACKAGING_UNIXLIB)
+
 dnl **** Check for resolver library ***
 if test "$ac_cv_header_resolv_h" = "yes"
 then
