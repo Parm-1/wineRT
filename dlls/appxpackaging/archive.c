@@ -93,47 +93,70 @@ static HRESULT match_child(const struct appx_archive *archive, LPCWSTR name,
     return archive_error(status);
 }
 
+static HRESULT read_archive_part(unixlib_handle_t unixlib, enum archive_unix_call call,
+                                 const BYTE *input, SIZE_T input_size, const char *name,
+                                 SIZE_T limit, BYTE **data, SIZE_T *length)
+{
+    struct archive_request args =
+    {
+        .input = (ULONG_PTR)input,
+        .input_size = input_size,
+        .name = (ULONG_PTR)name,
+    };
+    NTSTATUS status;
+    BYTE *buffer;
+
+    status = __wine_unix_call(unixlib, call, &args);
+    if (status != STATUS_BUFFER_TOO_SMALL)
+        return status ? archive_error(status) : APPX_E_INVALID_PACKAGING_LAYOUT;
+    if (!args.size || args.size > limit) return APPX_E_INVALID_PACKAGING_LAYOUT;
+    if (!(buffer = malloc(args.size))) return E_OUTOFMEMORY;
+    args.output = (ULONG_PTR)buffer;
+    args.capacity = args.size;
+    status = __wine_unix_call(unixlib, call, &args);
+    if (status || args.size != args.capacity)
+    {
+        free(buffer);
+        return status ? archive_error(status) : APPX_E_INVALID_PACKAGING_LAYOUT;
+    }
+    *data = buffer;
+    *length = args.size;
+    return S_OK;
+}
+
+HRESULT appx_archive_read_bundle_part(const struct appx_archive *archive, enum appx_bundle_part part,
+                                     SIZE_T limit, BYTE **data, SIZE_T *length)
+{
+    static const char *const names[] =
+    {
+        "[Content_Types].xml", "AppxBlockMap.xml", "AppxMetadata/AppxBundleManifest.xml"
+    };
+    HRESULT hr;
+
+    *data = NULL;
+    *length = 0;
+    if ((unsigned int)part >= ARRAY_SIZE(names)) return E_INVALIDARG;
+    if (!archive->unixlib) return E_NOTIMPL;
+    /* This footprint validator supports a stored bundle manifest. */
+    hr = read_archive_part(archive->unixlib,
+                           part == APPX_BUNDLE_MANIFEST ? archive_unix_read_stored_entry : archive_unix_read_entry,
+                           archive->data, archive->size, names[part], limit, data, length);
+    return hr == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) ? APPX_E_MISSING_REQUIRED_FILE : hr;
+}
+
 HRESULT appx_archive_read_manifest(const struct appx_archive *archive, LPCWSTR child_name,
                                    const struct appx_archive_range *child, SIZE_T limit, BYTE **xml, SIZE_T *length)
 {
-    static const char outer_name[] = "AppxMetadata/AppxBundleManifest.xml";
-    static const char inner_name[] = "AppxManifest.xml";
-    struct archive_request args = {0};
-    BYTE *buffer;
-    NTSTATUS status;
     HRESULT hr;
 
     *xml = NULL;
     *length = 0;
     if (!archive->unixlib) return E_NOTIMPL;
     if (!!child_name != !!child) return E_INVALIDARG;
-    if (child)
-    {
-        if (FAILED(hr = match_child(archive, child_name, child))) return hr;
-        args.input = (ULONG_PTR)(archive->data + child->offset);
-        args.input_size = child->size;
-        args.name = (ULONG_PTR)inner_name;
-    }
-    else
-    {
-        args.input = (ULONG_PTR)archive->data;
-        args.input_size = archive->size;
-        args.name = (ULONG_PTR)outer_name;
-    }
-
-    status = __wine_unix_call(archive->unixlib, archive_unix_read_entry, &args);
-    if (status != STATUS_BUFFER_TOO_SMALL) return archive_error(status);
-    if (!args.size || args.size > limit) return APPX_E_INVALID_PACKAGING_LAYOUT;
-    if (!(buffer = malloc(args.size))) return E_OUTOFMEMORY;
-    args.output = (ULONG_PTR)buffer;
-    args.capacity = args.size;
-    status = __wine_unix_call(archive->unixlib, archive_unix_read_entry, &args);
-    if (status)
-    {
-        free(buffer);
-        return archive_error(status);
-    }
-    *xml = buffer;
-    *length = args.size;
-    return S_OK;
+    if (!child)
+        return read_archive_part(archive->unixlib, archive_unix_read_entry, archive->data, archive->size,
+                                 "AppxMetadata/AppxBundleManifest.xml", limit, xml, length);
+    if (FAILED(hr = match_child(archive, child_name, child))) return hr;
+    return read_archive_part(archive->unixlib, archive_unix_read_entry, archive->data + child->offset, child->size,
+                             "AppxManifest.xml", limit, xml, length);
 }

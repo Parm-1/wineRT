@@ -14,7 +14,7 @@
 #include <stdint.h>
 #include <string.h>
 
-enum read_action { match_stored, copy_entry };
+enum read_action { match_stored, copy_entry, copy_stored_entry };
 
 static NTSTATUS archive_result(struct archive *reader)
 {
@@ -96,20 +96,20 @@ static NTSTATUS find_entry(struct archive_request *args, enum read_action action
         }
         found_size = length;
 
-        if (action == match_stored)
+        if (action != copy_entry)
         {
             /* The pinned seekable ZIP reader has consumed the local header
              * here. The block pointer check below confirms the extent. */
             position = archive_filter_bytes(reader, 0);
-            if (position < 0 || (UINT64)position != args->offset || found_size != args->size ||
-                args->offset > args->input_size || found_size > args->input_size - args->offset)
+            if (position < 0 || (UINT64)position > args->input_size || found_size > args->input_size - position ||
+                (action == match_stored && ((UINT64)position != args->offset || found_size != args->size)))
             {
                 status = STATUS_FILE_CORRUPT_ERROR;
                 goto done;
             }
-            stored = input + args->offset;
+            stored = input + position;
         }
-        else if (!output || args->capacity < found_size)
+        if (action != match_stored && (!output || args->capacity < found_size))
         {
             status = STATUS_BUFFER_TOO_SMALL;
             continue;
@@ -117,7 +117,7 @@ static NTSTATUS find_entry(struct archive_request *args, enum read_action action
         if ((status = read_blocks(reader, stored, output, found_size))) goto done;
     }
     if (result != ARCHIVE_EOF) status = archive_result(reader);
-    if (action == copy_entry && (status == STATUS_SUCCESS || status == STATUS_BUFFER_TOO_SMALL))
+    if (action != match_stored && (status == STATUS_SUCCESS || status == STATUS_BUFFER_TOO_SMALL))
         args->size = found_size;
 
 done:
@@ -135,10 +135,16 @@ static NTSTATUS read_archive_entry(void *args)
     return find_entry(args, copy_entry);
 }
 
+static NTSTATUS read_stored_archive_entry(void *args)
+{
+    return find_entry(args, copy_stored_entry);
+}
+
 const unixlib_entry_t __wine_unix_call_funcs[] =
 {
     match_stored_entry,
     read_archive_entry,
+    read_stored_archive_entry,
 };
 C_ASSERT(ARRAY_SIZE(__wine_unix_call_funcs) == archive_unix_count);
 C_ASSERT(sizeof(struct archive_request) == 7 * sizeof(UINT64));
@@ -148,6 +154,7 @@ const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
 {
     match_stored_entry,
     read_archive_entry,
+    read_stored_archive_entry,
 };
 C_ASSERT(ARRAY_SIZE(__wine_unix_call_wow64_funcs) == archive_unix_count);
 #endif
