@@ -115,6 +115,22 @@ HRESULT appx_archive_match_child(const struct appx_archive *archive, const WCHAR
     return archive_error(status);
 }
 
+HRESULT appx_archive_open_child(const struct appx_archive *parent, const WCHAR *name,
+                                const struct appx_archive_range *range, struct appx_archive *child)
+{
+    HRESULT hr;
+
+    *child = (struct appx_archive){0};
+    if (!parent->unixlib) return E_NOTIMPL;
+    if (!parent->data) return E_INVALIDARG;
+    if (FAILED(hr = appx_archive_match_child(parent, name, range))) return hr;
+    if (FAILED(hr = open_catalogue(parent->unixlib, parent->data + range->offset, range->size,
+                                   &child->catalogue, &child->count))) return hr;
+    child->size = range->size;
+    child->unixlib = parent->unixlib;
+    return S_OK;
+}
+
 /* The Unix catalogue is immutable. The two calls carry an ordinal and then
  * copy a NUL-terminated name into caller storage, with capacity in WCHARs. */
 HRESULT appx_archive_get_member_name(const struct appx_archive *archive, SIZE_T index, WCHAR **name)
@@ -197,7 +213,7 @@ HRESULT appx_archive_read_bundle_part(const struct appx_archive *archive, enum a
 HRESULT appx_archive_read_manifest(const struct appx_archive *archive, LPCWSTR child_name,
                                    const struct appx_archive_range *child, SIZE_T limit, BYTE **xml, SIZE_T *length)
 {
-    UINT64 catalogue;
+    struct appx_archive nested;
     HRESULT hr;
 
     *xml = NULL;
@@ -207,10 +223,30 @@ HRESULT appx_archive_read_manifest(const struct appx_archive *archive, LPCWSTR c
     if (!child)
         return read_archive_part(archive->unixlib, archive_unix_read_entry, archive->catalogue,
                                  "AppxMetadata/AppxBundleManifest.xml", limit, xml, length, NULL);
-    if (FAILED(hr = appx_archive_match_child(archive, child_name, child)) ||
-        FAILED(hr = open_catalogue(archive->unixlib, archive->data + child->offset, child->size, &catalogue, NULL))) return hr;
-    hr = read_archive_part(archive->unixlib, archive_unix_read_entry, catalogue,
+    if (FAILED(hr = appx_archive_open_child(archive, child_name, child, &nested))) return hr;
+    hr = read_archive_part(nested.unixlib, archive_unix_read_entry, nested.catalogue,
                            "AppxManifest.xml", limit, xml, length, NULL);
-    close_catalogue(archive->unixlib, catalogue);
+    appx_archive_close(&nested);
     return hr;
+}
+
+HRESULT appx_archive_read_child_part(const struct appx_archive *child, enum appx_part_role role,
+                                     SIZE_T limit, BYTE **data, SIZE_T *length, UINT *header_size)
+{
+    static const char *const names[] =
+    {
+        [PART_CONTENT_TYPES] = "[Content_Types].xml",
+        [PART_MANIFEST] = "AppxManifest.xml",
+        [PART_BLOCK_MAP] = "AppxBlockMap.xml",
+    };
+    HRESULT hr;
+
+    *data = NULL;
+    *length = 0;
+    if (header_size) *header_size = 0;
+    if ((unsigned int)role >= ARRAY_SIZE(names) || !names[role]) return E_INVALIDARG;
+    if (!child->unixlib) return E_NOTIMPL;
+    hr = read_archive_part(child->unixlib, archive_unix_read_entry, child->catalogue,
+                           names[role], limit, data, length, header_size);
+    return hr == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) ? APPX_E_MISSING_REQUIRED_FILE : hr;
 }

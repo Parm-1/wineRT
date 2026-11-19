@@ -37,7 +37,7 @@ static inline int archive_ascii_lower(unsigned int c)
 struct appx_archive
 {
     unixlib_handle_t unixlib;
-    BYTE *data;
+    BYTE *data; /* Owned backing bytes. NULL for a borrowed child catalogue. */
     SIZE_T size, count;
     UINT64 catalogue;
 };
@@ -64,20 +64,32 @@ enum appx_part_role
     PART_CODE_INTEGRITY,
 };
 
-struct appx_bundle_member
+struct appx_opc_member
 {
     WCHAR *name, *media_type;
     enum appx_part_role role;
-    BOOL bound;
+    BOOL bound; /* Outer bundle package binding. */
 };
 
 /* Check the names in native catalogue order and assign their outer roles. */
-HRESULT appx_bundle_classify_members(struct appx_bundle_member *parts, SIZE_T count);
+HRESULT appx_bundle_classify_members(struct appx_opc_member *parts, SIZE_T count);
 HRESULT appx_archive_read_bundle_part(const struct appx_archive *archive, enum appx_bundle_part part,
                                      SIZE_T limit, BYTE **data, SIZE_T *length, UINT *header_size);
 HRESULT appx_archive_get_member_name(const struct appx_archive *archive, SIZE_T index, WCHAR **name);
 HRESULT appx_archive_match_child(const struct appx_archive *archive, const WCHAR *name,
                                  const struct appx_archive_range *declared);
+/* Keep the parent open until the child catalogue has been closed. */
+HRESULT appx_archive_open_child(const struct appx_archive *parent, const WCHAR *name,
+                                const struct appx_archive_range *range, struct appx_archive *child);
+HRESULT appx_archive_read_child_part(const struct appx_archive *child, enum appx_part_role role,
+                                     SIZE_T limit, BYTE **data, SIZE_T *length, UINT *header_size);
+/* The parent must remain open throughout the synchronous call. The callback
+ * borrows the child and its inventory only for the duration of the callback. */
+typedef HRESULT (*appx_child_parts_callback)(const struct appx_archive *child,
+                                             const struct appx_opc_member *parts, void *context);
+HRESULT appx_archive_visit_child_parts(const struct appx_archive *parent, const WCHAR *name,
+                                       const struct appx_archive_range *range, UINT limit,
+                                       appx_child_parts_callback callback, void *context);
 /* Bind all held parts before returning the verified outer manifest snapshot. */
 HRESULT appx_archive_validate_bundle(const struct appx_archive *archive, UINT limit,
                                      IAppxBundleManifestReader **manifest);
