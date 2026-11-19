@@ -343,6 +343,22 @@ void package_local_state_close( struct package_local_state *state, BOOL rollback
     free( state->path );
 }
 
+HRESULT package_local_state_create_leaf( struct package_local_state *state, HANDLE install )
+{
+    char *install_path;
+    BOOL created = FALSE;
+    NTSTATUS status;
+
+    if ((status = get_directory_host_path( install, &install_path )))
+        return HRESULT_FROM_WIN32( RtlNtStatusToDosError( status ) );
+    status = open_directory( state->path, L"LocalState", state->directories[2], TRUE,
+                             &state->directories[3], &created );
+    if (created) state->created |= 1u << 3;
+    if (!status) status = check_directory_overlap( state->directories[3], install_path, TRUE );
+    free( install_path );
+    return HRESULT_FROM_WIN32( RtlNtStatusToDosError( status ) );
+}
+
 HRESULT package_local_state_open( const WCHAR *profile, const WCHAR *family, HANDLE install,
                                   struct package_local_state *state )
 {
@@ -376,9 +392,17 @@ HRESULT package_local_state_open( const WCHAR *profile, const WCHAR *family, HAN
         wcscpy( state->path + length, components[i] );
         length += wcslen( components[i] );
         created = FALSE;
-        status = open_directory( state->path, components[i], state->directories[i], !!install,
+        status = open_directory( state->path, components[i], state->directories[i],
+                                 install && i < ARRAY_SIZE(components) - 1,
                                  &state->directories[i + 1], &created );
         if (created) state->created |= 1u << (i + 1);
+        if (install && i == ARRAY_SIZE(components) - 1 &&
+            (status == STATUS_OBJECT_NAME_NOT_FOUND || status == STATUS_NO_SUCH_FILE))
+        {
+            state->leaf_pending = TRUE;
+            status = STATUS_SUCCESS;
+            goto done;
+        }
         if (status) goto done;
     }
     if (install_path) status = check_directory_overlap( state->directories[i], install_path, TRUE );

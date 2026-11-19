@@ -32,6 +32,7 @@
 #include "wine/file_dacl.h"
 #include "wine/rbtree.h"
 #include "private.h"
+#include "localstate.h"
 
 #undef FileAttributes /* WinRT enum collides with FILE_DIRECTORY_INFORMATION. */
 
@@ -562,12 +563,73 @@ static NTSTATUS write_package_plan( const struct package_plan *plan, struct plan
     return STATUS_SUCCESS;
 }
 
+static NTSTATUS query_localstate_provenance( HKEY user, BOOL *supported )
+{
+    NTSTATUS status;
+
+    *supported = FALSE;
+    SERVER_START_REQ( execute_appx_file_transaction )
+    {
+        req->user = wine_server_obj_handle( user );
+        req->plan_size = APPX_LOCALSTATE_QUERY;
+        status = wine_server_call( req );
+        if (reply->cookie == APPX_REGISTRY_REPLY_COOKIE && reply->publication == APPX_REGISTRY_UNPUBLISHED)
+        {
+            if (!status && reply->state == APPX_LOCALSTATE_AVAILABLE) *supported = TRUE;
+            /* Older servers reject the empty request prior to executing a plan. */
+            else if (status == STATUS_INVALID_PARAMETER && !reply->state) status = STATUS_SUCCESS;
+            else if (!status) status = STATUS_UNSUCCESSFUL;
+        }
+        else if (!status) status = STATUS_UNSUCCESSFUL;
+    }
+    SERVER_END_REQ;
+    return status;
+}
+
+static NTSTATUS submit_package_file_plan( HKEY user, const struct plan_buffer *plan, const void *catalog,
+                                          UINT32 catalog_size, const struct package_local_state *local_state,
+                                          BOOL *declined )
+{
+    struct appx_localstate_plan offer = {.version = APPX_LOCALSTATE_PLAN};
+    NTSTATUS status;
+
+    *declined = FALSE;
+    SERVER_START_REQ( execute_appx_file_transaction )
+    {
+        req->user = wine_server_obj_handle( user );
+        req->plan_size = plan->size;
+        if (local_state)
+        {
+            unsigned int i;
+
+            for (i = 0; i < ARRAY_SIZE(offer.handles); ++i)
+                offer.handles[i] = wine_server_obj_handle( local_state->directories[i] );
+            req->plan_size += sizeof(offer);
+            wine_server_add_data( req, &offer, sizeof(offer) );
+        }
+        wine_server_add_data( req, plan->data, plan->size );
+        wine_server_add_data( req, catalog, catalog_size );
+        status = wine_server_call( req );
+        if (reply->cookie == APPX_REGISTRY_REPLY_COOKIE && local_state &&
+            status == STATUS_NOT_SUPPORTED && reply->state == APPX_LOCALSTATE_DECLINED &&
+            reply->publication == APPX_REGISTRY_UNPUBLISHED)
+            *declined = TRUE;
+        if (!status && (reply->cookie != APPX_REGISTRY_REPLY_COOKIE ||
+                        reply->publication != APPX_REGISTRY_PUBLISHED_SYNCED || reply->state))
+            status = STATUS_UNSUCCESSFUL;
+    }
+    SERVER_END_REQ;
+    return status;
+}
+
 HRESULT execute_package_file_plan( HKEY user, const struct wine_package_data *data, HANDLE directory,
-                                   enum package_file_acl action, const void *catalog, UINT32 catalog_size, BOOL *submitted )
+                                   enum package_file_acl action, const void *catalog, UINT32 catalog_size,
+                                   struct package_local_state *local_state, BOOL *submitted )
 {
     struct package_plan plan = {.max_entries = APPX_FILE_PLAN_MAX_ENTRIES,
                                 .max_retained_bytes = APPX_RECOVERY_MAX_BYTES};
     struct plan_buffer buffer = {0};
+    BOOL declined, supported = FALSE;
     NTSTATUS status;
     HRESULT hr;
 
@@ -577,26 +639,32 @@ HRESULT execute_package_file_plan( HKEY user, const struct wine_package_data *da
         return hr;
     }
     status = write_package_plan( &plan, &buffer );
-    if (!status && catalog_size > APPX_RECOVERY_MAX_BYTES - buffer.size) status = STATUS_BUFFER_OVERFLOW;
-    if (!status)
+    if (status) goto done;
+    if (catalog_size > APPX_RECOVERY_MAX_BYTES - buffer.size)
     {
-        if (submitted) *submitted = TRUE;
-        SERVER_START_REQ( execute_appx_file_transaction )
-        {
-            req->user = wine_server_obj_handle( user );
-            req->plan_size = buffer.size;
-            wine_server_add_data( req, buffer.data, buffer.size );
-            wine_server_add_data( req, catalog, catalog_size );
-            status = wine_server_call( req );
-            if (!status && (reply->cookie != APPX_REGISTRY_REPLY_COOKIE ||
-                            reply->publication != APPX_REGISTRY_PUBLISHED_SYNCED || reply->state))
-                status = STATUS_UNSUCCESSFUL;
-        }
-        SERVER_END_REQ;
+        status = STATUS_BUFFER_OVERFLOW;
+        goto done;
     }
+    if (local_state && local_state->leaf_pending)
+    {
+        if (sizeof(struct appx_localstate_plan) <= APPX_RECOVERY_MAX_BYTES - buffer.size - catalog_size &&
+            (status = query_localstate_provenance( user, &supported ))) goto done;
+        if (!supported && FAILED(hr = package_local_state_create_leaf( local_state, directory ))) goto cleanup;
+    }
+    status = submit_package_file_plan( user, &buffer, catalog, catalog_size, supported ? local_state : NULL, &declined );
+    if (declined)
+    {
+        if (FAILED(hr = package_local_state_create_leaf( local_state, directory ))) goto cleanup;
+        status = submit_package_file_plan( user, &buffer, catalog, catalog_size, NULL, &declined );
+    }
+    if (submitted) *submitted = TRUE;
+
+done:
+    hr = HRESULT_FROM_WIN32( RtlNtStatusToDosError( status ) );
+cleanup:
     free( buffer.data );
     release_plan( &plan );
-    return HRESULT_FROM_WIN32( RtlNtStatusToDosError( status ) );
+    return hr;
 }
 
 static NTSTATUS write_contained_plan_tree( struct plan_buffer *buffer, const struct package_plan *plan,

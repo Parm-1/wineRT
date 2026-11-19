@@ -228,6 +228,17 @@ struct package_file_identity
 /* Check the canonical shape accepted for a persisted V3 drive anchor. */
 extern bool valid_package_file_drive_anchor( const struct package_file_identity *anchor );
 
+struct package_localstate_identity
+{
+    struct package_file_identity drive, profile, packages, family, leaf;
+};
+
+/* Create a literal LocalState through ordinary checked file creation. A
+ * decline is possible only before creation, with no directory change. */
+extern unsigned int create_package_localstate( const struct package_file_tree *tree, struct unicode_str profile,
+                                               struct unicode_str family, const obj_handle_t handles[3],
+                                               struct package_localstate_identity *identity, bool *declined );
+
 /* Bind an independent catalog path to a directory in a prepared tree.
  * Persist its captured anchor with the path and node index. During recovery,
  * pass that saved anchor and the same binding against the reopened tree.

@@ -2005,6 +2005,217 @@ bool verify_package_file_tree_locator( const struct package_file_tree *tree, uns
     return verify_package_drive_locator( &drive, &entry->file, parent, saved_anchor, captured_anchor );
 }
 
+#if defined(__linux__) && defined(SYS_name_to_handle_at) && defined(AT_EMPTY_PATH) && defined(O_PATH) && \
+    defined(HAVE_SYS_VFS_H) && defined(HAVE_FSTATFS) && defined(HAVE_SYS_XATTR_H) && defined(HAVE_STRUCT_STAT_ST_CTIM)
+static bool sync_package_directory( int fd )
+{
+    int ret;
+
+    do ret = fsync( fd );
+    while (ret == -1 && errno == EINTR);
+    if (ret == -1) file_set_error();
+    return ret == 0;
+}
+
+static bool localstate_parent_empty( int fd )
+{
+    struct dirent *entry;
+    int opened, error = 0;
+    bool empty;
+    DIR *dir;
+
+    /* Reopen for an independent directory position. An empty parent also
+     * rules out all alternate case and DOS aliases of the literal leaf. */
+    if ((opened = openat( fd, ".", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC )) == -1)
+    {
+        file_set_error();
+        return false;
+    }
+    if (!(dir = fdopendir( opened )))
+    {
+        error = errno;
+        close( opened );
+        errno = error;
+        file_set_error();
+        return false;
+    }
+    errno = 0;
+    while ((entry = readdir( dir )))
+        if (strcmp( entry->d_name, "." ) && strcmp( entry->d_name, ".." )) break;
+    empty = !entry;
+    if (empty) error = errno;
+    else set_error( STATUS_NOT_SUPPORTED );
+    closedir( dir );
+    if (error)
+    {
+        errno = error;
+        file_set_error();
+    }
+    return empty && !error;
+}
+
+static bool localstate_outside_install( int fd, const struct stat *install )
+{
+    struct stat child, parent;
+    int current = dup( fd ), next;
+    unsigned int depth;
+    bool ok = false;
+
+    if (current == -1) goto failed;
+    if (fstat( current, &child ) == -1) goto failed;
+    for (depth = 0; depth < PACKAGE_LOCATOR_MAX_DEPTH; ++depth)
+    {
+        if (child.st_dev == install->st_dev && child.st_ino == install->st_ino)
+        {
+            set_error( STATUS_INVALID_PARAMETER );
+            goto done;
+        }
+        /* Only inspect the ancestor identity. Traversable ancestors do
+         * not have to be readable. */
+        if ((next = openat( current, "..", O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC )) == -1)
+            goto failed;
+        close( current );
+        current = next;
+        if (fstat( current, &parent ) == -1) goto failed;
+        if (parent.st_dev == child.st_dev && parent.st_ino == child.st_ino)
+        {
+            ok = true;
+            goto done;
+        }
+        child = parent;
+    }
+    set_error( STATUS_NOT_SUPPORTED );
+    goto done;
+
+failed:
+    file_set_error();
+done:
+    if (current != -1) close( current );
+    return ok;
+}
+#endif
+
+unsigned int create_package_localstate( const struct package_file_tree *tree, struct unicode_str profile,
+                                        struct unicode_str family, const obj_handle_t handles[3],
+                                        struct package_localstate_identity *identity, bool *declined )
+{
+#if defined(__linux__) && defined(SYS_name_to_handle_at) && defined(AT_EMPTY_PATH) && defined(O_PATH) && \
+    defined(HAVE_SYS_VFS_H) && defined(HAVE_FSTATFS) && defined(HAVE_SYS_XATTR_H) && defined(HAVE_STRUCT_STAT_ST_CTIM)
+    static const WCHAR packagesW[] = {'\\','P','a','c','k','a','g','e','s'};
+    static const WCHAR leafW[] = {'L','o','c','a','l','S','t','a','t','e'};
+    static const struct security_descriptor sd;
+    struct package_file_preparation dirs[4] = {0};
+    struct package_file_image prefix_drive = {0};
+    struct package_drive_binding drive;
+    struct file_open_access granted = {0};
+    struct fd *fds[4] = {0};
+    WCHAR path[MAX_PATH];
+    size_t length = profile.len / sizeof(WCHAR);
+    unsigned int i, status;
+    bool attempted = false;
+    int disk;
+
+    if (length + ARRAY_SIZE(packagesW) + 2 + family.len / sizeof(WCHAR) + ARRAY_SIZE(leafW) > ARRAY_SIZE(path))
+        goto unsupported;
+    memcpy( path, profile.str, profile.len );
+    for (i = 0; i < ARRAY_SIZE(fds) - 1; ++i)
+    {
+        struct package_file_preparation *dir = &dirs[i];
+
+        if (!(dir->object = (struct object *)get_dir_obj( current->process, handles[i],
+                                                         FILE_READ_ATTRIBUTES | FILE_TRAVERSE ))) goto failed;
+        if (!(fds[i] = get_obj_fd( dir->object ))) goto failed;
+        if ((dir->unix_fd = get_unix_fd( fds[i] )) == -1) goto failed;
+        if (fstat( dir->unix_fd, &dir->before.stat ) == -1)
+        {
+            file_set_error();
+            goto failed;
+        }
+        if (!capture_package_file_identity( dir->unix_fd, &dir->before ) ||
+            !set_package_drive_path( &drive, path, length ) ||
+            !verify_package_drive_locator( &drive, dir, NULL, i ? &identity->drive : NULL,
+                                           i ? NULL : &identity->drive )) goto failed;
+        if (!i)
+        {
+            memcpy( path + length, packagesW, sizeof(packagesW) );
+            length += ARRAY_SIZE(packagesW);
+        }
+        else if (i == 1)
+        {
+            path[length++] = '\\';
+            memcpy( path + length, family.str, family.len );
+            length += family.len / sizeof(WCHAR);
+        }
+    }
+
+    /* Only the ordinary prefix drive is eligible. The ordinary registration
+     * path still works in other mappings without producing provenance. */
+    if ((disk = openat( config_dir_fd, "drive_c", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC )) == -1)
+        goto unsupported;
+    if (!capture_package_file_identity( disk, &prefix_drive ) ||
+        !package_file_identity_matches( &prefix_drive.identity, &identity->drive ))
+    {
+        close( disk );
+        goto unsupported;
+    }
+    close( disk );
+    if (!localstate_outside_install( dirs[2].unix_fd, &tree->entries[0].file.before.stat ) ||
+        !localstate_parent_empty( dirs[2].unix_fd )) goto failed;
+
+    attempted = true;
+    dirs[3].object = create_file( fds[2], "LocalState", sizeof("LocalState") - 1,
+                                  (struct unicode_str){leafW, sizeof(leafW)}, FILE_READ_ATTRIBUTES | FILE_TRAVERSE,
+                                  FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_CREATE,
+                                  FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT, 0, &sd, &granted );
+    finish_file_creation( &granted, !!dirs[3].object );
+    if (!dirs[3].object || !(fds[3] = get_obj_fd( dirs[3].object )) ||
+        (dirs[3].unix_fd = get_unix_fd( fds[3] )) == -1) goto failed;
+    if (fstat( dirs[3].unix_fd, &dirs[3].before.stat ) == -1)
+    {
+        file_set_error();
+        goto failed;
+    }
+    path[length++] = '\\';
+    memcpy( path + length, leafW, sizeof(leafW) );
+    length += ARRAY_SIZE(leafW);
+    if (!granted.created || !S_ISDIR(dirs[3].before.stat.st_mode))
+    {
+        set_error( STATUS_FILE_LOCK_CONFLICT );
+        goto failed;
+    }
+    if (!capture_package_file_identity( dirs[3].unix_fd, &dirs[3].before ) ||
+        !set_package_drive_path( &drive, path, length ) ||
+        !verify_package_drive_locator( &drive, &dirs[3], &dirs[2], &identity->drive, NULL )) goto failed;
+    for (i = ARRAY_SIZE(dirs); i; --i)
+        if (!sync_package_directory( dirs[i - 1].unix_fd )) goto failed;
+    identity->profile = dirs[0].before.identity;
+    identity->packages = dirs[1].before.identity;
+    identity->family = dirs[2].before.identity;
+    identity->leaf = dirs[3].before.identity;
+    status = STATUS_SUCCESS;
+    goto done;
+
+unsupported:
+    set_error( STATUS_NOT_SUPPORTED );
+failed:
+    status = get_error();
+    if (!attempted && (status == STATUS_NOT_SUPPORTED || status == STATUS_FILE_LOCK_CONFLICT))
+    {
+        status = STATUS_NOT_SUPPORTED;
+        *declined = true;
+    }
+done:
+    for (i = 0; i < ARRAY_SIZE(fds); ++i)
+    {
+        if (fds[i]) release_object( fds[i] );
+        release_package_file_preparation( &dirs[i] );
+    }
+    return status;
+#else
+    *declined = true;
+    return STATUS_NOT_SUPPORTED;
+#endif
+}
 void release_package_file_tree( struct package_file_tree *tree )
 {
     unsigned int i;
