@@ -633,8 +633,8 @@ static HRESULT check_block(IXmlReader *reader, BCRYPT_ALG_HANDLE alg, const BYTE
         else if (SUCCEEDED(hr = close_leaf(reader, invalid)))
         {
             hr = appx_check_block_hash(alg, data, size, expected);
-            /* Preserve the outer manifest verifier's BCrypt error mapping. */
-            if (hr == E_OUTOFMEMORY) hr = E_FAIL;
+            /* Preserve the legacy manifest-only BCrypt error mapping. */
+            if (!block && hr == E_OUTOFMEMORY) hr = E_FAIL;
             if (SUCCEEDED(hr) && block)
             {
                 memcpy(block->digest, expected, sizeof(expected));
@@ -714,6 +714,7 @@ static HRESULT check_block_map(IXmlReader *reader, const BYTE *data, UINT length
     static const HRESULT invalid = APPX_E_INVALID_BLOCKMAP;
     BCRYPT_ALG_HANDLE alg;
     XmlNodeType node;
+    NTSTATUS status;
     HRESULT hr;
 
     if (FAILED(hr = read_block_map_root(reader))) return hr;
@@ -721,7 +722,8 @@ static HRESULT check_block_map(IXmlReader *reader, const BYTE *data, UINT length
     if ((hr = next_node(reader, &node, invalid)) != S_OK) return FAILED(hr) ? hr : invalid;
     if (node != XmlNodeType_Element || !element_is(reader, block_map_ns, L"File")) return invalid;
 
-    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, NULL, 0)) return E_FAIL;
+    if ((status = BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, NULL, 0)))
+        return map ? appx_block_crypto_failure(status) : E_FAIL;
     hr = check_manifest_file(reader, alg, block_map_ns, data, length, header_size, map);
     BCryptCloseAlgorithmProvider(alg, 0);
     if (FAILED(hr)) return hr;
