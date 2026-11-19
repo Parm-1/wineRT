@@ -22,6 +22,7 @@ SOURCES = \
 	appcompatapi.h \
 	appmgmt.h \
 	appmodel.h \
+	appxpackaging.idl \
 	appnotify.h \
 	asferr.h \
 	asptlb.idl \
@@ -1148,6 +1149,7 @@ SOURCES = \
 	wine/nsi.h \
 	wine/opengl_driver.h \
 	wine/orpc.idl \
+	wine/package_identity.h \
 	wine/plugplay.idl \
 	wine/rbtree.h \
 	wine/schrpc.idl \

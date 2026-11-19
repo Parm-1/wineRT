@@ -20,7 +20,7 @@
 
 #include "private.h"
 #include "appmodel.h"
-#include "bcrypt.h"
+#include "wine/package_identity.h"
 #include "shlwapi.h"
 #include "winternl.h"
 #include "xmllite.h"
@@ -1024,27 +1024,6 @@ static HRESULT read_manifest( IXmlReader *reader, struct manifest *manifest, HRE
     return S_OK;
 }
 
-static HRESULT publisher_id( const WCHAR *publisher, WCHAR *id )
-{
-    static const WCHAR alphabet[] = L"0123456789abcdefghjkmnpqrstvwxyz";
-    BCRYPT_ALG_HANDLE algorithm;
-    unsigned char hash[32];
-    UINT64 bits = 0;
-    NTSTATUS status;
-    UINT i;
-
-    if ((status = BCryptOpenAlgorithmProvider( &algorithm, BCRYPT_SHA256_ALGORITHM, NULL, 0 )))
-        return HRESULT_FROM_NT( status );
-    status = BCryptHash( algorithm, NULL, 0, (BYTE *)publisher, wcslen( publisher ) * sizeof(WCHAR), hash, sizeof(hash) );
-    BCryptCloseAlgorithmProvider( algorithm, 0 );
-    if (status) return HRESULT_FROM_NT( status );
-    for (i = 0; i < 8; ++i) bits = (bits << 8) | hash[i];
-    for (i = 0; i < 12; ++i) id[i] = alphabet[(bits >> (59 - 5 * i)) & 31];
-    id[12] = alphabet[(bits & 15) << 1];
-    id[13] = 0;
-    return S_OK;
-}
-
 static UINT32 append_string( struct wine_package_data *data, UINT32 *offset, const WCHAR *str )
 {
     UINT32 result = *offset, size = (wcslen( str ) + 1) * sizeof(WCHAR);
@@ -1078,7 +1057,7 @@ HRESULT package_manifest_read_stream( IStream *stream, const WCHAR *path, WCHAR 
         SUCCEEDED(hr = IXmlReader_SetInput( reader, (IUnknown *)stream )))
         hr = read_manifest( reader, &manifest, extended_error );
     if (reader) IXmlReader_Release( reader );
-    if (FAILED(hr) || FAILED(hr = publisher_id( manifest.publisher, id ))) goto done;
+    if (FAILED(hr) || FAILED(hr = wine_package_publisher_id( manifest.publisher, id ))) goto done;
 
     swprintf( fullname, ARRAY_SIZE(fullname), L"%s_%u.%u.%u.%u_%s_%s_%s", manifest.name,
               manifest.version.Major, manifest.version.Minor, manifest.version.Build, manifest.version.Revision,

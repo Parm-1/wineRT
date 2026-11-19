@@ -1,0 +1,5 @@
+TESTDLL = appxpackaging.dll
+IMPORTS = ole32 shlwapi
+
+SOURCES = \
+	bundle.c

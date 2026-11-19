@@ -1,0 +1,9 @@
+MODULE = appxpackaging.dll
+IMPORTS = bcrypt ole32 xmllite uuid
+
+SOURCES = \
+	appxpackaging_classes.idl \
+	bundle.c \
+	main.c \
+	manifest.c \
+	stream.c
