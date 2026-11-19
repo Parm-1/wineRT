@@ -146,6 +146,32 @@ static struct key_value *find_value( const struct key *key, struct unicode_str n
 
 #define APPX_HIVE_PREFIX  ";; Wine-AppX-"
 #define APPX_HIVE_COMMENT APPX_HIVE_PREFIX "Recovery"
+#define LOCALSTATE_HIVE_PREFIX ";; Wine-LocalState-"
+#define LOCALSTATE_HIVE_COMMENT LOCALSTATE_HIVE_PREFIX "Provenance"
+#define LOCALSTATE_MAX_RECORDS 256
+
+/* Provenance describes an exclusive creation in the checked transaction
+ * of this user hive. It cannot authenticate direct edits to a prefix. */
+struct localstate_record
+{
+    WCHAR profile[MAX_PATH];
+    WCHAR family[PACKAGE_FAMILY_NAME_MAX_LENGTH + 1];
+    WCHAR reserved;
+    struct package_localstate_identity identity;
+};
+C_ASSERT( sizeof(WCHAR) == 2 && sizeof(struct package_file_identity) == 148 );
+C_ASSERT( offsetof(struct localstate_record, identity) == 652 && sizeof(struct localstate_record) == 1392 );
+
+struct checked_hive_format
+{
+    const char *prefix, *comment;
+    data_size_t limit;
+};
+
+static const struct checked_hive_format appx_hive_format =
+    {APPX_HIVE_PREFIX, APPX_HIVE_COMMENT, APPX_RECOVERY_MAX_BYTES};
+static const struct checked_hive_format localstate_hive_format =
+    {LOCALSTATE_HIVE_PREFIX, LOCALSTATE_HIVE_COMMENT, LOCALSTATE_MAX_RECORDS * sizeof(struct localstate_record)};
 
 enum appx_hive_state
 {
@@ -173,6 +199,7 @@ struct save_branch_info
     bool         checked_adopted;
     bool         sync_pending;
     struct appx_hive_record appx_record;
+    struct appx_hive_record localstate_record;
 };
 
 #define MAX_SAVE_BRANCH_INFO 3
@@ -1704,8 +1731,8 @@ static int get_prefix_len( struct key *key, const char *name, struct file_load_i
  * Comments keep it out of registry import. Read it with exact byte counts so
  * NUL, short reads and overlong lines cannot be mistaken for a complete record. */
 #define APPX_HIVE_HEADER  " 1 "
-#define APPX_HIVE_DATA    APPX_HIVE_COMMENT " + "
-#define APPX_HIVE_END     APPX_HIVE_COMMENT " end\n"
+#define APPX_HIVE_DATA    " + "
+#define APPX_HIVE_END     " end\n"
 #define APPX_HIVE_CHUNK   64
 
 static int appx_hive_hex_digit( char digit )
@@ -1715,11 +1742,13 @@ static int appx_hive_hex_digit( char digit )
     return -1;
 }
 
-static bool load_appx_hive_record( FILE *file, struct appx_hive_record *record )
+static bool load_checked_hive_record( FILE *file, struct appx_hive_record *record,
+                                      const struct checked_hive_format *format )
 {
-    char line[sizeof(APPX_HIVE_DATA) + APPX_HIVE_CHUNK * 2];
-    const size_t prefix = sizeof(APPX_HIVE_COMMENT) - 1, header = sizeof(APPX_HIVE_HEADER) - 1;
-    const size_t data_prefix = sizeof(APPX_HIVE_DATA) - 1;
+    char line[sizeof(LOCALSTATE_HIVE_COMMENT APPX_HIVE_DATA) + APPX_HIVE_CHUNK * 2];
+    const size_t prefix = strlen( format->prefix ), comment = strlen( format->comment );
+    const size_t header = sizeof(APPX_HIVE_HEADER) - 1;
+    const size_t data_prefix = comment + sizeof(APPX_HIVE_DATA) - 1;
     data_size_t size = 0, offset, count, i;
     unsigned char *data = NULL;
     fpos_t pos;
@@ -1727,13 +1756,13 @@ static bool load_appx_hive_record( FILE *file, struct appx_hive_record *record )
     int high, low;
 
     if (fgetpos( file, &pos )) return false;
-    len = fread( line, 1, prefix, file );
+    len = fread( line, 1, comment, file );
     if (ferror( file )) return false;
-    if (len < sizeof(APPX_HIVE_PREFIX) - 1 || memcmp( line, APPX_HIVE_PREFIX, sizeof(APPX_HIVE_PREFIX) - 1 ))
+    if (len < prefix || memcmp( line, format->prefix, prefix ))
         return !fsetpos( file, &pos );
 
     record->state = APPX_HIVE_MALFORMED;
-    if (len != prefix || memcmp( line, APPX_HIVE_COMMENT, prefix )) return false;
+    if (len != comment || memcmp( line, format->comment, comment )) return false;
     len = header + 8 + 1;
     if (fread( line, 1, len, file ) != len ||
         memcmp( line, APPX_HIVE_HEADER, header ) || line[len - 1] != '\n') return false;
@@ -1742,7 +1771,7 @@ static bool load_appx_hive_record( FILE *file, struct appx_hive_record *record )
         if ((low = appx_hive_hex_digit( line[header + i] )) < 0) return false;
         size = (size << 4) | low;
     }
-    if (size > APPX_RECOVERY_MAX_BYTES) return false;
+    if (size > format->limit) return false;
     if (size && !(data = mem_alloc( size ))) return false;
 
     for (offset = 0; offset < size; offset += count)
@@ -1750,7 +1779,9 @@ static bool load_appx_hive_record( FILE *file, struct appx_hive_record *record )
         count = min( APPX_HIVE_CHUNK, size - offset );
         len = data_prefix + count * 2 + 1;
         if (fread( line, 1, len, file ) != len ||
-            memcmp( line, APPX_HIVE_DATA, data_prefix ) || line[len - 1] != '\n') goto malformed;
+            memcmp( line, format->comment, comment ) ||
+            memcmp( line + comment, APPX_HIVE_DATA, sizeof(APPX_HIVE_DATA) - 1 ) ||
+            line[len - 1] != '\n') goto malformed;
         for (i = 0; i < count; ++i)
         {
             high = appx_hive_hex_digit( line[data_prefix + i * 2] );
@@ -1759,8 +1790,9 @@ static bool load_appx_hive_record( FILE *file, struct appx_hive_record *record )
             data[offset + i] = (high << 4) | low;
         }
     }
-    len = sizeof(APPX_HIVE_END) - 1;
-    if (fread( line, 1, len, file ) != len || memcmp( line, APPX_HIVE_END, len )) goto malformed;
+    len = comment + sizeof(APPX_HIVE_END) - 1;
+    if (fread( line, 1, len, file ) != len || memcmp( line, format->comment, comment ) ||
+        memcmp( line + comment, APPX_HIVE_END, sizeof(APPX_HIVE_END) - 1 )) goto malformed;
 
     record->state = APPX_HIVE_ADOPTED;
     record->size = size;
@@ -1772,14 +1804,15 @@ malformed:
     return false;
 }
 
-static void save_appx_hive_record( FILE *file, const struct appx_hive_record *record )
+static void save_checked_hive_record( FILE *file, const struct appx_hive_record *record,
+                                      const struct checked_hive_format *format )
 {
     static const char hex[] = "0123456789abcdef";
     char line[APPX_HIVE_CHUNK * 2 + 1];
     data_size_t offset, count, i;
 
     if (!record || record->state != APPX_HIVE_ADOPTED) return;
-    fprintf( file, APPX_HIVE_COMMENT APPX_HIVE_HEADER "%08x\n", record->size );
+    fprintf( file, "%s" APPX_HIVE_HEADER "%08x\n", format->comment, record->size );
     for (offset = 0; offset < record->size && !ferror( file ); offset += count)
     {
         count = min( APPX_HIVE_CHUNK, record->size - offset );
@@ -1789,16 +1822,92 @@ static void save_appx_hive_record( FILE *file, const struct appx_hive_record *re
             line[i * 2 + 1] = hex[record->data[offset + i] & 15];
         }
         line[count * 2] = '\n';
+        fputs( format->comment, file );
         fputs( APPX_HIVE_DATA, file );
         fwrite( line, 1, count * 2 + 1, file );
     }
+    fputs( format->comment, file );
     fputs( APPX_HIVE_END, file );
+}
+
+static const WCHAR localstate_users[] = {'C',':','\\','u','s','e','r','s','\\'};
+static const WCHAR localstate_default[] = {'\\','A','p','p','D','a','t','a','\\','L','o','c','a','l'};
+
+static size_t localstate_string_length( const WCHAR *string, size_t capacity )
+{
+    size_t end = 0, i;
+
+    while (end < capacity && string[end]) ++end;
+    if (end == capacity) return 0;
+    for (i = end + 1; i < capacity; ++i) if (string[i]) return 0;
+    return end;
+}
+
+static bool valid_localstate_userprofile( const WCHAR *profile, size_t length )
+{
+    size_t i;
+
+    if (length <= ARRAY_SIZE(localstate_users) ||
+        memicmp_strW( profile, localstate_users, sizeof(localstate_users) ) ||
+        profile[length - 1] == '.' || profile[length - 1] == ' ') return false;
+    for (i = ARRAY_SIZE(localstate_users); i < length; ++i)
+        if (profile[i] < ' ' || profile[i] > '~' || strchr( "\\/\"*:<>?|", profile[i] )) return false;
+    return true;
+}
+
+static bool valid_localstate_provenance( const struct appx_hive_record *data )
+{
+    const struct localstate_record *records = (const struct localstate_record *)data->data;
+    const struct localstate_record *record;
+    unsigned int i, j;
+    size_t profile, family, name_len;
+
+    if (data->state == APPX_HIVE_LEGACY) return !data->size && !data->data;
+    if (data->state != APPX_HIVE_ADOPTED || !data->size || !data->data ||
+        data->size > localstate_hive_format.limit || data->size % sizeof(*records)) return false;
+    for (i = 0; i < data->size / sizeof(*records); ++i)
+    {
+        WCHAR name[PACKAGE_NAME_MAX_LENGTH + 1];
+        const struct package_file_identity *id[5];
+
+        record = &records[i];
+        id[0] = &record->identity.drive;
+        id[1] = &record->identity.profile;
+        id[2] = &record->identity.packages;
+        id[3] = &record->identity.family;
+        id[4] = &record->identity.leaf;
+        profile = localstate_string_length( record->profile, ARRAY_SIZE(record->profile) );
+        family = localstate_string_length( record->family, ARRAY_SIZE(record->family) );
+        if (record->reserved || profile <= ARRAY_SIZE(localstate_default) ||
+            !valid_localstate_userprofile( record->profile, profile - ARRAY_SIZE(localstate_default) ) ||
+            memicmp_strW( record->profile + profile - ARRAY_SIZE(localstate_default),
+                          localstate_default, sizeof(localstate_default) ) ||
+            family <= PACKAGE_PUBLISHERID_MAX_LENGTH + 1) return false;
+        name_len = family - PACKAGE_PUBLISHERID_MAX_LENGTH - 1;
+        if (name_len > PACKAGE_NAME_MAX_LENGTH || record->family[name_len] != '_') return false;
+        memcpy( name, record->family, name_len * sizeof(WCHAR) );
+        name[name_len] = 0;
+        if (!wine_package_valid_string( name, PACKAGE_NAME_MIN_LENGTH, PACKAGE_NAME_MAX_LENGTH ) ||
+            !wine_package_valid_publisher_id( record->family + name_len + 1 )) return false;
+        for (j = 0; j < ARRAY_SIZE(id); ++j)
+            if (!valid_package_file_drive_anchor( id[j] ) || id[j]->fs_type != id[0]->fs_type ||
+                memcmp( id[j]->fsid, id[0]->fsid, sizeof(id[j]->fsid) )) return false;
+        for (j = 0; j < i; ++j)
+            if (wine_package_names_equal( record->family, records[j].family )) return false;
+    }
+    return true;
+}
+
+static void reject_localstate_provenance( struct appx_hive_record *record )
+{
+    free( record->data );
+    *record = (struct appx_hive_record){.state = APPX_HIVE_MALFORMED};
 }
 
 /* load all the keys from the input file */
 /* prefix_len is the number of key name prefixes to skip, or -1 for autodetection */
 static bool load_keys( struct key *key, const char *filename, FILE *f, int prefix_len,
-                       struct appx_hive_record *appx_record )
+                       struct appx_hive_record *appx_record, struct appx_hive_record *localstate )
 {
     struct key *subkey = NULL;
     struct file_load_info info;
@@ -1828,9 +1937,27 @@ static bool load_keys( struct key *key, const char *filename, FILE *f, int prefi
 
     if (appx_record)
     {
-        if (!load_appx_hive_record( f, appx_record )) goto done;
+        unsigned int saved_error = get_error();
+        fpos_t localstate_pos;
+
+        if (!load_checked_hive_record( f, appx_record, &appx_hive_format )) goto done;
         if (appx_record->state == APPX_HIVE_ADOPTED)
             info.line += 2 + (appx_record->size + APPX_HIVE_CHUNK - 1) / APPX_HIVE_CHUNK;
+        /* If the optional envelope cannot be decoded, replay it as ordinary
+         * comments. The decoder may have read past the last comment. */
+        if (fgetpos( f, &localstate_pos )) goto done;
+        if (!load_checked_hive_record( f, localstate, &localstate_hive_format ))
+        {
+            if (ferror( f ) || fsetpos( f, &localstate_pos )) goto done;
+            reject_localstate_provenance( localstate );
+            set_error( saved_error );
+        }
+        else if (localstate->state == APPX_HIVE_ADOPTED)
+        {
+            info.line += 2 + (localstate->size + APPX_HIVE_CHUNK - 1) / APPX_HIVE_CHUNK;
+            if (appx_record->state != APPX_HIVE_ADOPTED || !valid_localstate_provenance( localstate ))
+                reject_localstate_provenance( localstate );
+        }
     }
     while ((ret = read_next_line( &info )) == 1)
     {
@@ -1876,6 +2003,8 @@ static bool load_keys( struct key *key, const char *filename, FILE *f, int prefi
                 appx_record->state = APPX_HIVE_MALFORMED;
                 goto done;
             }
+            if (localstate && !strncmp( p, LOCALSTATE_HIVE_PREFIX, sizeof(LOCALSTATE_HIVE_PREFIX) - 1 ))
+                reject_localstate_provenance( localstate );
             break;
         case 0:     /* empty line */
             break;
@@ -1900,6 +2029,8 @@ static bool load_keys( struct key *key, const char *filename, FILE *f, int prefi
         free( appx_record->data );
         *appx_record = (struct appx_hive_record){.state = APPX_HIVE_MALFORMED};
     }
+    if (localstate && !(valid && complete) && localstate->state != APPX_HIVE_LEGACY)
+        reject_localstate_provenance( localstate );
     return valid && complete;
 }
 
@@ -1917,7 +2048,7 @@ static void load_registry( struct key *key, obj_handle_t handle )
         FILE *f = fdopen( fd, "r" );
         if (f)
         {
-            load_keys( key, NULL, f, -1, NULL );
+            load_keys( key, NULL, f, -1, NULL, NULL );
             fclose( f );
         }
         else file_set_error();
@@ -1930,6 +2061,7 @@ static int load_init_registry_from_file( const char *filename, struct key *key )
     bool user_hive = !strcmp( filename, "user.reg" ), admitted = false, loaded = false;
     struct save_branch_info *branch;
     struct appx_hive_record appx_record = {0};
+    struct appx_hive_record localstate = {0};
     struct stat before, opened, after;
     struct key *recovery;
     int target = -1, index;
@@ -1940,13 +2072,15 @@ static int load_init_registry_from_file( const char *filename, struct key *key )
     {
         bool ordinary = target == 1 && !fstat( fileno(f), &opened ) && S_ISREG(opened.st_mode) &&
                         opened.st_nlink == 1 && before.st_dev == opened.st_dev && before.st_ino == opened.st_ino;
-        bool valid = load_keys( key, filename, f, 0, user_hive ? &appx_record : NULL );
+        bool valid = load_keys( key, filename, f, 0, user_hive ? &appx_record : NULL,
+                                user_hive ? &localstate : NULL );
 
         if (fclose( f )) valid = false;
         if (get_error() == STATUS_NOT_REGISTRY_FILE)
         {
             fprintf( stderr, "%s is not a valid registry file\n", filename );
             free( appx_record.data );
+            free( localstate.data );
             return 1;
         }
         loaded = valid;
@@ -1976,7 +2110,10 @@ static int load_init_registry_from_file( const char *filename, struct key *key )
             free( appx_record.data );
             appx_record = (struct appx_hive_record){.state = APPX_HIVE_MALFORMED};
         }
+        if (!admitted && localstate.state != APPX_HIVE_LEGACY)
+            reject_localstate_provenance( &localstate );
         branch->appx_record = appx_record;
+        branch->localstate_record = localstate;
         branch->checked_adopted = recovery || appx_record.state != APPX_HIVE_LEGACY;
         branch->checked_admitted = admitted && (appx_record.state == APPX_HIVE_ADOPTED ||
             (!recovery || !(recovery->flags & (KEY_VOLATILE | KEY_DELETED | KEY_SYMLINK | KEY_PREDEF))));
@@ -2180,10 +2317,14 @@ void init_registry(void)
 
 /* save a registry branch to a file */
 static void save_all_subkeys( struct key *key, FILE *f, bool exact_keys,
-                              const struct appx_hive_record *appx_record )
+                              const struct save_branch_info *branch )
 {
     fprintf( f, "WINE REGISTRY Version 2\n" );
-    save_appx_hive_record( f, appx_record );
+    if (branch)
+    {
+        save_checked_hive_record( f, &branch->appx_record, &appx_hive_format );
+        save_checked_hive_record( f, &branch->localstate_record, &localstate_hive_format );
+    }
     fprintf( f, ";; All keys relative to " );
     dump_path( key, NULL, f );
     fprintf( f, "\n" );
@@ -2239,6 +2380,7 @@ static enum registry_publication save_branch_checked( const struct save_branch_i
 {
     struct stat before, after;
     const struct appx_hive_record *record = &branch->appx_record;
+    const struct appx_hive_record *localstate = &branch->localstate_record;
     const char *name = branch->filename;
     unsigned int count;
     char tmp[48];
@@ -2248,7 +2390,11 @@ static enum registry_publication save_branch_checked( const struct save_branch_i
     if (record->state == APPX_HIVE_MALFORMED || record->size > APPX_RECOVERY_MAX_BYTES ||
         (record->state == APPX_HIVE_ADOPTED ? strcmp( name, "user.reg" )
                                           : record->state != APPX_HIVE_LEGACY || record->size) ||
-        (!!record->size != !!record->data))
+        (!!record->size != !!record->data) || localstate->size > localstate_hive_format.limit ||
+        (localstate->state == APPX_HIVE_ADOPTED ? record->state != APPX_HIVE_ADOPTED || !localstate->size
+                                              : (localstate->state != APPX_HIVE_LEGACY &&
+                                                 localstate->state != APPX_HIVE_MALFORMED) || localstate->size) ||
+        (!!localstate->size != !!localstate->data))
     {
         errno = EINVAL;
         return REGISTRY_UNPUBLISHED;
@@ -2284,7 +2430,7 @@ static enum registry_publication save_branch_checked( const struct save_branch_i
     }
 
     errno = 0;
-    save_all_subkeys( branch->key, file, true, record );
+    save_all_subkeys( branch->key, file, true, branch );
     error = ferror( file ) ? (errno ? errno : EIO) : 0;
     if (!error && fflush( file ) == EOF) error = errno;
     if (!error && sync_registry_fd( fd ) == -1) error = errno;
@@ -3193,9 +3339,11 @@ static void finish_appx_keys( struct appx_created_keys *created, enum registry_p
  * branch even when the directory sync subsequently fails. */
 static NTSTATUS publish_appx_hive_record( struct save_branch_info *branch, const struct registry_value_change *changes,
                                           unsigned int count, struct appx_hive_record *next,
+                                          struct appx_hive_record *localstate,
                                           enum registry_publication *publication )
 {
     struct appx_hive_record old = branch->appx_record;
+    struct appx_hive_record old_localstate = branch->localstate_record;
     struct staged_value_change staged = {0};
     struct staged_catalog_entry *entries = NULL;
     struct key *legacy;
@@ -3226,17 +3374,24 @@ static NTSTATUS publish_appx_hive_record( struct save_branch_info *branch, const
         if (status) goto done;
     }
 
+    if (localstate) branch->localstate_record = *localstate;
     branch->appx_record = *next;
     swap_staged_value( &staged );
     *publication = publish_checked_branch( branch );
     error = errno;
     if (*publication == REGISTRY_UNPUBLISHED)
     {
+        branch->localstate_record = old_localstate;
         branch->appx_record = old;
         swap_staged_value( &staged );
     }
     else
     {
+        if (localstate)
+        {
+            *localstate = (struct appx_hive_record){0};
+            free( old_localstate.data );
+        }
         *next = (struct appx_hive_record){0};
         free( old.data );
         if (staged.key) touch_key( staged.key, REG_NOTIFY_CHANGE_LAST_SET );
@@ -3505,11 +3660,125 @@ static NTSTATUS compare_appx_file_catalog( struct key *user, const struct wine_a
     return STATUS_SUCCESS;
 }
 
+static bool read_localstate_setting( struct key *user, const struct unicode_str *path, unsigned int count,
+                                     struct unicode_str name, bool volatile_key, const struct key_value **value )
+{
+    unsigned int access = KEY_QUERY_VALUE;
+    struct key *key = user;
+    unsigned int i;
+    int index;
+
+    *value = NULL;
+    for (i = 0; i < count; ++i)
+    {
+        if (!(key = find_subkey( key, path[i], &index ))) return true;
+        if (key->flags & (KEY_DELETED | KEY_PREDEF | KEY_SYMLINK)) return false;
+        if ((key->flags & KEY_VOLATILE) && !(volatile_key && i == count - 1)) return false;
+    }
+    if (!check_object_access( NULL, &key->obj, &access )) return false;
+    *value = find_value( key, name, &index );
+    return true;
+}
+
+/* Independently qualify Wine's ordinary local profile. The PE resolver
+ * handles all other redirects normally, without producing a proof. */
+static bool get_localstate_profile( struct key *user, WCHAR profile[MAX_PATH] )
+{
+    static const WCHAR volatileW[] = {'V','o','l','a','t','i','l','e',' ','E','n','v','i','r','o','n','m','e','n','t'};
+    static const WCHAR profileW[] = {'U','S','E','R','P','R','O','F','I','L','E'};
+    static const WCHAR microsoftW[] = {'M','i','c','r','o','s','o','f','t'};
+    static const WCHAR windowsW[] = {'W','i','n','d','o','w','s'};
+    static const WCHAR currentW[] = {'C','u','r','r','e','n','t','V','e','r','s','i','o','n'};
+    static const WCHAR explorerW[] = {'E','x','p','l','o','r','e','r'};
+    static const WCHAR foldersW[] = {'U','s','e','r',' ','S','h','e','l','l',' ','F','o','l','d','e','r','s'};
+    static const WCHAR appdataW[] = {'L','o','c','a','l',' ','A','p','p','D','a','t','a'};
+    static const WCHAR defaultW[] = {'%','U','S','E','R','P','R','O','F','I','L','E','%',
+                                   '\\','A','p','p','D','a','t','a','\\','L','o','c','a','l',0};
+    static const struct unicode_str volatile_path[] = {{volatileW, sizeof(volatileW)}};
+    static const struct unicode_str shell_path[] =
+    {
+        {appx_softwareW, sizeof(appx_softwareW)}, {microsoftW, sizeof(microsoftW)}, {windowsW, sizeof(windowsW)},
+        {currentW, sizeof(currentW)}, {explorerW, sizeof(explorerW)}, {foldersW, sizeof(foldersW)},
+    };
+    const struct key_value *value;
+    size_t chars, length;
+
+    if (!read_localstate_setting( user, volatile_path, ARRAY_SIZE(volatile_path),
+                                  (struct unicode_str){profileW, sizeof(profileW)}, true, &value ) ||
+        !value || value->type != REG_SZ || value->len % sizeof(WCHAR) ||
+        (chars = value->len / sizeof(WCHAR)) > MAX_PATH - ARRAY_SIZE(localstate_default)) return false;
+    length = localstate_string_length( value->data, chars );
+    if (length != chars - 1 || !valid_localstate_userprofile( value->data, length )) return false;
+    memcpy( profile, value->data, length * sizeof(WCHAR) );
+    memcpy( profile + length, localstate_default, sizeof(localstate_default) );
+    length += ARRAY_SIZE(localstate_default);
+    if (!read_localstate_setting( user, shell_path, ARRAY_SIZE(shell_path),
+                                  (struct unicode_str){appdataW, sizeof(appdataW)}, false, &value )) return false;
+    if (!value) return true;
+    if (value->type == REG_EXPAND_SZ && value->len == sizeof(defaultW) &&
+        !memicmp_strW( value->data, defaultW, sizeof(defaultW) )) return true;
+    if (value->type != REG_SZ || value->len != (length + 1) * sizeof(WCHAR) ||
+        memicmp_strW( value->data, profile, value->len )) return false;
+    /* Preserve the user's actual spelling for exact Unix lookup. */
+    memcpy( profile, value->data, value->len );
+    return true;
+}
+
+static NTSTATUS prepare_localstate_provenance( struct save_branch_info *branch, const struct package_file_tree *tree,
+                                              const struct wine_package_data *target, const obj_handle_t handles[3],
+                                              struct appx_hive_record *next, bool *declined )
+{
+    const struct appx_hive_record *old = &branch->localstate_record;
+    struct localstate_record record = {0}, *records;
+    unsigned int count = old->size / sizeof(record), i;
+    size_t length;
+    PACKAGE_ID id;
+    NTSTATUS status;
+
+#if defined(WORDS_BIGENDIAN)
+    *declined = true;
+    return STATUS_NOT_SUPPORTED;
+#endif
+    wine_package_fill_id( target, &id );
+    length = wine_package_strlen( id.name );
+    memcpy( record.family, id.name, length * sizeof(WCHAR) );
+    record.family[length++] = '_';
+    memcpy( record.family + length, id.publisherId, PACKAGE_PUBLISHERID_MAX_LENGTH * sizeof(WCHAR) );
+    records = (struct localstate_record *)old->data;
+    for (i = 0; i < count; ++i)
+        if (wine_package_names_equal( record.family, records[i].family )) break;
+    /* Skip proof creation for this server lifetime after rejecting optional
+     * metadata. A normal snapshot drops the invalid envelope; a later server
+     * may still record only directories it creates afresh. */
+    if (old->state == APPX_HIVE_MALFORMED || (i == count && count == LOCALSTATE_MAX_RECORDS) ||
+        !get_localstate_profile( branch->key, record.profile ))
+    {
+        *declined = true;
+        return STATUS_NOT_SUPPORTED;
+    }
+    if (i == count) ++count;
+    if (!(records = mem_alloc( count * sizeof(*records) ))) return STATUS_NO_MEMORY;
+    if (old->size) memcpy( records, old->data, old->size );
+    status = create_package_localstate( tree,
+                  (struct unicode_str){record.profile, wine_package_strlen(record.profile) * sizeof(WCHAR)},
+                  (struct unicode_str){record.family, (length + PACKAGE_PUBLISHERID_MAX_LENGTH) * sizeof(WCHAR)},
+                  handles, &record.identity, declined );
+    if (!status)
+    {
+        records[i] = record;
+        *next = (struct appx_hive_record){APPX_HIVE_ADOPTED, count * sizeof(*records), (unsigned char *)records};
+    }
+    else free( records );
+    return status;
+}
+
 static NTSTATUS execute_appx_file_plan( struct save_branch_info *branch, const void *data, data_size_t size,
-                                        data_size_t plan_size, enum registry_publication *publication )
+                                        data_size_t plan_size, const obj_handle_t *localstate_handles,
+                                        bool *declined, enum registry_publication *publication )
 {
     enum registry_publication prepared;
     struct appx_hive_record intent = {0}, clear = {.state = APPX_HIVE_ADOPTED};
+    struct appx_hive_record localstate = {0};
     struct registry_value_change catalog = {0};
     struct wine_appx_recovery_view view;
     struct appx_created_keys created = {0};
@@ -3533,6 +3802,11 @@ static NTSTATUS execute_appx_file_plan( struct save_branch_info *branch, const v
         return STATUS_INVALID_PARAMETER;
     if ((status = compare_appx_file_catalog( branch->key, &view, &catalog, &parent, &depth ))) return status;
     if ((status = get_appx_file_target( &view, &target ))) return status;
+    if (localstate_handles && (!catalog.after.present || wine_package_is_framework( target )))
+    {
+        status = STATUS_INVALID_PARAMETER;
+        goto done;
+    }
     path = wine_package_string( target, target->path );
     if (!(tree = prepare_package_file_tree( data, plan_size, path, wine_package_strlen( path ) )))
     {
@@ -3540,7 +3814,9 @@ static NTSTATUS execute_appx_file_plan( struct save_branch_info *branch, const v
         goto done;
     }
     if ((status = create_appx_file_intent( tree, catalog_data, catalog_size, &intent ))) goto done;
-    if ((status = publish_appx_hive_record( branch, NULL, 0, &intent, &prepared ))) goto done;
+    if (localstate_handles && (status = prepare_localstate_provenance( branch, tree, target, localstate_handles,
+                                                                       &localstate, declined ))) goto done;
+    if ((status = publish_appx_hive_record( branch, NULL, 0, &intent, NULL, &prepared ))) goto done;
     if (prepared != REGISTRY_PUBLISHED_SYNCED)
     {
         status = STATUS_UNSUCCESSFUL;
@@ -3561,12 +3837,13 @@ static NTSTATUS execute_appx_file_plan( struct save_branch_info *branch, const v
         status = get_error();
         goto done;
     }
-    status = publish_appx_hive_record( branch, &catalog, 1, &clear, publication );
+    status = publish_appx_hive_record( branch, &catalog, 1, &clear, localstate.data ? &localstate : NULL, publication );
 
 done:
     finish_appx_keys( &created, *publication );
     if (*publication == REGISTRY_PUBLISHED_SYNCED) make_clean( branch->key );
     if (tree) release_package_file_tree( tree );
+    free( localstate.data );
     free( intent.data );
     free( target );
     return status;
@@ -3737,7 +4014,7 @@ static NTSTATUS execute_appx_file_batch( struct save_branch_info *branch, const 
         goto done;
     }
     if ((status = create_appx_file_batch_intent( edits, trees, count, &intent )) ||
-        (status = publish_appx_hive_record( branch, NULL, 0, &intent, &prepared ))) goto done;
+        (status = publish_appx_hive_record( branch, NULL, 0, &intent, NULL, &prepared ))) goto done;
     if (prepared != REGISTRY_PUBLISHED_SYNCED)
     {
         status = STATUS_UNSUCCESSFUL;
@@ -3755,7 +4032,7 @@ static NTSTATUS execute_appx_file_batch( struct save_branch_info *branch, const 
         status = get_error();
         goto done;
     }
-    status = publish_appx_hive_record( branch, catalog, count, &clear, publication );
+    status = publish_appx_hive_record( branch, catalog, count, &clear, NULL, publication );
 
 done:
     finish_appx_keys( &created, *publication );
@@ -3956,7 +4233,7 @@ static NTSTATUS execute_appx_contained_file_plan( struct save_branch_info *branc
         goto done;
     }
     if ((status = create_appx_contained_file_intent( &header, edits, undo, trees, &intent )) ||
-        (status = publish_appx_hive_record( branch, NULL, 0, &intent, &prepared ))) goto done;
+        (status = publish_appx_hive_record( branch, NULL, 0, &intent, NULL, &prepared ))) goto done;
     if (prepared != REGISTRY_PUBLISHED_SYNCED)
     {
         status = STATUS_UNSUCCESSFUL;
@@ -3967,7 +4244,7 @@ static NTSTATUS execute_appx_contained_file_plan( struct save_branch_info *branc
         status = get_error();
         goto done;
     }
-    status = publish_appx_hive_record( branch, catalog, header.retirement_count, &clear, publication );
+    status = publish_appx_hive_record( branch, catalog, header.retirement_count, &clear, NULL, publication );
 
 done:
     if (held)
@@ -3990,24 +4267,57 @@ done:
 DECL_HANDLER(execute_appx_file_transaction)
 {
     enum registry_publication publication;
+    const unsigned char *data = get_req_data();
+    data_size_t size = get_req_data_size(), plan_size = req->plan_size;
+    struct appx_localstate_plan offer;
+    const obj_handle_t *localstate = NULL;
+    bool declined = false;
     struct save_branch_info *branch;
+    UINT32 version;
     NTSTATUS status;
 
     reply->cookie = APPX_REGISTRY_REPLY_COOKIE;
     reply->publication = APPX_REGISTRY_UNPUBLISHED;
     reply->state = 0;
-    if (get_reply_max_size() || get_req_data_size() > APPX_RECOVERY_MAX_BYTES)
+    if (!get_reply_max_size() && !size && plan_size == APPX_LOCALSTATE_QUERY)
+    {
+        reply->state = APPX_LOCALSTATE_AVAILABLE;
+        return;
+    }
+    if (get_reply_max_size() || size > APPX_RECOVERY_MAX_BYTES)
     {
         set_error( STATUS_INVALID_PARAMETER );
         return;
     }
     if (!(branch = get_appx_file_branch( req->user ))) return;
-    if (req->plan_size)
-        status = execute_appx_file_plan( branch, get_req_data(), get_req_data_size(), req->plan_size, &publication );
-    else if (is_appx_contained_file_frame( get_req_data(), get_req_data_size() ))
-        status = execute_appx_contained_file_plan( branch, get_req_data(), get_req_data_size(), &publication );
-    else status = execute_appx_file_batch( branch, get_req_data(), get_req_data_size(), &publication );
+    if (plan_size && size >= sizeof(version))
+    {
+        memcpy( &version, data, sizeof(version) );
+        if (version == APPX_LOCALSTATE_PLAN)
+        {
+            if (plan_size <= sizeof(offer) || plan_size >= size)
+            {
+                set_error( STATUS_INVALID_PARAMETER );
+                return;
+            }
+            memcpy( &offer, data, sizeof(offer) );
+            if (!offer.handles[0] || !offer.handles[1] || !offer.handles[2])
+            {
+                set_error( STATUS_INVALID_PARAMETER );
+                return;
+            }
+            localstate = offer.handles;
+            plan_size -= sizeof(offer);
+            size -= sizeof(offer);
+            data += sizeof(offer);
+        }
+    }
+    if (plan_size) status = execute_appx_file_plan( branch, data, size, plan_size, localstate, &declined, &publication );
+    else if (is_appx_contained_file_frame( data, size ))
+        status = execute_appx_contained_file_plan( branch, data, size, &publication );
+    else status = execute_appx_file_batch( branch, data, size, &publication );
     appx_file_reply_state( branch, publication, &reply->publication, &reply->state );
+    if (declined) reply->state |= APPX_LOCALSTATE_DECLINED;
     set_error( status );
 }
 
@@ -4374,7 +4684,7 @@ static NTSTATUS rollback_appx_file_plan( struct save_branch_info *branch, const 
     }
     else if (!(contained ? restore_contained_package_file_trees( parcels, count, bindings.entries, bindings.count ) :
                            restore_package_file_trees( parcels, count ))) status = get_error();
-    else status = publish_appx_hive_record( branch, NULL, 0, &clear, publication );
+    else status = publish_appx_hive_record( branch, NULL, 0, &clear, NULL, publication );
 
 done:
     release_appx_file_recovery_bindings( &bindings );

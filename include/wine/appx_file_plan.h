@@ -31,6 +31,20 @@
 #define APPX_FILE_PLAN_DIRECTORY        0x01u
 #define APPX_FILE_PLAN_ENUMERATED       0x02u
 
+/* Optional prefix to a single execute request, counted in plan_size.
+ * The following plan and comparison use their original encodings. */
+#define APPX_LOCALSTATE_PLAN             0x3154534cu /* LST1 */
+#define APPX_LOCALSTATE_QUERY            (~0u)       /* reserved plan_size, no request data */
+#define APPX_LOCALSTATE_AVAILABLE        0x04u        /* capability query reply only */
+#define APPX_LOCALSTATE_DECLINED         0x08u        /* no mutation; use normal provisioning */
+
+struct appx_localstate_plan
+{
+    UINT32 version;
+    obj_handle_t handles[3]; /* profile, Packages, family */
+};
+C_ASSERT( sizeof(struct appx_localstate_plan) == 16 );
+
 /* The plan begins at the aligned start of the request data. A plan header
  * and an optional outside-parent witness precede the entries. Each entry
  * contains its header, relative Unix path bytes (without NUL), comparison
