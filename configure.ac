@@ -1643,10 +1643,11 @@ WINE_NOTICE_WITH(gphoto,[test "$ac_cv_func_gp_port_info_list_new" != "yes"],
 
 
 dnl **** Check for the optional AppX archive backend ****
-WINE_PACKAGE_FLAGS(ARCHIVE,[libarchive],[-larchive],,,
-    [AC_LINK_IFELSE([AC_LANG_PROGRAM([[#include <archive.h>
-#include <archive_entry.h>]],[[archive_read_support_format_zip_seekable(0); archive_entry_pathname_utf8(0);]])],
-        [APPXPACKAGING_UNIXLIB=appxpackaging.so],[ARCHIVE_CFLAGS=""; ARCHIVE_LIBS=""])])
+WINE_PACKAGE_FLAGS(MINIZIP_NG,[minizip-ng],,,,
+    [AC_LINK_IFELSE([AC_LANG_PROGRAM([[#include <stdint.h>
+#include <time.h>
+#include <mz_zip.h>]],[[mz_zip_entry_get_local_info(0, 0);]])],
+        [APPXPACKAGING_UNIXLIB=appxpackaging.so],[MINIZIP_NG_CFLAGS=""; MINIZIP_NG_LIBS=""])])
 AC_SUBST(APPXPACKAGING_UNIXLIB)
 
 dnl **** Check for resolver library ***

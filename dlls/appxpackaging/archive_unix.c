@@ -8,121 +8,336 @@
 #define WIN32_NO_STATUS
 #include "archive_private.h"
 
-#include <archive.h>
-#include <archive_entry.h>
-#include <errno.h>
-#include <stdint.h>
+#include <pthread.h>
+#include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
-enum read_action { match_stored, copy_entry, copy_stored_entry };
+#include <mz.h>
+#include <mz_crypt.h>
+#include <mz_strm.h>
+#include <mz_strm_mem.h>
+#include <mz_zip.h>
 
-static NTSTATUS archive_result(struct archive *reader)
+#define LOCAL_HEADER_SIZE 30
+#define CENTRAL_HEADER_SIZE 46
+#define DESCRIPTOR_SIGNATURE 0x08074b50
+
+struct zip_member
 {
-    return archive_errno(reader) == ENOMEM ? STATUS_NO_MEMORY : STATUS_FILE_CORRUPT_ERROR;
-}
+    const char *name;
+    UINT32 name_size, crc, method, flags;
+    UINT64 header, payload, compressed, size, central;
+};
 
-static NTSTATUS read_blocks(struct archive *reader, const BYTE *stored, BYTE *output, UINT64 size)
+struct zip_catalogue
 {
-    const void *block;
-    UINT64 position = 0;
+    void *stream, *zip;
     size_t count;
-    la_int64_t offset;
-    int result;
+    pthread_mutex_t mutex;
+    struct zip_member members[];
+};
 
-    while ((result = archive_read_data_block(reader, &block, &count, &offset)) == ARCHIVE_OK)
-    {
-        if (offset < 0 || (UINT64)offset != position || count > size - position)
-            return STATUS_FILE_CORRUPT_ERROR;
-        if (!count)
-        {
-            if (position != size) return STATUS_FILE_CORRUPT_ERROR;
-            result = archive_read_data_block(reader, &block, &count, &offset);
-            break;
-        }
-
-        /* A stored block must be backed by this exact extent of the input.
-         * Do not infer storage type merely from equal lengths or contents. */
-        if (stored && block != stored + position) return STATUS_FILE_CORRUPT_ERROR;
-        if (output) memcpy(output + position, block, count);
-        position += count;
-    }
-    if (result != ARCHIVE_EOF || position != size) return archive_result(reader);
-    return STATUS_SUCCESS;
+static UINT32 read_u32(const BYTE *data)
+{
+    return (UINT32)data[0] | (UINT32)data[1] << 8 | (UINT32)data[2] << 16 | (UINT32)data[3] << 24;
 }
 
-static NTSTATUS find_entry(struct archive_request *args, enum read_action action)
+static UINT64 read_u64(const BYTE *data)
 {
-    const BYTE *input = (const BYTE *)(ULONG_PTR)args->input;
-    const char *name = (const char *)(ULONG_PTR)args->name;
-    BYTE *output = (BYTE *)(ULONG_PTR)args->output;
-    struct archive_entry *entry;
-    struct archive *reader;
-    unsigned int matches = 0;
-    NTSTATUS status;
-    UINT64 found_size = 0;
+    return read_u32(data) | (UINT64)read_u32(data + 4) << 32;
+}
+
+static BOOL descriptor_matches(const BYTE *data, UINT64 length, const struct zip_member *member)
+{
+    if (!(member->flags & MZ_ZIP_FLAG_DATA_DESCRIPTOR)) return !length;
+
+    /* Derive width from the next verified record, never by scanning for a
+     * signature or assuming that local extra fields signal ZIP64. */
+    if (length == 16 || length == 24)
+    {
+        if (read_u32(data) != DESCRIPTOR_SIGNATURE) return FALSE;
+        data += 4;
+        length -= 4;
+    }
+    if (length == 12)
+        return read_u32(data) == member->crc && read_u32(data + 4) == member->compressed &&
+               read_u32(data + 8) == member->size;
+    if (length == 20)
+        return read_u32(data) == member->crc && read_u64(data + 4) == member->compressed &&
+               read_u64(data + 12) == member->size;
+    return FALSE;
+}
+
+static int compare_offset(const void *left, const void *right)
+{
+    const struct zip_member *a = left, *b = right;
+    return (a->header > b->header) - (a->header < b->header);
+}
+
+static int compare_name(const void *left, const void *right)
+{
+    const struct zip_member *a = left, *b = right;
+    int order = memcmp(a->name, b->name, min(a->name_size, b->name_size));
+    return order ? order : (a->name_size > b->name_size) - (a->name_size < b->name_size);
+}
+
+static NTSTATUS zip_error(int result)
+{
+    return result == MZ_MEM_ERROR ? STATUS_NO_MEMORY : STATUS_FILE_CORRUPT_ERROR;
+}
+
+static NTSTATUS member_metadata(struct zip_catalogue *catalogue, const BYTE *data, UINT64 size, UINT64 directory,
+                                UINT64 *central_pos, struct zip_member *member)
+{
+    const unsigned int extra_flags = MZ_ZIP_FLAG_UTF8 | MZ_ZIP_FLAG_DATA_DESCRIPTOR;
+    mz_zip_file *central, *local;
+    UINT64 central_size, header_size;
+    NTSTATUS status = STATUS_FILE_CORRUPT_ERROR;
     int result;
 
-    if (!input || !args->input_size || args->input_size > SIZE_MAX || !name || !*name)
-        return STATUS_INVALID_PARAMETER;
-    if (!(reader = archive_read_new())) return STATUS_NO_MEMORY;
-    if (archive_read_support_format_zip_seekable(reader) != ARCHIVE_OK ||
-        archive_read_set_format_option(reader, "zip", "mac-ext", NULL) != ARCHIVE_OK ||
-        archive_read_open_memory(reader, input, args->input_size) != ARCHIVE_OK)
+    if (mz_zip_get_entry(catalogue->zip) != *central_pos ||
+        mz_zip_entry_get_info(catalogue->zip, &central) != MZ_OK ||
+        mz_zip_entry_is_dir(catalogue->zip) != MZ_EXIST_ERROR ||
+        mz_zip_entry_is_symlink(catalogue->zip) != MZ_EXIST_ERROR ||
+        central->disk_number || central->disk_offset < 0 ||
+        !central->filename_size || strlen(central->filename) != central->filename_size ||
+        central->compressed_size < 0 || central->uncompressed_size < 0)
+        return status;
+
+    if (central->compression_method == MZ_COMPRESS_METHOD_STORE)
     {
-        status = archive_result(reader);
+        if (central->compressed_size != central->uncompressed_size || (central->flag & ~extra_flags)) return status;
+    }
+    else if (central->compression_method != MZ_COMPRESS_METHOD_DEFLATE ||
+             (central->flag & ~(extra_flags | MZ_ZIP_FLAG_DEFLATE_MAX | MZ_ZIP_FLAG_DEFLATE_FAST)))
+        return status;
+
+    central_size = CENTRAL_HEADER_SIZE + central->filename_size + central->extrafield_size + central->comment_size;
+    if (*central_pos > size || central_size > size - *central_pos ||
+        memcmp(data + *central_pos + CENTRAL_HEADER_SIZE, central->filename, central->filename_size))
+        return status;
+
+    member->header = central->disk_offset;
+    if (member->header > directory || LOCAL_HEADER_SIZE > directory - member->header ||
+        mz_zip_entry_seek_local_header(catalogue->zip) != MZ_OK ||
+        mz_stream_tell(catalogue->stream) != central->disk_offset)
+        return status;
+
+    if ((result = mz_zip_entry_read_open(catalogue->zip, 0, NULL)) != MZ_OK) return zip_error(result);
+    if (mz_zip_entry_get_local_info(catalogue->zip, &local) != MZ_OK ||
+        central->filename_size != local->filename_size ||
+        memcmp(central->filename, local->filename, local->filename_size) ||
+        central->compression_method != local->compression_method || central->flag != local->flag)
+        goto done;
+
+    if (central->flag & MZ_ZIP_FLAG_DATA_DESCRIPTOR)
+    {
+        if ((local->crc && local->crc != central->crc) ||
+            (local->compressed_size && local->compressed_size != central->compressed_size) ||
+            (local->uncompressed_size && local->uncompressed_size != central->uncompressed_size))
+            goto done;
+    }
+    else if (local->crc != central->crc || local->compressed_size != central->compressed_size ||
+             local->uncompressed_size != central->uncompressed_size)
+        goto done;
+
+    header_size = LOCAL_HEADER_SIZE + local->filename_size + local->extrafield_size;
+    if (header_size > directory - member->header) goto done;
+    member->payload = member->header + header_size;
+    if (central->compressed_size > directory - member->payload ||
+        mz_stream_tell(catalogue->stream) != member->payload ||
+        memcmp(data + member->header + LOCAL_HEADER_SIZE, local->filename, local->filename_size))
+        goto done;
+
+    member->name = (const char *)data + member->header + LOCAL_HEADER_SIZE;
+    member->name_size = local->filename_size;
+    member->crc = central->crc;
+    member->flags = central->flag;
+    member->method = central->compression_method;
+    member->compressed = central->compressed_size;
+    member->size = central->uncompressed_size;
+    member->central = *central_pos;
+    *central_pos += central_size;
+    status = STATUS_SUCCESS;
+
+done:
+    /* This closes a header-only read. Payload verification is separate. */
+    result = mz_zip_entry_read_close(catalogue->zip, NULL, NULL, NULL);
+    return !status && result != MZ_OK ? zip_error(result) : status;
+}
+
+static void close_zip(void *zip, void *stream)
+{
+    if (zip)
+    {
+        mz_zip_close(zip);
+        mz_zip_delete(&zip);
+    }
+    if (!stream) return;
+    if (mz_stream_is_open(stream) == MZ_OK) mz_stream_close(stream);
+    mz_stream_mem_delete(&stream);
+}
+
+static NTSTATUS create_catalogue(const BYTE *data, UINT64 size, struct zip_catalogue **out)
+{
+    struct zip_catalogue *catalogue = NULL;
+    UINT64 entries, position, directory;
+    UINT32 disk;
+    size_t i;
+    int result;
+    NTSTATUS status = STATUS_NO_MEMORY;
+    void *stream = NULL, *zip = NULL;
+
+    *out = NULL;
+    if (!data || !size || size > INT32_MAX) return STATUS_INVALID_PARAMETER;
+    if (!(stream = mz_stream_mem_create()) || !(zip = mz_zip_create())) goto failed;
+    mz_stream_mem_set_buffer(stream, (void *)data, size);
+    if ((result = mz_stream_open(stream, NULL, MZ_OPEN_MODE_READ)) != MZ_OK ||
+        (result = mz_zip_set_recover(zip, 0)) != MZ_OK ||
+        (result = mz_zip_open(zip, stream, MZ_OPEN_MODE_READ)) != MZ_OK)
+    {
+        status = zip_error(result);
+        goto failed;
+    }
+    status = STATUS_FILE_CORRUPT_ERROR;
+    if (mz_zip_get_disk_number_with_cd(zip, &disk) != MZ_OK || disk ||
+        mz_zip_get_number_entry(zip, &entries) != MZ_OK || !entries ||
+        entries > size / (LOCAL_HEADER_SIZE + CENTRAL_HEADER_SIZE) ||
+        entries > (SIZE_MAX - sizeof(*catalogue)) / sizeof(*catalogue->members) ||
+        mz_zip_goto_first_entry(zip) != MZ_OK ||
+        (directory = mz_zip_get_entry(zip)) >= size || !directory)
+        goto failed;
+
+    status = STATUS_NO_MEMORY;
+    catalogue = malloc(sizeof(*catalogue) + entries * sizeof(*catalogue->members));
+    if (!catalogue) goto failed;
+    catalogue->zip = zip;
+    catalogue->stream = stream;
+    catalogue->count = entries;
+    position = directory;
+    for (i = 0; i < catalogue->count; ++i)
+    {
+        if ((status = member_metadata(catalogue, data, size, directory, &position, catalogue->members + i))) goto failed;
+        result = mz_zip_goto_next_entry(zip);
+        if (result != (i + 1 == catalogue->count ? MZ_END_OF_LIST : MZ_OK))
+        {
+            status = zip_error(result);
+            goto failed;
+        }
+    }
+
+    status = STATUS_FILE_CORRUPT_ERROR;
+    qsort(catalogue->members, catalogue->count, sizeof(*catalogue->members), compare_offset);
+    if (catalogue->members[0].header) goto failed;
+    for (i = 0; i < catalogue->count; ++i)
+    {
+        const struct zip_member *member = catalogue->members + i;
+        UINT64 next = i + 1 < catalogue->count ? member[1].header : directory;
+        UINT64 end = member->payload + member->compressed;
+        if (next < end || !descriptor_matches(data + end, next - end, member)) goto failed;
+    }
+
+    qsort(catalogue->members, catalogue->count, sizeof(*catalogue->members), compare_name);
+    for (i = 1; i < catalogue->count; ++i)
+        if (!compare_name(catalogue->members + i - 1, catalogue->members + i)) goto failed;
+
+    status = STATUS_NO_MEMORY;
+    if (pthread_mutex_init(&catalogue->mutex, NULL)) goto failed;
+    *out = catalogue;
+    return STATUS_SUCCESS;
+
+failed:
+    free(catalogue);
+    close_zip(zip, stream);
+    return status;
+}
+
+static NTSTATUS decode_member(struct zip_catalogue *catalogue, const struct zip_member *member, BYTE *output)
+{
+    UINT64 position = 0;
+    UINT32 crc = 0;
+    void *codec;
+    BYTE buffer[16384];
+    int64_t consumed;
+    int result;
+    NTSTATUS status = STATUS_FILE_CORRUPT_ERROR;
+
+    pthread_mutex_lock(&catalogue->mutex);
+    if ((result = mz_zip_goto_entry(catalogue->zip, member->central)) != MZ_OK ||
+        (result = mz_zip_entry_read_open(catalogue->zip, 0, NULL)) != MZ_OK)
+    {
+        status = zip_error(result);
         goto done;
     }
 
-    status = STATUS_OBJECT_NAME_NOT_FOUND;
-    while ((result = archive_read_next_header(reader, &entry)) == ARCHIVE_OK)
+    /* Read through EOF even after filling the stated output. */
+    while ((result = mz_zip_entry_read(catalogue->zip, buffer, sizeof(buffer))) > 0)
     {
-        const char *entry_name = archive_entry_pathname_utf8(entry);
-        const BYTE *stored = NULL;
-        la_int64_t length, position;
-
-        if (!entry_name)
-        {
-            status = STATUS_FILE_CORRUPT_ERROR;
-            goto done;
-        }
-        if (strcmp(entry_name, name)) continue;
-        length = archive_entry_size(entry);
-        if (++matches != 1 || archive_entry_filetype(entry) != AE_IFREG ||
-            archive_entry_is_encrypted(entry) || !archive_entry_size_is_set(entry) ||
-            length <= 0 || (UINT64)length > SIZE_MAX)
-        {
-            status = STATUS_FILE_CORRUPT_ERROR;
-            goto done;
-        }
-        found_size = length;
-
-        if (action != copy_entry)
-        {
-            /* The pinned seekable ZIP reader has consumed the local header
-             * here. The block pointer check below confirms the extent. */
-            position = archive_filter_bytes(reader, 0);
-            if (position < 0 || (UINT64)position > args->input_size || found_size > args->input_size - position ||
-                (action == match_stored && ((UINT64)position != args->offset || found_size != args->size)))
-            {
-                status = STATUS_FILE_CORRUPT_ERROR;
-                goto done;
-            }
-            stored = input + position;
-        }
-        if (action != match_stored && (!output || args->capacity < found_size))
-        {
-            status = STATUS_BUFFER_TOO_SMALL;
-            continue;
-        }
-        if ((status = read_blocks(reader, stored, output, found_size))) goto done;
+        if (result > member->size - position) break;
+        if (output) memcpy(output + position, buffer, result);
+        crc = mz_crypt_crc32_update(crc, buffer, result);
+        position += result;
     }
-    if (result != ARCHIVE_EOF) status = archive_result(reader);
-    if (action != match_stored && (status == STATUS_SUCCESS || status == STATUS_BUFFER_TOO_SMALL))
-        args->size = found_size;
+    if (result == 0 && position == member->size && crc == member->crc &&
+        mz_zip_entry_get_compress_stream(catalogue->zip, &codec) == MZ_OK &&
+        mz_stream_get_prop_int64(codec, MZ_STREAM_PROP_TOTAL_IN, &consumed) == MZ_OK &&
+        consumed == member->compressed && mz_stream_error(catalogue->stream) == MZ_OK)
+        status = STATUS_SUCCESS;
+    result = mz_zip_entry_read_close(catalogue->zip, NULL, NULL, NULL);
+    if (!status && result != MZ_OK) status = zip_error(result);
 
 done:
-    if (archive_read_free(reader) != ARCHIVE_OK && !status) status = STATUS_FILE_CORRUPT_ERROR;
+    pthread_mutex_unlock(&catalogue->mutex);
     return status;
+}
+
+static NTSTATUS open_archive(void *params)
+{
+    struct archive_request *args = params;
+    struct zip_catalogue *catalogue;
+    NTSTATUS status;
+
+    status = create_catalogue((const BYTE *)(ULONG_PTR)args->input, args->input_size, &catalogue);
+    args->catalogue = (ULONG_PTR)catalogue;
+    return status;
+}
+
+static NTSTATUS close_archive(void *params)
+{
+    struct archive_request *args = params;
+    struct zip_catalogue *catalogue = (struct zip_catalogue *)(ULONG_PTR)args->catalogue;
+    close_zip(catalogue->zip, catalogue->stream);
+    pthread_mutex_destroy(&catalogue->mutex);
+    free(catalogue);
+    return STATUS_SUCCESS;
+}
+
+enum read_action { match_stored, copy_entry, copy_stored_entry };
+
+static NTSTATUS find_entry(struct archive_request *args, enum read_action action)
+{
+    struct zip_catalogue *catalogue = (struct zip_catalogue *)(ULONG_PTR)args->catalogue;
+    const char *name = (const char *)(ULONG_PTR)args->name;
+    BYTE *output = (BYTE *)(ULONG_PTR)args->output;
+    struct zip_member key = {0};
+    const struct zip_member *member;
+
+    if (!name || !*name || !catalogue) return STATUS_INVALID_PARAMETER;
+    key.name = name;
+    key.name_size = strlen(name);
+    member = bsearch(&key, catalogue->members, catalogue->count, sizeof(*member), compare_name);
+    if (!member) return STATUS_OBJECT_NAME_NOT_FOUND;
+    if (action != copy_entry && member->method != MZ_COMPRESS_METHOD_STORE) return STATUS_FILE_CORRUPT_ERROR;
+    if (action == match_stored)
+    {
+        if (args->offset != member->payload || args->size != member->size) return STATUS_FILE_CORRUPT_ERROR;
+        return decode_member(catalogue, member, NULL);
+    }
+    args->size = member->size;
+    args->header_size = member->payload - member->header;
+    if (!output || args->capacity < member->size) return STATUS_BUFFER_TOO_SMALL;
+    return decode_member(catalogue, member, output);
 }
 
 static NTSTATUS match_stored_entry(void *args)
@@ -142,16 +357,20 @@ static NTSTATUS read_stored_archive_entry(void *args)
 
 const unixlib_entry_t __wine_unix_call_funcs[] =
 {
+    open_archive,
+    close_archive,
     match_stored_entry,
     read_archive_entry,
     read_stored_archive_entry,
 };
 C_ASSERT(ARRAY_SIZE(__wine_unix_call_funcs) == archive_unix_count);
-C_ASSERT(sizeof(struct archive_request) == 7 * sizeof(UINT64));
+C_ASSERT(sizeof(struct archive_request) == 9 * sizeof(UINT64));
 
 #ifdef _WIN64
 const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
 {
+    open_archive,
+    close_archive,
     match_stored_entry,
     read_archive_entry,
     read_stored_archive_entry,

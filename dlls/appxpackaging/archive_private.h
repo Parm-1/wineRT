@@ -13,10 +13,13 @@ struct archive_request
     UINT64 name;
     UINT64 offset, size;
     UINT64 output, capacity;
+    UINT64 catalogue, header_size;
 };
 
 enum archive_unix_call
 {
+    archive_unix_open,
+    archive_unix_close,
     archive_unix_match_stored,
     archive_unix_read_entry,
     archive_unix_read_stored_entry,
@@ -30,6 +33,7 @@ struct appx_archive
     unixlib_handle_t unixlib;
     BYTE *data;
     SIZE_T size;
+    UINT64 catalogue;
 };
 
 struct appx_archive_range
@@ -45,7 +49,7 @@ enum appx_bundle_part
 };
 
 HRESULT appx_archive_read_bundle_part(const struct appx_archive *archive, enum appx_bundle_part part,
-                                     SIZE_T limit, BYTE **data, SIZE_T *length);
+                                     SIZE_T limit, BYTE **data, SIZE_T *length, UINT *header_size);
 /* Returns owned manifest bytes after the supported footprint checks succeed. */
 HRESULT appx_archive_validate_bundle_footprint(const struct appx_archive *archive, UINT limit,
                                                BYTE **manifest, SIZE_T *length);
