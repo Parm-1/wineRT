@@ -10,8 +10,12 @@
 #include "wincrypt.h"
 #include "xmllite.h"
 #include "archive_private.h"
+#include <zlib.h>
 
 #define APPX_BLOCK_SIZE 65536
+#define APPX_BLOCKMAP_NAME_LIMIT 260
+
+static const WCHAR block_map_ns[] = L"http://schemas.microsoft.com/appx/2010/blockmap";
 
 static HRESULT create_reader(const BYTE *data, UINT length, IXmlReader **out)
 {
@@ -76,6 +80,7 @@ struct xml_attribute
 {
     const WCHAR *name;
     WCHAR *value;
+    BOOL optional;
 };
 
 static HRESULT read_attributes(IXmlReader *reader, struct xml_attribute *attrs, unsigned int count, HRESULT invalid)
@@ -100,7 +105,7 @@ static HRESULT read_attributes(IXmlReader *reader, struct xml_attribute *attrs, 
     if (FAILED(hr)) return hr;
     IXmlReader_MoveToElement(reader);
     for (i = 0; i < count; ++i)
-        if (!attrs[i].value) return invalid;
+        if (!attrs[i].value && !attrs[i].optional) return invalid;
     return S_OK;
 }
 
@@ -428,8 +433,12 @@ static const WCHAR *part_media_type(const struct appx_opc_member *part, const st
     return type ? type->type : NULL;
 }
 
+static HRESULT visit_child_parts(const struct appx_archive *parent, const WCHAR *name,
+                                 const struct appx_archive_range *range, UINT limit,
+                                 appx_child_parts_callback callback, void *context);
+
 static HRESULT bind_packages(const struct appx_archive *archive, struct appx_opc_member *parts,
-                             const struct bundle_manifest *manifest)
+                             const struct bundle_manifest *manifest, UINT limit, BOOL verify_children)
 {
     ULONG i;
     HRESULT hr;
@@ -442,7 +451,11 @@ static HRESULT bind_packages(const struct appx_archive *archive, struct appx_opc
 
         if (!part) return APPX_E_MISSING_REQUIRED_FILE;
         if (part->bound) return APPX_E_INVALID_PACKAGING_LAYOUT;
-        if (FAILED(hr = appx_archive_match_child(archive, part->name, &range))) return hr;
+        if (verify_children)
+            hr = visit_child_parts(archive, part->name, &range, limit, NULL, NULL);
+        else
+            hr = appx_archive_match_child(archive, part->name, &range);
+        if (FAILED(hr)) return hr;
         part->bound = TRUE;
     }
     return S_OK;
@@ -518,13 +531,14 @@ static HRESULT resolve_part_types(struct appx_opc_member *parts, size_t count, B
 }
 
 static HRESULT check_bundle_parts(const struct appx_archive *archive, struct appx_opc_member *parts,
-                                  const struct bundle_manifest *manifest, const BYTE *types_xml, UINT types_length)
+                                  const struct bundle_manifest *manifest, const BYTE *types_xml, UINT types_length,
+                                  UINT limit, BOOL verify_children)
 {
     size_t i;
     HRESULT hr;
 
     hr = resolve_part_types(parts, archive->count, TRUE, types_xml, types_length);
-    if (FAILED(hr) || FAILED(hr = bind_packages(archive, parts, manifest))) return hr;
+    if (FAILED(hr) || FAILED(hr = bind_packages(archive, parts, manifest, limit, verify_children))) return hr;
     for (i = 0; i < archive->count; ++i)
         if (!parts[i].bound) return APPX_E_INVALID_PACKAGING_LAYOUT;
     return S_OK;
@@ -537,45 +551,30 @@ HRESULT appx_archive_check_bundle_parts(const struct appx_archive *archive, cons
     HRESULT hr;
 
     if (FAILED(hr = capture_inventory(archive, TRUE, &parts))) return hr;
-    hr = check_bundle_parts(archive, parts, manifest, types_xml, types_length);
+    hr = check_bundle_parts(archive, parts, manifest, types_xml, types_length, 0, FALSE);
     free_inventory(parts, archive->count);
     return hr;
 }
 
-HRESULT appx_archive_visit_child_parts(const struct appx_archive *parent, const WCHAR *name,
-                                       const struct appx_archive_range *range, UINT limit,
-                                       appx_child_parts_callback callback, void *context)
+static BOOL parse_uint64(const WCHAR *text, UINT64 *number)
 {
-    struct appx_opc_member *parts;
-    struct appx_archive child;
-    BYTE *types = NULL;
-    SIZE_T length;
-    HRESULT hr;
-
-    if (!callback) return E_INVALIDARG;
-    if (FAILED(hr = appx_archive_open_child(parent, name, range, &child))) return hr;
-    if (SUCCEEDED(hr = capture_inventory(&child, FALSE, &parts)))
-    {
-        if (SUCCEEDED(hr = appx_archive_read_child_part(&child, PART_CONTENT_TYPES, limit, &types, &length, NULL)) &&
-            SUCCEEDED(hr = resolve_part_types(parts, child.count, FALSE, types, length)))
-            hr = callback(&child, parts, context);
-        free(types);
-        free_inventory(parts, child.count);
-    }
-    appx_archive_close(&child);
-    return hr;
-}
-
-static BOOL parse_uint(const WCHAR *text, UINT *number)
-{
-    UINT value = 0;
+    UINT64 value = 0;
 
     if (!*text) return FALSE;
     for (; *text; ++text)
     {
-        if (*text < '0' || *text > '9' || value > (UINT_MAX - (*text - '0')) / 10) return FALSE;
+        if (*text < '0' || *text > '9' || value > (UINT64_MAX - (*text - '0')) / 10) return FALSE;
         value = value * 10 + (*text - '0');
     }
+    *number = value;
+    return TRUE;
+}
+
+static BOOL parse_uint(const WCHAR *text, UINT *number)
+{
+    UINT64 value;
+
+    if (!parse_uint64(text, &value) || value > UINT_MAX) return FALSE;
     *number = value;
     return TRUE;
 }
@@ -603,23 +602,26 @@ static BOOL decode_hash(const WCHAR *value, BYTE *hash)
            size == 32;
 }
 
+static HRESULT check_block_hash(BCRYPT_ALG_HANDLE alg, const BYTE *data, UINT size, const BYTE *expected)
+{
+    BYTE digest[32];
+
+    if (BCryptHash(alg, NULL, 0, (BYTE *)data, size, digest, sizeof(digest))) return E_FAIL;
+    return memcmp(digest, expected, sizeof(digest)) ? APPX_E_BLOCK_HASH_INVALID : S_OK;
+}
+
 static HRESULT check_block(IXmlReader *reader, BCRYPT_ALG_HANDLE alg, const BYTE *data, UINT size)
 {
     static const HRESULT invalid = APPX_E_INVALID_BLOCKMAP;
     struct xml_attribute attrs[] = {{L"Hash"}};
-    BYTE digest[32], expected[sizeof(digest)];
+    BYTE expected[32];
     HRESULT hr;
 
     if (SUCCEEDED(hr = read_attributes(reader, attrs, ARRAY_SIZE(attrs), invalid)))
     {
         if (!decode_hash(attrs[0].value, expected)) hr = invalid;
         else if (SUCCEEDED(hr = close_leaf(reader, invalid)))
-        {
-            if (BCryptHash(alg, NULL, 0, (BYTE *)data, size, digest, sizeof(digest)))
-                hr = E_FAIL;
-            else if (memcmp(digest, expected, sizeof(digest)))
-                hr = APPX_E_BLOCK_HASH_INVALID;
-        }
+            hr = check_block_hash(alg, data, size, expected);
     }
     free_attributes(attrs, ARRAY_SIZE(attrs));
     return hr;
@@ -658,33 +660,323 @@ static HRESULT check_manifest_file(IXmlReader *reader, BCRYPT_ALG_HANDLE alg, co
            pos == length ? S_OK : invalid;
 }
 
-static HRESULT check_block_map(IXmlReader *reader, const BYTE *data, UINT length, UINT header_size)
+static HRESULT read_block_map_root(IXmlReader *reader)
 {
     static const HRESULT invalid = APPX_E_INVALID_BLOCKMAP;
-    static const WCHAR ns[] = L"http://schemas.microsoft.com/appx/2010/blockmap";
     struct xml_attribute attrs[] = {{L"HashMethod"}};
-    BCRYPT_ALG_HANDLE alg;
     XmlNodeType node;
     HRESULT hr;
 
     if ((hr = next_node(reader, &node, invalid)) != S_OK) return FAILED(hr) ? hr : invalid;
-    if (node != XmlNodeType_Element || !element_is(reader, ns, L"BlockMap") || IXmlReader_IsEmptyElement(reader))
+    if (node != XmlNodeType_Element || !element_is(reader, block_map_ns, L"BlockMap") || IXmlReader_IsEmptyElement(reader))
         return invalid;
     if (SUCCEEDED(hr = read_attributes(reader, attrs, ARRAY_SIZE(attrs), invalid)) &&
         wcscmp(attrs[0].value, L"http://www.w3.org/2001/04/xmlenc#sha256")) hr = invalid;
     free_attributes(attrs, ARRAY_SIZE(attrs));
-    if (FAILED(hr)) return hr;
+    return hr;
+}
+
+static HRESULT check_block_map(IXmlReader *reader, const BYTE *data, UINT length, UINT header_size)
+{
+    static const HRESULT invalid = APPX_E_INVALID_BLOCKMAP;
+    BCRYPT_ALG_HANDLE alg;
+    XmlNodeType node;
+    HRESULT hr;
+
+    if (FAILED(hr = read_block_map_root(reader))) return hr;
     if ((hr = next_node(reader, &node, invalid)) != S_OK) return FAILED(hr) ? hr : invalid;
-    if (node != XmlNodeType_Element || !element_is(reader, ns, L"File")) return invalid;
+    if (node != XmlNodeType_Element || !element_is(reader, block_map_ns, L"File")) return invalid;
 
     if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, NULL, 0)) return E_FAIL;
-    hr = check_manifest_file(reader, alg, ns, data, length, header_size);
+    hr = check_manifest_file(reader, alg, block_map_ns, data, length, header_size);
     BCryptCloseAlgorithmProvider(alg, 0);
     if (FAILED(hr)) return hr;
     if ((hr = next_node(reader, &node, invalid)) != S_OK) return FAILED(hr) ? hr : invalid;
-    if (node != XmlNodeType_EndElement || !element_is(reader, ns, L"BlockMap")) return invalid;
+    if (node != XmlNodeType_EndElement || !element_is(reader, block_map_ns, L"BlockMap")) return invalid;
     hr = next_node(reader, &node, invalid);
     return hr == S_FALSE ? S_OK : FAILED(hr) ? hr : invalid;
+}
+
+static void *block_alloc(void *opaque, unsigned int items, unsigned int size)
+{
+    return calloc(items, size);
+}
+
+static void block_free(void *opaque, void *address)
+{
+    free(address);
+}
+
+struct block_stream
+{
+    struct appx_member_span span;
+    z_stream inflater;
+    SIZE_T wire_offset, decoded_offset;
+    UINT crc;
+    BOOL ended;
+};
+
+static HRESULT inflate_range(struct block_stream *stream, BYTE *buffer, UINT wire_size, UINT decoded_size)
+{
+    z_stream *inflater = &stream->inflater;
+    UINT in, out;
+    int result;
+
+    inflater->next_in = (Bytef *)stream->span.data + stream->wire_offset;
+    inflater->avail_in = wire_size;
+    inflater->next_out = buffer;
+    inflater->avail_out = decoded_size + 1;
+    do
+    {
+        in = inflater->avail_in;
+        out = inflater->avail_out;
+        result = inflate(inflater, Z_BLOCK);
+        if (result == Z_MEM_ERROR) return E_OUTOFMEMORY;
+        if (result == Z_STREAM_END)
+        {
+            if (inflater->avail_in || wire_size != stream->span.compressed - stream->wire_offset ||
+                decoded_size != stream->span.size - stream->decoded_offset) return APPX_E_INVALID_BLOCKMAP;
+            stream->ended = TRUE;
+            break;
+        }
+        if (result != Z_OK || !inflater->avail_out || (in == inflater->avail_in && out == inflater->avail_out))
+            return APPX_E_INVALID_BLOCKMAP;
+    } while (inflater->avail_in);
+
+    if (inflater->avail_out != 1) return APPX_E_INVALID_BLOCKMAP;
+    if (stream->ended) return S_OK;
+
+    /* Z_BLOCK marks end of a DEFLATE block with bit 7. An inline final block can
+     * have padding bits; the explicit end check then consumes its final state. */
+    if (!(inflater->data_type & 128)) return APPX_E_INVALID_BLOCKMAP;
+    if ((inflater->data_type & 64) && wire_size == stream->span.compressed - stream->wire_offset &&
+        decoded_size == stream->span.size - stream->decoded_offset) return S_OK;
+    return inflater->data_type == 128 ? S_OK : APPX_E_INVALID_BLOCKMAP;
+}
+
+static HRESULT finish_block_stream(struct block_stream *stream, BYTE *buffer)
+{
+    z_stream *inflater = &stream->inflater;
+    SIZE_T remainder = stream->span.compressed - stream->wire_offset;
+    int result;
+
+    if (stream->crc != stream->span.crc) return APPX_E_INVALID_BLOCKMAP;
+    if (stream->span.method == APPX_COMPRESSION_STORE || stream->ended)
+        return remainder ? APPX_E_INVALID_BLOCKMAP : S_OK;
+
+    inflater->next_in = (Bytef *)stream->span.data + stream->wire_offset;
+    inflater->avail_in = remainder;
+    inflater->next_out = buffer;
+    inflater->avail_out = 1;
+    do
+    {
+        UINT in = inflater->avail_in;
+
+        result = inflate(inflater, Z_NO_FLUSH);
+        if (result == Z_MEM_ERROR) return E_OUTOFMEMORY;
+        if (!inflater->avail_out) return APPX_E_INVALID_BLOCKMAP;
+        if (result == Z_STREAM_END) return inflater->avail_in ? APPX_E_INVALID_BLOCKMAP : S_OK;
+        if (result != Z_OK || in == inflater->avail_in) return APPX_E_INVALID_BLOCKMAP;
+    } while (TRUE);
+}
+
+static HRESULT check_child_block(IXmlReader *reader, BCRYPT_ALG_HANDLE alg, struct block_stream *stream,
+                                 BYTE *buffer)
+{
+    static const HRESULT invalid = APPX_E_INVALID_BLOCKMAP;
+    struct xml_attribute attrs[] = {{L"Hash"}, {.name = L"Size", .optional = TRUE}};
+    UINT decoded_size = min(APPX_BLOCK_SIZE, stream->span.size - stream->decoded_offset);
+    UINT64 wire_size = decoded_size;
+    BYTE expected[32];
+    const BYTE *data;
+    HRESULT hr;
+
+    if (!decoded_size || stream->ended || !element_is(reader, block_map_ns, L"Block")) return invalid;
+    if (SUCCEEDED(hr = read_attributes(reader, attrs, ARRAY_SIZE(attrs), invalid)))
+    {
+        if (!decode_hash(attrs[0].value, expected))
+            hr = invalid;
+        else if (stream->span.method == APPX_COMPRESSION_DEFLATE)
+        {
+            if (!attrs[1].value || !parse_uint64(attrs[1].value, &wire_size) || !wire_size) hr = invalid;
+        }
+        else if (attrs[1].value) hr = invalid;
+    }
+    free_attributes(attrs, ARRAY_SIZE(attrs));
+    if (FAILED(hr) || FAILED(hr = close_leaf(reader, invalid))) return hr;
+    if (wire_size > stream->span.compressed - stream->wire_offset) return invalid;
+
+    data = stream->span.data + stream->wire_offset;
+    if (stream->span.method == APPX_COMPRESSION_DEFLATE)
+    {
+        if (FAILED(hr = inflate_range(stream, buffer, wire_size, decoded_size))) return hr;
+        data = buffer;
+    }
+    if (FAILED(hr = check_block_hash(alg, data, decoded_size, expected))) return hr;
+    stream->crc = crc32(stream->crc, data, decoded_size);
+    stream->wire_offset += wire_size;
+    stream->decoded_offset += decoded_size;
+    return S_OK;
+}
+
+static HRESULT check_child_blocks(IXmlReader *reader, BCRYPT_ALG_HANDLE alg, struct block_stream *stream,
+                                  BYTE *buffer)
+{
+    static const HRESULT invalid = APPX_E_INVALID_BLOCKMAP;
+    XmlNodeType node;
+    HRESULT hr = S_OK;
+
+    if (!IXmlReader_IsEmptyElement(reader))
+    {
+        while ((hr = next_node(reader, &node, invalid)) == S_OK && node == XmlNodeType_Element)
+            if (FAILED(hr = check_child_block(reader, alg, stream, buffer))) return hr;
+        if (FAILED(hr)) return hr;
+        if (hr != S_OK || node != XmlNodeType_EndElement || !element_is(reader, block_map_ns, L"File"))
+            return invalid;
+    }
+    if (stream->decoded_offset != stream->span.size) return invalid;
+    return finish_block_stream(stream, buffer);
+}
+
+static HRESULT check_child_file(IXmlReader *reader, BCRYPT_ALG_HANDLE alg, const struct appx_archive *child,
+                                struct appx_opc_member *parts, BOOL *seen, BYTE *buffer)
+{
+    static const HRESULT invalid = APPX_E_INVALID_BLOCKMAP;
+    struct xml_attribute attrs[] = {{L"Name"}, {L"Size"}, {L"LfhSize"}};
+    struct block_stream stream = {0};
+    struct appx_opc_member *part = NULL;
+    UINT64 size = 0;
+    UINT lfh_size = 0;
+    WCHAR *slash;
+    SIZE_T index;
+    HRESULT hr;
+    int result;
+
+    if (!element_is(reader, block_map_ns, L"File")) return invalid;
+    if (SUCCEEDED(hr = read_attributes(reader, attrs, ARRAY_SIZE(attrs), invalid)))
+    {
+        for (slash = attrs[0].value; *slash; ++slash)
+            if (*slash == '\\') *slash = '/';
+        if (slash - attrs[0].value <= APPX_BLOCKMAP_NAME_LIMIT &&
+            valid_part_name(attrs[0].value, slash - attrs[0].value))
+            part = find_part(parts, child->count, attrs[0].value);
+        if (!part || (part->role != PART_MANIFEST && part->role != PART_PAYLOAD) || seen[part - parts] ||
+            !parse_uint64(attrs[1].value, &size) || !parse_uint(attrs[2].value, &lfh_size) ||
+            lfh_size < 30 || lfh_size > 65536) hr = invalid;
+    }
+    free_attributes(attrs, ARRAY_SIZE(attrs));
+    if (FAILED(hr)) return hr;
+
+    index = part - parts;
+    if (FAILED(hr = appx_archive_get_member_span(child, index, &stream.span))) return hr;
+    if (stream.span.size != size || stream.span.header_size != lfh_size) return invalid;
+    if (stream.span.method == APPX_COMPRESSION_DEFLATE)
+    {
+        stream.inflater.zalloc = block_alloc;
+        stream.inflater.zfree = block_free;
+        result = inflateInit2(&stream.inflater, -MAX_WBITS);
+        if (result != Z_OK) return result == Z_MEM_ERROR ? E_OUTOFMEMORY : E_FAIL;
+    }
+    hr = check_child_blocks(reader, alg, &stream, buffer);
+    if (stream.span.method == APPX_COMPRESSION_DEFLATE) inflateEnd(&stream.inflater);
+    if (SUCCEEDED(hr)) seen[index] = TRUE;
+    return hr;
+}
+
+static HRESULT check_child_block_map(IXmlReader *reader, const struct appx_archive *child,
+                                     struct appx_opc_member *parts)
+{
+    static const HRESULT invalid = APPX_E_INVALID_BLOCKMAP;
+    BCRYPT_ALG_HANDLE alg;
+    BYTE *buffer = NULL;
+    BOOL *seen = NULL;
+    XmlNodeType node;
+    SIZE_T i;
+    HRESULT hr;
+
+    for (i = 0; i < child->count; ++i)
+        if (parts[i].role == PART_SIGNATURE || parts[i].role == PART_CODE_INTEGRITY) return E_NOTIMPL;
+    if (FAILED(hr = read_block_map_root(reader))) return hr;
+    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, NULL, 0)) return E_FAIL;
+    if (!(seen = calloc(child->count, sizeof(*seen))) || !(buffer = malloc(APPX_BLOCK_SIZE + 1)))
+    {
+        hr = E_OUTOFMEMORY;
+        goto done;
+    }
+
+    while ((hr = next_node(reader, &node, invalid)) == S_OK && node == XmlNodeType_Element)
+        if (FAILED(hr = check_child_file(reader, alg, child, parts, seen, buffer))) goto done;
+    if (FAILED(hr)) goto done;
+    if (hr != S_OK || node != XmlNodeType_EndElement || !element_is(reader, block_map_ns, L"BlockMap"))
+    {
+        hr = invalid;
+        goto done;
+    }
+    for (i = 0; i < child->count; ++i)
+    {
+        if ((parts[i].role == PART_MANIFEST || parts[i].role == PART_PAYLOAD) && !seen[i])
+        {
+            hr = invalid;
+            goto done;
+        }
+    }
+    hr = next_node(reader, &node, invalid);
+    if (SUCCEEDED(hr)) hr = hr == S_FALSE ? S_OK : invalid;
+
+done:
+    free(buffer);
+    free(seen);
+    BCryptCloseAlgorithmProvider(alg, 0);
+    return hr;
+}
+
+static HRESULT validate_child_block_map(const struct appx_archive *child, struct appx_opc_member *parts, UINT limit)
+{
+    IXmlReader *reader;
+    BYTE *map;
+    SIZE_T length;
+    HRESULT hr;
+
+    if (FAILED(hr = appx_archive_read_child_part(child, PART_BLOCK_MAP, limit, &map, &length, NULL))) return hr;
+    if (SUCCEEDED(hr = create_reader(map, length, &reader)))
+    {
+        hr = check_child_block_map(reader, child, parts);
+        IXmlReader_Release(reader);
+    }
+    free(map);
+    return hr;
+}
+
+static HRESULT visit_child_parts(const struct appx_archive *parent, const WCHAR *name,
+                                       const struct appx_archive_range *range, UINT limit,
+                                       appx_child_parts_callback callback, void *context)
+{
+    struct appx_opc_member *parts;
+    struct appx_archive child;
+    BYTE *types = NULL;
+    SIZE_T length;
+    HRESULT hr;
+
+    if (FAILED(hr = appx_archive_open_child(parent, name, range, &child))) return hr;
+    if (SUCCEEDED(hr = capture_inventory(&child, FALSE, &parts)))
+    {
+        if (SUCCEEDED(hr = appx_archive_read_child_part(&child, PART_CONTENT_TYPES, limit, &types, &length, NULL)) &&
+            SUCCEEDED(hr = resolve_part_types(parts, child.count, FALSE, types, length)) &&
+            SUCCEEDED(hr = validate_child_block_map(&child, parts, limit)) && callback)
+            hr = callback(&child, parts, context);
+        free(types);
+        free_inventory(parts, child.count);
+    }
+    appx_archive_close(&child);
+    return hr;
+}
+
+HRESULT appx_archive_visit_child_parts(const struct appx_archive *parent, const WCHAR *name,
+                                       const struct appx_archive_range *range, UINT limit,
+                                       appx_child_parts_callback callback, void *context)
+{
+    if (!callback) return E_INVALIDARG;
+    return visit_child_parts(parent, name, range, limit, callback, context);
 }
 
 HRESULT appx_archive_validate_bundle(const struct appx_archive *archive, UINT limit,
@@ -722,7 +1014,7 @@ HRESULT appx_archive_validate_bundle(const struct appx_archive *archive, UINT li
     if (FAILED(hr)) goto done;
 
     bundle = CONTAINING_RECORD(snapshot, struct bundle_manifest, IAppxBundleManifestReader_iface);
-    if (FAILED(hr = check_bundle_parts(archive, parts, bundle, types, types_length)))
+    if (FAILED(hr = check_bundle_parts(archive, parts, bundle, types, types_length, limit, TRUE)))
         IAppxBundleManifestReader_Release(snapshot);
     else
         *manifest = snapshot;

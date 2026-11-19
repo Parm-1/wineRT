@@ -16,6 +16,18 @@ struct archive_request
     UINT64 catalogue, header_size;
 };
 
+struct archive_member_request
+{
+    UINT64 catalogue, index;
+    UINT64 offset, compressed, size, header_size, crc, method;
+};
+
+enum appx_compression
+{
+    APPX_COMPRESSION_STORE,
+    APPX_COMPRESSION_DEFLATE,
+};
+
 enum archive_unix_call
 {
     archive_unix_open,
@@ -24,6 +36,7 @@ enum archive_unix_call
     archive_unix_read_entry,
     archive_unix_read_stored_entry,
     archive_unix_get_member_name,
+    archive_unix_get_member_span,
     archive_unix_count
 };
 
@@ -38,8 +51,17 @@ struct appx_archive
 {
     unixlib_handle_t unixlib;
     BYTE *data; /* Owned backing bytes. NULL for a borrowed child catalogue. */
+    const BYTE *view; /* Borrowed from the parent after its stored member check. */
     SIZE_T size, count;
     UINT64 catalogue;
+};
+
+struct appx_member_span
+{
+    const BYTE *data;
+    SIZE_T compressed, size;
+    UINT header_size, crc;
+    enum appx_compression method;
 };
 
 struct appx_archive_range
@@ -76,6 +98,8 @@ HRESULT appx_bundle_classify_members(struct appx_opc_member *parts, SIZE_T count
 HRESULT appx_archive_read_bundle_part(const struct appx_archive *archive, enum appx_bundle_part part,
                                      SIZE_T limit, BYTE **data, SIZE_T *length, UINT *header_size);
 HRESULT appx_archive_get_member_name(const struct appx_archive *archive, SIZE_T index, WCHAR **name);
+/* The span borrows the held child bytes for the duration of the visit. */
+HRESULT appx_archive_get_member_span(const struct appx_archive *child, SIZE_T index, struct appx_member_span *span);
 HRESULT appx_archive_match_child(const struct appx_archive *archive, const WCHAR *name,
                                  const struct appx_archive_range *declared);
 /* Keep the parent open until the child catalogue has been closed. */
