@@ -69,6 +69,9 @@ struct package_file_edit
  * increasing case-insensitive registry value-name order. */
 extern HRESULT execute_package_file_batch( HKEY user, const struct package_file_edit *edits, unsigned int count );
 extern HRESULT recover_package_files( HKEY user );
+/* The caller retains the stream. The path is the intended package directory. */
+extern HRESULT package_manifest_read_stream( IStream *stream, const WCHAR *path, WCHAR **full_name,
+                                             struct wine_package_data **data, HRESULT *extended_error );
 extern HRESULT package_manifest_read( const WCHAR *filename, WCHAR **full_name, struct wine_package_data **data,
                                       HRESULT *extended_error );
 extern HRESULT deployment_operation_create( const WCHAR *path, BOOL remove,
