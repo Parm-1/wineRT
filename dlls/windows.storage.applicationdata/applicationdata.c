@@ -18,7 +18,12 @@
  */
 
 #include "private.h"
-#include "appmodel.h"
+#include "winreg.h"
+#include "winternl.h"
+#include "localstate.h"
+#include "wine/appmodel.h"
+#include "wine/appx_recovery.h"
+#include "wine/storage.h"
 #include "wine/debug.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(data);
@@ -222,10 +227,71 @@ static HRESULT WINAPI application_data_get_RoamingSettings( IApplicationData *if
     return E_NOTIMPL;
 }
 
+/* The package graph is fixed for the lifetime of the process. Require its
+ * head to identify the same ordinary application as the primary token. */
+static HRESULT get_process_family( WCHAR family[PACKAGE_FAMILY_NAME_MAX_LENGTH + 1] )
+{
+    WCHAR full_name[PACKAGE_FULL_NAME_MAX_LENGTH + 1], token_family[PACKAGE_FAMILY_NAME_MAX_LENGTH + 1];
+    UINT32 length = ARRAY_SIZE(full_name), family_length = ARRAY_SIZE(token_family);
+    PACKAGE_INFO *head;
+    UINT32 size = 0, count;
+    LONG status;
+
+    if ((status = GetCurrentPackageFullName( &length, full_name )) ||
+        (status = GetCurrentPackageFamilyName( &family_length, token_family )))
+        return HRESULT_FROM_WIN32( status );
+    status = GetCurrentPackageInfo( PACKAGE_FILTER_HEAD, &size, NULL, &count );
+    if (status != ERROR_INSUFFICIENT_BUFFER || count != 1 || size < sizeof(*head))
+        return HRESULT_FROM_WIN32( status && status != ERROR_INSUFFICIENT_BUFFER ? status : ERROR_INVALID_DATA );
+    if (!(head = malloc( size ))) return E_OUTOFMEMORY;
+    status = GetCurrentPackageInfo( PACKAGE_FILTER_HEAD, &size, (BYTE *)head, &count );
+    if (!status && (count != 1 || !head->packageFullName || !head->packageFamilyName ||
+                    !wine_package_names_equal( head->packageFullName, full_name ) ||
+                    !package_local_state_family( &head->packageId, family ) ||
+                    !wine_package_names_equal( head->packageFamilyName, family ) ||
+                    !wine_package_names_equal( token_family, family )))
+        status = ERROR_INVALID_DATA;
+    free( head );
+    return HRESULT_FROM_WIN32( status );
+}
+
 static HRESULT WINAPI application_data_get_LocalFolder( IApplicationData *iface, IStorageFolder **value )
 {
-    FIXME( "iface %p, value %p stub!\n", iface, value );
-    return E_NOTIMPL;
+    WCHAR family[PACKAGE_FAMILY_NAME_MAX_LENGTH + 1], *local_appdata;
+    struct package_local_state local_state = {0};
+    wine_create_storage_folder *create_folder;
+    HSTRING_HEADER header;
+    HSTRING path;
+    HANDLE token;
+    HKEY user;
+    DWORD error;
+    HRESULT hr;
+
+    TRACE( "iface %p, value %p.\n", iface, value );
+
+    if (!value) return E_INVALIDARG;
+    *value = NULL;
+    if (OpenThreadToken( GetCurrentThread(), TOKEN_QUERY, TRUE, &token ))
+    {
+        CloseHandle( token );
+        return HRESULT_FROM_WIN32( ERROR_NOT_SUPPORTED );
+    }
+    if ((error = GetLastError()) != ERROR_NO_TOKEN) return HRESULT_FROM_WIN32( error );
+    if (FAILED(hr = get_process_family( family ))) return hr;
+    if ((error = wine_appx_open_user( KEY_READ, &user ))) return HRESULT_FROM_WIN32( error );
+    hr = package_local_state_get_profile( user, &local_appdata );
+    RegCloseKey( user );
+    if (FAILED(hr)) return hr;
+    if (SUCCEEDED(hr = package_local_state_open( local_appdata, family, NULL, &local_state )))
+    {
+        if (!(create_folder = wine_get_storage_folder_constructor())) hr = HRESULT_FROM_WIN32( ERROR_PROC_NOT_FOUND );
+        else if (SUCCEEDED(hr = WindowsCreateStringReference( local_state.path, wcslen( local_state.path ),
+                                                              &header, &path )))
+            hr = create_folder( path, value );
+    }
+    package_local_state_close( &local_state, FALSE );
+    free( local_appdata );
+    return hr;
 }
 
 static HRESULT WINAPI application_data_get_RoamingFolder( IApplicationData *iface, IStorageFolder **value )

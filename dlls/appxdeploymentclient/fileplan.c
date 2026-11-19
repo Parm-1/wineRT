@@ -563,7 +563,7 @@ static NTSTATUS write_package_plan( const struct package_plan *plan, struct plan
 }
 
 HRESULT execute_package_file_plan( HKEY user, const struct wine_package_data *data, HANDLE directory,
-                                   enum package_file_acl action, const void *catalog, UINT32 catalog_size )
+                                   enum package_file_acl action, const void *catalog, UINT32 catalog_size, BOOL *submitted )
 {
     struct package_plan plan = {.max_entries = APPX_FILE_PLAN_MAX_ENTRIES,
                                 .max_retained_bytes = APPX_RECOVERY_MAX_BYTES};
@@ -580,6 +580,7 @@ HRESULT execute_package_file_plan( HKEY user, const struct wine_package_data *da
     if (!status && catalog_size > APPX_RECOVERY_MAX_BYTES - buffer.size) status = STATUS_BUFFER_OVERFLOW;
     if (!status)
     {
+        if (submitted) *submitted = TRUE;
         SERVER_START_REQ( execute_appx_file_transaction )
         {
             req->user = wine_server_obj_handle( user );
