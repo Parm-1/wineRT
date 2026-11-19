@@ -126,8 +126,30 @@ HRESULT appx_archive_open_child(const struct appx_archive *parent, const WCHAR *
     if (FAILED(hr = appx_archive_match_child(parent, name, range))) return hr;
     if (FAILED(hr = open_catalogue(parent->unixlib, parent->data + range->offset, range->size,
                                    &child->catalogue, &child->count))) return hr;
+    child->view = parent->data + range->offset;
     child->size = range->size;
     child->unixlib = parent->unixlib;
+    return S_OK;
+}
+
+HRESULT appx_archive_get_member_span(const struct appx_archive *child, SIZE_T index, struct appx_member_span *span)
+{
+    struct archive_member_request args = {.catalogue = child->catalogue, .index = index};
+    NTSTATUS status;
+
+    *span = (struct appx_member_span){0};
+    if (!child->view || index >= child->count) return E_INVALIDARG;
+    status = __wine_unix_call(child->unixlib, archive_unix_get_member_span, &args);
+    if (status) return archive_error(status);
+    if (args.offset > child->size || args.compressed > child->size - args.offset ||
+        args.size > SIZE_MAX || args.header_size > UINT_MAX || args.crc > UINT_MAX ||
+        args.method > APPX_COMPRESSION_DEFLATE) return APPX_E_INVALID_PACKAGING_LAYOUT;
+    span->data = child->view + args.offset;
+    span->compressed = args.compressed;
+    span->size = args.size;
+    span->header_size = args.header_size;
+    span->crc = args.crc;
+    span->method = args.method;
     return S_OK;
 }
 

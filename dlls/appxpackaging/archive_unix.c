@@ -477,6 +477,28 @@ static NTSTATUS get_member_name(void *params)
     return STATUS_SUCCESS;
 }
 
+static NTSTATUS get_member_span(void *params)
+{
+    struct archive_member_request *args = params;
+    const struct zip_catalogue *catalogue = (const struct zip_catalogue *)(ULONG_PTR)args->catalogue;
+    const struct zip_member *member;
+
+    if (!catalogue || args->index >= catalogue->count) return STATUS_INVALID_PARAMETER;
+    member = catalogue->members + args->index;
+    switch (member->method)
+    {
+    case MZ_COMPRESS_METHOD_STORE: args->method = APPX_COMPRESSION_STORE; break;
+    case MZ_COMPRESS_METHOD_DEFLATE: args->method = APPX_COMPRESSION_DEFLATE; break;
+    default: return STATUS_NOT_SUPPORTED;
+    }
+    args->offset = member->payload;
+    args->compressed = member->compressed;
+    args->size = member->size;
+    args->header_size = member->payload - member->header;
+    args->crc = member->crc;
+    return STATUS_SUCCESS;
+}
+
 const unixlib_entry_t __wine_unix_call_funcs[] =
 {
     open_archive,
@@ -485,9 +507,11 @@ const unixlib_entry_t __wine_unix_call_funcs[] =
     read_archive_entry,
     read_stored_archive_entry,
     get_member_name,
+    get_member_span,
 };
 C_ASSERT(ARRAY_SIZE(__wine_unix_call_funcs) == archive_unix_count);
 C_ASSERT(sizeof(struct archive_request) == 9 * sizeof(UINT64));
+C_ASSERT(sizeof(struct archive_member_request) == 8 * sizeof(UINT64));
 
 #ifdef _WIN64
 const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
@@ -498,6 +522,7 @@ const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
     read_archive_entry,
     read_stored_archive_entry,
     get_member_name,
+    get_member_span,
 };
 C_ASSERT(ARRAY_SIZE(__wine_unix_call_wow64_funcs) == archive_unix_count);
 #endif
