@@ -19,7 +19,9 @@ jobs:
           persist-credentials: false
       - name: Check build scripts and package boundaries
         run: |
-          sh -n tools/w4am-build tools/w4am-build-inner tools/w4am-sdk/install-packages tools/w4am-fetch-wine-tag
+          for script in tools/w4am-build tools/w4am-build-inner tools/w4am-sdk/install-packages tools/w4am-fetch-wine-tag; do
+            sh -n "$script"
+          done
           python3 tools/w4am-fetch-wine-tag-tests
           python3 tools/w4am-package-tests
 
@@ -37,7 +39,12 @@ jobs:
         run: ./tools/w4am-fetch-wine-tag
       - name: Check runner prerequisites
         run: |
-          command -v podman newuidmap newgidmap
+          for tool in podman newuidmap newgidmap; do
+            if ! tool_path=$(command -v "$tool") || [ ! -x "$tool_path" ]; then
+              echo "Required command is unavailable: $tool" >&2
+              exit 1
+            fi
+          done
           python3 --version
           podman version
           test "$(podman info --format '{{.Host.Security.Rootless}}')" = true
