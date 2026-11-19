@@ -6,6 +6,8 @@ SOURCES = \
 	async_private.idl \
 	classes.idl \
 	data_reader.c \
+	file.c \
+	file_stream.c \
 	folder.c \
 	main.c \
 	streams.c \

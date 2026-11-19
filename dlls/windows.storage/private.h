@@ -47,8 +47,18 @@ HRESULT async_operation_buffer_uint32_create( IUnknown *invoker, IUnknown *param
 HRESULT async_operation_uint32_uint32_create( IUnknown *invoker, IUnknown *param, async_operation_callback callback,
         IAsyncOperationWithProgress_UINT32_UINT32 **out );
 
-HRESULT async_operation_storage_folder_create( IUnknown *param, async_operation_callback callback,
+HRESULT async_operation_storage_folder_create( IUnknown *invoker, IUnknown *param, async_operation_callback callback,
         IAsyncOperation_StorageFolder **out );
+HRESULT async_operation_storage_file_create( IUnknown *invoker, IUnknown *param, async_operation_callback callback,
+        IAsyncOperation_StorageFile **out );
+HRESULT async_operation_input_stream_create( IUnknown *invoker, IUnknown *param, async_operation_callback callback,
+        IAsyncOperation_IInputStream **out );
+HRESULT async_operation_file_read_create( IUnknown *invoker, IUnknown *param, async_operation_callback callback,
+        IAsyncOperationWithProgress_IBuffer_UINT32 **out );
+
+HRESULT storage_check_thread_token(void);
+HRESULT storage_file_create( HSTRING path, IStorageFile **out );
+HRESULT file_input_stream_create( HANDLE file, IInputStream **out );
 
 extern IActivationFactory *storage_folder_activation_factory;
 extern IActivationFactory *random_access_stream_reference_factory;
