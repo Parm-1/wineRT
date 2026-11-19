@@ -74,8 +74,24 @@ epoch=$(git -C "$source_dir" show -s --format=%ct "$revision")
 
 mkdir -- "$output_dir"
 mkdir -- "$output_dir/source" "$output_dir/build" "$output_dir/stage"
-# Keep the archive permissions independent of the builder's Git configuration.
-git -C "$source_dir" -c tar.umask=0002 archive --format=tar --output="$output_dir/source.tar" "$revision"
+# Use only attributes committed to the source tree. A checkout's local Git
+# metadata may contain export rules that silently omit corresponding source.
+source_objects=$(git -C "$source_dir" rev-parse --path-format=absolute --git-path objects)
+(
+    # Do not carry worktree, object store, index or config overrides into the archive repository.
+    git_env_names=$(git rev-parse --local-env-vars)
+    for name in $git_env_names; do
+        unset "$name"
+    done
+    export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ATTR_NOSYSTEM=1
+    archive_repo=$(mktemp -d "$output_dir/.archive.XXXXXXXXXX")
+    trap 'rm -rf -- "$archive_repo"' 0
+    git init --quiet --bare --object-format=sha1 --template= "$archive_repo"
+    GIT_OBJECT_DIRECTORY="$source_objects" git --git-dir="$archive_repo" \
+        -c core.attributesFile=/dev/null -c tar.umask=0002 \
+        archive --format=tar --output="$archive_repo/source.tar" "$revision"
+    mv -- "$archive_repo/source.tar" "$output_dir/source.tar"
+)
 tar -xf "$output_dir/source.tar" -C "$output_dir/source"
 gzip -n "$output_dir/source.tar"
 printf '%s\n' "Wine release: $wine_release" "Wine release tag: $wine_tag" \
