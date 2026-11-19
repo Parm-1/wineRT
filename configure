@@ -664,6 +664,9 @@ GETTEXTPO_LIBS
 FREETYPE_LIBS
 FREETYPE_CFLAGS
 RESOLV_LIBS
+APPXPACKAGING_UNIXLIB
+ARCHIVE_LIBS
+ARCHIVE_CFLAGS
 GPHOTO2_PORT_LIBS
 GPHOTO2_PORT_CFLAGS
 GPHOTO2_LIBS
@@ -1999,6 +2002,8 @@ GPHOTO2_CFLAGS
 GPHOTO2_LIBS
 GPHOTO2_PORT_CFLAGS
 GPHOTO2_PORT_LIBS
+ARCHIVE_CFLAGS
+ARCHIVE_LIBS
 FREETYPE_CFLAGS
 FREETYPE_LIBS
 PULSE_CFLAGS
@@ -2895,6 +2900,10 @@ Some influential environment variables:
               C compiler flags for libgphoto2_port, overriding pkg-config
   GPHOTO2_PORT_LIBS
               Linker flags for libgphoto2_port, overriding pkg-config
+  ARCHIVE_CFLAGS
+              C compiler flags for libarchive, overriding pkg-config
+  ARCHIVE_LIBS
+              Linker flags for libarchive, overriding pkg-config
   FREETYPE_CFLAGS
               C compiler flags for freetype2, overriding pkg-config
   FREETYPE_LIBS
@@ -18028,6 +18037,64 @@ esac
 fi
 
 
+rm -f conftest.err
+if ${ARCHIVE_CFLAGS:+false} :
+then :
+  if test ${PKG_CONFIG+y}
+then :
+  ARCHIVE_CFLAGS=`$PKG_CONFIG --cflags libarchive 2>conftest.err`
+fi
+fi
+
+if ${ARCHIVE_LIBS:+false} :
+then :
+  if test ${PKG_CONFIG+y}
+then :
+  ARCHIVE_LIBS=`$PKG_CONFIG --libs libarchive 2>/dev/null`
+fi
+fi
+
+ARCHIVE_LIBS=${ARCHIVE_LIBS:-"-larchive"}
+printf '%s\n' "$as_me:${as_lineno-$LINENO}: libarchive cflags: $ARCHIVE_CFLAGS" >&5
+printf '%s\n' "$as_me:${as_lineno-$LINENO}: libarchive libs: $ARCHIVE_LIBS" >&5
+if test -s conftest.err; then
+     printf %s "$as_me:${as_lineno-$LINENO}: libarchive errors: " >&5
+     cat conftest.err >&5
+fi
+rm -f conftest.err
+if test -n "$ARCHIVE_CFLAGS$ARCHIVE_LIBS"
+then :
+  ac_save_pkg_CPPFLAGS=$CPPFLAGS
+ac_save_pkg_LIBS=$LIBS
+CPPFLAGS="$CPPFLAGS $ARCHIVE_CFLAGS"
+LIBS="$ARCHIVE_LIBS $LIBS"
+cat confdefs.h - <<_ACEOF >conftest.$ac_ext
+/* end confdefs.h.  */
+#include <archive.h>
+#include <archive_entry.h>
+int
+main (void)
+{
+archive_read_support_format_zip_seekable(0); archive_entry_pathname_utf8(0);
+  ;
+  return 0;
+}
+_ACEOF
+if ac_fn_c_try_link "$LINENO"
+then :
+  APPXPACKAGING_UNIXLIB=appxpackaging.so
+else case e in #(
+  e) ARCHIVE_CFLAGS=""; ARCHIVE_LIBS="" ;;
+esac
+fi
+rm -f core conftest.err conftest.$ac_objext conftest.beam \
+    conftest$ac_exeext conftest.$ac_ext
+CPPFLAGS=$ac_save_pkg_CPPFLAGS
+LIBS=$ac_save_pkg_LIBS
+fi
+
+
+
 if test "$ac_cv_header_resolv_h" = "yes"
 then
     { printf '%s\n' "$as_me:${as_lineno-$LINENO}: checking for resolver library" >&5
@@ -24221,6 +24288,9 @@ GPHOTO2_CFLAGS = $GPHOTO2_CFLAGS
 GPHOTO2_LIBS = $GPHOTO2_LIBS
 GPHOTO2_PORT_CFLAGS = $GPHOTO2_PORT_CFLAGS
 GPHOTO2_PORT_LIBS = $GPHOTO2_PORT_LIBS
+ARCHIVE_CFLAGS = $ARCHIVE_CFLAGS
+ARCHIVE_LIBS = $ARCHIVE_LIBS
+APPXPACKAGING_UNIXLIB = $APPXPACKAGING_UNIXLIB
 RESOLV_LIBS = $RESOLV_LIBS
 FREETYPE_CFLAGS = $FREETYPE_CFLAGS
 FREETYPE_LIBS = $FREETYPE_LIBS
