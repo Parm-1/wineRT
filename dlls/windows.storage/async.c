@@ -708,21 +708,24 @@ static HRESULT WINAPI async_storage_folder_put_Completed( IAsyncOperation_Storag
     struct storage_folder_completed_handler *wrapper;
     HRESULT hr;
 
-    if (!handler) return IAsyncInfoImpl_put_Completed( impl->inner, NULL );
-    if (!(wrapper = calloc( 1, sizeof(*wrapper) ))) return E_OUTOFMEMORY;
-
-    hr = RoGetAgileReference( AGILEREFERENCE_DEFAULT, &IID_IAsyncOperationCompletedHandler_StorageFolder,
-                             (IUnknown *)handler, &wrapper->reference );
-    if (FAILED(hr))
+    /* Delegate marshaling and immediate completion can call back into the caller. */
+    IAsyncOperation_StorageFolder_AddRef( iface );
+    if (!handler) hr = IAsyncInfoImpl_put_Completed( impl->inner, NULL );
+    else if (!(wrapper = calloc( 1, sizeof(*wrapper) ))) hr = E_OUTOFMEMORY;
+    else
     {
-        free( wrapper );
-        return hr;
+        hr = RoGetAgileReference( AGILEREFERENCE_DEFAULT, &IID_IAsyncOperationCompletedHandler_StorageFolder,
+                                 (IUnknown *)handler, &wrapper->reference );
+        if (FAILED(hr)) free( wrapper );
+        else
+        {
+            wrapper->IAsyncOperationCompletedHandlerImpl_iface.lpVtbl = &storage_folder_handler_vtbl;
+            wrapper->ref = 1;
+            hr = IAsyncInfoImpl_put_Completed( impl->inner, &wrapper->IAsyncOperationCompletedHandlerImpl_iface );
+            storage_folder_handler_Release( &wrapper->IAsyncOperationCompletedHandlerImpl_iface );
+        }
     }
-
-    wrapper->IAsyncOperationCompletedHandlerImpl_iface.lpVtbl = &storage_folder_handler_vtbl;
-    wrapper->ref = 1;
-    hr = IAsyncInfoImpl_put_Completed( impl->inner, &wrapper->IAsyncOperationCompletedHandlerImpl_iface );
-    storage_folder_handler_Release( &wrapper->IAsyncOperationCompletedHandlerImpl_iface );
+    IAsyncOperation_StorageFolder_Release( iface );
     return hr;
 }
 
