@@ -17,6 +17,8 @@
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
  */
 
+#include <stdint.h>
+
 #include "private.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(storage);
@@ -94,6 +96,7 @@ static BOOL is_relative_folder_path( const WCHAR *path )
 static HRESULT folder_lookup_start( HSTRING parent, HSTRING input, IAsyncOperation_StorageFolder **out )
 {
     UINT32 len, parent_len, separator;
+    UINT64 combined_len;
     const WCHAR *path, *parent_path;
     struct folder_lookup_params *params;
     HSTRING_BUFFER buffer;
@@ -124,8 +127,12 @@ static HRESULT folder_lookup_start( HSTRING parent, HSTRING input, IAsyncOperati
     {
         parent_path = WindowsGetStringRawBuffer( parent, &parent_len );
         separator = parent_path[parent_len - 1] != '\\';
-        if ((UINT64)parent_len + separator + len > MAXDWORD) hr = E_OUTOFMEMORY;
-        else if (SUCCEEDED(hr = WindowsPreallocateStringBuffer( parent_len + separator + len, &combined, &buffer )))
+        combined_len = (UINT64)parent_len + separator + len;
+        /* The allocator adds the terminator to the UINT32 length and stores a header and refcount. */
+        if (combined_len >= MAXDWORD ||
+            combined_len + 1 > (SIZE_MAX - sizeof(HSTRING_HEADER) - sizeof(LONG)) / sizeof(*combined))
+            hr = E_OUTOFMEMORY;
+        else if (SUCCEEDED(hr = WindowsPreallocateStringBuffer( combined_len, &combined, &buffer )))
         {
             memcpy( combined, parent_path, parent_len * sizeof(WCHAR) );
             if (separator) combined[parent_len] = '\\';
