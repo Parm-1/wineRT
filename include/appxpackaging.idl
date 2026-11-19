@@ -7,7 +7,6 @@
 import "objidl.idl";
 import "urlmon.idl";
 
-interface IAppxBundleReader;
 interface IAppxBundleWriter;
 
 interface IAppxBlockMapFile;
@@ -177,6 +176,64 @@ interface IAppxBundleManifestReader : IUnknown
     HRESULT GetPackageId([out, retval] IAppxManifestPackageId **package_id);
     HRESULT GetPackageInfoItems([out, retval] IAppxBundleManifestPackageInfoEnumerator **package_infos);
     HRESULT GetStream([out, retval] IStream **stream);
+}
+
+typedef enum APPX_COMPRESSION_OPTION
+{
+    APPX_COMPRESSION_OPTION_NONE = 0,
+    APPX_COMPRESSION_OPTION_NORMAL = 1,
+    APPX_COMPRESSION_OPTION_MAXIMUM = 2,
+    APPX_COMPRESSION_OPTION_FAST = 3,
+    APPX_COMPRESSION_OPTION_SUPERFAST = 4
+} APPX_COMPRESSION_OPTION;
+
+typedef enum APPX_BUNDLE_FOOTPRINT_FILE_TYPE
+{
+    APPX_BUNDLE_FOOTPRINT_FILE_TYPE_FIRST = 0,
+    APPX_BUNDLE_FOOTPRINT_FILE_TYPE_MANIFEST = 0,
+    APPX_BUNDLE_FOOTPRINT_FILE_TYPE_BLOCKMAP = 1,
+    APPX_BUNDLE_FOOTPRINT_FILE_TYPE_SIGNATURE = 2,
+    APPX_BUNDLE_FOOTPRINT_FILE_TYPE_LAST = 2
+} APPX_BUNDLE_FOOTPRINT_FILE_TYPE;
+
+[
+    local,
+    object,
+    uuid(91df827b-94fd-468f-827b-57f41b2f6f2e)
+]
+interface IAppxFile : IUnknown
+{
+    HRESULT GetCompressionOption([out, retval] APPX_COMPRESSION_OPTION *option);
+    HRESULT GetContentType([out, retval, string] LPWSTR *content_type);
+    HRESULT GetName([out, retval, string] LPWSTR *name);
+    HRESULT GetSize([out, retval] UINT64 *size);
+    HRESULT GetStream([out, retval] IStream **stream);
+}
+
+[
+    local,
+    object,
+    uuid(f007eeaf-9831-411c-9847-917cdc62d1fe)
+]
+interface IAppxFilesEnumerator : IUnknown
+{
+    HRESULT GetCurrent([out, retval] IAppxFile **file);
+    HRESULT GetHasCurrent([out, retval] BOOL *has_current);
+    HRESULT MoveNext([out, retval] BOOL *has_next);
+}
+
+[
+    local,
+    object,
+    uuid(dd75b8c0-ba76-43b0-ae0f-68656a1dc5c8)
+]
+interface IAppxBundleReader : IUnknown
+{
+    HRESULT GetFootprintFile([in] APPX_BUNDLE_FOOTPRINT_FILE_TYPE type, [out, retval] IAppxFile **file);
+    HRESULT GetBlockMap([out, retval] IAppxBlockMapReader **block_map);
+    HRESULT GetManifest([out, retval] IAppxBundleManifestReader **manifest);
+    HRESULT GetPayloadPackages([out, retval] IAppxFilesEnumerator **packages);
+    HRESULT GetPayloadPackage([in, string] LPCWSTR name, [out, retval] IAppxFile **package);
 }
 
 [

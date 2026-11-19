@@ -3,11 +3,26 @@
 #define COBJMACROS
 #include "initguid.h"
 #include "private.h"
+#include "archive_private.h"
 #include "wine/debug.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(appxpackaging);
 
 static LONG module_refs, factory_refs, class_refs;
+static unixlib_handle_t archive_unixlib;
+
+BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, void *reserved)
+{
+    struct archive_request probe = {.input_size = APPX_ARCHIVE_UNIX_ABI};
+
+    if (reason == DLL_PROCESS_ATTACH)
+    {
+        DisableThreadLibraryCalls(instance);
+        if (!__wine_init_unix_call() && __wine_unixlib_handle && !WINE_UNIX_CALL(archive_unix_open, &probe))
+            archive_unixlib = __wine_unixlib_handle;
+    }
+    return TRUE;
+}
 
 void appx_object_addref(void)
 {
@@ -60,10 +75,12 @@ static HRESULT WINAPI bundle_factory_CreateBundleWriter(IAppxBundleFactory *ifac
 static HRESULT WINAPI bundle_factory_CreateBundleReader(IAppxBundleFactory *iface, IStream *stream,
                                                         IAppxBundleReader **reader)
 {
-    FIXME("iface %p, stream %p, reader %p stub.\n", iface, stream, reader);
+    TRACE("iface %p, stream %p, reader %p.\n", iface, stream, reader);
     if (!reader) return E_POINTER;
     *reader = NULL;
-    return E_NOTIMPL;
+    if (!archive_unixlib) return E_NOTIMPL;
+    if (!stream) return E_INVALIDARG;
+    return appx_bundle_reader_create(archive_unixlib, stream, reader);
 }
 
 static HRESULT WINAPI bundle_factory_CreateBundleManifestReader(IAppxBundleFactory *iface, IStream *stream,

@@ -381,7 +381,8 @@ static NTSTATUS decode_member(struct zip_catalogue *catalogue, const struct zip_
         crc = mz_crypt_crc32_update(crc, buffer, result);
         position += result;
     }
-    if (result == 0 && position == member->size && crc == member->crc &&
+    if (result < 0) status = zip_error(result);
+    else if (result == 0 && position == member->size && crc == member->crc &&
         mz_zip_entry_get_compress_stream(catalogue->zip, &codec) == MZ_OK &&
         mz_stream_get_prop_int64(codec, MZ_STREAM_PROP_TOTAL_IN, &consumed) == MZ_OK &&
         consumed == member->compressed && mz_stream_error(catalogue->stream) == MZ_OK)
@@ -399,6 +400,8 @@ static NTSTATUS open_archive(void *params)
     struct archive_request *args = params;
     struct zip_catalogue *catalogue;
     NTSTATUS status;
+
+    if (!args->input && args->input_size == APPX_ARCHIVE_UNIX_ABI) return STATUS_SUCCESS;
 
     status = create_catalogue((const BYTE *)(ULONG_PTR)args->input, args->input_size, &catalogue);
     args->catalogue = (ULONG_PTR)catalogue;

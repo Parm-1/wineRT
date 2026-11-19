@@ -28,6 +28,10 @@ enum appx_compression
     APPX_COMPRESSION_DEFLATE,
 };
 
+/* The open slot answers this request without creating a catalogue. An older
+ * backend rejects the null archive address before dereferencing it. */
+#define APPX_ARCHIVE_UNIX_ABI 1
+
 enum archive_unix_call
 {
     archive_unix_open,
@@ -93,13 +97,32 @@ struct appx_opc_member
     BOOL bound; /* Outer bundle package binding. */
 };
 
+struct appx_bundle_file
+{
+    const WCHAR *name;
+    WCHAR *media_type;
+    const BYTE *data;
+    SIZE_T size;
+    enum appx_compression method;
+};
+
+struct appx_bundle_view
+{
+    IAppxBundleManifestReader *manifest;
+    IAppxBlockMapReader *block_map;
+    struct appx_bundle_file manifest_file, block_map_file, *payloads;
+    ULONG payload_count;
+};
+
+int appx_archive_compare_name(const WCHAR *a, const WCHAR *b);
 /* Check the names in native catalogue order and assign their outer roles. */
 HRESULT appx_bundle_classify_members(struct appx_opc_member *parts, SIZE_T count);
+HRESULT appx_bundle_classify_unsigned_members(struct appx_opc_member *parts, SIZE_T count);
 HRESULT appx_archive_read_bundle_part(const struct appx_archive *archive, enum appx_bundle_part part,
                                      SIZE_T limit, BYTE **data, SIZE_T *length, UINT *header_size);
 HRESULT appx_archive_get_member_name(const struct appx_archive *archive, SIZE_T index, WCHAR **name);
-/* The span borrows the held child bytes for the duration of the visit. */
-HRESULT appx_archive_get_member_span(const struct appx_archive *child, SIZE_T index, struct appx_member_span *span);
+/* The span borrows bytes for the lifetime of the held outer or child catalogue. */
+HRESULT appx_archive_get_member_span(const struct appx_archive *archive, SIZE_T index, struct appx_member_span *span);
 HRESULT appx_archive_match_child(const struct appx_archive *archive, const WCHAR *name,
                                  const struct appx_archive_range *declared);
 /* Keep the parent open until the child catalogue has been closed. */
@@ -121,6 +144,12 @@ HRESULT appx_archive_validate_bundle(const struct appx_archive *archive, UINT li
 HRESULT appx_archive_validate_bundle_with_map(const struct appx_archive *archive, UINT limit,
                                               IAppxBundleManifestReader **manifest,
                                               IAppxBlockMapReader **block_map);
+/* Publish a view only after the full unsigned bundle admission succeeds.
+ * Its payload spans borrow the held archive. */
+HRESULT appx_archive_validate_public_bundle(const struct appx_archive *archive, UINT limit,
+                                            struct appx_bundle_view *view);
+void appx_bundle_view_clear(struct appx_bundle_view *view);
+HRESULT appx_bundle_reader_create(unixlib_handle_t unixlib, IStream *input, IAppxBundleReader **out);
 struct bundle_manifest;
 HRESULT appx_archive_check_bundle_parts(const struct appx_archive *archive, const struct bundle_manifest *manifest,
                                         const BYTE *types, UINT types_length);

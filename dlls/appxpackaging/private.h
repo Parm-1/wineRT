@@ -11,6 +11,8 @@
 #include "appmodel.h"
 #include "appxpackaging.h"
 
+#define MAX_BUNDLE_MANIFEST_SIZE (16 * 1024 * 1024)
+
 struct bundle_manifest;
 
 struct bundle_resource
