@@ -1627,16 +1627,6 @@ LONG WINAPI /* DECLSPEC_HOTPATCH */ GetCurrentPackageFullName( UINT32 *length, W
 
 
 /***********************************************************************
- *         GetCurrentPackageId   (kernelbase.@)
- */
-LONG WINAPI /* DECLSPEC_HOTPATCH */ GetCurrentPackageId( UINT32 *len, BYTE *buffer )
-{
-    if (!len) return ERROR_INVALID_PARAMETER;
-    FIXME( "(%p %p): stub\n", len, buffer );
-    return APPMODEL_ERROR_NO_PACKAGE;
-}
-
-/***********************************************************************
  *         GetCurrentPackagePath   (kernelbase.@)
  */
 LONG WINAPI /* DECLSPEC_HOTPATCH */ GetCurrentPackagePath( UINT32 *length, WCHAR *path )
@@ -2126,43 +2116,14 @@ LONG WINAPI GetCurrentPackageInfo( UINT32 flags, UINT32 *length, BYTE *buffer, U
     return query_package_info( NULL, graph, flags, length, buffer, count );
 }
 
-static LONG package_id_from_development_full_name( const WCHAR *full_name, UINT32 *length, BYTE *buffer )
+static LONG pack_package_id( const PACKAGE_ID *identity, UINT32 *length, BYTE *buffer )
 {
-    struct wine_package_data *data = NULL;
-    WCHAR canonical[PACKAGE_FULL_NAME_MAX_LENGTH + 1], *next;
+    PACKAGE_ID id = *identity;
     const WCHAR *strings[4];
-    PACKAGE_ID id = {0};
-    UINT32 capacity = *length, chars = ARRAY_SIZE(canonical), size, bytes[4];
+    UINT32 capacity = *length, size, bytes[4];
     SIZE_T total = sizeof(id) + ((ULONG_PTR)buffer % sizeof(WCHAR));
-    HKEY key;
-    HANDLE mutex;
-    LONG status;
+    WCHAR *next;
     unsigned int i;
-
-    if (!valid_package_full_name( full_name )) return ERROR_INVALID_PARAMETER;
-    if ((status = wine_appx_lock_catalog( &mutex ))) return status;
-    /* Use the effective user's catalog, as development registration does.
-     * Catalog readability is not a complete native package-access check. */
-    if (!(status = wine_appx_open_catalog( &key )))
-    {
-        status = wine_package_read( key, full_name, &data );
-        RegCloseKey( key );
-    }
-    if (!status)
-    {
-        id.processorArchitecture = data->architecture;
-        id.version.Version = data->version;
-        id.name = (WCHAR *)wine_package_string( data, data->name );
-        id.publisher = (WCHAR *)wine_package_string( data, data->publisher );
-        id.resourceId = (WCHAR *)wine_package_string( data, data->resource_id );
-        id.publisherId = (WCHAR *)wine_package_string( data, data->publisher_id );
-        /* Structural validation alone does not bind a value to its registry
-         * name. Reject contradictory identities rather than returning them. */
-        if (PackageFullNameFromId( &id, &chars, canonical ) || wcsicmp( canonical, full_name ))
-            status = ERROR_INVALID_DATA;
-    }
-    wine_appx_unlock_catalog( mutex );
-    if (status) goto done;
 
     /* PACKAGE_ID represents an absent resource identifier with NULL. The
      * private snapshot keeps an empty string for canonical-name formatting. */
@@ -2175,20 +2136,14 @@ static LONG package_id_from_development_full_name( const WCHAR *full_name, UINT3
     {
         SIZE_T count = strings[i] ? wcslen( strings[i] ) + 1 : 0;
         if (count > (UINT_MAX - total) / sizeof(WCHAR))
-        {
-            status = ERROR_ARITHMETIC_OVERFLOW;
-            goto done;
-        }
+            return ERROR_ARITHMETIC_OVERFLOW;
         bytes[i] = count * sizeof(WCHAR);
         total += bytes[i];
     }
     size = total;
     *length = size;
     if (capacity < size)
-    {
-        status = ERROR_INSUFFICIENT_BUFFER;
-        goto done;
-    }
+        return ERROR_INSUFFICIENT_BUFFER;
     /* An odd caller buffer needs an extra byte for WCHAR alignment. The
      * size query describes the usual aligned layout; an odd buffer may need
      * a second sizing call. Copy the header without an alignment assumption. */
@@ -2208,7 +2163,55 @@ static LONG package_id_from_development_full_name( const WCHAR *full_name, UINT3
         next += bytes[i] / sizeof(WCHAR);
     }
     memcpy( buffer, &id, sizeof(id) );
-done:
+    return ERROR_SUCCESS;
+}
+
+/***********************************************************************
+ *         GetCurrentPackageId   (kernelbase.@)
+ */
+LONG WINAPI /* DECLSPEC_HOTPATCH */ GetCurrentPackageId( UINT32 *length, BYTE *buffer )
+{
+    const struct wine_package_graph *graph = __wine_get_process_package_graph();
+    PACKAGE_ID id = {0};
+
+    TRACE( "(%p %p)\n", length, buffer );
+    if (!length) return ERROR_INVALID_PARAMETER;
+    if (!graph) return APPMODEL_ERROR_NO_PACKAGE;
+    if (!buffer && *length) return ERROR_INVALID_PARAMETER;
+
+    wine_package_fill_id( wine_package_graph_entry( graph, 0 ), &id );
+    return pack_package_id( &id, length, buffer );
+}
+
+static LONG package_id_from_development_full_name( const WCHAR *full_name, UINT32 *length, BYTE *buffer )
+{
+    struct wine_package_data *data = NULL;
+    WCHAR canonical[PACKAGE_FULL_NAME_MAX_LENGTH + 1];
+    PACKAGE_ID id = {0};
+    UINT32 chars = ARRAY_SIZE(canonical);
+    HKEY key;
+    HANDLE mutex;
+    LONG status;
+
+    if (!valid_package_full_name( full_name )) return ERROR_INVALID_PARAMETER;
+    if ((status = wine_appx_lock_catalog( &mutex ))) return status;
+    /* Use the effective user's catalog, as development registration does.
+     * Catalog readability is not a complete native package-access check. */
+    if (!(status = wine_appx_open_catalog( &key )))
+    {
+        status = wine_package_read( key, full_name, &data );
+        RegCloseKey( key );
+    }
+    if (!status)
+    {
+        wine_package_fill_id( data, &id );
+        /* Structural validation alone does not bind a value to its registry
+         * name. Reject contradictory identities rather than returning them. */
+        if (PackageFullNameFromId( &id, &chars, canonical ) || wcsicmp( canonical, full_name ))
+            status = ERROR_INVALID_DATA;
+    }
+    wine_appx_unlock_catalog( mutex );
+    if (!status) status = pack_package_id( &id, length, buffer );
     HeapFree( GetProcessHeap(), 0, data );
     return status == ERROR_FILE_NOT_FOUND ? ERROR_NOT_FOUND : status;
 }
