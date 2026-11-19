@@ -532,7 +532,10 @@ static HRESULT read_application( IXmlReader *reader, struct manifest *manifest, 
         hr = APPX_E_INVALID_MANIFEST;
         goto failed;
     }
-    if (wcscmp( app->entry_point, L"Windows.FullTrustApplication" ))
+    /* Keep the existing catalog spelling for both supported manifest values. */
+    if (!wcscmp( app->entry_point, L"windows.fullTrustApplication" ))
+        wcscpy( app->entry_point, L"Windows.FullTrustApplication" );
+    else if (!wine_package_entry_point( app->entry_point ))
     {
         FIXME( "Entry point %s is not supported.\n", debugstr_w(app->entry_point) );
         hr = E_NOTIMPL;
