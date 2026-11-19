@@ -5,9 +5,76 @@
  */
 
 import "objidl.idl";
+import "urlmon.idl";
 
 interface IAppxBundleReader;
 interface IAppxBundleWriter;
+
+interface IAppxBlockMapFile;
+interface IAppxBlockMapFilesEnumerator;
+interface IAppxBlockMapBlocksEnumerator;
+
+[
+    local,
+    object,
+    uuid(5efec991-bca3-42d1-9ec2-e92d609ec22a)
+]
+interface IAppxBlockMapReader : IUnknown
+{
+    HRESULT GetFile([in, string] LPCWSTR filename, [out, retval] IAppxBlockMapFile **file);
+    HRESULT GetFiles([out, retval] IAppxBlockMapFilesEnumerator **enumerator);
+    HRESULT GetHashMethod([out, retval] IUri **hash_method);
+    HRESULT GetStream([out, retval] IStream **stream);
+}
+
+[
+    local,
+    object,
+    uuid(277672ac-4f63-42c1-8abc-beae3600eb59)
+]
+interface IAppxBlockMapFile : IUnknown
+{
+    HRESULT GetBlocks([out, retval] IAppxBlockMapBlocksEnumerator **blocks);
+    HRESULT GetLocalFileHeaderSize([out, retval] UINT32 *lfh_size);
+    HRESULT GetName([out, retval, string] LPWSTR *name);
+    HRESULT GetUncompressedSize([out, retval] UINT64 *size);
+    HRESULT ValidateFileHash([in] IStream *stream, [out, retval] BOOL *valid);
+}
+
+[
+    local,
+    object,
+    uuid(02b856a2-4262-4070-bacb-1a8cbbc42305)
+]
+interface IAppxBlockMapFilesEnumerator : IUnknown
+{
+    HRESULT GetCurrent([out, retval] IAppxBlockMapFile **file);
+    HRESULT GetHasCurrent([out, retval] BOOL *has_current);
+    HRESULT MoveNext([out, retval] BOOL *has_next);
+}
+
+[
+    local,
+    object,
+    uuid(75cf3930-3244-4fe0-a8c8-e0bcb270b889)
+]
+interface IAppxBlockMapBlock : IUnknown
+{
+    HRESULT GetHash([out] UINT32 *size, [out, retval, size_is(,*size)] BYTE **hash);
+    HRESULT GetCompressedSize([out, retval] UINT32 *size);
+}
+
+[
+    local,
+    object,
+    uuid(6b429b5b-36ef-479e-b9eb-0c1482b49e16)
+]
+interface IAppxBlockMapBlocksEnumerator : IUnknown
+{
+    HRESULT GetCurrent([out, retval] IAppxBlockMapBlock **block);
+    HRESULT GetHasCurrent([out, retval] BOOL *has_current);
+    HRESULT MoveNext([out, retval] BOOL *has_next);
+}
 
 typedef enum APPX_PACKAGE_ARCHITECTURE
 {

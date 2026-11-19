@@ -21,7 +21,7 @@ struct resource_enum
     LONG ref, current;
 };
 
-static HRESULT copy_string(const WCHAR *text, WCHAR **out)
+HRESULT appx_copy_string(const WCHAR *text, WCHAR **out)
 {
     size_t size;
 
@@ -34,7 +34,7 @@ static HRESULT copy_string(const WCHAR *text, WCHAR **out)
     return S_OK;
 }
 
-static HRESULT query_interface(IUnknown *iface, REFIID iid, REFIID interface_iid, void **out)
+HRESULT appx_query_interface(IUnknown *iface, REFIID iid, REFIID interface_iid, void **out)
 {
     if (!out) return E_POINTER;
     *out = NULL;
@@ -44,7 +44,7 @@ static HRESULT query_interface(IUnknown *iface, REFIID iid, REFIID interface_iid
     return S_OK;
 }
 
-static HRESULT enum_advance(LONG *current, ULONG total, BOOL *out)
+HRESULT appx_enum_advance(LONG *current, ULONG total, BOOL *out)
 {
     ULONG index;
 
@@ -66,7 +66,7 @@ static struct bundle_resource *impl_from_IAppxManifestQualifiedResource(IAppxMan
 
 static HRESULT WINAPI resource_QueryInterface(IAppxManifestQualifiedResource *iface, REFIID iid, void **out)
 {
-    return query_interface((IUnknown *)iface, iid, &IID_IAppxManifestQualifiedResource, out);
+    return appx_query_interface((IUnknown *)iface, iid, &IID_IAppxManifestQualifiedResource, out);
 }
 
 static ULONG WINAPI resource_AddRef(IAppxManifestQualifiedResource *iface)
@@ -83,7 +83,7 @@ static ULONG WINAPI resource_Release(IAppxManifestQualifiedResource *iface)
 
 static HRESULT WINAPI resource_GetLanguage(IAppxManifestQualifiedResource *iface, WCHAR **out)
 {
-    return copy_string(impl_from_IAppxManifestQualifiedResource(iface)->language, out);
+    return appx_copy_string(impl_from_IAppxManifestQualifiedResource(iface)->language, out);
 }
 
 static HRESULT WINAPI resource_GetScale(IAppxManifestQualifiedResource *iface, UINT32 *out)
@@ -118,7 +118,7 @@ static struct resource_enum *impl_from_IAppxManifestQualifiedResourcesEnumerator
 
 static HRESULT WINAPI resources_QueryInterface(IAppxManifestQualifiedResourcesEnumerator *iface, REFIID iid, void **out)
 {
-    return query_interface((IUnknown *)iface, iid, &IID_IAppxManifestQualifiedResourcesEnumerator, out);
+    return appx_query_interface((IUnknown *)iface, iid, &IID_IAppxManifestQualifiedResourcesEnumerator, out);
 }
 
 static ULONG WINAPI resources_AddRef(IAppxManifestQualifiedResourcesEnumerator *iface)
@@ -167,7 +167,7 @@ static HRESULT WINAPI resources_MoveNext(IAppxManifestQualifiedResourcesEnumerat
 {
     struct resource_enum *enumerator = impl_from_IAppxManifestQualifiedResourcesEnumerator(iface);
 
-    return enum_advance(&enumerator->current, enumerator->package->resource_count, out);
+    return appx_enum_advance(&enumerator->current, enumerator->package->resource_count, out);
 }
 
 static const IAppxManifestQualifiedResourcesEnumeratorVtbl resources_vtbl =
@@ -187,7 +187,7 @@ static struct bundle_package *impl_from_IAppxManifestPackageId(IAppxManifestPack
 
 static HRESULT WINAPI package_id_QueryInterface(IAppxManifestPackageId *iface, REFIID iid, void **out)
 {
-    return query_interface((IUnknown *)iface, iid, &IID_IAppxManifestPackageId, out);
+    return appx_query_interface((IUnknown *)iface, iid, &IID_IAppxManifestPackageId, out);
 }
 
 static ULONG WINAPI package_id_AddRef(IAppxManifestPackageId *iface)
@@ -204,7 +204,7 @@ static ULONG WINAPI package_id_Release(IAppxManifestPackageId *iface)
 
 static HRESULT WINAPI package_id_GetName(IAppxManifestPackageId *iface, WCHAR **out)
 {
-    return copy_string(impl_from_IAppxManifestPackageId(iface)->owner->name, out);
+    return appx_copy_string(impl_from_IAppxManifestPackageId(iface)->owner->name, out);
 }
 
 static HRESULT WINAPI package_id_GetArchitecture(IAppxManifestPackageId *iface, APPX_PACKAGE_ARCHITECTURE *out)
@@ -216,7 +216,7 @@ static HRESULT WINAPI package_id_GetArchitecture(IAppxManifestPackageId *iface, 
 
 static HRESULT WINAPI package_id_GetPublisher(IAppxManifestPackageId *iface, WCHAR **out)
 {
-    return copy_string(impl_from_IAppxManifestPackageId(iface)->owner->publisher, out);
+    return appx_copy_string(impl_from_IAppxManifestPackageId(iface)->owner->publisher, out);
 }
 
 static HRESULT WINAPI package_id_GetVersion(IAppxManifestPackageId *iface, UINT64 *out)
@@ -234,7 +234,7 @@ static const WCHAR *package_resource_id(const struct bundle_package *package)
 
 static HRESULT WINAPI package_id_GetResourceId(IAppxManifestPackageId *iface, WCHAR **out)
 {
-    return copy_string(package_resource_id(impl_from_IAppxManifestPackageId(iface)), out);
+    return appx_copy_string(package_resource_id(impl_from_IAppxManifestPackageId(iface)), out);
 }
 
 static HRESULT WINAPI package_id_ComparePublisher(IAppxManifestPackageId *iface, const WCHAR *other, BOOL *out)
@@ -264,7 +264,7 @@ static HRESULT WINAPI package_id_GetPackageFullName(IAppxManifestPackageId *ifac
     id.resourceId = (WCHAR *)package_resource_id(package);
     id.publisherId = package->owner->publisher_id;
     if ((status = PackageFullNameFromId(&id, &chars, full_name))) return HRESULT_FROM_WIN32(status);
-    return copy_string(full_name, out);
+    return appx_copy_string(full_name, out);
 }
 
 static HRESULT WINAPI package_id_GetPackageFamilyName(IAppxManifestPackageId *iface, WCHAR **out)
@@ -273,7 +273,7 @@ static HRESULT WINAPI package_id_GetPackageFamilyName(IAppxManifestPackageId *if
     WCHAR family[PACKAGE_FAMILY_NAME_MAX_LENGTH + 1];
 
     swprintf(family, ARRAY_SIZE(family), L"%s_%s", package->owner->name, package->owner->publisher_id);
-    return copy_string(family, out);
+    return appx_copy_string(family, out);
 }
 
 static const IAppxManifestPackageIdVtbl package_id_vtbl =
@@ -298,7 +298,7 @@ static struct bundle_package *impl_from_IAppxBundleManifestPackageInfo(IAppxBund
 
 static HRESULT WINAPI package_QueryInterface(IAppxBundleManifestPackageInfo *iface, REFIID iid, void **out)
 {
-    return query_interface((IUnknown *)iface, iid, &IID_IAppxBundleManifestPackageInfo, out);
+    return appx_query_interface((IUnknown *)iface, iid, &IID_IAppxBundleManifestPackageInfo, out);
 }
 
 static ULONG WINAPI package_AddRef(IAppxBundleManifestPackageInfo *iface)
@@ -332,7 +332,7 @@ static HRESULT WINAPI package_GetPackageId(IAppxBundleManifestPackageInfo *iface
 
 static HRESULT WINAPI package_GetFileName(IAppxBundleManifestPackageInfo *iface, WCHAR **out)
 {
-    return copy_string(impl_from_IAppxBundleManifestPackageInfo(iface)->filename, out);
+    return appx_copy_string(impl_from_IAppxBundleManifestPackageInfo(iface)->filename, out);
 }
 
 static HRESULT WINAPI package_GetOffset(IAppxBundleManifestPackageInfo *iface, UINT64 *out)
@@ -386,7 +386,7 @@ static struct package_enum *impl_from_IAppxBundleManifestPackageInfoEnumerator(
 
 static HRESULT WINAPI packages_QueryInterface(IAppxBundleManifestPackageInfoEnumerator *iface, REFIID iid, void **out)
 {
-    return query_interface((IUnknown *)iface, iid, &IID_IAppxBundleManifestPackageInfoEnumerator, out);
+    return appx_query_interface((IUnknown *)iface, iid, &IID_IAppxBundleManifestPackageInfoEnumerator, out);
 }
 
 static ULONG WINAPI packages_AddRef(IAppxBundleManifestPackageInfoEnumerator *iface)
@@ -435,7 +435,7 @@ static HRESULT WINAPI packages_MoveNext(IAppxBundleManifestPackageInfoEnumerator
 {
     struct package_enum *enumerator = impl_from_IAppxBundleManifestPackageInfoEnumerator(iface);
 
-    return enum_advance(&enumerator->current, enumerator->bundle->package_count, out);
+    return appx_enum_advance(&enumerator->current, enumerator->bundle->package_count, out);
 }
 
 static const IAppxBundleManifestPackageInfoEnumeratorVtbl packages_vtbl =
@@ -455,7 +455,7 @@ static struct bundle_manifest *impl_from_IAppxBundleManifestReader(IAppxBundleMa
 
 static HRESULT WINAPI manifest_QueryInterface(IAppxBundleManifestReader *iface, REFIID iid, void **out)
 {
-    return query_interface((IUnknown *)iface, iid, &IID_IAppxBundleManifestReader, out);
+    return appx_query_interface((IUnknown *)iface, iid, &IID_IAppxBundleManifestReader, out);
 }
 
 static ULONG WINAPI manifest_AddRef(IAppxBundleManifestReader *iface)

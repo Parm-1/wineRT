@@ -2,13 +2,14 @@ MODULE = appxpackaging.dll
 UNIXLIB = $(APPXPACKAGING_UNIXLIB)
 UNIX_CFLAGS = $(MINIZIP_NG_CFLAGS)
 UNIX_LIBS = $(MINIZIP_NG_LIBS)
-IMPORTS = $(ZLIB_PE_LIBS) bcrypt crypt32 ole32 shlwapi xmllite uuid
+IMPORTS = $(ZLIB_PE_LIBS) bcrypt crypt32 ole32 shlwapi urlmon xmllite uuid
 EXTRAINCL = $(ZLIB_PE_CFLAGS)
 
 SOURCES = \
 	archive.c \
 	archive_unix.c \
 	appxpackaging_classes.idl \
+	blockmap.c \
 	bundle.c \
 	footprint.c \
 	main.c \

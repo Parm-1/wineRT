@@ -8,7 +8,9 @@
 struct bundle_stream
 {
     IStream IStream_iface;
-    struct bundle_manifest *bundle;
+    IUnknown *owner;
+    const BYTE *data;
+    SIZE_T size;
     SRWLOCK lock;
     UINT64 position;
     LONG ref;
@@ -43,8 +45,10 @@ static ULONG WINAPI stream_Release(IStream *iface)
 
     if (!ref)
     {
-        IAppxBundleManifestReader_Release(&stream->bundle->IAppxBundleManifestReader_iface);
+        IUnknown *owner = stream->owner;
+
         free(stream);
+        IUnknown_Release(owner);
     }
     return ref;
 }
@@ -56,10 +60,10 @@ static HRESULT WINAPI stream_Read(IStream *iface, void *data, ULONG size, ULONG 
 
     if (!data && size) return STG_E_INVALIDPOINTER;
     AcquireSRWLockExclusive(&stream->lock);
-    if (size && stream->position < stream->bundle->xml_size)
+    if (size && stream->position < stream->size)
     {
-        read = min(size, stream->bundle->xml_size - stream->position);
-        memcpy(data, stream->bundle->xml + stream->position, read);
+        read = min(size, stream->size - stream->position);
+        memcpy(data, stream->data + stream->position, read);
         stream->position += read;
     }
     ReleaseSRWLockExclusive(&stream->lock);
@@ -86,7 +90,7 @@ static HRESULT WINAPI stream_Seek(IStream *iface, LARGE_INTEGER move, DWORD orig
             stream->position = (UINT64)move.QuadPart;
             goto done;
         case STREAM_SEEK_CUR: base = stream->position; break;
-        case STREAM_SEEK_END: base = stream->bundle->xml_size; break;
+        case STREAM_SEEK_END: base = stream->size; break;
         default: hr = STG_E_INVALIDFUNCTION; goto done;
     }
     if (move.QuadPart < 0)
@@ -168,7 +172,7 @@ static HRESULT WINAPI stream_Stat(IStream *iface, STATSTG *stat, DWORD flags)
     if (flags != STATFLAG_DEFAULT && flags != STATFLAG_NONAME) return STG_E_INVALIDFLAG;
     memset(stat, 0, sizeof(*stat));
     stat->type = STGTY_STREAM;
-    stat->cbSize.QuadPart = stream->bundle->xml_size;
+    stat->cbSize.QuadPart = stream->size;
     stat->grfMode = STGM_READ;
     return S_OK;
 }
@@ -179,7 +183,7 @@ static HRESULT WINAPI stream_Clone(IStream *iface, IStream **out)
     HRESULT hr;
 
     if (!out) return STG_E_INVALIDPOINTER;
-    if (FAILED(hr = bundle_stream_create(stream->bundle, out))) return hr;
+    if (FAILED(hr = appx_readonly_stream_create(stream->owner, stream->data, stream->size, out))) return hr;
     AcquireSRWLockShared(&stream->lock);
     impl_from_IStream(*out)->position = stream->position;
     ReleaseSRWLockShared(&stream->lock);
@@ -204,17 +208,26 @@ static const IStreamVtbl stream_vtbl =
     stream_Clone,
 };
 
-HRESULT bundle_stream_create(struct bundle_manifest *bundle, IStream **out)
+HRESULT appx_readonly_stream_create(IUnknown *owner, const BYTE *data, SIZE_T size, IStream **out)
 {
     struct bundle_stream *stream;
 
+    if (!out) return E_POINTER;
     *out = NULL;
     if (!(stream = calloc(1, sizeof(*stream)))) return E_OUTOFMEMORY;
     stream->IStream_iface.lpVtbl = &stream_vtbl;
-    stream->bundle = bundle;
+    stream->owner = owner;
+    stream->data = data;
+    stream->size = size;
     stream->ref = 1;
     InitializeSRWLock(&stream->lock);
-    IAppxBundleManifestReader_AddRef(&bundle->IAppxBundleManifestReader_iface);
+    IUnknown_AddRef(owner);
     *out = &stream->IStream_iface;
     return S_OK;
+}
+
+HRESULT bundle_stream_create(struct bundle_manifest *bundle, IStream **out)
+{
+    return appx_readonly_stream_create((IUnknown *)&bundle->IAppxBundleManifestReader_iface,
+                                       bundle->xml, bundle->xml_size, out);
 }
