@@ -21,7 +21,20 @@
 
 #define LOCAL_HEADER_SIZE 30
 #define CENTRAL_HEADER_SIZE 46
+#define CENTRAL_HEADER_SIGNATURE 0x02014b50
 #define DESCRIPTOR_SIGNATURE 0x08074b50
+#define END_RECORD_SIZE 22
+#define END_RECORD_SIGNATURE 0x06054b50
+#define ZIP64_END_RECORD_SIZE 56
+#define ZIP64_END_RECORD_SIGNATURE 0x06064b50
+#define ZIP64_LOCATOR_SIZE 20
+#define ZIP64_LOCATOR_SIGNATURE 0x07064b50
+#define ZIP64_VERSION 45
+
+struct zip_envelope
+{
+    UINT64 directory, directory_end, count;
+};
 
 struct zip_member
 {
@@ -38,6 +51,11 @@ struct zip_catalogue
     struct zip_member members[];
 };
 
+static UINT16 read_u16(const BYTE *data)
+{
+    return data[0] | (UINT16)data[1] << 8;
+}
+
 static UINT32 read_u32(const BYTE *data)
 {
     return (UINT32)data[0] | (UINT32)data[1] << 8 | (UINT32)data[2] << 16 | (UINT32)data[3] << 24;
@@ -46,6 +64,71 @@ static UINT32 read_u32(const BYTE *data)
 static UINT64 read_u64(const BYTE *data)
 {
     return read_u32(data) | (UINT64)read_u32(data + 4) << 32;
+}
+
+static BOOL matches_legacy(UINT32 field, UINT32 sentinel, UINT64 actual)
+{
+    return field == sentinel || field == actual;
+}
+
+/* APPNOTE 4.3.14-16. Only accept a terminal, comment-free EOCD and
+ * its immediately preceding fixed ZIP64 records when applicable. */
+static BOOL read_envelope(const BYTE *data, UINT64 size, struct zip_envelope *envelope)
+{
+    const BYTE *end, *locator, *end64;
+    UINT64 legacy_offset, legacy_size, directory_size, trailer;
+    UINT16 disk, directory_disk, disk_count, count;
+
+    if (size < END_RECORD_SIZE) return FALSE;
+    trailer = size - END_RECORD_SIZE;
+    end = data + trailer;
+    if (read_u32(end) != END_RECORD_SIGNATURE || read_u16(end + 20)) return FALSE;
+    disk = read_u16(end + 4);
+    directory_disk = read_u16(end + 6);
+    disk_count = read_u16(end + 8);
+    count = read_u16(end + 10);
+    legacy_size = read_u32(end + 12);
+    legacy_offset = read_u32(end + 16);
+
+    if (!disk && !directory_disk && disk_count == count && count != UINT16_MAX &&
+        legacy_size != UINT32_MAX && legacy_offset != UINT32_MAX &&
+        legacy_offset + legacy_size == trailer)
+    {
+        envelope->directory = legacy_offset;
+        envelope->count = count;
+        directory_size = legacy_size;
+    }
+    else
+    {
+        if (trailer < ZIP64_LOCATOR_SIZE + ZIP64_END_RECORD_SIZE) return FALSE;
+        locator = end - ZIP64_LOCATOR_SIZE;
+        trailer -= ZIP64_LOCATOR_SIZE + ZIP64_END_RECORD_SIZE;
+        end64 = data + trailer;
+        if (read_u32(locator) != ZIP64_LOCATOR_SIGNATURE || read_u32(locator + 4) ||
+            read_u64(locator + 8) != trailer || read_u32(locator + 16) != 1 ||
+            read_u32(end64) != ZIP64_END_RECORD_SIGNATURE ||
+            read_u64(end64 + 4) != ZIP64_END_RECORD_SIZE - 12 ||
+            read_u16(end64 + 14) != ZIP64_VERSION || read_u32(end64 + 16) || read_u32(end64 + 20) ||
+            !matches_legacy(disk, UINT16_MAX, 0) || !matches_legacy(directory_disk, UINT16_MAX, 0))
+            return FALSE;
+
+        envelope->count = read_u64(end64 + 32);
+        directory_size = read_u64(end64 + 40);
+        envelope->directory = read_u64(end64 + 48);
+        if (read_u64(end64 + 24) != envelope->count ||
+            !matches_legacy(disk_count, UINT16_MAX, envelope->count) ||
+            !matches_legacy(count, UINT16_MAX, envelope->count) ||
+            !matches_legacy(legacy_size, UINT32_MAX, directory_size) ||
+            !matches_legacy(legacy_offset, UINT32_MAX, envelope->directory))
+            return FALSE;
+    }
+
+    if (envelope->directory < LOCAL_HEADER_SIZE || envelope->directory >= trailer ||
+        directory_size != trailer - envelope->directory || !envelope->count ||
+        envelope->count > directory_size / CENTRAL_HEADER_SIZE)
+        return FALSE;
+    envelope->directory_end = trailer;
+    return TRUE;
 }
 
 static BOOL descriptor_matches(const BYTE *data, UINT64 length, const struct zip_member *member)
@@ -87,21 +170,37 @@ static NTSTATUS zip_error(int result)
     return result == MZ_MEM_ERROR ? STATUS_NO_MEMORY : STATUS_FILE_CORRUPT_ERROR;
 }
 
-static NTSTATUS member_metadata(struct zip_catalogue *catalogue, const BYTE *data, UINT64 size, UINT64 directory,
-                                UINT64 *central_pos, struct zip_member *member)
+static NTSTATUS member_metadata(struct zip_catalogue *catalogue, const BYTE *data, const struct zip_envelope *envelope,
+                                UINT64 *central_pos, BOOL first, struct zip_member *member)
 {
     const unsigned int extra_flags = MZ_ZIP_FLAG_UTF8 | MZ_ZIP_FLAG_DATA_DESCRIPTOR;
+    const BYTE *record = data + *central_pos;
+    UINT64 remaining = envelope->directory_end - *central_pos;
+    UINT64 directory = envelope->directory, central_size, header_size;
+    UINT16 name_size, extra_size, comment_size;
     mz_zip_file *central, *local;
-    UINT64 central_size, header_size;
     NTSTATUS status = STATUS_FILE_CORRUPT_ERROR;
     int result;
 
+    /* Bound each raw central header before asking the library to read it.
+     * Independently account for every optional field within the directory. */
+    if (remaining < CENTRAL_HEADER_SIZE || read_u32(record) != CENTRAL_HEADER_SIGNATURE) return status;
+    name_size = read_u16(record + 28);
+    extra_size = read_u16(record + 30);
+    comment_size = read_u16(record + 32);
+    central_size = CENTRAL_HEADER_SIZE + name_size + extra_size + comment_size;
+    if (central_size > remaining) return status;
+
+    result = first ? mz_zip_goto_first_entry(catalogue->zip) : mz_zip_goto_next_entry(catalogue->zip);
+    if (result != MZ_OK) return zip_error(result);
     if (mz_zip_get_entry(catalogue->zip) != *central_pos ||
         mz_zip_entry_get_info(catalogue->zip, &central) != MZ_OK ||
         mz_zip_entry_is_dir(catalogue->zip) != MZ_EXIST_ERROR ||
         mz_zip_entry_is_symlink(catalogue->zip) != MZ_EXIST_ERROR ||
         central->disk_number || central->disk_offset < 0 ||
-        !central->filename_size || strlen(central->filename) != central->filename_size ||
+        !name_size || central->filename_size != name_size || central->extrafield_size != extra_size ||
+        central->comment_size != comment_size || strlen(central->filename) != name_size ||
+        memcmp(record + CENTRAL_HEADER_SIZE, central->filename, name_size) ||
         central->compressed_size < 0 || central->uncompressed_size < 0)
         return status;
 
@@ -111,11 +210,6 @@ static NTSTATUS member_metadata(struct zip_catalogue *catalogue, const BYTE *dat
     }
     else if (central->compression_method != MZ_COMPRESS_METHOD_DEFLATE ||
              (central->flag & ~(extra_flags | MZ_ZIP_FLAG_DEFLATE_MAX | MZ_ZIP_FLAG_DEFLATE_FAST)))
-        return status;
-
-    central_size = CENTRAL_HEADER_SIZE + central->filename_size + central->extrafield_size + central->comment_size;
-    if (*central_pos > size || central_size > size - *central_pos ||
-        memcmp(data + *central_pos + CENTRAL_HEADER_SIZE, central->filename, central->filename_size))
         return status;
 
     member->header = central->disk_offset;
@@ -182,7 +276,8 @@ static void close_zip(void *zip, void *stream)
 static NTSTATUS create_catalogue(const BYTE *data, UINT64 size, struct zip_catalogue **out)
 {
     struct zip_catalogue *catalogue = NULL;
-    UINT64 entries, position, directory;
+    struct zip_envelope envelope;
+    UINT64 entries, position;
     UINT32 disk;
     size_t i;
     int result;
@@ -191,6 +286,7 @@ static NTSTATUS create_catalogue(const BYTE *data, UINT64 size, struct zip_catal
 
     *out = NULL;
     if (!data || !size || size > INT32_MAX) return STATUS_INVALID_PARAMETER;
+    if (!read_envelope(data, size, &envelope)) return STATUS_FILE_CORRUPT_ERROR;
     if (!(stream = mz_stream_mem_create()) || !(zip = mz_zip_create())) goto failed;
     mz_stream_mem_set_buffer(stream, (void *)data, size);
     if ((result = mz_stream_open(stream, NULL, MZ_OPEN_MODE_READ)) != MZ_OK ||
@@ -202,11 +298,9 @@ static NTSTATUS create_catalogue(const BYTE *data, UINT64 size, struct zip_catal
     }
     status = STATUS_FILE_CORRUPT_ERROR;
     if (mz_zip_get_disk_number_with_cd(zip, &disk) != MZ_OK || disk ||
-        mz_zip_get_number_entry(zip, &entries) != MZ_OK || !entries ||
+        mz_zip_get_number_entry(zip, &entries) != MZ_OK || entries != envelope.count ||
         entries > size / (LOCAL_HEADER_SIZE + CENTRAL_HEADER_SIZE) ||
-        entries > (SIZE_MAX - sizeof(*catalogue)) / sizeof(*catalogue->members) ||
-        mz_zip_goto_first_entry(zip) != MZ_OK ||
-        (directory = mz_zip_get_entry(zip)) >= size || !directory)
+        entries > (SIZE_MAX - sizeof(*catalogue)) / sizeof(*catalogue->members))
         goto failed;
 
     status = STATUS_NO_MEMORY;
@@ -215,25 +309,27 @@ static NTSTATUS create_catalogue(const BYTE *data, UINT64 size, struct zip_catal
     catalogue->zip = zip;
     catalogue->stream = stream;
     catalogue->count = entries;
-    position = directory;
+    position = envelope.directory;
     for (i = 0; i < catalogue->count; ++i)
     {
-        if ((status = member_metadata(catalogue, data, size, directory, &position, catalogue->members + i))) goto failed;
-        result = mz_zip_goto_next_entry(zip);
-        if (result != (i + 1 == catalogue->count ? MZ_END_OF_LIST : MZ_OK))
-        {
-            status = zip_error(result);
-            goto failed;
-        }
+        if ((status = member_metadata(catalogue, data, &envelope, &position, !i, catalogue->members + i))) goto failed;
+    }
+    /* The raw cursor must reach the first terminal record exactly. The
+     * library must also report that there is no further central member. */
+    status = STATUS_FILE_CORRUPT_ERROR;
+    if (position != envelope.directory_end) goto failed;
+    if ((result = mz_zip_goto_next_entry(zip)) != MZ_END_OF_LIST)
+    {
+        status = zip_error(result);
+        goto failed;
     }
 
-    status = STATUS_FILE_CORRUPT_ERROR;
     qsort(catalogue->members, catalogue->count, sizeof(*catalogue->members), compare_offset);
     if (catalogue->members[0].header) goto failed;
     for (i = 0; i < catalogue->count; ++i)
     {
         const struct zip_member *member = catalogue->members + i;
-        UINT64 next = i + 1 < catalogue->count ? member[1].header : directory;
+        UINT64 next = i + 1 < catalogue->count ? member[1].header : envelope.directory;
         UINT64 end = member->payload + member->compressed;
         if (next < end || !descriptor_matches(data + end, next - end, member)) goto failed;
     }
