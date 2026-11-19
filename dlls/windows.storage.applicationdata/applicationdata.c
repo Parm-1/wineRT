@@ -18,6 +18,7 @@
  */
 
 #include "private.h"
+#include "appmodel.h"
 #include "wine/debug.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(data);
@@ -294,10 +295,16 @@ DEFINE_IINSPECTABLE( application_data_statics, IApplicationDataStatics, struct a
 static HRESULT WINAPI application_data_statics_get_Current( IApplicationDataStatics *iface, IApplicationData **value )
 {
     struct application_data *impl;
+    UINT32 length = 0;
+    LONG status;
 
     TRACE( "iface %p, value %p\n", iface, value );
 
     if (!value) return E_INVALIDARG;
+    *value = NULL;
+    status = GetCurrentPackageFullName( &length, NULL );
+    if (status != ERROR_INSUFFICIENT_BUFFER)
+        return status ? HRESULT_FROM_WIN32( status ) : E_UNEXPECTED;
     if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
 
     impl->IApplicationData_iface.lpVtbl = &application_data_vtbl;
