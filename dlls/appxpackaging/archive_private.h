@@ -117,6 +117,10 @@ HRESULT appx_archive_visit_child_parts(const struct appx_archive *parent, const 
 /* Bind all held parts before returning the verified outer manifest snapshot. */
 HRESULT appx_archive_validate_bundle(const struct appx_archive *archive, UINT limit,
                                      IAppxBundleManifestReader **manifest);
+/* Optionally retain the verified outer map from the same admission pass. */
+HRESULT appx_archive_validate_bundle_with_map(const struct appx_archive *archive, UINT limit,
+                                              IAppxBundleManifestReader **manifest,
+                                              IAppxBlockMapReader **block_map);
 struct bundle_manifest;
 HRESULT appx_archive_check_bundle_parts(const struct appx_archive *archive, const struct bundle_manifest *manifest,
                                         const BYTE *types, UINT types_length);
