@@ -2667,6 +2667,8 @@ static void test_leaf_frameworks( IPackageManager *manager )
         {"<Framework>false</Framework>", application, S_OK, FALSE},
         {"<Framework>0</Framework>", application, S_OK, FALSE},
         {"", application, S_OK, FALSE},
+        {"", "<Applications><Application Id=\"Probe\" Executable=\"application.exe\" "
+             "EntryPoint=\"windows.fullTrustApplication\"/></Applications>", S_OK, FALSE},
         {"<Framework>false</Framework>", "", APPX_E_INVALID_MANIFEST},
         {"", "", APPX_E_INVALID_MANIFEST},
         {"<Framework>true</Framework>", "<Applications/>", APPX_E_INVALID_MANIFEST},
