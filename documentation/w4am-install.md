@@ -173,10 +173,36 @@ Keep any data you want to recover private.
 ## Apple Music
 
 The [official Microsoft Store listing](https://apps.microsoft.com/detail/9pfhdd62mxs1)
-identifies Apple Music. The full setup requires verified acquisition of
-the app and its dependencies, a supported signed install path, and
-validation of sign-in, session persistence and audio playback. These
-steps are outside this Wine preview.
+identifies Apple Music. The preview can verify and stage the pinned
+installer inputs for a private setup test. Signed installation under
+Wine, sign-in, session persistence and playback are still open.
+
+### Stage the pinned Apple Music bundle
+
+Use a new output file in an existing private directory that supports
+hard links. The helper checks the exact size and SHA-256 for version
+1.1792.39941.0 before publishing the file. To stage a local original:
+
+```sh
+w4am-fetch-apple /path/to/private-directory/AppleMusic.msixbundle \
+    --from-file /path/to/original.msixbundle
+```
+
+For a fresh temporary link to that exact Microsoft delivery object,
+pass the link through standard input. In Bash:
+
+```bash
+read -rs apple_url
+printf '%s\n' "$apple_url" | w4am-fetch-apple \
+    /path/to/private-directory/AppleMusic.msixbundle --from-url-stdin
+unset apple_url
+```
+
+The helper accepts the pinned Microsoft object without redirects.
+The independently pinned hash applies to both HTTP and HTTPS
+delivery. HTTPS uses normal certificate validation. Keep the output
+private and outside package artifacts. This step acquires the bundle
+for subsequent signed deployment.
 
 ### Stage x64 framework dependencies
 
@@ -200,5 +226,4 @@ apply the same checks to a local copy.
 
 Keep the ZIP outside the source checkout and package artifacts. This
 step stages framework inputs for later signature validation and signed
-deployment. Apple Music acquisition and installation remain outside
-this preview.
+deployment.
