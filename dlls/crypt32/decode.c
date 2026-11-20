@@ -6743,6 +6743,340 @@ static BOOL WINAPI CRYPT_AsnDecodeOCSPBasicResponse(DWORD dwCertEncodingType,
     return ret;
 }
 
+/* CRYPT_GetLen checks that the length field is readable. Check the whole
+ * content against this caller's span before adding lengths or reading it. */
+static BOOL CRYPT_GetTimestampLen(const BYTE *encoded, DWORD len, DWORD *content_len)
+{
+    DWORD header_len;
+
+    if (!CRYPT_GetLen(encoded, len, content_len))
+        return FALSE;
+    header_len = 1 + GET_LEN_BYTES(encoded[1]);
+    if (header_len > len || *content_len > len - header_len)
+    {
+        SetLastError(CRYPT_E_ASN1_EOD);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+/* Check the definite framing at each layer that the timestamp decoder walks.
+ * The shared sequence and array decoders also accept BER indefinite lengths. */
+static BOOL CRYPT_CheckTimestampChildren(const BYTE *encoded, DWORD len)
+{
+    DWORD remaining, child_len;
+    const BYTE *child;
+
+    if (!CRYPT_GetTimestampLen(encoded, len, &remaining))
+        return FALSE;
+
+    child = encoded + 1 + GET_LEN_BYTES(encoded[1]);
+    while (remaining)
+    {
+        if (!CRYPT_GetTimestampLen(child, remaining, &child_len))
+            return FALSE;
+        child_len += 1 + GET_LEN_BYTES(child[1]);
+        child += child_len;
+        remaining -= child_len;
+    }
+    return TRUE;
+}
+
+static BOOL CRYPT_AsnDecodeTimestampAlgorithm(const BYTE *encoded, DWORD len, DWORD flags,
+ void *out, DWORD *size, DWORD *decoded)
+{
+    return CRYPT_CheckTimestampChildren(encoded, len) &&
+           CRYPT_AsnDecodeAlgorithmId(encoded, len, flags, out, size, decoded);
+}
+
+/* MessageImprint is embedded in the public structure rather than pointed to. */
+struct timestamp_message_imprint
+{
+    CRYPT_ALGORITHM_IDENTIFIER algorithm;
+    CRYPT_DER_BLOB hash;
+};
+
+static BOOL CRYPT_AsnDecodeTimestampMessageImprint(const BYTE *encoded, DWORD len, DWORD flags,
+ void *out, DWORD *size, DWORD *decoded)
+{
+    struct timestamp_message_imprint *imprint = out;
+    struct AsnDecodeSequenceItem items[] = {
+     { ASN_SEQUENCEOF, offsetof(struct timestamp_message_imprint, algorithm),
+       CRYPT_AsnDecodeTimestampAlgorithm, sizeof(CRYPT_ALGORITHM_IDENTIFIER), FALSE, TRUE,
+       offsetof(struct timestamp_message_imprint, algorithm.pszObjId) },
+     { ASN_OCTETSTRING, offsetof(struct timestamp_message_imprint, hash),
+       CRYPT_AsnDecodeOctets, sizeof(CRYPT_DER_BLOB), FALSE, TRUE,
+       offsetof(struct timestamp_message_imprint, hash.pbData) },
+    };
+
+    return CRYPT_CheckTimestampChildren(encoded, len) &&
+           CRYPT_AsnDecodeSequence(items, ARRAY_SIZE(items), encoded, len, flags, NULL,
+            out, size, decoded, imprint ? imprint->algorithm.pszObjId : NULL);
+}
+
+static BOOL CRYPT_AsnDecodeTimestampTime(const BYTE *encoded, DWORD len, DWORD flags,
+ void *out, DWORD *size, DWORD *decoded)
+{
+    enum { time_digits = 14, whole_time_len = time_digits + 1 };
+    BYTE whole_time[2 + whole_time_len] = { ASN_GENERALTIME, whole_time_len, [2 + time_digits] = 'Z' };
+    DWORD data_len, i, milliseconds = 0, scale = 100;
+    const BYTE *data;
+    FILETIME time;
+    ULARGE_INTEGER value;
+    DWORD time_size = sizeof(time);
+
+    if (!CRYPT_GetTimestampLen(encoded, len, &data_len))
+        return FALSE;
+    data = encoded + 1 + GET_LEN_BYTES(encoded[1]);
+
+    /* RFC 3161 uses UTC seconds and an optional decimal fraction. Reuse the
+     * GeneralizedTime decoder for whole seconds. Windows truncates the
+     * fractional part to milliseconds for TIMESTAMP_INFO. */
+    if (data_len < whole_time_len || data[data_len - 1] != 'Z' ||
+        (data_len > whole_time_len && (data_len == whole_time_len + 1 || data[time_digits] != '.')))
+    {
+        SetLastError(CRYPT_E_ASN1_CORRUPT);
+        return FALSE;
+    }
+    for (i = whole_time_len; i + 1 < data_len; i++)
+    {
+        if (!isdigit(data[i]))
+        {
+            SetLastError(CRYPT_E_ASN1_CORRUPT);
+            return FALSE;
+        }
+        milliseconds += (data[i] - '0') * scale;
+        scale /= 10;
+    }
+
+    memcpy(whole_time + 2, data, time_digits);
+    if (!CRYPT_AsnDecodeGeneralizedTime(whole_time, sizeof(whole_time), flags, &time, &time_size, NULL))
+        return FALSE;
+    *decoded = data - encoded + data_len;
+    if (!out)
+    {
+        *size = sizeof(time);
+        return TRUE;
+    }
+    if (!CRYPT_DecodeCheckSpace(size, sizeof(time)))
+        return FALSE;
+    value.LowPart = time.dwLowDateTime;
+    value.HighPart = time.dwHighDateTime;
+    value.QuadPart += milliseconds * 10000;
+    time.dwLowDateTime = value.LowPart;
+    time.dwHighDateTime = value.HighPart;
+    memcpy(out, &time, sizeof(time));
+    return TRUE;
+}
+
+static BOOL CRYPT_AsnDecodeTimestampAccuracySeconds(const BYTE *encoded, DWORD len, DWORD flags,
+ void *out, DWORD *size, DWORD *decoded)
+{
+    /* Windows rejects seconds whose INTEGER content exceeds four bytes. */
+    BYTE bytes[sizeof(DWORD)] = {0};
+    CRYPT_INTEGER_BLOB integer = {0, bytes};
+    DWORD data_len, blob_size = sizeof(integer) + sizeof(bytes);
+
+    if (!CRYPT_GetTimestampLen(encoded, len, &data_len))
+        return FALSE;
+    if (data_len > sizeof(bytes))
+    {
+        SetLastError(CRYPT_E_ASN1_LARGE);
+        return FALSE;
+    }
+    if (!CRYPT_AsnDecodeIntegerInternal(encoded, len, flags, &integer, &blob_size, decoded))
+        return FALSE;
+    if (!integer.cbData || (bytes[integer.cbData - 1] & 0x80))
+    {
+        SetLastError(CRYPT_E_ASN1_CORRUPT);
+        return FALSE;
+    }
+    if (!out)
+        *size = sizeof(DWORD);
+    else if (CRYPT_DecodeCheckSpace(size, sizeof(DWORD)))
+        memcpy(out, bytes, sizeof(DWORD));
+    else
+        return FALSE;
+    return TRUE;
+}
+
+static BOOL CRYPT_AsnDecodeTimestampAccuracyFraction(const BYTE *encoded, DWORD len, DWORD flags,
+ void *out, DWORD *size, DWORD *decoded)
+{
+    int value;
+    DWORD value_size = sizeof(value);
+
+    if (!CRYPT_AsnDecodeIntInternal(encoded, len, flags, &value, &value_size, decoded))
+        return FALSE;
+    if (value < 1 || value > 999)
+    {
+        SetLastError(CRYPT_E_ASN1_CORRUPT);
+        return FALSE;
+    }
+    if (!out)
+        *size = sizeof(DWORD);
+    else if (CRYPT_DecodeCheckSpace(size, sizeof(DWORD)))
+        *(DWORD *)out = value;
+    else
+        return FALSE;
+    return TRUE;
+}
+
+static BOOL CRYPT_AsnDecodeTimestampAccuracy(const BYTE *encoded, DWORD len, DWORD flags,
+ void *out, DWORD *size, DWORD *decoded)
+{
+    CRYPT_TIMESTAMP_ACCURACY **accuracy = out;
+    const DWORD bytes_needed = sizeof(*accuracy) + sizeof(**accuracy);
+    DWORD header_len, content_len, consumed;
+    const BYTE *content;
+    struct AsnDecodeSequenceItem items[] = {
+     { ASN_INTEGER, offsetof(CRYPT_TIMESTAMP_ACCURACY, dwSeconds),
+       CRYPT_AsnDecodeTimestampAccuracySeconds, sizeof(DWORD), TRUE },
+     { ASN_CONTEXT | 0, offsetof(CRYPT_TIMESTAMP_ACCURACY, dwMillis),
+       CRYPT_AsnDecodeTimestampAccuracyFraction, sizeof(DWORD), TRUE },
+     { ASN_CONTEXT | 1, offsetof(CRYPT_TIMESTAMP_ACCURACY, dwMicros),
+       CRYPT_AsnDecodeTimestampAccuracyFraction, sizeof(DWORD), TRUE },
+    };
+
+    if (!CRYPT_CheckTimestampChildren(encoded, len) ||
+        !CRYPT_GetTimestampLen(encoded, len, &content_len))
+        return FALSE;
+
+    header_len = 1 + GET_LEN_BYTES(encoded[1]);
+    content = encoded + header_len;
+    if (!CRYPT_AsnDecodeSequenceItems(items, ARRAY_SIZE(items), content,
+        content_len, flags, NULL, NULL, &consumed))
+        return FALSE;
+    if (consumed != content_len)
+    {
+        SetLastError(CRYPT_E_ASN1_CORRUPT);
+        return FALSE;
+    }
+
+    /* Decode only present fields into the reserved tail. Windows leaves the
+     * public pointer NULL and does not clear absent fields or padding. */
+    if (accuracy)
+    {
+        if (!CRYPT_DecodeCheckSpace(size, bytes_needed) ||
+            !CRYPT_AsnDecodeSequenceItems(items, ARRAY_SIZE(items), content,
+             content_len, flags, *accuracy, NULL, &consumed))
+            return FALSE;
+        *accuracy = NULL;
+    }
+    *size = bytes_needed;
+    *decoded = header_len + consumed;
+    return TRUE;
+}
+
+static BOOL CRYPT_AsnDecodeTimestampTsa(const BYTE *encoded, DWORD len, DWORD flags,
+ void *out, DWORD *size, DWORD *decoded)
+{
+    DWORD data_len, header_len, name_len;
+    const BYTE *name;
+
+    if (!CRYPT_GetTimestampLen(encoded, len, &data_len))
+        return FALSE;
+    header_len = 1 + GET_LEN_BYTES(encoded[1]);
+    name = encoded + header_len;
+
+    /* The [0] field is explicit. Keep the complete DER GeneralName value. */
+    if (!CRYPT_GetTimestampLen(name, data_len, &name_len))
+        return FALSE;
+    if (1 + GET_LEN_BYTES(name[1]) + name_len != data_len)
+    {
+        SetLastError(CRYPT_E_ASN1_CORRUPT);
+        return FALSE;
+    }
+    switch (name[0])
+    {
+    case ASN_CONTEXT | ASN_CONSTRUCTOR | 0: /* otherName */
+    case ASN_CONTEXT | 1:                   /* rfc822Name */
+    case ASN_CONTEXT | 2:                   /* dNSName */
+    case ASN_CONTEXT | ASN_CONSTRUCTOR | 3: /* x400Address */
+    case ASN_CONTEXT | ASN_CONSTRUCTOR | 4: /* directoryName */
+    case ASN_CONTEXT | ASN_CONSTRUCTOR | 5: /* ediPartyName */
+    case ASN_CONTEXT | 6:                   /* uniformResourceIdentifier */
+    case ASN_CONTEXT | 7:                   /* iPAddress */
+    case ASN_CONTEXT | 8:                   /* registeredID */
+        break;
+    default:
+        SetLastError(CRYPT_E_ASN1_CORRUPT);
+        return FALSE;
+    }
+    if (!CRYPT_AsnDecodeDerBlob(name, data_len, flags, out, size, NULL))
+        return FALSE;
+    *decoded = header_len + data_len;
+    return TRUE;
+}
+
+static BOOL CRYPT_AsnDecodeTimestampExtension(const BYTE *encoded, DWORD len, DWORD flags,
+ void *out, DWORD *size, DWORD *decoded)
+{
+    return CRYPT_CheckTimestampChildren(encoded, len) &&
+           CRYPT_AsnDecodeExtension(encoded, len, flags, out, size, decoded);
+}
+
+static BOOL CRYPT_AsnDecodeTimestampExtensions(const BYTE *encoded, DWORD len, DWORD flags,
+ void *out, DWORD *size, DWORD *decoded)
+{
+    const struct AsnArrayDescriptor desc = { ASN_CONTEXT | ASN_CONSTRUCTOR | 1,
+     offsetof(CRYPT_TIMESTAMP_INFO, cExtension), offsetof(CRYPT_TIMESTAMP_INFO, rgExtension),
+     FINALMEMBERSIZE(CRYPT_TIMESTAMP_INFO, cExtension),
+     CRYPT_AsnDecodeTimestampExtension, sizeof(CERT_EXTENSION), TRUE, offsetof(CERT_EXTENSION, pszObjId) };
+
+    return CRYPT_CheckTimestampChildren(encoded, len) &&
+           CRYPT_AsnDecodeArray(&desc, encoded, len, flags, NULL, out, size, decoded);
+}
+
+static BOOL WINAPI CRYPT_AsnDecodeTimestampInfo(DWORD encoding, LPCSTR type, const BYTE *encoded,
+ DWORD len, DWORD flags, CRYPT_DECODE_PARA *para, void *out, DWORD *size)
+{
+    struct AsnDecodeSequenceItem items[] = {
+     { ASN_INTEGER, offsetof(CRYPT_TIMESTAMP_INFO, dwVersion),
+       CRYPT_AsnDecodeIntInternal, sizeof(DWORD) },
+     { ASN_OBJECTIDENTIFIER, offsetof(CRYPT_TIMESTAMP_INFO, pszTSAPolicyId),
+       CRYPT_AsnDecodeOidIgnoreTag, sizeof(LPSTR), FALSE, TRUE,
+       offsetof(CRYPT_TIMESTAMP_INFO, pszTSAPolicyId) },
+     { ASN_SEQUENCEOF, offsetof(CRYPT_TIMESTAMP_INFO, HashAlgorithm),
+       CRYPT_AsnDecodeTimestampMessageImprint, sizeof(struct timestamp_message_imprint), FALSE, TRUE,
+       offsetof(CRYPT_TIMESTAMP_INFO, HashAlgorithm.pszObjId) },
+     { ASN_INTEGER, offsetof(CRYPT_TIMESTAMP_INFO, SerialNumber),
+       CRYPT_AsnDecodeIntegerInternal, sizeof(CRYPT_INTEGER_BLOB), FALSE, TRUE,
+       offsetof(CRYPT_TIMESTAMP_INFO, SerialNumber.pbData) },
+     { ASN_GENERALTIME, offsetof(CRYPT_TIMESTAMP_INFO, ftTime),
+       CRYPT_AsnDecodeTimestampTime, sizeof(FILETIME) },
+     { ASN_SEQUENCEOF, offsetof(CRYPT_TIMESTAMP_INFO, pvAccuracy),
+       CRYPT_AsnDecodeTimestampAccuracy, sizeof(PCRYPT_TIMESTAMP_ACCURACY), TRUE, TRUE,
+       offsetof(CRYPT_TIMESTAMP_INFO, pvAccuracy) },
+     { ASN_BOOL, offsetof(CRYPT_TIMESTAMP_INFO, fOrdering),
+       CRYPT_AsnDecodeBool, sizeof(BOOL), TRUE },
+     { ASN_INTEGER, offsetof(CRYPT_TIMESTAMP_INFO, Nonce),
+       CRYPT_AsnDecodeIntegerInternal, sizeof(CRYPT_INTEGER_BLOB), TRUE, TRUE,
+       offsetof(CRYPT_TIMESTAMP_INFO, Nonce.pbData) },
+     { ASN_CONTEXT | ASN_CONSTRUCTOR | 0, offsetof(CRYPT_TIMESTAMP_INFO, Tsa),
+       CRYPT_AsnDecodeTimestampTsa, sizeof(CRYPT_DER_BLOB), TRUE, TRUE,
+       offsetof(CRYPT_TIMESTAMP_INFO, Tsa.pbData) },
+     { ASN_CONTEXT | ASN_CONSTRUCTOR | 1, offsetof(CRYPT_TIMESTAMP_INFO, cExtension),
+       CRYPT_AsnDecodeTimestampExtensions, FINALMEMBERSIZE(CRYPT_TIMESTAMP_INFO, cExtension), TRUE, TRUE,
+       offsetof(CRYPT_TIMESTAMP_INFO, rgExtension) },
+    };
+    BOOL ret;
+
+    __TRY
+    {
+        ret = CRYPT_CheckTimestampChildren(encoded, len) &&
+              CRYPT_AsnDecodeSequence(items, ARRAY_SIZE(items), encoded, len, flags, para,
+               out, size, NULL, NULL);
+    }
+    __EXCEPT_PAGE_FAULT
+    {
+        SetLastError(STATUS_ACCESS_VIOLATION);
+        ret = FALSE;
+    }
+    __ENDTRY
+    return ret;
+}
+
 static CryptDecodeObjectExFunc CRYPT_GetBuiltinDecoder(DWORD dwCertEncodingType,
  LPCSTR lpszStructType)
 {
@@ -6899,6 +7233,9 @@ static CryptDecodeObjectExFunc CRYPT_GetBuiltinDecoder(DWORD dwCertEncodingType,
             break;
         case LOWORD(OCSP_BASIC_RESPONSE):
             decodeFunc = CRYPT_AsnDecodeOCSPBasicResponse;
+            break;
+        case LOWORD(TIMESTAMP_INFO):
+            decodeFunc = CRYPT_AsnDecodeTimestampInfo;
             break;
         default:
             break;
