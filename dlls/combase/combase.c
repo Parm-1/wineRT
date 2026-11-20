@@ -139,28 +139,47 @@ static CRITICAL_SECTION_DEBUG registered_classes_cs_debug =
 };
 static CRITICAL_SECTION registered_classes_cs = { &registered_classes_cs_debug, -1, 0, 0, 0, 0 };
 
-IUnknown * com_get_registered_class_object(const struct apartment *apt, REFCLSID rclsid, DWORD clscontext)
+static IUnknown *get_registered_class_object(const struct apartment *apt, REFCLSID rclsid, DWORD clscontext,
+        BOOL prefer_inproc, DWORD *matched_context)
 {
-    struct registered_class *cur;
+    struct registered_class *cur, *selected = NULL;
+    DWORD context, selected_context = 0;
     IUnknown *object = NULL;
 
     EnterCriticalSection(&registered_classes_cs);
 
     LIST_FOR_EACH_ENTRY(cur, &registered_classes, struct registered_class, entry)
     {
-        if ((apt->oxid == cur->apartment_id) &&
-            (clscontext & cur->clscontext) &&
-            IsEqualGUID(&cur->clsid, rclsid))
+        if (apt->oxid != cur->apartment_id || !(context = clscontext & cur->clscontext) ||
+                !IsEqualGUID(&cur->clsid, rclsid))
+            continue;
+
+        if (!selected || (context & CLSCTX_INPROC_SERVER))
         {
-            object = cur->object;
-            IUnknown_AddRef(cur->object);
-            break;
+            selected = cur;
+            selected_context = context;
         }
+
+        /* Keep a matching local registration as the fallback in a mixed-context lookup. */
+        if (!prefer_inproc || selected_context != CLSCTX_LOCAL_SERVER)
+            break;
+    }
+
+    if (selected)
+    {
+        if (matched_context) *matched_context = selected_context;
+        object = selected->object;
+        IUnknown_AddRef(object);
     }
 
     LeaveCriticalSection(&registered_classes_cs);
 
     return object;
+}
+
+IUnknown *com_get_registered_class_object(const struct apartment *apt, REFCLSID rclsid, DWORD clscontext)
+{
+    return get_registered_class_object(apt, rclsid, clscontext, FALSE, NULL);
 }
 
 static struct init_spy *get_spy_entry(struct tlsdata *tlsdata, unsigned int id)
@@ -1735,17 +1754,20 @@ HRESULT WINAPI CoCreateInstanceFromApp(REFCLSID rclsid, IUnknown *outer, DWORD c
 }
 
 static HRESULT com_get_class_object(REFCLSID rclsid, DWORD clscontext,
-        COSERVERINFO *server_info, REFIID riid, void **obj)
+        COSERVERINFO *server_info, REFIID riid, void **obj, BOOL *local_server)
 {
     struct class_reg_data clsreg = { 0 };
+    BOOL prefer_inproc = (clscontext & CLSCTX_INPROC_SERVER) && (clscontext & CLSCTX_LOCAL_SERVER);
     HRESULT hr = E_UNEXPECTED;
     IUnknown *registered_obj;
     struct apartment *apt;
+    DWORD matched_context;
 
     if (!obj)
         return E_INVALIDARG;
 
     *obj = NULL;
+    if (local_server) *local_server = FALSE;
 
     if (!(apt = apartment_get_current_or_mta()))
     {
@@ -1799,11 +1821,14 @@ static HRESULT com_get_class_object(REFCLSID rclsid, DWORD clscontext,
      * First, try and see if we can't match the class ID with one of the
      * registered classes.
      */
-    if (!(clscontext & CLSCTX_APPCONTAINER) && (registered_obj = com_get_registered_class_object(apt, rclsid, clscontext)))
+    if (!(clscontext & CLSCTX_APPCONTAINER) &&
+            (registered_obj = get_registered_class_object(apt, rclsid, clscontext, prefer_inproc, &matched_context)))
     {
         hr = IUnknown_QueryInterface(registered_obj, riid, obj);
         IUnknown_Release(registered_obj);
         apartment_release(apt);
+        if (SUCCEEDED(hr) && local_server)
+            *local_server = (matched_context & CLSCTX_LOCAL_SERVER) && !(matched_context & CLSCTX_INPROC);
         return hr;
     }
 
@@ -1883,7 +1908,10 @@ static HRESULT com_get_class_object(REFCLSID rclsid, DWORD clscontext,
     {
         hr = rpc_get_local_class_object(rclsid, riid, obj);
         if (SUCCEEDED(hr))
+        {
+            if (local_server) *local_server = TRUE;
             return hr;
+        }
     }
 
     /* Finally try remote: this requires networked DCOM (a lot of work) */
@@ -1905,6 +1933,7 @@ static HRESULT com_get_class_object(REFCLSID rclsid, DWORD clscontext,
 HRESULT WINAPI DECLSPEC_HOTPATCH CoCreateInstanceEx(REFCLSID rclsid, IUnknown *outer, DWORD cls_context,
         COSERVERINFO *server_info, ULONG count, MULTI_QI *results)
 {
+    BOOL local_server, use_first_iid;
     IClassFactory *factory;
     IUnknown *unk = NULL;
     CLSID clsid;
@@ -1924,10 +1953,12 @@ HRESULT WINAPI DECLSPEC_HOTPATCH CoCreateInstanceEx(REFCLSID rclsid, IUnknown *o
     if (!(cls_context & CLSCTX_APPCONTAINER))
         CoGetTreatAsClass(rclsid, &clsid);
 
-    if (FAILED(hr = com_get_class_object(&clsid, cls_context, NULL, &IID_IClassFactory, (void **)&factory)))
+    if (FAILED(hr = com_get_class_object(&clsid, cls_context, NULL, &IID_IClassFactory,
+            (void **)&factory, &local_server)))
         return hr;
 
-    hr = IClassFactory_CreateInstance(factory, outer, results[0].pIID, (void **)&unk);
+    use_first_iid = !local_server || outer || !results[0].pIID || IsEqualIID(results[0].pIID, &IID_IUnknown);
+    hr = IClassFactory_CreateInstance(factory, outer, use_first_iid ? results[0].pIID : &IID_IUnknown, (void **)&unk);
     IClassFactory_Release(factory);
     if (FAILED(hr))
     {
@@ -1939,7 +1970,7 @@ HRESULT WINAPI DECLSPEC_HOTPATCH CoCreateInstanceEx(REFCLSID rclsid, IUnknown *o
         return hr;
     }
 
-    return return_multi_qi(unk, count, results, TRUE);
+    return return_multi_qi(unk, count, results, use_first_iid);
 }
 
 /***********************************************************************
@@ -1950,7 +1981,7 @@ HRESULT WINAPI DECLSPEC_HOTPATCH CoGetClassObject(REFCLSID rclsid, DWORD clscont
 {
     TRACE("%s, %#lx, %s\n", debugstr_guid(rclsid), clscontext, debugstr_guid(riid));
 
-    return com_get_class_object(rclsid, clscontext, server_info, riid, obj);
+    return com_get_class_object(rclsid, clscontext, server_info, riid, obj, NULL);
 }
 
 /***********************************************************************
