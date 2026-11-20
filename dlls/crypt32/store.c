@@ -695,79 +695,68 @@ static void *msgProvFuncs[] = {
 static WINECRYPT_CERTSTORE *CRYPT_MsgOpenStore(HCRYPTPROV hCryptProv,
  DWORD dwFlags, const void *pvPara)
 {
-    WINECRYPT_CERTSTORE *store = NULL;
+    CERT_STORE_PROV_INFO provInfo = { 0 };
     HCRYPTMSG msg = (HCRYPTMSG)pvPara;
-    WINECRYPT_CERTSTORE *memStore;
+    WINECRYPT_CERTSTORE *store, *memStore;
+    DWORD size, count, i, error;
+    BYTE *buf = NULL;
 
     TRACE("(%Id, %08lx, %p)\n", hCryptProv, dwFlags, pvPara);
+    if (!(memStore = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0,
+                                  CERT_STORE_CREATE_NEW_FLAG, NULL)))
+        return NULL;
 
-    memStore = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0,
-     CERT_STORE_CREATE_NEW_FLAG, NULL);
-    if (memStore)
+    size = sizeof(count);
+    if (!CryptMsgGetParam(msg, CMSG_CERT_COUNT_PARAM, 0, &count, &size)) goto failed;
+    for (i = 0; i < count; i++)
     {
-        BOOL ret;
-        DWORD size, count, i;
-
-        size = sizeof(count);
-        ret = CryptMsgGetParam(msg, CMSG_CERT_COUNT_PARAM, 0, &count, &size);
-        for (i = 0; ret && i < count; i++)
-        {
-            size = 0;
-            ret = CryptMsgGetParam(msg, CMSG_CERT_PARAM, i, NULL, &size);
-            if (ret)
-            {
-                LPBYTE buf = CryptMemAlloc(size);
-
-                if (buf)
-                {
-                    ret = CryptMsgGetParam(msg, CMSG_CERT_PARAM, i, buf, &size);
-                    if (ret)
-                        ret = CertAddEncodedCertificateToStore(memStore,
-                         X509_ASN_ENCODING, buf, size, CERT_STORE_ADD_ALWAYS,
-                         NULL);
-                    CryptMemFree(buf);
-                }
-            }
-        }
-        size = sizeof(count);
-        ret = CryptMsgGetParam(msg, CMSG_CRL_COUNT_PARAM, 0, &count, &size);
-        for (i = 0; ret && i < count; i++)
-        {
-            size = 0;
-            ret = CryptMsgGetParam(msg, CMSG_CRL_PARAM, i, NULL, &size);
-            if (ret)
-            {
-                LPBYTE buf = CryptMemAlloc(size);
-
-                if (buf)
-                {
-                    ret = CryptMsgGetParam(msg, CMSG_CRL_PARAM, i, buf, &size);
-                    if (ret)
-                        ret = CertAddEncodedCRLToStore(memStore,
-                         X509_ASN_ENCODING, buf, size, CERT_STORE_ADD_ALWAYS,
-                         NULL);
-                    CryptMemFree(buf);
-                }
-            }
-        }
-        if (ret)
-        {
-            CERT_STORE_PROV_INFO provInfo = { 0 };
-
-            provInfo.cbSize = sizeof(provInfo);
-            provInfo.cStoreProvFunc = ARRAY_SIZE(msgProvFuncs);
-            provInfo.rgpvStoreProvFunc = msgProvFuncs;
-            provInfo.hStoreProv = CryptMsgDuplicate(msg);
-            store = CRYPT_ProvCreateStore(dwFlags, memStore, &provInfo);
-            /* Msg store doesn't need crypto provider, so close it */
-            if (hCryptProv && !(dwFlags & CERT_STORE_NO_CRYPT_RELEASE_FLAG))
-                CryptReleaseContext(hCryptProv, 0);
-        }
-        else
-            CertCloseStore(memStore, 0);
+        size = 0;
+        if (!CryptMsgGetParam(msg, CMSG_CERT_PARAM, i, NULL, &size)) goto failed;
+        if (!(buf = CryptMemAlloc(size))) goto no_memory;
+        if (!CryptMsgGetParam(msg, CMSG_CERT_PARAM, i, buf, &size) ||
+            !CertAddEncodedCertificateToStore(memStore, X509_ASN_ENCODING, buf, size,
+                                              CERT_STORE_ADD_ALWAYS, NULL))
+            goto failed;
+        CryptMemFree(buf);
+        buf = NULL;
     }
+
+    size = sizeof(count);
+    if (!CryptMsgGetParam(msg, CMSG_CRL_COUNT_PARAM, 0, &count, &size)) goto failed;
+    for (i = 0; i < count; i++)
+    {
+        size = 0;
+        if (!CryptMsgGetParam(msg, CMSG_CRL_PARAM, i, NULL, &size)) goto failed;
+        if (!(buf = CryptMemAlloc(size))) goto no_memory;
+        if (!CryptMsgGetParam(msg, CMSG_CRL_PARAM, i, buf, &size) ||
+            !CertAddEncodedCRLToStore(memStore, X509_ASN_ENCODING, buf, size,
+                                      CERT_STORE_ADD_ALWAYS, NULL))
+            goto failed;
+        CryptMemFree(buf);
+        buf = NULL;
+    }
+
+    provInfo.cbSize = sizeof(provInfo);
+    provInfo.cStoreProvFunc = ARRAY_SIZE(msgProvFuncs);
+    provInfo.rgpvStoreProvFunc = msgProvFuncs;
+    provInfo.hStoreProv = CryptMsgDuplicate(msg);
+    store = CRYPT_ProvCreateStore(dwFlags, memStore, &provInfo);
+    /* Msg store doesn't need crypto provider, so close it. */
+    if (hCryptProv && !(dwFlags & CERT_STORE_NO_CRYPT_RELEASE_FLAG))
+        CryptReleaseContext(hCryptProv, 0);
+    if (!store) goto no_memory;
     TRACE("returning %p\n", store);
     return store;
+
+no_memory:
+    SetLastError(ERROR_OUTOFMEMORY);
+failed:
+    error = GetLastError();
+    CryptMemFree(buf);
+    if (provInfo.hStoreProv) CryptMsgClose(provInfo.hStoreProv);
+    CertCloseStore(memStore, 0);
+    SetLastError(error);
+    return NULL;
 }
 
 static WINECRYPT_CERTSTORE *CRYPT_PKCSOpenStore(HCRYPTPROV hCryptProv,
