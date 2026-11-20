@@ -362,10 +362,9 @@ static HRESULT WINAPI map_Insert( IMap_HSTRING_IInspectable *iface, HSTRING key,
     hr = read_value( impl->key, name, &previous, &previous_size );
     if (SUCCEEDED(hr) || hr == E_BOUNDS)
     {
-        BOOL existed = SUCCEEDED(hr);
-
         hr = HRESULT_FROM_WIN32( RegSetValueExW( impl->key, name, 0, REG_BINARY, (const BYTE *)&record, size ) );
-        if (SUCCEEDED(hr)) *replaced = existed;
+        /* LocalSettings reports TRUE for both insertion and overwrite. */
+        if (SUCCEEDED(hr)) *replaced = TRUE;
     }
     ReleaseMutex( impl->mutex );
     return hr;
