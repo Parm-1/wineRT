@@ -37,4 +37,5 @@ SOURCES = \
 	sip.c \
 	store.c \
 	str.c \
+	timestamp.c \
 	unixlib.c
