@@ -90,6 +90,20 @@ run `wine-w4am-managed WINDOWS_PROGRAM [ARG ...]`. Use an absolute path
 for files outside the profile. A systemd user manager with cgroup v2
 task accounting is required.
 
+To launch a full-trust Windows app already registered in the managed
+profile, pass its exact application user model ID (AUMID):
+
+```sh
+wine-w4am-managed --app-id 'PACKAGE_FAMILY!APPLICATION_ID'
+```
+
+The command requests normal activation without app arguments. The app
+runs in the same managed session as other Windows programs. This option
+requires an existing registration. The owned full-trust test app
+validated the activation route on the prior preview. The integrated
+command still needs an installed-package check. Apple Music setup
+and launch are outside that test.
+
 First activation creates a private managed profile and a matching
 runtime under `wine-w4am-managed` in your absolute `XDG_DATA_HOME` or
 `$HOME/.local/share`. Reserve room for an extra runtime copy and the

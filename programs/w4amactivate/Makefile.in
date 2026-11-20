@@ -1,0 +1,6 @@
+MODULE    = w4amactivate.exe
+IMPORTS   = ole32
+
+EXTRADLLFLAGS = -mconsole -municode
+
+SOURCES = main.c

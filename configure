@@ -1865,6 +1865,7 @@ enable_timeout
 enable_uninstaller
 enable_unlodctr
 enable_view
+enable_w4amactivate
 enable_wevtutil
 enable_where
 enable_whoami
@@ -23250,6 +23251,7 @@ wine_fn_config_makefile programs/timeout/tests enable_tests
 wine_fn_config_makefile programs/uninstaller enable_uninstaller
 wine_fn_config_makefile programs/unlodctr enable_unlodctr
 wine_fn_config_makefile programs/view enable_view
+wine_fn_config_makefile programs/w4amactivate enable_w4amactivate
 wine_fn_config_makefile programs/wevtutil enable_wevtutil
 wine_fn_config_makefile programs/where enable_where
 wine_fn_config_makefile programs/whoami enable_whoami

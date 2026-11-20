@@ -494,8 +494,13 @@ def main():
             service(Path(data), json.loads(desktop), command)
             return 0
         if args == ["--help"]:
-            print(__doc__ + "\nUsage: wine-w4am-managed [WINDOWS_PROGRAM [ARG ...]]")
+            print(__doc__ + "\nUsage: wine-w4am-managed [WINDOWS_PROGRAM [ARG ...]]"
+                  "\n       wine-w4am-managed --app-id AUMID")
             return 0
+        if args[:1] == ["--app-id"]:
+            if len(args) != 2 or not args[1]:
+                raise ManagedError("--app-id requires exactly one nonempty AUMID")
+            args = ["w4amactivate.exe", args[1]]
         return launch(args)
     except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.CalledProcessError) as error:
         print(f"Managed Wine: {error}", file=sys.stderr)
