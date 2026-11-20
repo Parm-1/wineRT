@@ -215,12 +215,6 @@ static HRESULT WINAPI application_data_ClearAsync( IApplicationData *iface, Appl
     return E_NOTIMPL;
 }
 
-static HRESULT WINAPI application_data_get_LocalSettings( IApplicationData *iface, IApplicationDataContainer **value )
-{
-    FIXME( "iface %p, value %p stub!\n", iface, value );
-    return E_NOTIMPL;
-}
-
 static HRESULT WINAPI application_data_get_RoamingSettings( IApplicationData *iface, IApplicationDataContainer **value )
 {
     FIXME( "iface %p, value %p stub!\n", iface, value );
@@ -253,6 +247,27 @@ static HRESULT get_process_family( WCHAR family[PACKAGE_FAMILY_NAME_MAX_LENGTH +
         status = ERROR_INVALID_DATA;
     free( head );
     return HRESULT_FROM_WIN32( status );
+}
+
+static HRESULT WINAPI application_data_get_LocalSettings( IApplicationData *iface, IApplicationDataContainer **value )
+{
+    WCHAR family[PACKAGE_FAMILY_NAME_MAX_LENGTH + 1];
+    HANDLE token;
+    DWORD error;
+    HRESULT hr;
+
+    TRACE( "iface %p, value %p.\n", iface, value );
+
+    if (!value) return E_INVALIDARG;
+    *value = NULL;
+    if (OpenThreadToken( GetCurrentThread(), TOKEN_QUERY, TRUE, &token ))
+    {
+        CloseHandle( token );
+        return HRESULT_FROM_WIN32( ERROR_NOT_SUPPORTED );
+    }
+    if ((error = GetLastError()) != ERROR_NO_TOKEN) return HRESULT_FROM_WIN32( error );
+    if (FAILED(hr = get_process_family( family ))) return hr;
+    return application_data_create_local_settings( family, value );
 }
 
 static HRESULT WINAPI application_data_get_LocalFolder( IApplicationData *iface, IStorageFolder **value )
