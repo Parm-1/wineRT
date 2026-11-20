@@ -9068,6 +9068,187 @@ static void test_decodeOCSPBasicResponseInfo(DWORD dwEncoding)
     LocalFree(info);
 }
 
+static void test_decode_timestamp_info(void)
+{
+    /* TSTInfo for SHA-256("Wine crypt32 RFC 3161 fixture"), generated with OpenSSL. */
+    static const BYTE encoded[] = {
+      0x30, 0x57, 0x02, 0x01, 0x01, 0x06, 0x09, 0x2b, 0x06, 0x01, 0x04, 0x01,
+      0x81, 0xfd, 0x59, 0x01, 0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86,
+      0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05, 0x00, 0x04, 0x20, 0x6d,
+      0x92, 0x8a, 0xc4, 0x48, 0x6f, 0x72, 0xc0, 0xe5, 0x9b, 0x67, 0x0b, 0x31,
+      0x87, 0x83, 0xa4, 0x31, 0x9d, 0x31, 0xc3, 0xc4, 0xab, 0xc8, 0x61, 0x89,
+      0xdf, 0x19, 0x1b, 0xd3, 0x93, 0x33, 0xb2, 0x02, 0x03, 0x00, 0x80, 0xab,
+      0x18, 0x0f, 0x32, 0x30, 0x32, 0x34, 0x30, 0x32, 0x32, 0x39, 0x30, 0x31,
+      0x30, 0x32, 0x30, 0x33, 0x5a,
+    };
+    static const BYTE hash[] = {
+      0x6d, 0x92, 0x8a, 0xc4, 0x48, 0x6f, 0x72, 0xc0, 0xe5, 0x9b, 0x67, 0x0b,
+      0x31, 0x87, 0x83, 0xa4, 0x31, 0x9d, 0x31, 0xc3, 0xc4, 0xab, 0xc8, 0x61,
+      0x89, 0xdf, 0x19, 0x1b, 0xd3, 0x93, 0x33, 0xb2,
+    };
+    static const BYTE parameters[] = {0x05, 0x00}, serial[] = {0xab, 0x80, 0x00};
+    static const BYTE seconds_max[] = {0x30, 0x06, 0x02, 0x04, 0x7f, 0xff, 0xff, 0xff};
+    static const BYTE seconds_overflow[] = {0x30, 0x07, 0x02, 0x05, 0, 0x80, 0, 0, 0};
+    BYTE with_accuracy[sizeof(encoded) + sizeof(seconds_overflow)];
+    CRYPT_TIMESTAMP_INFO *info, *buffer;
+    DWORD size = 0, actual, error, i;
+    BOOL ret;
+
+    ret = CryptDecodeObjectEx(X509_ASN_ENCODING, TIMESTAMP_INFO, encoded, sizeof(encoded),
+                              0, NULL, NULL, &size);
+    error = GetLastError();
+    if (!ret && (error == ERROR_FILE_NOT_FOUND || error == ERROR_NOT_SUPPORTED))
+    {
+        win_skip("TIMESTAMP_INFO is unavailable (%lu)\n", error);
+        return;
+    }
+    ok(ret, "size query failed, error %#lx\n", error);
+    ok(size >= sizeof(*info), "got size %lu\n", size);
+    if (!ret || size < sizeof(*info)) return;
+
+    buffer = LocalAlloc(LMEM_FIXED, size);
+    ok(!!buffer, "failed to allocate %lu bytes\n", size);
+    if (!buffer) return;
+
+    actual = size - 1;
+    ret = CryptDecodeObjectEx(X509_ASN_ENCODING, TIMESTAMP_INFO, encoded, sizeof(encoded),
+                              0, NULL, buffer, &actual);
+    error = GetLastError();
+    ok(!ret && error == ERROR_MORE_DATA, "short decode returned %d, error %#lx\n", ret, error);
+    ok(actual == size, "expected %lu bytes, got %lu\n", size, actual);
+
+    for (i = 0; i < 2; i++)
+    {
+        DWORD flags = i ? CRYPT_DECODE_ALLOC_FLAG : 0;
+
+        winetest_push_context("flags %#lx", flags);
+        actual = i ? 0 : size;
+        info = i ? NULL : buffer;
+        if (!i) memset(buffer, 0xcc, size);
+        ret = CryptDecodeObjectEx(X509_ASN_ENCODING, TIMESTAMP_INFO, encoded, sizeof(encoded),
+                                  flags, NULL, i ? (void *)&info : buffer, &actual);
+        ok(ret, "decode failed, error %#lx\n", GetLastError());
+        if (ret)
+        {
+            ok(actual == size, "expected %lu bytes, got %lu\n", size, actual);
+            ok(info->dwVersion == TIMESTAMP_VERSION, "got version %lu\n", info->dwVersion);
+            ok(info->pszTSAPolicyId && !strcmp(info->pszTSAPolicyId, "1.3.6.1.4.1.32473.1"),
+               "got policy %s\n", wine_dbgstr_a(info->pszTSAPolicyId));
+            ok(info->HashAlgorithm.pszObjId && !strcmp(info->HashAlgorithm.pszObjId, szOID_NIST_sha256),
+               "got hash algorithm %s\n", wine_dbgstr_a(info->HashAlgorithm.pszObjId));
+            ok(info->HashAlgorithm.Parameters.cbData == sizeof(parameters) && info->HashAlgorithm.Parameters.pbData &&
+               !memcmp(info->HashAlgorithm.Parameters.pbData, parameters, sizeof(parameters)), "wrong algorithm parameters\n");
+            ok(info->HashedMessage.cbData == sizeof(hash) && info->HashedMessage.pbData &&
+               !memcmp(info->HashedMessage.pbData, hash, sizeof(hash)), "wrong message hash\n");
+            ok(info->SerialNumber.cbData == sizeof(serial) && info->SerialNumber.pbData &&
+               !memcmp(info->SerialNumber.pbData, serial, sizeof(serial)), "wrong serial number\n");
+            ok(info->ftTime.dwLowDateTime == 3892164480u && info->ftTime.dwHighDateTime == 31091370,
+               "got time %#lx:%#lx\n", info->ftTime.dwHighDateTime, info->ftTime.dwLowDateTime);
+            ok(!info->pvAccuracy, "got accuracy %p\n", info->pvAccuracy);
+            ok(!info->fOrdering, "got ordering %d\n", info->fOrdering);
+            ok(!info->Nonce.cbData && !info->Nonce.pbData, "got nonce %lu, %p\n", info->Nonce.cbData, info->Nonce.pbData);
+            ok(!info->Tsa.cbData && !info->Tsa.pbData, "got TSA %lu, %p\n", info->Tsa.cbData, info->Tsa.pbData);
+            ok(!info->cExtension && !info->rgExtension, "got extensions %lu, %p\n", info->cExtension, info->rgExtension);
+            if (i) LocalFree(info);
+        }
+        winetest_pop_context();
+    }
+    LocalFree(buffer);
+
+    memcpy(with_accuracy, encoded, sizeof(encoded));
+    memcpy(with_accuracy + sizeof(encoded), seconds_max, sizeof(seconds_max));
+    with_accuracy[1] = encoded[1] + sizeof(seconds_max);
+    actual = 0;
+    ret = CryptDecodeObjectEx(X509_ASN_ENCODING, TIMESTAMP_INFO, with_accuracy,
+                              sizeof(encoded) + sizeof(seconds_max), 0, NULL, NULL, &actual);
+    ok(ret, "size query with maximum accuracy seconds failed, error %#lx\n", GetLastError());
+
+    memcpy(with_accuracy + sizeof(encoded), seconds_overflow, sizeof(seconds_overflow));
+    with_accuracy[1] = encoded[1] + sizeof(seconds_overflow);
+    actual = 0;
+    ret = CryptDecodeObjectEx(X509_ASN_ENCODING, TIMESTAMP_INFO, with_accuracy,
+                              sizeof(with_accuracy), 0, NULL, NULL, &actual);
+    error = GetLastError();
+    ok(!ret && error == (DWORD)CRYPT_E_ASN1_LARGE, "got %d, error %#lx\n", ret, error);
+    ok(!actual, "got size %lu\n", actual);
+}
+
+static void test_decode_timestamp_fraction_nonce(void)
+{
+    /* Valid TSTInfo with a fractional time and a positive nonce with a leading sign byte. */
+    static const BYTE encoded[] = {
+      0x30, 0x66, 0x02, 0x01, 0x01, 0x06, 0x09, 0x2b, 0x06, 0x01, 0x04, 0x01,
+      0x81, 0xfd, 0x59, 0x01, 0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86,
+      0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05, 0x00, 0x04, 0x20, 0x6d,
+      0x92, 0x8a, 0xc4, 0x48, 0x6f, 0x72, 0xc0, 0xe5, 0x9b, 0x67, 0x0b, 0x31,
+      0x87, 0x83, 0xa4, 0x31, 0x9d, 0x31, 0xc3, 0xc4, 0xab, 0xc8, 0x61, 0x89,
+      0xdf, 0x19, 0x1b, 0xd3, 0x93, 0x33, 0xb2, 0x02, 0x03, 0x00, 0x80, 0xab,
+      0x18, 0x19, 0x32, 0x30, 0x32, 0x34, 0x30, 0x32, 0x32, 0x39, 0x30, 0x31,
+      0x30, 0x32, 0x30, 0x33, 0x2e, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37,
+      0x38, 0x39, 0x5a, 0x02, 0x03, 0x00, 0x80, 0xff,
+    };
+    static const BYTE nonce[] = {0xff, 0x80, 0x00};
+    static const BYTE accuracy[] = {0x30, 0x03, 0x02, 0x01, 0x02};
+    static const BYTE accuracy_tail[] = {2, 0, 0, 0, 0xa5, 0xa5, 0xa5, 0xa5,
+                                        0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5};
+    BYTE with_accuracy[sizeof(encoded) + sizeof(accuracy)];
+    const DWORD nonce_pos = sizeof(encoded) - 5; /* Final INTEGER TLV. */
+    DWORD size = 0, error, accuracy_size, actual;
+    CRYPT_TIMESTAMP_INFO *info = NULL;
+    BYTE *tail;
+    BOOL ret;
+
+    ret = CryptDecodeObjectEx(X509_ASN_ENCODING, TIMESTAMP_INFO, encoded, sizeof(encoded),
+                              CRYPT_DECODE_ALLOC_FLAG | CRYPT_DECODE_NOCOPY_FLAG,
+                              NULL, &info, &size);
+    error = GetLastError();
+    if (!ret && (error == ERROR_FILE_NOT_FOUND || error == ERROR_NOT_SUPPORTED))
+    {
+        win_skip("TIMESTAMP_INFO is unavailable (%lu)\n", error);
+        return;
+    }
+    ok(ret, "decode failed, error %#lx\n", error);
+    if (!ret) return;
+    ok(info->ftTime.dwLowDateTime == 3893394480u && info->ftTime.dwHighDateTime == 31091370,
+       "got time %#lx:%#lx\n", info->ftTime.dwHighDateTime, info->ftTime.dwLowDateTime);
+    ok(info->Nonce.cbData == sizeof(nonce) && info->Nonce.pbData &&
+       !memcmp(info->Nonce.pbData, nonce, sizeof(nonce)), "wrong nonce encoding\n");
+    ok((ULONG_PTR)info->Nonce.pbData - (ULONG_PTR)encoded >= sizeof(encoded),
+       "nonce points into the input\n");
+    LocalFree(info);
+
+    /* The following caller-buffer layout was observed on x64 Windows. */
+    if (sizeof(void *) != 8) return;
+    memcpy(with_accuracy, encoded, nonce_pos);
+    memcpy(with_accuracy + nonce_pos, accuracy, sizeof(accuracy));
+    memcpy(with_accuracy + nonce_pos + sizeof(accuracy), encoded + nonce_pos, sizeof(encoded) - nonce_pos);
+    with_accuracy[1] += sizeof(accuracy);
+    accuracy_size = 0;
+    ret = CryptDecodeObjectEx(X509_ASN_ENCODING, TIMESTAMP_INFO, with_accuracy, sizeof(with_accuracy),
+                              CRYPT_DECODE_NOCOPY_FLAG, NULL, NULL, &accuracy_size);
+    ok(ret, "accuracy size query failed, error %#lx\n", GetLastError());
+    ok(accuracy_size == size + sizeof(accuracy_tail), "got accuracy size %lu, base %lu\n", accuracy_size, size);
+    if (!ret || accuracy_size != size + sizeof(accuracy_tail) || size < sizeof(*info) + 8) return;
+
+    info = LocalAlloc(LMEM_FIXED, accuracy_size);
+    ok(!!info, "failed to allocate %lu bytes\n", accuracy_size);
+    if (!info) return;
+    memset(info, 0xa5, accuracy_size);
+    actual = accuracy_size;
+    ret = CryptDecodeObjectEx(X509_ASN_ENCODING, TIMESTAMP_INFO, with_accuracy, sizeof(with_accuracy),
+                              CRYPT_DECODE_NOCOPY_FLAG, NULL, info, &actual);
+    ok(ret, "accuracy decode failed, error %#lx\n", GetLastError());
+    if (ret)
+    {
+        tail = (BYTE *)info + size - 8; /* Before the aligned nonce slot. */
+        ok(actual == accuracy_size, "got %lu bytes\n", actual);
+        ok(!info->pvAccuracy, "got accuracy %p\n", info->pvAccuracy);
+        ok(!memcmp(tail, accuracy_tail, sizeof(accuracy_tail)), "wrong accuracy tail\n");
+        ok(info->Nonce.pbData == tail + sizeof(accuracy_tail), "got nonce %p\n", info->Nonce.pbData);
+    }
+    LocalFree(info);
+}
+
 START_TEST(encode)
 {
     static const DWORD encodings[] = { X509_ASN_ENCODING, PKCS_7_ASN_ENCODING,
@@ -9157,4 +9338,6 @@ START_TEST(encode)
         test_decodeOCSPBasicResponseInfo(encodings[i]);
     }
     testPortPublicKeyInfo();
+    test_decode_timestamp_info();
+    test_decode_timestamp_fraction_nonce();
 }
