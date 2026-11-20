@@ -7,9 +7,18 @@ outside the preview package.
 
 ## Build from source
 
-Use a full Git checkout at the exact distribution commit listed with the
-preview. Install Git, the archive tools and rootless Podman. Packaging also
-requires Python 3.12 or later.
+Use a clean, full Git checkout at the exact distribution commit listed
+with the preview. Use the Wine base tag and source bundle listed for that
+release if you are reconstructing the Git checkout. The corresponding
+source tarball does not include Git history.
+
+Install Git, tar, gzip, coreutils, rootless Podman and Python 3.12 or
+later. Run the build and packager as your regular user. Verify your
+Podman setup before starting.
+
+```sh
+test "$(podman info --format '{{.Host.Security.Rootless}}')" = true
+```
 
 From the clean checkout, recover the pinned Wine release tag before
 building. The helper verifies the exact annotated tag object and fetches
@@ -22,19 +31,29 @@ outside the checkout for the build and package.
 ./tools/w4am-package /absolute/path/to/new-build /absolute/path/to/new-package-output
 ```
 
-The build uses the SDK recipe and pinned package list under
-`tools/w4am-sdk`. The packager requires the matching SDK image recorded
-by the completed build, verifies the sealed source and binary inputs, and
-builds the Arch package without network access. Keep the corresponding
+A cold SDK build needs network access to fetch the pinned Arch base
+image and packages. The Wine compile and Arch packaging run offline.
+The packager uses the exact local SDK image recorded by
+`tools/w4am-build` and verifies its sealed build inputs. Package on
+the same machine before removing that image. Keep the corresponding
 source archive, checksum manifest, dependency record, `PKGBUILD` and
 build metadata with the binary package.
 
 ## Install a preview
 
-Use a fully updated Arch system and the source and checksum from an
-authenticated package record. Install the exact verified Arch package
-with Pacman so the system's package trust policy and dependencies apply.
-The following placeholders identify values supplied by that record.
+Use a fully updated x86-64 Arch Linux system. Obtain the package, its
+checksum, and the corresponding-source information from the authenticated
+record for this release. Use Pacman with your existing signature policy.
+An unsigned private preview can be installed only where that policy
+permits it.
+
+Pacman resolves the declared Linux dependencies using installed packages
+and your configured Arch repositories. If your repositories cannot
+satisfy a dependency or shared-library version, stop and resolve the
+repository mismatch before installing. The Wine package does not contain
+Apple Music or Microsoft frameworks.
+
+Substitute the exact package path and hash from the release record.
 
 ```sh
 package='./wine-w4am-candidate-VERSION-x86_64.pkg.tar.zst'
@@ -44,8 +63,25 @@ printf '%s  %s\n' "$package_sha256" "$package" |
     sudo pacman -U "$package"
 ```
 
-The package installs the runtime under `/opt/wine-w4am`. Start Wine
-using one of the commands below.
+Check the installed package identity and files.
+
+```sh
+pacman -Q wine-w4am-candidate
+pacman -Qkk wine-w4am-candidate
+wine-w4am --version
+```
+
+The package installs Wine under `/opt/wine-w4am`. Its
+`share/doc/wine-w4am` directory contains `build-info.txt`, the license
+and notices, and `source.tar.gz` with the matching `source.sha256`.
+To check the installed source archive, run:
+
+```sh
+(cd /opt/wine-w4am/share/doc/wine-w4am && sha256sum --strict --check source.sha256)
+```
+
+Keep the exact archive and authenticated checksum for any package you
+may need to reinstall.
 
 ## Run the managed preview
 
@@ -70,10 +106,24 @@ systemctl --user show --property=ActiveState --value wine-w4am-managed.service
 journalctl --user -u wine-w4am-managed.service
 ```
 
-The managed preview supports same-release reopens. A different release,
-an unfamiliar existing prefix, or a damaged runtime requires recovery
-before launch. Managed migration and rollback are still under
-development.
+## Recover a managed profile after a package change
+
+Managed profiles are paired with a particular Wine package release.
+An upgrade to a different release can cause the launcher to refuse the
+existing profile. Forward migration is still under development.
+
+1. Close the application and wait for the launcher to return. Use the
+   status and journal commands above to confirm the managed session has
+   ended. Keep the managed profile directory intact.
+2. Back up the closed `wine-w4am-managed` directory and locate the exact
+   package that last opened it successfully.
+3. Use [Install a preview](#install-a-preview) to verify and reinstall
+   that package. Open the managed launcher again with the same
+   `XDG_DATA_HOME` and confirm your saved profile is available.
+
+Reinstalling the prior release was verified with a synthetic profile.
+If the launcher reports unknown data or the prior package is unavailable,
+preserve the profile and record the launcher output for recovery.
 
 ## Update or roll back a direct Wine profile
 
