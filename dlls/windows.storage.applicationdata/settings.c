@@ -24,10 +24,11 @@
 #include "wine/appmodel.h"
 
 #define SETTING_NAME_MAX 255
+#define ENCODED_NAME_MAX (SETTING_NAME_MAX * 4)
 #define SETTING_DATA_MAX (8 * 1024)
 
-/* Private v1 registry record. Keep type numbers stable and derive the
- * payload length from the registry value size. */
+/* Keep the registry record format stable across both store versions.
+ * Derive the payload length from the registry value size. */
 enum setting_type
 {
     SETTING_BOOLEAN = 1,
@@ -77,24 +78,28 @@ static HRESULT get_iids( ULONG *count, IID **iids, const IID *const *supported, 
     return S_OK;
 }
 
-/* Registry value names compare case-insensitively and empty names alias
- * the unnamed value. Encode every admitted code unit into one key. */
-static HRESULT encode_name( HSTRING key, WCHAR name[SETTING_NAME_MAX * 4 + 1] )
+static void encode_name_unit( WCHAR ch, WCHAR *name )
 {
     static const WCHAR digits[] = L"0123456789abcdef";
+
+    ch = RtlUpcaseUnicodeChar( ch );
+    name[0] = digits[ch >> 12];
+    name[1] = digits[(ch >> 8) & 0xf];
+    name[2] = digits[(ch >> 4) & 0xf];
+    name[3] = digits[ch & 0xf];
+}
+
+/* Fold with the ordinal case table before encoding the code units. */
+static HRESULT encode_name( HSTRING key, WCHAR name[ENCODED_NAME_MAX + 1] )
+{
     UINT32 length, i;
     const WCHAR *text = WindowsGetStringRawBuffer( key, &length );
 
     if (!length || length > SETTING_NAME_MAX) return E_INVALIDARG;
     for (i = 0; i < length; ++i)
     {
-        WCHAR ch = text[i];
-
-        if (!ch) return E_INVALIDARG;
-        name[4 * i]     = digits[ch >> 12];
-        name[4 * i + 1] = digits[(ch >> 8) & 0xf];
-        name[4 * i + 2] = digits[(ch >> 4) & 0xf];
-        name[4 * i + 3] = digits[ch & 0xf];
+        if (!text[i]) return E_INVALIDARG;
+        encode_name_unit( text[i], name + 4 * i );
     }
     name[4 * length] = 0;
     return S_OK;
@@ -148,6 +153,14 @@ static HRESULT encode_value( IInspectable *value, struct setting_record *record,
     return hr;
 }
 
+static BOOL valid_record( const struct setting_record *record, DWORD type, DWORD bytes )
+{
+    if (type != REG_BINARY || bytes < offsetof(struct setting_record, data)) return FALSE;
+    bytes -= offsetof(struct setting_record, data);
+    if (record->type == SETTING_BOOLEAN) return bytes == sizeof(BYTE) && record->data.boolean_value <= 1;
+    return record->type == SETTING_STRING && !(bytes % sizeof(WCHAR)) && bytes <= SETTING_DATA_MAX;
+}
+
 static HRESULT read_value( HKEY key, const WCHAR *name, struct setting_record *record, DWORD *size )
 {
     DWORD bytes = sizeof(*record), type;
@@ -157,14 +170,8 @@ static HRESULT read_value( HKEY key, const WCHAR *name, struct setting_record *r
     if (status == ERROR_FILE_NOT_FOUND) return E_BOUNDS;
     if (status == ERROR_MORE_DATA) return HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
     if (status) return HRESULT_FROM_WIN32( status );
-    if (type != REG_BINARY || bytes < offsetof(struct setting_record, data))
-        return HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
-    bytes -= offsetof(struct setting_record, data);
-    if (record->type == SETTING_BOOLEAN && bytes == sizeof(BYTE) && record->data.boolean_value <= 1)
-        *size = bytes;
-    else if (record->type == SETTING_STRING && !(bytes % sizeof(WCHAR)) && bytes <= SETTING_DATA_MAX)
-        *size = bytes;
-    else return HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
+    if (!valid_record( record, type, bytes )) return HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
+    *size = bytes - offsetof(struct setting_record, data);
     return S_OK;
 }
 
@@ -288,7 +295,7 @@ DEFINE_IINSPECTABLE( map, IMap_HSTRING_IInspectable, struct settings_values, IPr
 static HRESULT WINAPI map_Lookup( IMap_HSTRING_IInspectable *iface, HSTRING key, IInspectable **result )
 {
     struct settings_values *impl = impl_from_IMap_HSTRING_IInspectable( iface );
-    WCHAR name[SETTING_NAME_MAX * 4 + 1];
+    WCHAR name[ENCODED_NAME_MAX + 1];
     struct setting_record record;
     DWORD size;
     HRESULT hr;
@@ -316,7 +323,7 @@ static HRESULT WINAPI map_get_Size( IMap_HSTRING_IInspectable *iface, UINT32 *si
 static HRESULT WINAPI map_HasKey( IMap_HSTRING_IInspectable *iface, HSTRING key, boolean *found )
 {
     struct settings_values *impl = impl_from_IMap_HSTRING_IInspectable( iface );
-    WCHAR name[SETTING_NAME_MAX * 4 + 1];
+    WCHAR name[ENCODED_NAME_MAX + 1];
     struct setting_record record;
     DWORD size;
     HRESULT hr;
@@ -342,7 +349,7 @@ static HRESULT WINAPI map_Insert( IMap_HSTRING_IInspectable *iface, HSTRING key,
 {
     struct settings_values *impl = impl_from_IMap_HSTRING_IInspectable( iface );
     struct setting_record record, previous;
-    WCHAR name[SETTING_NAME_MAX * 4 + 1];
+    WCHAR name[ENCODED_NAME_MAX + 1];
     DWORD size, previous_size;
     HRESULT hr;
 
@@ -367,7 +374,7 @@ static HRESULT WINAPI map_Insert( IMap_HSTRING_IInspectable *iface, HSTRING key,
 static HRESULT WINAPI map_Remove( IMap_HSTRING_IInspectable *iface, HSTRING key )
 {
     struct settings_values *impl = impl_from_IMap_HSTRING_IInspectable( iface );
-    WCHAR name[SETTING_NAME_MAX * 4 + 1];
+    WCHAR name[ENCODED_NAME_MAX + 1];
     struct setting_record record;
     DWORD size;
     HRESULT hr;
@@ -574,21 +581,142 @@ static const IApplicationDataContainerVtbl container_vtbl =
     container_DeleteContainer,
 };
 
-static LONG open_store( const WCHAR *family, HKEY *key, HANDLE *mutex )
+static BOOL fold_legacy_name( WCHAR *name, DWORD length )
 {
-    static const WCHAR key_prefix[] = L"Software\\Wine\\WinRT\\LocalSettings\\v1\\";
+    DWORD i, j;
+
+    if (!length || length > ENCODED_NAME_MAX || length % 4) return FALSE;
+    for (i = 0; i < length; i += 4)
+    {
+        WCHAR ch = 0;
+
+        for (j = 0; j < 4; ++j)
+        {
+            WCHAR digit = name[i + j];
+
+            ch <<= 4;
+            if (digit >= '0' && digit <= '9') ch |= digit - '0';
+            else if (digit >= 'a' && digit <= 'f') ch |= digit - 'a' + 10;
+            else return FALSE;
+        }
+        if (!ch) return FALSE;
+        encode_name_unit( ch, name + i );
+    }
+    name[length] = 0;
+    return TRUE;
+}
+
+/* A v1 store has no ordering information to resolve conflicting aliases. */
+static HRESULT migrate_values( HKEY legacy, HKEY staging )
+{
+    WCHAR name[ENCODED_NAME_MAX + 1];
+    struct setting_record record, previous;
+    DWORD index, length, type, bytes, previous_size;
+    LONG status;
+    HRESULT hr;
+
+    for (index = 0;; ++index)
+    {
+        length = ARRAY_SIZE(name);
+        bytes = sizeof(record);
+        status = RegEnumValueW( legacy, index, name, &length, NULL, &type, (BYTE *)&record, &bytes );
+        if (status == ERROR_NO_MORE_ITEMS) return S_OK;
+        if (status == ERROR_MORE_DATA) return HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
+        if (status) return HRESULT_FROM_WIN32( status );
+        if (!fold_legacy_name( name, length ) || !valid_record( &record, type, bytes ))
+            return HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
+
+        hr = read_value( staging, name, &previous, &previous_size );
+        if (SUCCEEDED(hr))
+        {
+            if (bytes != offsetof(struct setting_record, data) + previous_size ||
+                memcmp( &record, &previous, bytes ))
+                return HRESULT_FROM_WIN32( ERROR_DUP_NAME );
+        }
+        else
+        {
+            if (hr != E_BOUNDS) return hr;
+            status = RegSetValueExW( staging, name, 0, REG_BINARY, (const BYTE *)&record, bytes );
+            if (status) return HRESULT_FROM_WIN32( status );
+        }
+    }
+}
+
+static BOOL key_missing( LONG status )
+{
+    return status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND;
+}
+
+/* The mutex serializes migration with other opens and with v1 mutations. */
+static HRESULT open_values( HKEY user, HKEY root, const WCHAR *legacy_path, HKEY *key )
+{
+    const REGSAM access = KEY_QUERY_VALUE | KEY_SET_VALUE;
+    HKEY staging, legacy;
+    DWORD disposition;
+    LONG status;
+    HRESULT hr;
+
+    status = RegOpenKeyExW( root, L"Values", 0, access, key );
+    if (!key_missing( status )) return HRESULT_FROM_WIN32( status );
+
+    /* A dead process may have left Staging behind. Open the object itself
+     * and let NtDeleteKey reject a key with subkeys. */
+    status = RegOpenKeyExW( root, L"Staging", REG_OPTION_OPEN_LINK, DELETE, &staging );
+    if (!status)
+    {
+        status = RtlNtStatusToDosError( NtDeleteKey( staging ) );
+        RegCloseKey( staging );
+        if (status) return HRESULT_FROM_WIN32( status );
+    }
+    else if (!key_missing( status )) return HRESULT_FROM_WIN32( status );
+
+    status = RegCreateKeyExW( root, L"Staging", 0, NULL, 0, KEY_WRITE | KEY_QUERY_VALUE | DELETE,
+                             NULL, &staging, &disposition );
+    if (status) return HRESULT_FROM_WIN32( status );
+    if (disposition != REG_CREATED_NEW_KEY)
+    {
+        RegCloseKey( staging );
+        return HRESULT_FROM_WIN32( ERROR_ALREADY_EXISTS );
+    }
+
+    status = RegOpenKeyExW( user, legacy_path, 0, KEY_QUERY_VALUE, &legacy );
+    if (!status)
+    {
+        hr = migrate_values( legacy, staging );
+        RegCloseKey( legacy );
+    }
+    else hr = key_missing( status ) ? S_OK : HRESULT_FROM_WIN32( status );
+
+    if (SUCCEEDED(hr)) hr = HRESULT_FROM_WIN32( RegRenameKey( staging, NULL, L"Values" ) );
+    if (FAILED(hr))
+    {
+        /* Preserve the migration error. A subsequent open can discard
+         * this unpublished key if deletion fails here. */
+        NtDeleteKey( staging );
+        RegCloseKey( staging );
+    }
+    else *key = staging;
+    return hr;
+}
+
+static HRESULT open_store( const WCHAR *family, HKEY *key, HANDLE *mutex )
+{
+    static const WCHAR legacy_prefix[] = L"Software\\Wine\\WinRT\\LocalSettings\\v1\\";
+    static const WCHAR key_prefix[] = L"Software\\Wine\\WinRT\\LocalSettings\\v2\\";
     static const WCHAR mutex_prefix[] = L"Global\\Wine.WinRT.LocalSettings.v1.";
     /* 15 SID subauthorities, each at most 10 decimal digits and a separator. */
     WCHAR mutex_name[ARRAY_SIZE(mutex_prefix) + 184 + PACKAGE_FAMILY_NAME_MAX_LENGTH + 1];
     WCHAR subkey[ARRAY_SIZE(key_prefix) + PACKAGE_FAMILY_NAME_MAX_LENGTH];
+    WCHAR legacy_path[ARRAY_SIZE(legacy_prefix) + PACKAGE_FAMILY_NAME_MAX_LENGTH];
     struct { TOKEN_USER user; BYTE sid[SECURITY_MAX_SID_SIZE]; } identity;
     DWORD size;
     WCHAR *sid, *suffix;
-    HKEY user;
+    HKEY user, root;
     LONG status;
+    HRESULT hr;
 
     if (!GetTokenInformation( GetCurrentProcessToken(), TokenUser, &identity, sizeof(identity), &size ) ||
-        !ConvertSidToStringSidW( identity.user.User.Sid, &sid )) return GetLastError();
+        !ConvertSidToStringSidW( identity.user.User.Sid, &sid )) return HRESULT_FROM_WIN32( GetLastError() );
 
     /* Bind both handles to the primary user identified above. The registry
      * folds family casing, so the mutex must use one spelling too. */
@@ -597,25 +725,33 @@ static LONG open_store( const WCHAR *family, HKEY *key, HANDLE *mutex )
         *suffix = RtlDowncaseUnicodeChar( *suffix );
     status = RegOpenKeyExW( HKEY_USERS, sid, 0, KEY_CREATE_SUB_KEY, &user );
     LocalFree( sid );
-    if (status) return status;
+    if (status) return HRESULT_FROM_WIN32( status );
 
     *mutex = CreateMutexW( NULL, FALSE, mutex_name );
-    if (!*mutex) status = GetLastError();
-    else
+    if (!*mutex) hr = HRESULT_FROM_WIN32( GetLastError() );
+    else if (SUCCEEDED(hr = lock_values( *mutex )))
     {
         swprintf( subkey, ARRAY_SIZE(subkey), L"%ls%ls", key_prefix, family );
-        status = RegCreateKeyExW( user, subkey, 0, NULL, 0, KEY_QUERY_VALUE | KEY_SET_VALUE, NULL, key, NULL );
-        if (status) CloseHandle( *mutex );
+        status = RegCreateKeyExW( user, subkey, 0, NULL, 0, KEY_CREATE_SUB_KEY, NULL, &root, NULL );
+        hr = HRESULT_FROM_WIN32( status );
+        if (!status)
+        {
+            swprintf( legacy_path, ARRAY_SIZE(legacy_path), L"%ls%ls", legacy_prefix, family );
+            hr = open_values( user, root, legacy_path, key );
+            RegCloseKey( root );
+        }
+        ReleaseMutex( *mutex );
     }
+    if (FAILED(hr) && *mutex) CloseHandle( *mutex );
     RegCloseKey( user );
-    return status;
+    return hr;
 }
 
 HRESULT application_data_create_local_settings( const WCHAR *family, IApplicationDataContainer **value )
 {
     struct settings_container *container;
     struct settings_values *values;
-    LONG status;
+    HRESULT hr;
 
     if (!(container = malloc( sizeof(*container) ))) return E_OUTOFMEMORY;
     if (!(values = malloc( sizeof(*values) )))
@@ -623,11 +759,11 @@ HRESULT application_data_create_local_settings( const WCHAR *family, IApplicatio
         free( container );
         return E_OUTOFMEMORY;
     }
-    if ((status = open_store( family, &values->key, &values->mutex )))
+    if (FAILED(hr = open_store( family, &values->key, &values->mutex )))
     {
         free( values );
         free( container );
-        return HRESULT_FROM_WIN32( status );
+        return hr;
     }
     values->IPropertySet_iface.lpVtbl = &values_vtbl;
     values->IMap_HSTRING_IInspectable_iface.lpVtbl = &map_vtbl;
