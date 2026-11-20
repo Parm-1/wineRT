@@ -1,0 +1,122 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: LGPL-2.1-or-later
+
+import argparse
+import hashlib
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from urllib.parse import unquote, urlsplit
+
+
+HOST = "tlu.dl.delivery.mp.microsoft.com"
+OBJECT = "/filestreamingservice/files/7bd4c473-6853-4bc5-8a76-ef70157659b4"
+BUNDLE_SIZE = 215_519_406
+BUNDLE_SHA256 = "8d6c4069666d446046cda42d32b1765cb08d96716e446080a7c5894a819b0477"
+URL_LIMIT = 4096
+
+
+def read_url(stream):
+    raw = stream.readline(URL_LIMIT + 2).removesuffix(b"\n")
+    if (len(raw) > URL_LIMIT or not re.fullmatch(rb"[A-Za-z0-9._:/?%&=+-]+", raw)
+            or re.search(rb"%(?![0-9A-Fa-f]{2})", raw)):
+        raise ValueError("expected one bounded Microsoft delivery URL on standard input")
+    url = raw.decode("ascii")
+    source = urlsplit(url)
+    if source.scheme not in ("http", "https") or source.netloc != HOST or source.path != OBJECT:
+        raise ValueError("URL does not identify the pinned Microsoft delivery object")
+    fields = [field.partition("=") for field in source.query.split("&")]
+    query = {key: unquote(value) for key, separator, value in fields if separator}
+    if (len(fields) != 4 or query.keys() != {"P1", "P2", "P3", "P4"}
+            or not all(re.fullmatch(r"[0-9]{1,12}", query[key]) for key in ("P1", "P2", "P3"))
+            or not re.fullmatch(r"[A-Za-z0-9+/]+={0,2}", query["P4"])):
+        raise ValueError("invalid delivery URL parameters")
+    if int(query["P1"]) <= time.time():
+        raise ValueError("the Microsoft delivery URL has expired")
+    return url, source.scheme
+
+
+def copy_local(source, destination):
+    descriptor = os.open(source, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    with os.fdopen(descriptor, "rb") as input_stream:
+        info = os.fstat(input_stream.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("the local bundle must be a regular file")
+        if info.st_size != BUNDLE_SIZE:
+            raise ValueError("bundle size does not match the pinned Apple Music package")
+        with destination.open("r+b") as output_stream:
+            remaining = BUNDLE_SIZE
+            while chunk := input_stream.read(min(1024 * 1024, remaining + 1)):
+                remaining -= len(chunk)
+                if remaining < 0:
+                    raise ValueError("the local bundle exceeds the pinned size")
+                output_stream.write(chunk)
+
+
+def fetch(url, scheme, destination):
+    try:
+        result = subprocess.run(
+            ["curl", "--disable", "--config", "-", "--proto", f"={scheme}",
+             "--silent", "--fail", "--connect-timeout", "15",
+             "--max-time", "180", "--max-filesize", str(BUNDLE_SIZE),
+             "--output", destination, "--write-out", "%{http_code}"],
+            input=f'url = "{url}"\n', text=True, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, timeout=185, check=False)
+    except subprocess.TimeoutExpired:
+        raise ValueError("Microsoft delivery request timed out") from None
+    if result.returncode or result.stdout != "200":
+        code = result.stdout if re.fullmatch(r"[0-9]{3}", result.stdout) else "unavailable"
+        raise ValueError(f"Microsoft delivery failed (curl {result.returncode}, HTTP {code})")
+
+
+def verify_bundle(path):
+    with path.open("r+b") as stream:
+        if os.fstat(stream.fileno()).st_size != BUNDLE_SIZE:
+            raise ValueError("bundle size does not match the pinned Apple Music package")
+        if hashlib.file_digest(stream, "sha256").hexdigest() != BUNDLE_SHA256:
+            raise ValueError("bundle SHA-256 does not match the pinned Apple Music package")
+        os.fsync(stream.fileno())
+
+
+def stage(output, local_source):
+    if os.path.lexists(output):
+        raise FileExistsError(f"output already exists: {output}")
+    with tempfile.TemporaryDirectory(prefix=".w4am-apple-", dir=output.parent) as directory:
+        bundle = Path(directory) / "bundle"
+        descriptor = os.open(bundle, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            os.fchmod(descriptor, 0o600)
+        finally:
+            os.close(descriptor)
+        if local_source is None:
+            url, scheme = read_url(sys.stdin.buffer)
+            fetch(url, scheme, bundle)
+        else:
+            copy_local(local_source, bundle)
+        verify_bundle(bundle)
+        os.link(bundle, output)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Stage the pinned Apple Music Windows bundle.")
+    parser.add_argument("output", type=Path, help="new bundle path in an existing private directory")
+    sources = parser.add_mutually_exclusive_group(required=True)
+    sources.add_argument("--from-file", type=Path, help="verify and stage an existing regular file")
+    sources.add_argument("--from-url-stdin", action="store_true", help="read one Microsoft delivery URL from stdin")
+    args = parser.parse_args()
+    try:
+        stage(args.output, args.from_file)
+    except (OSError, ValueError) as error:
+        print(f"w4am-fetch-apple: {error}", file=sys.stderr)
+        return 1
+    print(f"Staged verified Apple Music bundle: {args.output}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

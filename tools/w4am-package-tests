@@ -376,8 +376,10 @@ class SealedConfigBoundary(unittest.TestCase):
                 archive.addfile(member, io.BytesIO(fixture))
                 controller = Path(__file__).with_name("w4am-managed").read_bytes()
                 self.add_file(archive, "tools/w4am-managed", controller, 0o755)
-                framework_tool = Path(__file__).with_name("w4am-fetch-vclibs").read_bytes()
-                self.add_file(archive, "tools/w4am-fetch-vclibs", framework_tool, 0o755)
+                intake_tools = {name: Path(__file__).with_name(name).read_bytes()
+                                for name in ("w4am-fetch-vclibs", "w4am-fetch-apple")}
+                for name, data in intake_tools.items():
+                    self.add_file(archive, f"tools/{name}", data, 0o755)
             source_bytes = source_stream.getvalue()
             (root / "source.tar.gz").write_bytes(source_bytes)
             (root / "binary.tar.gz").touch()
@@ -475,11 +477,12 @@ package'''
             self.assertEqual(len(source_names), len(checksums))
             source_index = source_names.index("source.tar.gz")
             self.assertEqual(checksums[source_index], source_hash)
-            tool_index = source_names.index("w4am-fetch-vclibs")
-            self.assertEqual(checksums[tool_index], hashlib.sha256(framework_tool).hexdigest())
-            installed_tool = pkgdir / "usr/bin/w4am-fetch-vclibs"
-            self.assertEqual(installed_tool.read_bytes(), framework_tool)
-            self.assertEqual(installed_tool.stat().st_mode & 0o777, 0o755)
+            for name, data in intake_tools.items():
+                tool_index = source_names.index(name)
+                self.assertEqual(checksums[tool_index], hashlib.sha256(data).hexdigest())
+                installed_tool = pkgdir / "usr/bin" / name
+                self.assertEqual(installed_tool.read_bytes(), data)
+                self.assertEqual(installed_tool.stat().st_mode & 0o777, 0o755)
             installed = pkgdir / "opt/wine-w4am/share/doc/wine-w4am"
             self.assertEqual((installed / "source.tar.gz").read_bytes(), source_bytes)
             self.assertEqual((installed / "source.sha256").read_text(),
@@ -501,6 +504,7 @@ package'''
         self.assertEqual(names.count("config.h"), 1)
         self.assertEqual(names.count("sdk-image-id"), 1)
         self.assertEqual(names.count("w4am-fetch-vclibs"), 1)
+        self.assertEqual(names.count("w4am-fetch-apple"), 1)
 
 
 if __name__ == "__main__":
