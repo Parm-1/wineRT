@@ -166,13 +166,17 @@ steps are outside this Wine preview.
 
 ### Stage x64 framework dependencies
 
-For a private setup test with Apple Music 1.1792.39941.0, run this
-from the source checkout with Python 3.12 or later and curl installed.
-Use a new output path in an existing private directory.
+For a private setup test with Apple Music 1.1792.39941.0, run the helper
+as your regular user. Use a new output path in an existing private
+directory that supports hard links.
 
 ```sh
-./tools/w4am-fetch-vclibs /path/to/private-directory/AppleMusicFrameworks.zip
+w4am-fetch-vclibs /path/to/private-directory/AppleMusicFrameworks.zip
 ```
+
+In a source checkout, run `./tools/w4am-fetch-vclibs` with the same
+arguments. The checkout command needs Python 3.12 or later, and the
+download requires curl.
 
 The tool downloads the pinned Microsoft WinGet dependency archive and
 checks its SHA-256 and the exact x64 members for VCLibs 14.0.33519.0 and
@@ -180,6 +184,7 @@ VCLibs UWPDesktop 14.0.33728.0. It leaves the verified ZIP at the
 requested path. Use `--from-file /path/to/previous-download.zip` to
 apply the same checks to a local copy.
 
-Keep the ZIP outside the source checkout. This step stages framework
-inputs for later signature validation and signed deployment. Apple
-Music acquisition and installation remain outside this preview.
+Keep the ZIP outside the source checkout and package artifacts. This
+step stages framework inputs for later signature validation and signed
+deployment. Apple Music acquisition and installation remain outside
+this preview.
