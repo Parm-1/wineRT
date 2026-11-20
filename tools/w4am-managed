@@ -328,13 +328,34 @@ def pair_record(name, raw, release):
             "inventory_sha256": release["inventory_sha256"]}
 
 
-def active_generation(root, raw, release):
+def forget_preparation(root, name):
+    pending = root / "preparing-v1"
+    if not os.path.lexists(root / "route.json") and os.readlink(pending) == name:
+        pending.unlink()
+        sync_directory(root)
+
+
+def owns_failed_stage(root, name, identity):
+    if os.path.lexists(root / "route.json") or os.readlink(root / "preparing-v1") != name:
+        return False
+    try:
+        if os.path.samestat(identity, (root / name).lstat()):
+            return True
+    except FileNotFoundError:
+        pass
+    forget_preparation(root, name)
+    return False
+
+
+def active_generation(root, raw, release, *, failed_stage=None):
     names = {child.name for child in root.iterdir()}
     pending = root / "preparing-v1"
     route = root / "route.json"
     if pending.name in names and not pending.is_symlink():
         raise ManagedError("Unrecognized preparation marker; preserve it for recovery")
     stage = generation_name(os.readlink(pending)) if pending.name in names else None
+    if failed_stage is not None and (route.name in names or stage != failed_stage[0]):
+        return None
     stage_files = {pending.name, stage, f".{stage}.route"} if stage else set()
     if route.name in names:
         record = json.loads(read_regular(route, os.getuid()))
@@ -357,22 +378,30 @@ def active_generation(root, raw, release):
         print(f"Using active pair {name}.", flush=True)
         return generation
 
-    if names - stage_files:
-        raise ManagedError("Unknown managed data; preserve it for explicit recovery or import")
-    if stage:
-        abandoned = root / stage
-        route_next = root / f".{stage}.route"
-        # An enrolled route is absent and only this marker's exact names
-        # are eligible for recovery. rmtree never follows directory links.
-        if stage in names:
-            require_directory(abandoned, os.getuid(), private=True)
-            if not shutil.rmtree.avoids_symlink_attacks:
-                raise ManagedError("Safe interrupted-stage removal is unavailable")
-            if any(Path(p).is_relative_to(abandoned)
-                   for p in mount_points()):
-                raise ManagedError("Mount inside interrupted generation; preserve it for recovery")
-        if route_next.name in names:
-            read_regular(route_next, os.getuid())
+    if failed_stage is not None and not owns_failed_stage(root, *failed_stage):
+        return None
+    try:
+        if names - stage_files:
+            raise ManagedError("Unknown managed data; preserve it for explicit recovery or import")
+        if stage:
+            abandoned = root / stage
+            route_next = root / f".{stage}.route"
+            # An enrolled route is absent and only this marker's exact names
+            # are eligible for recovery. rmtree never follows directory links.
+            if stage in names:
+                require_directory(abandoned, os.getuid(), private=True)
+                if not shutil.rmtree.avoids_symlink_attacks:
+                    raise ManagedError("Safe interrupted-stage removal is unavailable")
+                if any(Path(p).is_relative_to(abandoned)
+                       for p in mount_points()):
+                    raise ManagedError("Mount inside interrupted generation; preserve it for recovery")
+            if route_next.name in names:
+                read_regular(route_next, os.getuid())
+    finally:
+        # A preservation check may fail after finding a different stage.
+        # Withdraw this attempt's marker even if validation already failed.
+        owned = failed_stage is None or owns_failed_stage(root, *failed_stage)
+    if stage and owned:
         if stage in names:
             shutil.rmtree(abandoned)
         if route_next.name in names:
@@ -393,30 +422,48 @@ def prepare(root, raw, release, count):
     verify_runtime(INSTALLED, release, 0, installed=True)
     generation = root / f"generation-{uuid.uuid4().hex}"
     pending = root / "preparing-v1"
+    if os.path.lexists(generation):
+        raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), generation)
     pending.symlink_to(generation.name)
-    sync_directory(root)
-    generation.mkdir(mode=0o700)
-    (generation / "home").mkdir(mode=0o700)
-    copy_runtime(release, generation / "runtime")
-    verify_runtime(generation / "runtime", release, os.getuid())
-    if installed_release()[0] != raw:
-        raise ManagedError("Installed release changed during staging; retry after packaging is complete")
-    prepare_profile(generation, count)
-    verify_runtime(INSTALLED, release, 0, installed=True)
-    if installed_release()[0] != raw:
-        raise ManagedError("Installed release changed during preparation; retry after packaging is complete")
-    pair = pair_record(generation.name, raw, release)
-    write_record(generation / "ready.json", {"format": FORMAT, "pair": pair})
-    sync_generation(generation)
-    sync_directory(root)
-    replacement = root / f".{generation.name}.route"
-    write_record(replacement, {"format": FORMAT, "active": pair, "rollback": None})
-    os.replace(replacement, root / "route.json")
-    sync_directory(root)
-    pending.unlink()
-    sync_directory(root)
-    print(f"Activated pair {generation.name}.", flush=True)
-    return generation
+    identity = None
+    try:
+        sync_directory(root)
+        generation.mkdir(mode=0o700)
+        identity = generation.lstat()
+        (generation / "home").mkdir(mode=0o700)
+        copy_runtime(release, generation / "runtime")
+        verify_runtime(generation / "runtime", release, os.getuid())
+        if installed_release()[0] != raw:
+            raise ManagedError("Installed release changed during staging; retry after packaging is complete")
+        prepare_profile(generation, count)
+        verify_runtime(INSTALLED, release, 0, installed=True)
+        if installed_release()[0] != raw:
+            raise ManagedError("Installed release changed during preparation; retry after packaging is complete")
+        pair = pair_record(generation.name, raw, release)
+        write_record(generation / "ready.json", {"format": FORMAT, "pair": pair})
+        sync_generation(generation)
+        sync_directory(root)
+        replacement = root / f".{generation.name}.route"
+        write_record(replacement, {"format": FORMAT, "active": pair, "rollback": None})
+        os.replace(replacement, root / "route.json")
+        sync_directory(root)
+        pending.unlink()
+        sync_directory(root)
+        print(f"Activated pair {generation.name}.", flush=True)
+        return generation
+    except Exception:
+        # Keep committed profiles and any stage still used by the Wine cohort.
+        try:
+            if identity is None:
+                # This marker must not authorize recovery of a directory
+                # whose ownership could not be established.
+                forget_preparation(root, generation.name)
+            elif count.read_text().strip() == "1":
+                active_generation(root, raw, release, failed_stage=(generation.name, identity))
+        except (OSError, ValueError) as error:
+            with contextlib.suppress(OSError):
+                print(f"Could not clean failed Wine preparation: {error}", file=sys.stderr)
+        raise
 
 
 def service(data, desktop, args):
