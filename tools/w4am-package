@@ -36,6 +36,7 @@ def verified_bytes(path, checksum):
 MANAGED_SOURCES = ("w4am-managed", "wine-w4am-managed.desktop")
 MANAGED_FILES = (*MANAGED_SOURCES, "managed-release.json")
 MANAGED_RECORD = "usr/share/wine-w4am/managed-release.json"
+FRAMEWORK_TOOL = "w4am-fetch-vclibs"
 
 
 BUILD_INPUTS = {"source.tar.gz", "binary.tar.gz", "build-info.txt",
@@ -79,7 +80,8 @@ def validate_archived_packager(archived, packager):
 def package_checksum_names(expected, package_name):
     """List each packaged artifact once for the output checksum manifest."""
     return sorted([*expected, package_name, "PKGBUILD", "makepkg.conf", "runtime-dependencies.json",
-                   "wine-w4am", "wineserver-w4am", "source.sha256", "w4am-package", "package-input.json", *MANAGED_FILES])
+                   "wine-w4am", "wineserver-w4am", FRAMEWORK_TOOL, "source.sha256",
+                   "w4am-package", "package-input.json", *MANAGED_FILES])
 
 
 def parse_metadata(text):
@@ -202,7 +204,7 @@ def package_inside():
                               "version": version, "linked": library in needed,
                               "configured_dlopen": library in configured,
                               "abi_dependency": dependency}
-    for package in ("bash", "coreutils", "python", "systemd"):
+    for package in ("bash", "coreutils", "curl", "python", "systemd"):
         name, version = run("pacman", "-Q", package, capture_output=True).stdout.split()
         packages[name] = version
     dependencies = [f"{name}>={version}" for name, version in sorted(packages.items())]
@@ -238,8 +240,8 @@ def package_inside():
             + prefix + f'exec /opt/wine-w4am/bin/{command} "$@"\n')
     (work / "source.sha256").write_text(f'{spec["source_sha256"]}  source.tar.gz\n')
     with tarfile.open(root / "source.tar.gz") as archive:
-        controller = archive.extractfile("tools/w4am-managed").read()
-    (work / "w4am-managed").write_bytes(controller)
+        for command in ("w4am-managed", FRAMEWORK_TOOL):
+            (work / command).write_bytes(archive.extractfile(f"tools/{command}").read())
     doc = runtime / "opt/wine-w4am/share/doc/wine-w4am"
     for name in ("build-info.txt", "sdk-packages.lock", "source.sha256", "source.tar.gz"):
         destination = doc / name
@@ -254,7 +256,7 @@ def package_inside():
     sources = ["binary.tar.gz", "source.tar.gz", "build-info.txt", "sdk-packages.lock"]
     for name in sources:
         (work / name).symlink_to(root / name)
-    sources += ["wine-w4am", "wineserver-w4am", "source.sha256", *MANAGED_SOURCES]
+    sources += ["wine-w4am", "wineserver-w4am", FRAMEWORK_TOOL, "source.sha256", *MANAGED_SOURCES]
     quoted = lambda values: " ".join(repr(value) for value in values)
     (work / "PKGBUILD").write_text(f"""# SPDX-License-Identifier: LGPL-2.1-or-later
 pkgname=wine-w4am-candidate
@@ -275,6 +277,7 @@ package()
     tar -xzf "$srcdir/binary.tar.gz" -C "$pkgdir"
     install -Dm755 "$srcdir/wine-w4am" "$pkgdir/usr/bin/wine-w4am"
     install -Dm755 "$srcdir/wineserver-w4am" "$pkgdir/usr/bin/wineserver-w4am"
+    install -Dm755 "$srcdir/{FRAMEWORK_TOOL}" "$pkgdir/usr/bin/{FRAMEWORK_TOOL}"
     install -Dm755 "$srcdir/w4am-managed" "$pkgdir/usr/bin/wine-w4am-managed"
     install -Dm644 "$srcdir/wine-w4am-managed.desktop" "$pkgdir/usr/share/applications/wine-w4am-managed.desktop"
     install -m644 "$srcdir/build-info.txt" "$srcdir/sdk-packages.lock" "$srcdir/source.tar.gz" "$srcdir/source.sha256" \\
@@ -381,7 +384,7 @@ def package(build, output, pkgrel):
         raise ValueError("Expected exactly one binary package")
     shutil.copyfile(results[0], output / results[0].name)
     for name in ("PKGBUILD", "makepkg.conf", "runtime-dependencies.json",
-                 "wine-w4am", "wineserver-w4am", "source.sha256", *MANAGED_FILES):
+                 "wine-w4am", "wineserver-w4am", FRAMEWORK_TOOL, "source.sha256", *MANAGED_FILES):
         shutil.copyfile(work / name, output / name)
     shutil.rmtree(work)
     (output / "package.log").unlink()
