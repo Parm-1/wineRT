@@ -167,9 +167,11 @@ static HRESULT WINAPI package_factory_CreatePackageReader(IAppxFactory *iface, I
 {
     TRACE("iface %p, stream %p, out %p.\n", iface, stream, out);
     if (!out) return E_POINTER;
-    *out = NULL;
-    if (!stream) return E_INVALIDARG;
-    if (!package_archive_supported) return E_NOTIMPL;
+    if (!stream || !package_archive_supported)
+    {
+        *out = NULL;
+        return stream ? E_NOTIMPL : E_INVALIDARG;
+    }
     return appx_package_reader_create(archive_unixlib, stream, out);
 }
 

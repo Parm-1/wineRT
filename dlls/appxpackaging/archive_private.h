@@ -121,6 +121,12 @@ struct appx_file_data
     enum appx_compression method;
 };
 
+struct appx_package_view
+{
+    struct appx_file_data manifest, signature;
+    BOOL has_code_integrity;
+};
+
 struct appx_bundle_view
 {
     IAppxBundleManifestReader *manifest;
@@ -163,8 +169,9 @@ HRESULT appx_archive_validate_bundle_with_map(const struct appx_archive *archive
  * Its payload spans borrow the held archive. */
 HRESULT appx_archive_validate_public_bundle(const struct appx_archive *archive, UINT limit,
                                             struct appx_bundle_view *view);
-HRESULT appx_archive_get_package_manifest(const struct appx_archive *archive, UINT limit,
-                                          struct appx_file_data *file, BYTE **xml, UINT *present_footprints);
+HRESULT appx_archive_get_package_footprints(const struct appx_archive *archive, UINT limit,
+                                            struct appx_package_view *view);
+void appx_package_view_clear(struct appx_package_view *view);
 HRESULT appx_file_create(IUnknown *owner, const struct appx_file_data *desc, BOOL eof_success, IAppxFile **out);
 HRESULT appx_package_reader_create(unixlib_handle_t unixlib, IStream *input, IAppxPackageReader **out);
 HRESULT appx_package_reader_create_from_archive(const struct appx_archive *archive, IAppxPackageReader **out);
