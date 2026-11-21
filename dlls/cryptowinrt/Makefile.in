@@ -1,11 +1,16 @@
 MODULE = cryptowinrt.dll
 IMPORTS = combase bcrypt uuid
 DELAYIMPORTS = crypt32
+PARENTSRC = ../wintypes
 
 SOURCES = \
 	async.c \
 	async_private.idl \
+	buffer.c \
 	classes.idl \
 	credentials.c \
 	hash_algorithm_names.c \
-	main.c
+	hash_algorithm_provider.c \
+	main.c \
+	weakref.c \
+	wintypes_private.idl

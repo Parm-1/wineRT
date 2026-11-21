@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: LGPL-2.1-or-later
  */
 
-#include "private.h"
+#include "cryptowinrt_private.h"
 #include "bcrypt.h"
 #include "objbase.h"
 

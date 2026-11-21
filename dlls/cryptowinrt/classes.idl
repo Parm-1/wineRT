@@ -31,4 +31,5 @@ namespace Windows.Security.Credentials {
 }
 namespace Windows.Security.Cryptography.Core {
     runtimeclass HashAlgorithmNames;
+    runtimeclass HashAlgorithmProvider;
 }

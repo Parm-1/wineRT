@@ -32,7 +32,13 @@ namespace Windows.Security.Cryptography.Core {
     typedef enum CryptographicPublicKeyBlobType CryptographicPublicKeyBlobType;
 
     interface IHashAlgorithmNamesStatics;
+    interface IHashAlgorithmProvider;
+    interface IHashAlgorithmProviderStatics;
+    interface IHashComputation;
+
+    runtimeclass CryptographicHash;
     runtimeclass HashAlgorithmNames;
+    runtimeclass HashAlgorithmProvider;
 
     [
         contract(Windows.Foundation.UniversalApiContract, 1.0)
@@ -69,5 +75,59 @@ namespace Windows.Security.Cryptography.Core {
     ]
     runtimeclass HashAlgorithmNames
     {
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        exclusiveto(Windows.Security.Cryptography.Core.HashAlgorithmProvider),
+        uuid(be9b3080-b2c3-422b-bce1-ec90efb5d7b5)
+    ]
+    interface IHashAlgorithmProvider : IInspectable
+    {
+        [propget] HRESULT AlgorithmName([out, retval] HSTRING *name);
+        [propget] HRESULT HashLength([out, retval] UINT32 *length);
+        HRESULT HashData([in] Windows.Storage.Streams.IBuffer *data, [out, retval] Windows.Storage.Streams.IBuffer **value);
+        HRESULT CreateHash([out, retval] Windows.Security.Cryptography.Core.CryptographicHash **value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        exclusiveto(Windows.Security.Cryptography.Core.HashAlgorithmProvider),
+        uuid(9fac9741-5cc4-4336-ae38-6212b75a915a)
+    ]
+    interface IHashAlgorithmProviderStatics : IInspectable
+    {
+        HRESULT OpenAlgorithm([in] HSTRING algorithm, [out, retval] Windows.Security.Cryptography.Core.HashAlgorithmProvider **provider);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        exclusiveto(Windows.Security.Cryptography.Core.CryptographicHash),
+        uuid(5904d1b6-ad31-4603-a3a4-b1bda98e2562)
+    ]
+    interface IHashComputation : IInspectable
+    {
+        HRESULT Append([in] Windows.Storage.Streams.IBuffer *data);
+        HRESULT GetValueAndReset([out, retval] Windows.Storage.Streams.IBuffer **value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        marshaling_behavior(agile)
+    ]
+    runtimeclass CryptographicHash
+    {
+        [default] interface IHashComputation;
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        marshaling_behavior(agile),
+        static(Windows.Security.Cryptography.Core.IHashAlgorithmProviderStatics, Windows.Foundation.UniversalApiContract, 1.0),
+        threading(both)
+    ]
+    runtimeclass HashAlgorithmProvider
+    {
+        [default] interface IHashAlgorithmProvider;
     }
 }

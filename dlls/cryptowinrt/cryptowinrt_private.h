@@ -43,6 +43,7 @@
 
 extern IActivationFactory *credentials_activation_factory;
 extern IActivationFactory *hash_algorithm_names_activation_factory;
+extern IActivationFactory *hash_algorithm_provider_activation_factory;
 
 extern HRESULT async_operation_boolean_create( IUnknown *invoker, IUnknown *param, async_operation_callback callback,
                                                IAsyncOperation_boolean **out );
