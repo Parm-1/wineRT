@@ -36,7 +36,7 @@ def verified_bytes(path, checksum):
 MANAGED_SOURCES = ("w4am-managed", "wine-w4am-managed.desktop")
 MANAGED_FILES = (*MANAGED_SOURCES, "managed-release.json")
 MANAGED_RECORD = "usr/share/wine-w4am/managed-release.json"
-INTAKE_TOOLS = ("w4am-fetch-vclibs", "w4am-fetch-apple")
+INTAKE_TOOLS = ("w4am-fetch-vclibs", "w4am-fetch-apple", "w4am-prepare-apple")
 
 
 BUILD_INPUTS = {"source.tar.gz", "binary.tar.gz", "build-info.txt",

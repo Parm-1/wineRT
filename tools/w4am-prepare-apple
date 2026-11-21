@@ -1,0 +1,121 @@
+#!/usr/bin/python3 -I
+"""Prepare a private x64 Apple Music directory from files copied from Windows."""
+# SPDX-License-Identifier: LGPL-2.1-or-later
+
+import argparse
+import base64
+from contextlib import contextmanager
+import hashlib
+import os
+from pathlib import Path, PureWindowsPath
+import stat
+import subprocess
+import sys
+import tempfile
+from xml.etree import ElementTree
+
+
+# Map each supported block-map SHA-256 to its release and signature file.
+RELEASES = {
+    "265710168140e31c499ab0b47e3febcbd41fd8f5c909bc61deb198adbeebed7b":
+        ("1.1540.23042.0", "987ec0709f026763046e2701dc7dcdc221f86f7f6b2694906cfdec2d190d1bd7"),
+    "04c54de812914f985bc6ce7059aa38f2a81c6135980eb52c4b6272d1b637c4fe":
+        ("1.1792.39941.0", "aac08d5e21c079f45524239381e5ad98d4966cb166a47f4052999b05b496ac8b"),
+}
+BLOCK_MAP = "{http://schemas.microsoft.com/appx/2010/blockmap}"
+DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+
+@contextmanager
+def open_part(root, path):
+    """Read a regular part without following links outside the input tree."""
+    directory = os.dup(root)
+    try:
+        for name in path.parts[:-1]:
+            child = os.open(name, DIRECTORY, dir_fd=directory)
+            os.close(directory)
+            directory = child
+        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        with os.fdopen(fd, "rb") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise ValueError(f"Expected a regular package file: {path}")
+            yield stream
+    finally:
+        os.close(directory)
+
+
+def read_metadata(root, name, limit):
+    with open_part(root, Path(name)) as stream:
+        data = stream.read(limit + 1)
+        if len(data) > limit:
+            raise ValueError(f"{name} exceeds the supported metadata size")
+        return data
+
+
+def copy_part(root, target, entry):
+    name = PureWindowsPath(entry.attrib["Name"])
+    if name.anchor or ".." in name.parts or not name.parts:
+        raise ValueError(f"Invalid package path: {name}")
+    destination = target.joinpath(*name.parts)
+    destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    remaining = int(entry.attrib["Size"])
+    with open_part(root, name) as source, destination.open("xb") as output:
+        for block in entry.findall(BLOCK_MAP + "Block"):
+            length = min(65536, remaining)
+            data = source.read(length)
+            expected = base64.b64decode(block.attrib["Hash"], validate=True)
+            if len(data) != length or hashlib.sha256(data).digest() != expected:
+                raise ValueError(f"Package block does not match: {name}")
+            output.write(data)
+            remaining -= length
+        if remaining or source.read(1):
+            raise ValueError(f"Package size does not match: {name}")
+
+
+def prepare(source, output):
+    if os.path.lexists(output):
+        raise FileExistsError(f"Output already exists: {output}")
+    root = os.open(source, DIRECTORY)
+    try:
+        block_map = read_metadata(root, "AppxBlockMap.xml", 1024 * 1024)
+        release = RELEASES.get(hashlib.sha256(block_map).hexdigest())
+        if release is None:
+            raise ValueError("The block map does not match a supported x64 Apple Music release")
+        version, signature_digest = release
+        signature = read_metadata(root, "AppxSignature.p7x", 65536)
+        if hashlib.sha256(signature).hexdigest() != signature_digest:
+            raise ValueError("The signature file does not match the pinned release")
+        entries = ElementTree.fromstring(block_map).findall(BLOCK_MAP + "File")
+        with tempfile.TemporaryDirectory(prefix=".w4am-apple-", dir=output.parent) as directory:
+            target = Path(directory) / "app"
+            target.mkdir(mode=0o700)
+            for entry in entries:
+                copy_part(root, target, entry)
+            (target / "AppxBlockMap.xml").write_bytes(block_map)
+            (target / "AppxSignature.p7x").write_bytes(signature)
+            # Publish the complete tree on its own filesystem without replacing an existing destination.
+            subprocess.run(["/usr/bin/mv", "-Tn", "--", target, output], check=True)
+            if target.exists():
+                raise FileExistsError(f"Output already exists: {output}")
+        return version, len(entries)
+    finally:
+        os.close(root)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("source", type=Path, help="copied Windows Apple Music x64 program directory")
+    parser.add_argument("output", type=Path, help="new private program directory")
+    args = parser.parse_args()
+    os.umask(0o077)
+    try:
+        version, count = prepare(args.source, args.output)
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        print(f"w4am-prepare-apple: {error}", file=sys.stderr)
+        return 1
+    print(f"Prepared Apple Music {version} x64 ({count} verified program files) in {args.output}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
