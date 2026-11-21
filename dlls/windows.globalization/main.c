@@ -20,6 +20,8 @@
 #include "initguid.h"
 #include "private.h"
 #include "appmodel.h"
+#include "shlwapi.h"
+#include "xmllite.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(locale);
 
@@ -1085,11 +1087,147 @@ static HRESULT STDMETHODCALLTYPE application_languages_statics_get_Languages(
     return hstring_vector_create(&hstring, 1, value);
 }
 
+/* Resource language tags use BCP 47 casing. Leave variants, extensions and
+ * private-use subtags lowercase. Windows also normalizes these legacy tags
+ * when reporting the package's resource languages. */
+static HRESULT create_manifest_language(const WCHAR *tag, UINT length, HSTRING *value)
+{
+    static const struct
+    {
+        const WCHAR *legacy, *canonical;
+    }
+    aliases[] =
+    {
+        {L"nb-NO", L"nb"},
+        {L"zh-CN", L"zh-Hans-CN"},
+        {L"zh-SG", L"zh-Hans-SG"},
+        {L"zh-HK", L"zh-Hant-HK"},
+        {L"zh-MO", L"zh-Hant-MO"},
+        {L"zh-TW", L"zh-Hant-TW"},
+    };
+    BOOL script = FALSE, region = FALSE;
+    unsigned int i, start, end, size;
+    WCHAR *buffer;
+    HRESULT hr;
+
+    if (!length) return APPX_E_INVALID_MANIFEST;
+    if (length == UINT_MAX) return E_OUTOFMEMORY;
+    if (!(buffer = calloc((SIZE_T)length + 1, sizeof(*buffer)))) return E_OUTOFMEMORY;
+    for (i = 0; i < length; ++i)
+    {
+        WCHAR ch = tag[i];
+
+        if (ch >= 'A' && ch <= 'Z') ch += 'a' - 'A';
+        if (!(ch >= 'a' && ch <= 'z') && !(ch >= '0' && ch <= '9') && ch != '-')
+        {
+            free(buffer);
+            return APPX_E_INVALID_MANIFEST;
+        }
+        buffer[i] = ch;
+    }
+
+    end = wcscspn(buffer, L"-");
+    if (end > 1)
+    {
+        while (end < length)
+        {
+            start = end + 1;
+            size = wcscspn(buffer + start, L"-");
+            end = start + size;
+            if (size <= 1) break;
+
+            if (!script && !region && size == 3 && buffer[start] >= 'a' && buffer[start] <= 'z')
+                continue;  /* Extended language. */
+            if (!script && !region && size == 4 && buffer[start] >= 'a' && buffer[start] <= 'z')
+            {
+                buffer[start] -= 'a' - 'A';
+                script = TRUE;
+            }
+            else if (!region && size == 2 &&
+                     buffer[start] >= 'a' && buffer[start] <= 'z' &&
+                     buffer[start + 1] >= 'a' && buffer[start + 1] <= 'z')
+            {
+                buffer[start] -= 'a' - 'A';
+                buffer[start + 1] -= 'a' - 'A';
+                region = TRUE;
+            }
+            else break;
+        }
+    }
+
+    for (i = 0; i < ARRAY_SIZE(aliases); ++i)
+        if (!wcscmp(buffer, aliases[i].legacy)) break;
+    if (i < ARRAY_SIZE(aliases))
+        hr = WindowsCreateString(aliases[i].canonical, wcslen(aliases[i].canonical), value);
+    else
+        hr = WindowsCreateString(buffer, length, value);
+    free(buffer);
+    return hr;
+}
+
+static HRESULT read_manifest_languages(IXmlReader *reader, IVectorView_HSTRING **value)
+{
+    static const WCHAR foundation[] = L"http://schemas.microsoft.com/appx/manifest/foundation/windows10";
+    unsigned int count = 0, resource_count = 0;
+    BOOL package = FALSE, resources = FALSE;
+    const WCHAR *name, *uri, *language;
+    HSTRING languages[200];
+    XmlNodeType type;
+    UINT depth, length;
+    HRESULT hr;
+
+    while ((hr = IXmlReader_Read(reader, &type)) == S_OK)
+    {
+        if (type != XmlNodeType_Element) continue;
+        if (FAILED(hr = IXmlReader_GetDepth(reader, &depth))) break;
+        if (depth > 2 || (depth == 2 && !resources)) continue;
+        if (FAILED(hr = IXmlReader_GetNamespaceUri(reader, &uri, NULL))) break;
+        if (FAILED(hr = IXmlReader_GetLocalName(reader, &name, NULL))) break;
+        if (!depth)
+        {
+            if (wcscmp(uri, foundation) || wcscmp(name, L"Package"))
+            {
+                hr = APPX_E_INVALID_MANIFEST;
+                break;
+            }
+            package = TRUE;
+        }
+        else if (depth == 1)
+            resources = !wcscmp(uri, foundation) && !wcscmp(name, L"Resources");
+        else if (!wcscmp(uri, foundation) && !wcscmp(name, L"Resource"))
+        {
+            if (++resource_count > ARRAY_SIZE(languages))
+            {
+                hr = APPX_E_INVALID_MANIFEST;
+                break;
+            }
+            if ((hr = IXmlReader_MoveToAttributeByName(reader, L"Language", NULL)) == S_FALSE)
+                continue;
+            if (FAILED(hr) || FAILED(hr = IXmlReader_GetValue(reader, &language, &length)) ||
+                FAILED(hr = create_manifest_language(language, length, &languages[count])))
+                break;
+            ++count;
+            if (FAILED(hr = IXmlReader_MoveToElement(reader))) break;
+        }
+    }
+
+    if (hr == S_FALSE)
+        hr = package ? hstring_vector_create(languages, count, value) : APPX_E_INVALID_MANIFEST;
+    if (FAILED(hr))
+        while (count) WindowsDeleteString(languages[--count]);
+    return hr;
+}
+
 static HRESULT STDMETHODCALLTYPE application_languages_statics_get_ManifestLanguages(
         IApplicationLanguagesStatics *iface, IVectorView_HSTRING **value)
 {
+    static const WCHAR manifest_name[] = L"\\AppxManifest.xml";
+    IXmlReader *reader;
     UINT32 length = 0;
+    IStream *stream;
+    WCHAR *path;
     LONG status;
+    HRESULT hr;
 
     TRACE("iface %p, value %p.\n", iface, value);
 
@@ -1098,8 +1236,28 @@ static HRESULT STDMETHODCALLTYPE application_languages_statics_get_ManifestLangu
     status = GetCurrentPackagePath(&length, NULL);
     if (status != ERROR_INSUFFICIENT_BUFFER) return HRESULT_FROM_WIN32(status);
 
-    FIXME("Package manifest languages are not implemented.\n");
-    return E_NOTIMPL;
+    if (!length) return E_UNEXPECTED;
+    if (length > UINT_MAX - ARRAY_SIZE(manifest_name)) return E_OUTOFMEMORY;
+    if (!(path = calloc((SIZE_T)length + ARRAY_SIZE(manifest_name) - 1, sizeof(*path)))) return E_OUTOFMEMORY;
+    status = GetCurrentPackagePath(&length, path);
+    if (!status)
+    {
+        wcscpy(path + length - 1, manifest_name);
+        hr = SHCreateStreamOnFileEx(path, STGM_READ | STGM_SHARE_DENY_WRITE, 0, FALSE, NULL, &stream);
+    }
+    else hr = HRESULT_FROM_WIN32(status);
+    free(path);
+    if (FAILED(hr)) return hr;
+
+    if (SUCCEEDED(hr = CreateXmlReader(&IID_IXmlReader, (void **)&reader, NULL)))
+    {
+        if (SUCCEEDED(hr = IXmlReader_SetProperty(reader, XmlReaderProperty_DtdProcessing, DtdProcessing_Prohibit)) &&
+            SUCCEEDED(hr = IXmlReader_SetInput(reader, (IUnknown *)stream)))
+            hr = read_manifest_languages(reader, value);
+        IXmlReader_Release(reader);
+    }
+    IStream_Release(stream);
+    return hr;
 }
 
 static const struct IApplicationLanguagesStaticsVtbl application_languages_statics_vtbl =
