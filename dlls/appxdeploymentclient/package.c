@@ -19,6 +19,7 @@
 
 #include "private.h"
 #include "shlwapi.h"
+#include "winternl.h"
 #include "wine/debug.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(appx);
@@ -100,13 +101,108 @@ static HRESULT WINAPI package_manager_GetTrustLevel( IPackageManager *iface, Tru
     return E_NOTIMPL;
 }
 
+static int hex_value( WCHAR ch )
+{
+    if (ch >= '0' && ch <= '9') return ch - '0';
+    ch |= 0x20;
+    if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
+    return -1;
+}
+
+static HRESULT decode_package_path( const WCHAR *src, WCHAR **out )
+{
+    const WCHAR *escape;
+    WCHAR *path, *p;
+    HRESULT hr;
+
+    for (escape = src; (escape = wcschr( escape, '%' )); escape += 3)
+    {
+        int high, low, byte;
+
+        if (!escape[1] || (high = hex_value( escape[1] )) < 0 || (low = hex_value( escape[2] )) < 0)
+            return E_INVALIDARG;
+        byte = (high << 4) | low;
+        if (!byte || byte == '/' || byte == '\\') return E_INVALIDARG;
+    }
+
+    if (!(path = wcsdup( src ))) return E_OUTOFMEMORY;
+    /* Deployment widens escaped bytes separately. In-place unescaping
+     * also keeps literal Unicode and avoids a fixed path-buffer limit. */
+    if (FAILED(hr = UrlUnescapeW( path, NULL, NULL, URL_UNESCAPE_INPLACE ))) goto failed;
+    for (p = path; *p; ++p)
+        if (*p == '/') *p = '\\';
+    if (RtlDetermineDosPathNameType_U( path ) != RtlPathTypeDriveAbsolute ||
+        RtlIsDosDeviceName_U( path ) || wcspbrk( path + 2, L":*?\"<>|" ))
+    {
+        hr = E_NOTIMPL;
+        goto failed;
+    }
+    *out = path;
+    return S_OK;
+
+failed:
+    free( path );
+    return hr;
+}
+
+static HRESULT package_path_from_uri( IUriRuntimeClass *uri, WCHAR **path )
+{
+    const WCHAR *buffer, *src;
+    HSTRING raw;
+    UINT32 length;
+    HRESULT hr;
+
+    /* AbsoluteUri can decode reserved escapes into apparent delimiters. */
+    if (FAILED(hr = IUriRuntimeClass_get_RawUri( uri, &raw ))) return hr;
+    buffer = WindowsGetStringRawBuffer( raw, &length );
+    if (wcslen( buffer ) != length) hr = E_INVALIDARG;
+    else if (wcsnicmp( buffer, L"file:", 5 ) || wcspbrk( buffer, L"?#" )) hr = E_NOTIMPL;
+    else
+    {
+        src = buffer + 5;
+        switch (wcsspn( src, L"/\\" ))
+        {
+        case 0:
+            break;
+        case 1:
+            ++src;
+            break;
+        case 2:
+            if (!wcsnicmp( src + 2, L"localhost", 9 ) && (src[11] == '/' || src[11] == '\\')) src += 12;
+            else src = NULL;
+            break;
+        case 3:
+            src += 3;
+            break;
+        default:
+            src = NULL;
+            break;
+        }
+        if (!src || !((*src >= 'A' && *src <= 'Z') || (*src >= 'a' && *src <= 'z')) ||
+            src[1] != ':') hr = E_NOTIMPL;
+        else hr = decode_package_path( src, path );
+    }
+    WindowsDeleteString( raw );
+    return hr;
+}
+
 static HRESULT WINAPI package_manager_AddPackageAsync( IPackageManager *iface, IUriRuntimeClass *uri,
     IIterable_Uri *dependencies, DeploymentOptions options, IAsyncOperationWithProgress_DeploymentResult_DeploymentProgress **operation )
 {
+    WCHAR *path;
+    HRESULT hr;
+
+    TRACE( "iface %p, uri %p, dependencies %p, options %d, operation %p.\n", iface, uri, dependencies, options, operation );
     if (options != DeploymentOptions_None && options != DeploymentOptions_ForceApplicationShutdown)
         return E_INVALIDARG;
-    FIXME( "iface %p, uri %p, dependencies %p, options %d, operation %p stub!\n", iface, uri, dependencies, options, operation );
-    return E_NOTIMPL;
+    if (!operation) return E_POINTER;
+    *operation = NULL;
+    if (dependencies) return E_NOTIMPL;
+    if (!uri) return E_INVALIDARG;
+    if (FAILED(hr = package_path_from_uri( uri, &path ))) return hr;
+    hr = deployment_operation_create( path, DEPLOYMENT_ADD, RemovalOptions_None, operation );
+    free( path );
+    return hr;
 }
 
 static HRESULT WINAPI package_manager_UpdatePackageAsync( IPackageManager *iface, IUriRuntimeClass *uri, IIterable_Uri *dependencies,
@@ -124,7 +220,7 @@ static HRESULT remove_package_async( HSTRING name, RemovalOptions options,
 
     buffer = WindowsGetStringRawBuffer( name, &length );
     if (!length || wcslen( buffer ) != length) return E_INVALIDARG;
-    return deployment_operation_create( buffer, TRUE, options, operation );
+    return deployment_operation_create( buffer, DEPLOYMENT_REMOVE, options, operation );
 }
 
 static HRESULT WINAPI package_manager_RemovePackageAsync( IPackageManager *iface, HSTRING name,
@@ -173,7 +269,7 @@ static HRESULT WINAPI package_manager_RegisterPackageAsync( IPackageManager *ifa
         CoTaskMemFree( path );
         return E_INVALIDARG;
     }
-    hr = deployment_operation_create( path, FALSE, RemovalOptions_None, operation );
+    hr = deployment_operation_create( path, DEPLOYMENT_REGISTER, RemovalOptions_None, operation );
     CoTaskMemFree( path );
     return hr;
 }

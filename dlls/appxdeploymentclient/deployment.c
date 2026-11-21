@@ -22,6 +22,7 @@
 #include "localstate.h"
 #include "aclapi.h"
 #include "roapi.h"
+#include "shlwapi.h"
 #include "userenv.h"
 #include "winreg.h"
 #include "winternl.h"
@@ -66,6 +67,7 @@ struct deployment_result
     IDeploymentResult IDeploymentResult_iface;
     LONG ref;
     GUID activity_id;
+    HSTRING error_text;
     HRESULT error;
 };
 
@@ -78,7 +80,8 @@ struct deployment_operation
     UINT32 id;
     AsyncStatus status;
     HRESULT error;
-    BOOL closed, completed_assigned, completed_invoked, cancel_requested, remove;
+    BOOL closed, completed_assigned, completed_invoked, cancel_requested;
+    enum deployment_kind kind;
     RemovalOptions removal_options;
     IAgileReference *completed, *progress;
     struct deployment_result *result;
@@ -110,7 +113,11 @@ static ULONG WINAPI result_Release( IDeploymentResult *iface )
 {
     struct deployment_result *impl = impl_from_IDeploymentResult( iface );
     ULONG ref = InterlockedDecrement( &impl->ref );
-    if (!ref) free( impl );
+    if (!ref)
+    {
+        WindowsDeleteString( impl->error_text );
+        free( impl );
+    }
     return ref;
 }
 
@@ -147,6 +154,8 @@ static HRESULT WINAPI result_get_ErrorText( IDeploymentResult *iface, HSTRING *v
     DWORD len = 0;
     HRESULT hr;
 
+    /* The worker publishes the optional text before publishing the error. */
+    if (FAILED(error) && impl->error_text) return WindowsDuplicateString( impl->error_text, value );
     if (FAILED(error))
         len = FormatMessageW( FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_IGNORE_INSERTS,
                               NULL, error, 0, (WCHAR *)&message, 0, NULL );
@@ -1805,6 +1814,34 @@ done:
     return hr;
 }
 
+static HRESULT open_package_file( const WCHAR *path, HRESULT *extended_error )
+{
+    HANDLE file = CreateFileW( path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL );
+
+    if (file == INVALID_HANDLE_VALUE)
+    {
+        *extended_error = HRESULT_FROM_WIN32( GetLastError() );
+        return HRESULT_FROM_WIN32( ERROR_INSTALL_OPEN_PACKAGE_FAILED );
+    }
+    CloseHandle( file );
+    /* Signed verification and package installation are not implemented yet. */
+    return E_NOTIMPL;
+}
+
+static void set_package_open_error_text( struct deployment_operation *impl, HRESULT error )
+{
+    static const WCHAR format[] = L"error 0x%08lx: Opening the package from location %s failed.";
+    const WCHAR *name = PathFindFileNameW( impl->path );
+    size_t size = wcslen( name ) + ARRAY_SIZE(format) + 8;
+    WCHAR *message;
+    int len;
+
+    if (!(message = malloc( size * sizeof(*message) ))) return;
+    len = swprintf( message, size, format, error, name );
+    if (len >= 0) WindowsCreateString( message, len, &impl->result->error_text );
+    free( message );
+}
+
 static void CALLBACK deployment_callback( TP_CALLBACK_INSTANCE *instance, void *context )
 {
     struct deployment_operation *impl = context;
@@ -1814,7 +1851,7 @@ static void CALLBACK deployment_callback( TP_CALLBACK_INSTANCE *instance, void *
     BOOL completed, canceled;
     HRESULT hr, init_hr, extended_error = S_OK;
 
-    TRACE( "operation %p, remove %u.\n", impl, impl->remove );
+    TRACE( "operation %p, kind %u.\n", impl, impl->kind );
     init_hr = hr = RoInitialize( RO_INIT_MULTITHREADED );
     if (SUCCEEDED(hr))
     {
@@ -1822,7 +1859,8 @@ static void CALLBACK deployment_callback( TP_CALLBACK_INSTANCE *instance, void *
         EnterCriticalSection( &impl->cs );
         canceled = impl->cancel_requested;
         LeaveCriticalSection( &impl->cs );
-        if (!impl->remove && !canceled)
+        if (!canceled && impl->kind == DEPLOYMENT_ADD) hr = open_package_file( impl->path, &extended_error );
+        else if (!canceled && impl->kind == DEPLOYMENT_REGISTER)
         {
             hr = package_manifest_read( impl->path, &name, &data, &extended_error );
             /* A decoded declaration cannot be published until activation
@@ -1839,7 +1877,11 @@ static void CALLBACK deployment_callback( TP_CALLBACK_INSTANCE *instance, void *
     }
     else
     {
-        if (SUCCEEDED(hr))
+        if (impl->kind == DEPLOYMENT_ADD)
+        {
+            if (FAILED(extended_error)) set_package_open_error_text( impl, extended_error );
+        }
+        else if (SUCCEEDED(hr))
         {
             hr = HRESULT_FROM_WIN32( wine_appx_lock_catalog( &deployment_mutex ) );
             if (SUCCEEDED(hr))
@@ -1847,7 +1889,7 @@ static void CALLBACK deployment_callback( TP_CALLBACK_INSTANCE *instance, void *
                 hr = recover_package_files( impl->user );
                 if (SUCCEEDED(hr))
                 {
-                    if (impl->remove) hr = remove_package( impl->user, impl->path, impl->removal_options );
+                    if (impl->kind == DEPLOYMENT_REMOVE) hr = remove_package( impl->user, impl->path, impl->removal_options );
                     else hr = register_package( impl->user, name, data );
                 }
                 wine_appx_unlock_catalog( deployment_mutex );
@@ -1867,7 +1909,7 @@ static void CALLBACK deployment_callback( TP_CALLBACK_INSTANCE *instance, void *
     operation_Release( &impl->IAsyncOperationWithProgress_DeploymentResult_DeploymentProgress_iface );
 }
 
-HRESULT deployment_operation_create( const WCHAR *path, BOOL remove, RemovalOptions options, deployment_async **out )
+HRESULT deployment_operation_create( const WCHAR *path, enum deployment_kind kind, RemovalOptions options, deployment_async **out )
 {
     static LONG next_id;
     struct deployment_operation *impl;
@@ -1875,7 +1917,7 @@ HRESULT deployment_operation_create( const WCHAR *path, BOOL remove, RemovalOpti
     LONG status;
     HANDLE token;
 
-    TRACE( "path %s, remove %u, out %p.\n", debugstr_w(path), remove, out );
+    TRACE( "path %s, kind %u, out %p.\n", debugstr_w(path), kind, out );
     *out = NULL;
     /* The threadpool worker uses the process token. Do not transfer an
      * impersonated caller's hive or silently change its execution context. */
@@ -1899,11 +1941,12 @@ HRESULT deployment_operation_create( const WCHAR *path, BOOL remove, RemovalOpti
     impl->ref = 1;
     do impl->id = InterlockedIncrement( &next_id ); while (!impl->id);
     impl->status = Started;
-    impl->remove = remove;
+    impl->kind = kind;
     impl->removal_options = options;
     InitializeCriticalSectionEx( &impl->cs, 0, 0 );
     hr = CoCreateGuid( &impl->result->activity_id );
-    if (SUCCEEDED(hr) && (status = wine_appx_open_user( KEY_READ | KEY_WRITE, &impl->user ))) hr = HRESULT_FROM_WIN32( status );
+    if (SUCCEEDED(hr) && kind != DEPLOYMENT_ADD &&
+        (status = wine_appx_open_user( KEY_READ | KEY_WRITE, &impl->user ))) hr = HRESULT_FROM_WIN32( status );
     if (FAILED(hr)) goto failed;
 
     /* The worker owns a reference even when the caller immediately releases. */
