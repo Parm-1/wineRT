@@ -1,0 +1,14 @@
+/*
+ * Copyright 2026 W4AM contributors
+ *
+ * SPDX-License-Identifier: LGPL-2.1-or-later
+ */
+
+#pragma makedep register
+#pragma winrt ns_prefix
+
+import "windows.security.dataprotection.idl";
+
+namespace Windows.Security.DataProtection {
+    runtimeclass UserDataProtectionManager;
+}

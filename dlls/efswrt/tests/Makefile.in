@@ -1,0 +1,5 @@
+TESTDLL = efswrt.dll
+IMPORTS = combase
+
+SOURCES = \
+	dataprotection.c
