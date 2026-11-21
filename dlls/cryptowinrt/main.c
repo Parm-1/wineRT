@@ -20,6 +20,8 @@
 #include "cryptowinrt_private.h"
 
 #include <assert.h>
+#include <limits.h>
+#include <stdint.h>
 
 #include "wine/debug.h"
 #include "objbase.h"
@@ -34,9 +36,65 @@
 /* The linked Buffer implementation defines IID_IBufferByteAccess. */
 #undef INITGUID
 #include "guiddef.h"
-#include "robuffer.h"
+#include "buffer_helpers.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(crypto);
+
+extern IActivationFactory *buffer_activation_factory;
+
+static HRESULT get_buffer_bytes( IBuffer *buffer, UINT32 length, BYTE **bytes, IBufferByteAccess **access )
+{
+    IBufferByteAccess *byte_access;
+    HRESULT hr;
+
+    if (FAILED(hr = IBuffer_QueryInterface( buffer, &IID_IBufferByteAccess, (void **)&byte_access ))) return hr;
+    *bytes = NULL;
+    if (SUCCEEDED(hr = IBufferByteAccess_Buffer( byte_access, bytes )) && length && !*bytes)
+        hr = E_INVALIDARG;
+    if (FAILED(hr))
+    {
+        IBufferByteAccess_Release( byte_access );
+        return hr;
+    }
+    *access = byte_access;
+    return S_OK;
+}
+
+HRESULT get_input_bytes( IBuffer *buffer, UINT32 *length, BYTE **bytes, IBufferByteAccess **access )
+{
+    UINT32 capacity;
+    HRESULT hr;
+
+    if (!buffer) return E_POINTER;
+    if (FAILED(hr = IBuffer_get_Length( buffer, length ))) return hr;
+    if (FAILED(hr = IBuffer_get_Capacity( buffer, &capacity ))) return hr;
+    if (*length > capacity) return E_INVALIDARG;
+    return get_buffer_bytes( buffer, *length, bytes, access );
+}
+
+HRESULT create_output_buffer( UINT32 length, IBuffer **out, BYTE **bytes, IBufferByteAccess **access )
+{
+    IBufferFactory *factory;
+    IBuffer *buffer;
+    HRESULT hr;
+
+    /* Use the linked Wine Buffer implementation without public activation. */
+    if (FAILED(hr = IActivationFactory_QueryInterface( buffer_activation_factory, &IID_IBufferFactory,
+                                                        (void **)&factory ))) return hr;
+    hr = IBufferFactory_Create( factory, length, &buffer );
+    IBufferFactory_Release( factory );
+    if (FAILED(hr)) return hr;
+
+    if (FAILED(hr = IBuffer_put_Length( buffer, length )) ||
+        FAILED(hr = get_buffer_bytes( buffer, length, bytes, access )))
+    {
+        IBuffer_Release( buffer );
+        return hr;
+    }
+
+    *out = buffer;
+    return S_OK;
+}
 
 struct cryptobuffer_factory
 {
@@ -170,17 +228,49 @@ static HRESULT STDMETHODCALLTYPE cryptobuffer_statics_GenerateRandomNumber(
 static HRESULT STDMETHODCALLTYPE cryptobuffer_statics_CreateFromByteArray(
         ICryptographicBufferStatics *iface, UINT32 value_size, BYTE *value, IBuffer **buffer)
 {
-    FIXME("iface %p, value_size %u, value %p, buffer %p stub!\n", iface, value_size, value, buffer);
+    IBufferByteAccess *access;
+    BYTE *data;
+    HRESULT hr;
 
-    return E_NOTIMPL;
+    TRACE("iface %p, value_size %u, value %p, buffer %p.\n", iface, value_size, value, buffer);
+
+    if (!buffer) return E_POINTER;
+    *buffer = NULL;
+    if (value_size && !value) return E_POINTER;
+
+    if (FAILED(hr = create_output_buffer(value_size, buffer, &data, &access))) return hr;
+    if (value_size) memcpy(data, value, value_size);
+    IBufferByteAccess_Release(access);
+    return S_OK;
 }
 
 static HRESULT STDMETHODCALLTYPE cryptobuffer_statics_CopyToByteArray(
         ICryptographicBufferStatics *iface, IBuffer *buffer, UINT32 *value_size, BYTE **value)
 {
-    FIXME("iface %p, buffer %p, value_size %p, value %p stub!\n", iface, buffer, value_size, value);
+    IBufferByteAccess *access;
+    BYTE *data, *copy;
+    UINT32 length;
+    HRESULT hr;
 
-    return E_NOTIMPL;
+    TRACE("iface %p, buffer %p, value_size %p, value %p.\n", iface, buffer, value_size, value);
+
+    if (value_size) *value_size = 0;
+    if (value) *value = NULL;
+    if (!value_size || !value) return E_POINTER;
+
+    if (FAILED(hr = get_input_bytes(buffer, &length, &data, &access))) return hr;
+    if (length)
+    {
+        if ((copy = CoTaskMemAlloc(length)))
+        {
+            memcpy(copy, data, length);
+            *value_size = length;
+            *value = copy;
+        }
+        else hr = E_OUTOFMEMORY;
+    }
+    IBufferByteAccess_Release(access);
+    return hr;
 }
 
 static HRESULT STDMETHODCALLTYPE cryptobuffer_statics_DecodeFromHexString(
@@ -254,21 +344,170 @@ static HRESULT STDMETHODCALLTYPE cryptobuffer_statics_EncodeToBase64String(
     return WindowsPromoteStringBuffer(str_buffer, value);
 }
 
+static HRESULT get_utf8_conversion_error(BOOL encode)
+{
+    DWORD error = GetLastError();
+
+    if (encode && error == ERROR_NO_UNICODE_TRANSLATION) return E_INVALIDARG;
+    return error ? HRESULT_FROM_WIN32(error) : E_FAIL;
+}
+
+static HRESULT get_utf8_size(const WCHAR *str, UINT32 length, UINT32 *size)
+{
+    UINT32 total = 0, chunk;
+    int count;
+
+    if (length > INT_MAX) return E_OUTOFMEMORY;
+
+    while (length)
+    {
+        /* Bound each sizing call by the worst-case three bytes per code unit. */
+        chunk = min(length, INT_MAX / 3);
+        if (chunk < length && IS_SURROGATE_PAIR(str[chunk - 1], str[chunk])) --chunk;
+
+        count = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, str, chunk, NULL, 0, NULL, NULL);
+        if (count <= 0) return get_utf8_conversion_error(TRUE);
+        if ((UINT32)count > INT_MAX - total) return E_OUTOFMEMORY;
+        total += count;
+
+        str += chunk;
+        length -= chunk;
+    }
+
+    *size = total;
+    return S_OK;
+}
+
 static HRESULT STDMETHODCALLTYPE cryptobuffer_statics_ConvertStringToBinary(
         ICryptographicBufferStatics *iface, HSTRING value, BinaryStringEncoding encoding,
         IBuffer **buffer)
 {
-    FIXME("iface %p, value %p, encoding %d, buffer %p stub!\n", iface, value, encoding, buffer);
+    IBufferByteAccess *access;
+    UINT32 length, size, i;
+    IBuffer *output;
+    const WCHAR *str;
+    BYTE *data;
+    HRESULT hr;
+    unsigned int low;
+    int count;
 
-    return E_NOTIMPL;
+    TRACE("iface %p, value %p, encoding %d, buffer %p.\n", iface, value, encoding, buffer);
+
+    if (!buffer) return E_POINTER;
+    *buffer = NULL;
+    if (encoding != BinaryStringEncoding_Utf8 && encoding != BinaryStringEncoding_Utf16LE &&
+        encoding != BinaryStringEncoding_Utf16BE) return E_NOTIMPL;
+
+    str = WindowsGetStringRawBuffer(value, &length);
+    if (!length) return S_OK;
+
+    if (encoding == BinaryStringEncoding_Utf8)
+    {
+        if (FAILED(hr = get_utf8_size(str, length, &size))) return hr;
+    }
+    else
+    {
+        if (length > UINT32_MAX / sizeof(WCHAR)) return E_OUTOFMEMORY;
+        size = length * sizeof(WCHAR);
+    }
+
+    if (FAILED(hr = create_output_buffer(size, &output, &data, &access))) return hr;
+    if (encoding == BinaryStringEncoding_Utf8)
+    {
+        count = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, str, length, (char *)data, size, NULL, NULL);
+        if (count <= 0) hr = get_utf8_conversion_error(TRUE);
+        else if ((UINT32)count != size) hr = E_INVALIDARG;
+    }
+    else
+    {
+        low = encoding == BinaryStringEncoding_Utf16BE;
+        for (i = 0; i < length; ++i, data += 2)
+        {
+            data[low] = str[i];
+            data[1 - low] = str[i] >> 8;
+        }
+    }
+    IBufferByteAccess_Release(access);
+    if (FAILED(hr)) IBuffer_Release(output);
+    else *buffer = output;
+    return hr;
 }
 
 static HRESULT STDMETHODCALLTYPE cryptobuffer_statics_ConvertBinaryToString(
         ICryptographicBufferStatics *iface, BinaryStringEncoding encoding, IBuffer *buffer, HSTRING *value)
 {
-    FIXME("iface %p, encoding %d, buffer %p, value %p stub!\n", iface, encoding, buffer, value);
+    IBufferByteAccess *access;
+    HSTRING_BUFFER string;
+    UINT32 length, count, i;
+    unsigned int low;
+    BYTE *data;
+    WCHAR *str;
+    HRESULT hr;
+    int converted;
 
-    return E_NOTIMPL;
+    TRACE("iface %p, encoding %d, buffer %p, value %p.\n", iface, encoding, buffer, value);
+
+    if (!value) return E_POINTER;
+    *value = NULL;
+    if (encoding != BinaryStringEncoding_Utf8 && encoding != BinaryStringEncoding_Utf16LE &&
+        encoding != BinaryStringEncoding_Utf16BE) return S_OK;
+
+    if (FAILED(hr = get_input_bytes(buffer, &length, &data, &access))) return hr;
+    if (!length) goto done;
+
+    if (encoding == BinaryStringEncoding_Utf8)
+    {
+        if (length > INT_MAX)
+        {
+            hr = E_OUTOFMEMORY;
+            goto done;
+        }
+        converted = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)data, length, NULL, 0);
+        if (converted <= 0)
+        {
+            hr = get_utf8_conversion_error(FALSE);
+            goto done;
+        }
+        count = converted;
+    }
+    else
+    {
+        if (length % sizeof(WCHAR))
+        {
+            hr = OLE_E_CANTCONVERT;
+            goto done;
+        }
+        count = length / sizeof(WCHAR);
+    }
+
+#ifndef _WIN64
+    /* Leave room for the string header and terminator on 32-bit builds. */
+    if (count > PTRDIFF_MAX / sizeof(WCHAR))
+    {
+        hr = E_OUTOFMEMORY;
+        goto done;
+    }
+#endif
+    if (FAILED(hr = WindowsPreallocateStringBuffer(count, &str, &string))) goto done;
+    if (encoding == BinaryStringEncoding_Utf8)
+    {
+        converted = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)data, length, str, count);
+        if (converted <= 0) hr = get_utf8_conversion_error(FALSE);
+        else if (converted != count) hr = E_INVALIDARG;
+    }
+    else
+    {
+        low = encoding == BinaryStringEncoding_Utf16BE;
+        for (i = 0; i < count; ++i, data += 2)
+            str[i] = data[low] | (data[1 - low] << 8);
+    }
+
+    if (SUCCEEDED(hr)) hr = WindowsPromoteStringBuffer(string, value);
+    if (FAILED(hr)) WindowsDeleteStringBuffer(string);
+
+done:
+    IBufferByteAccess_Release(access);
+    return hr;
 }
 
 static const struct ICryptographicBufferStaticsVtbl cryptobuffer_statics_vtbl =

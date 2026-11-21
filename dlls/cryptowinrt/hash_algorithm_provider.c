@@ -6,10 +6,8 @@
 #include "cryptowinrt_private.h"
 #include "bcrypt.h"
 #include "objbase.h"
-#include "robuffer.h"
+#include "buffer_helpers.h"
 #include "weakref.h"
-
-extern IActivationFactory *buffer_activation_factory;
 
 static const struct hash_algorithm
 {
@@ -56,60 +54,6 @@ static HRESULT get_iids( const IID *first, const IID *second, ULONG *count, IID 
     (*iids)[0] = *first;
     (*iids)[1] = *second;
     *count = 2;
-    return S_OK;
-}
-
-static HRESULT get_buffer_bytes( IBuffer *buffer, UINT32 length, BYTE **bytes, IBufferByteAccess **access )
-{
-    IBufferByteAccess *byte_access;
-    HRESULT hr;
-
-    if (FAILED(hr = IBuffer_QueryInterface( buffer, &IID_IBufferByteAccess, (void **)&byte_access ))) return hr;
-    *bytes = NULL;
-    if (SUCCEEDED(hr = IBufferByteAccess_Buffer( byte_access, bytes )) && length && !*bytes)
-        hr = E_INVALIDARG;
-    if (FAILED(hr))
-    {
-        IBufferByteAccess_Release( byte_access );
-        return hr;
-    }
-    *access = byte_access;
-    return S_OK;
-}
-
-static HRESULT get_input_bytes( IBuffer *buffer, UINT32 *length, BYTE **bytes, IBufferByteAccess **access )
-{
-    UINT32 capacity;
-    HRESULT hr;
-
-    if (!buffer) return E_POINTER;
-    if (FAILED(hr = IBuffer_get_Length( buffer, length ))) return hr;
-    if (FAILED(hr = IBuffer_get_Capacity( buffer, &capacity ))) return hr;
-    if (*length > capacity) return E_INVALIDARG;
-    return get_buffer_bytes( buffer, *length, bytes, access );
-}
-
-static HRESULT create_output_buffer( UINT32 length, IBuffer **out, BYTE **bytes, IBufferByteAccess **access )
-{
-    IBufferFactory *factory;
-    IBuffer *buffer;
-    HRESULT hr;
-
-    /* Use the linked Wine Buffer implementation for private digest storage. */
-    if (FAILED(hr = IActivationFactory_QueryInterface( buffer_activation_factory, &IID_IBufferFactory,
-                                                        (void **)&factory ))) return hr;
-    hr = IBufferFactory_Create( factory, length, &buffer );
-    IBufferFactory_Release( factory );
-    if (FAILED(hr)) return hr;
-
-    if (FAILED(hr = IBuffer_put_Length( buffer, length )) ||
-        FAILED(hr = get_buffer_bytes( buffer, length, bytes, access )))
-    {
-        IBuffer_Release( buffer );
-        return hr;
-    }
-
-    *out = buffer;
     return S_OK;
 }
 
