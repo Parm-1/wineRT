@@ -34,12 +34,15 @@
 #include "windows.foundation.h"
 #define WIDL_using_Windows_Storage_Streams
 #include "windows.storage.streams.h"
+#define WIDL_using_Windows_Security_Cryptography_Core
+#include "windows.security.cryptography.core.h"
 #define WIDL_using_Windows_Security_Credentials
 #include "windows.security.credentials.h"
 
 #include "async_private.h"
 
 extern IActivationFactory *credentials_activation_factory;
+extern IActivationFactory *hash_algorithm_names_activation_factory;
 
 extern HRESULT async_operation_boolean_create( IUnknown *invoker, IUnknown *param, async_operation_callback callback,
                                                IAsyncOperation_boolean **out );
