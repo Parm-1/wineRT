@@ -17,6 +17,8 @@
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
  */
 
+#include <stdint.h>
+
 #include "private.h"
 #include "initguid.h"
 #include "robuffer.h"
@@ -293,12 +295,14 @@ DEFINE_IINSPECTABLE( buffer_factory_statics, IBufferFactory, struct buffer_facto
 static HRESULT WINAPI buffer_factory_statics_Create( IBufferFactory *iface, UINT32 capacity, IBuffer **value )
 {
     struct buffer *impl;
+    SIZE_T size = capacity;
 
     TRACE( "iface %p, capacity %u, value %p\n", iface, capacity, value );
 
     *value = NULL;
 
-    if (!(impl = malloc( offsetof( struct buffer, data[capacity] ) ))) return E_OUTOFMEMORY;
+    if (size > SIZE_MAX - offsetof( struct buffer, data )) return E_OUTOFMEMORY;
+    if (!(impl = malloc( offsetof( struct buffer, data ) + size ))) return E_OUTOFMEMORY;
 
     impl->IBuffer_iface.lpVtbl = &buffer_vtbl;
     impl->IBufferByteAccess_iface.lpVtbl = &buffer_byte_access_vtbl;
