@@ -21,6 +21,8 @@
 #include "private.h"
 #include "localstate.h"
 #include "aclapi.h"
+#include "appxpackaging.h"
+#include "msopc.h"
 #include "roapi.h"
 #include "shlwapi.h"
 #include "userenv.h"
@@ -1814,28 +1816,95 @@ done:
     return hr;
 }
 
-static HRESULT open_package_file( const WCHAR *path, HRESULT *extended_error )
+static HRESULT inspect_package_manifest( IAppxPackageReader *reader, const WCHAR *path, HRESULT *extended_error )
 {
-    HANDLE file = CreateFileW( path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL );
+    struct wine_package_data *data = NULL;
+    WCHAR *name = NULL;
+    IAppxFile *file;
+    IStream *stream;
+    HRESULT hr;
 
-    if (file == INVALID_HANDLE_VALUE)
+    if (FAILED(hr = IAppxPackageReader_GetFootprintFile( reader, APPX_FOOTPRINT_FILE_TYPE_MANIFEST, &file )))
+        return hr;
+    if (SUCCEEDED(hr = IAppxFile_GetStream( file, &stream )))
     {
-        *extended_error = HRESULT_FROM_WIN32( GetLastError() );
-        return HRESULT_FROM_WIN32( ERROR_INSTALL_OPEN_PACKAGE_FAILED );
+        hr = package_manifest_read_stream( stream, path, &name, &data, extended_error );
+        IStream_Release( stream );
     }
-    CloseHandle( file );
-    /* Signed verification and package installation are not implemented yet. */
-    return E_NOTIMPL;
+    IAppxFile_Release( file );
+    free( data );
+    free( name );
+    return hr;
 }
 
-static void set_package_open_error_text( struct deployment_operation *impl, HRESULT error )
+static HRESULT inspect_package( IStream *stream, const WCHAR *path, HRESULT *extended_error )
 {
-    static const WCHAR format[] = L"error 0x%08lx: Opening the package from location %s failed.";
+    IAppxPackageReader *reader;
+    IAppxFactory *factory;
+    IAppxFile *signature = NULL;
+    HRESULT hr;
+
+    if (FAILED(hr = CoCreateInstance( &CLSID_AppxFactory, NULL, CLSCTX_INPROC_SERVER,
+                                     &IID_IAppxFactory, (void **)&factory ))) return hr;
+    hr = IAppxFactory_CreatePackageReader( factory, stream, &reader );
+    IAppxFactory_Release( factory );
+    if (hr == OPC_E_ZIP_MISSING_END_OF_CENTRAL_DIRECTORY || hr == OPC_E_MISSING_CONTENT_TYPES)
+    {
+        *extended_error = HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
+        return HRESULT_FROM_WIN32( ERROR_INSTALL_OPEN_PACKAGE_FAILED );
+    }
+    if (FAILED(hr)) return hr;
+
+    if (SUCCEEDED(hr = inspect_package_manifest( reader, path, extended_error )))
+    {
+        hr = IAppxPackageReader_GetFootprintFile( reader, APPX_FOOTPRINT_FILE_TYPE_SIGNATURE, &signature );
+        if (hr == HRESULT_FROM_WIN32( ERROR_FILE_NOT_FOUND ))
+            *extended_error = hr = TRUST_E_NOSIGNATURE;
+        else if (SUCCEEDED(hr))
+        {
+            if (signature) IAppxFile_Release( signature );
+            /* A signature footprint is not proof of trust. */
+            hr = E_NOTIMPL;
+        }
+    }
+    IAppxPackageReader_Release( reader );
+    return hr;
+}
+
+static HRESULT open_package_file( const WCHAR *path, HRESULT *extended_error )
+{
+    IStream *stream;
+    HRESULT hr;
+
+    if (FAILED(hr = SHCreateStreamOnFileEx( path, STGM_READ | STGM_SHARE_DENY_WRITE, FILE_ATTRIBUTE_NORMAL,
+                                           FALSE, NULL, &stream )))
+    {
+        if (hr == E_OUTOFMEMORY) return hr;
+        *extended_error = hr;
+        return HRESULT_FROM_WIN32( ERROR_INSTALL_OPEN_PACKAGE_FAILED );
+    }
+
+    hr = inspect_package( stream, path, extended_error );
+    IStream_Release( stream );
+    return hr;
+}
+
+static void set_add_package_error_text( struct deployment_operation *impl, HRESULT hr, HRESULT error )
+{
+    static const WCHAR signature_error[] =
+        L"error 0x800B0100: The app package must be digitally signed for signature validation.";
+    static const WCHAR format[] = L"error 0x%08lX: Opening the package from location %s failed.";
     const WCHAR *name = PathFindFileNameW( impl->path );
     size_t size = wcslen( name ) + ARRAY_SIZE(format) + 8;
     WCHAR *message;
     int len;
 
+    if (error == TRUST_E_NOSIGNATURE)
+    {
+        WindowsCreateString( signature_error, ARRAY_SIZE(signature_error) - 1, &impl->result->error_text );
+        return;
+    }
+    if (hr != HRESULT_FROM_WIN32( ERROR_INSTALL_OPEN_PACKAGE_FAILED )) return;
     if (!(message = malloc( size * sizeof(*message) ))) return;
     len = swprintf( message, size, format, error, name );
     if (len >= 0) WindowsCreateString( message, len, &impl->result->error_text );
@@ -1879,7 +1948,7 @@ static void CALLBACK deployment_callback( TP_CALLBACK_INSTANCE *instance, void *
     {
         if (impl->kind == DEPLOYMENT_ADD)
         {
-            if (FAILED(extended_error)) set_package_open_error_text( impl, extended_error );
+            if (FAILED(extended_error)) set_add_package_error_text( impl, hr, extended_error );
         }
         else if (SUCCEEDED(hr))
         {

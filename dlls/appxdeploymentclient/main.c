@@ -19,6 +19,7 @@
 
 #include "initguid.h"
 #include "private.h"
+#include "appxpackaging.h"
 #include "weakref.h"
 #include "xmllite.h"
 
