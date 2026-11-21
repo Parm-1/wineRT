@@ -1033,8 +1033,9 @@ static UINT32 append_string( struct wine_package_data *data, UINT32 *offset, con
     return result;
 }
 
-HRESULT package_manifest_read_stream( IStream *stream, const WCHAR *path, WCHAR **full_name,
-                                      struct wine_package_data **out, HRESULT *extended_error )
+static HRESULT read_package_manifest_stream( IStream *stream, const WCHAR *path, const WCHAR *filename,
+                                             WCHAR **full_name, struct wine_package_data **out,
+                                             HRESULT *extended_error )
 {
     WCHAR id[PACKAGE_PUBLISHERID_MAX_LENGTH + 1], fullname[PACKAGE_FULL_NAME_MAX_LENGTH + 1];
     struct manifest manifest = {0};
@@ -1059,6 +1060,7 @@ HRESULT package_manifest_read_stream( IStream *stream, const WCHAR *path, WCHAR 
     if (reader) IXmlReader_Release( reader );
     if (FAILED(hr) || FAILED(hr = wine_package_publisher_id( manifest.publisher, id ))) goto done;
 
+    if (manifest.framework || server->executable) filename = NULL;
     swprintf( fullname, ARRAY_SIZE(fullname), L"%s_%u.%u.%u.%u_%s_%s_%s", manifest.name,
               manifest.version.Major, manifest.version.Minor, manifest.version.Build, manifest.version.Revision,
               manifest.architecture_name, manifest.resource_id, id );
@@ -1079,6 +1081,7 @@ HRESULT package_manifest_read_stream( IStream *stream, const WCHAR *path, WCHAR 
         size += (wcslen( app->id ) + wcslen( app->executable ) + wcslen( app->entry_point ) + 3) * sizeof(WCHAR);
     for (dependency = manifest.dependencies; dependency; dependency = dependency->next)
         size += (wcslen( dependency->name ) + wcslen( dependency->publisher ) + 2) * sizeof(WCHAR);
+    if (filename) size += (wcslen( filename ) + 1) * sizeof(WCHAR) + sizeof(struct wine_package_manifest_trailer);
     if (size > MAXDWORD || !(data = calloc( 1, size )))
     {
         hr = E_OUTOFMEMORY;
@@ -1149,6 +1152,16 @@ HRESULT package_manifest_read_stream( IStream *stream, const WCHAR *path, WCHAR 
         if (server->class_display_name)
             extension->class_display_name = append_string( data, &offset, server->class_display_name );
     }
+    if (filename)
+    {
+        struct wine_package_manifest_trailer trailer;
+
+        trailer.offset = append_string( data, &offset, filename );
+        trailer.version = WINE_PACKAGE_MANIFEST_TRAILER_VERSION;
+        trailer.tag = WINE_PACKAGE_MANIFEST_TRAILER_TAG;
+        trailer.end = WINE_PACKAGE_MANIFEST_TRAILER_END;
+        memcpy( (BYTE *)data + offset, &trailer, sizeof(trailer) );
+    }
     *out = data;
     hr = S_OK;
 done:
@@ -1157,9 +1170,16 @@ done:
     return hr;
 }
 
+HRESULT package_manifest_read_stream( IStream *stream, const WCHAR *path, WCHAR **full_name,
+                                      struct wine_package_data **out, HRESULT *extended_error )
+{
+    return read_package_manifest_stream( stream, path, NULL, full_name, out, extended_error );
+}
+
 HRESULT package_manifest_read( const WCHAR *filename, WCHAR **full_name, struct wine_package_data **out,
                                HRESULT *extended_error )
 {
+    const WCHAR *basename;
     WCHAR *path, *end;
     IStream *stream;
     HRESULT hr;
@@ -1173,11 +1193,13 @@ HRESULT package_manifest_read( const WCHAR *filename, WCHAR **full_name, struct 
         free( path );
         return E_INVALIDARG;
     }
+    basename = filename + (end - path) + 1;
+    if (!wine_package_valid_manifest_filename( basename )) basename = NULL;
     if (end == path + 2 && path[1] == ':') end[1] = 0;
     else *end = 0;
     if (SUCCEEDED(hr = SHCreateStreamOnFileEx( filename, STGM_READ | STGM_SHARE_DENY_WRITE, 0, FALSE, NULL, &stream )))
     {
-        hr = package_manifest_read_stream( stream, path, full_name, out, extended_error );
+        hr = read_package_manifest_stream( stream, path, basename, full_name, out, extended_error );
         IStream_Release( stream );
     }
     else *extended_error = hr;

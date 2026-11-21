@@ -22,6 +22,7 @@
 #include "appmodel.h"
 #include "shlwapi.h"
 #include "xmllite.h"
+#include "wine/appmodel.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(locale);
 
@@ -1087,9 +1088,18 @@ static HRESULT STDMETHODCALLTYPE application_languages_statics_get_Languages(
     return hstring_vector_create(&hstring, 1, value);
 }
 
-/* Resource language tags use BCP 47 casing. Leave variants, extensions and
- * private-use subtags lowercase. Windows also normalizes these legacy tags
- * when reporting the package's resource languages. */
+static BOOL is_language_subtag_alpha(const WCHAR *subtag, unsigned int length)
+{
+    while (length--)
+    {
+        if (*subtag < 'a' || *subtag > 'z') return FALSE;
+        ++subtag;
+    }
+    return TRUE;
+}
+
+/* Use conventional casing for the core subtags. Apply the legacy spellings
+ * observed in Windows package resource languages. */
 static HRESULT create_manifest_language(const WCHAR *tag, UINT length, HSTRING *value)
 {
     static const struct
@@ -1106,7 +1116,7 @@ static HRESULT create_manifest_language(const WCHAR *tag, UINT length, HSTRING *
         {L"zh-TW", L"zh-Hant-TW"},
     };
     BOOL script = FALSE, region = FALSE;
-    unsigned int i, start, end, size;
+    unsigned int i, start, end, size, subtag_length = 0;
     WCHAR *buffer;
     HRESULT hr;
 
@@ -1118,13 +1128,20 @@ static HRESULT create_manifest_language(const WCHAR *tag, UINT length, HSTRING *
         WCHAR ch = tag[i];
 
         if (ch >= 'A' && ch <= 'Z') ch += 'a' - 'A';
-        if (!(ch >= 'a' && ch <= 'z') && !(ch >= '0' && ch <= '9') && ch != '-')
+        if (ch == '-')
         {
-            free(buffer);
-            return APPX_E_INVALID_MANIFEST;
+            if (!subtag_length) goto invalid;
+            subtag_length = 0;
+        }
+        else
+        {
+            if (++subtag_length > 8) goto invalid;
+            if (!(ch >= 'a' && ch <= 'z') &&
+                (!i || !(ch >= '0' && ch <= '9'))) goto invalid;
         }
         buffer[i] = ch;
     }
+    if (!subtag_length) goto invalid;
 
     end = wcscspn(buffer, L"-");
     if (end > 1)
@@ -1136,16 +1153,14 @@ static HRESULT create_manifest_language(const WCHAR *tag, UINT length, HSTRING *
             end = start + size;
             if (size <= 1) break;
 
-            if (!script && !region && size == 3 && buffer[start] >= 'a' && buffer[start] <= 'z')
+            if (!script && !region && size == 3 && is_language_subtag_alpha(buffer + start, size))
                 continue;  /* Extended language. */
-            if (!script && !region && size == 4 && buffer[start] >= 'a' && buffer[start] <= 'z')
+            if (!script && !region && size == 4 && is_language_subtag_alpha(buffer + start, size))
             {
                 buffer[start] -= 'a' - 'A';
                 script = TRUE;
             }
-            else if (!region && size == 2 &&
-                     buffer[start] >= 'a' && buffer[start] <= 'z' &&
-                     buffer[start + 1] >= 'a' && buffer[start + 1] <= 'z')
+            else if (!region && size == 2 && is_language_subtag_alpha(buffer + start, size))
             {
                 buffer[start] -= 'a' - 'A';
                 buffer[start + 1] -= 'a' - 'A';
@@ -1163,6 +1178,10 @@ static HRESULT create_manifest_language(const WCHAR *tag, UINT length, HSTRING *
         hr = WindowsCreateString(buffer, length, value);
     free(buffer);
     return hr;
+
+invalid:
+    free(buffer);
+    return APPX_E_INVALID_MANIFEST;
 }
 
 static HRESULT read_manifest_languages(IXmlReader *reader, IVectorView_HSTRING **value)
@@ -1221,31 +1240,33 @@ static HRESULT read_manifest_languages(IXmlReader *reader, IVectorView_HSTRING *
 static HRESULT STDMETHODCALLTYPE application_languages_statics_get_ManifestLanguages(
         IApplicationLanguagesStatics *iface, IVectorView_HSTRING **value)
 {
-    static const WCHAR manifest_name[] = L"\\AppxManifest.xml";
+    const struct wine_package_graph *graph;
+    const struct wine_package_data *package;
+    const WCHAR *directory, *filename;
+    size_t directory_length, filename_length;
     IXmlReader *reader;
-    UINT32 length = 0;
     IStream *stream;
     WCHAR *path;
-    LONG status;
     HRESULT hr;
 
     TRACE("iface %p, value %p.\n", iface, value);
 
     if (!value) return E_POINTER;
     *value = NULL;
-    status = GetCurrentPackagePath(&length, NULL);
-    if (status != ERROR_INSUFFICIENT_BUFFER) return HRESULT_FROM_WIN32(status);
+    if (!(graph = __wine_get_process_package_graph())) return HRESULT_FROM_WIN32(APPMODEL_ERROR_NO_PACKAGE);
+    package = wine_package_graph_entry(graph, 0);
+    if (!(filename = wine_package_manifest_filename(package))) return E_NOTIMPL;
 
-    if (!length) return E_UNEXPECTED;
-    if (length > UINT_MAX - ARRAY_SIZE(manifest_name)) return E_OUTOFMEMORY;
-    if (!(path = calloc((SIZE_T)length + ARRAY_SIZE(manifest_name) - 1, sizeof(*path)))) return E_OUTOFMEMORY;
-    status = GetCurrentPackagePath(&length, path);
-    if (!status)
-    {
-        wcscpy(path + length - 1, manifest_name);
-        hr = SHCreateStreamOnFileEx(path, STGM_READ | STGM_SHARE_DENY_WRITE, 0, FALSE, NULL, &stream);
-    }
-    else hr = HRESULT_FROM_WIN32(status);
+    directory = wine_package_string(package, package->path);
+    directory_length = wcslen(directory);
+    filename_length = wcslen(filename) + 1;
+    if (filename_length >= SIZE_MAX / sizeof(*path) ||
+        directory_length >= SIZE_MAX / sizeof(*path) - filename_length) return E_OUTOFMEMORY;
+    if (!(path = malloc((directory_length + 1 + filename_length) * sizeof(*path)))) return E_OUTOFMEMORY;
+    memcpy(path, directory, directory_length * sizeof(*path));
+    if (directory[directory_length - 1] != '\\') path[directory_length++] = '\\';
+    memcpy(path + directory_length, filename, filename_length * sizeof(*path));
+    hr = SHCreateStreamOnFileEx(path, STGM_READ | STGM_SHARE_DENY_WRITE, 0, FALSE, NULL, &stream);
     free(path);
     if (FAILED(hr)) return hr;
 
