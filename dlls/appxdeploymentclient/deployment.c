@@ -1840,9 +1840,17 @@ static HRESULT inspect_package_manifest( IAppxPackageReader *reader, const WCHAR
 
 static HRESULT inspect_signature( HRESULT hr, IAppxFile *signature, HRESULT *extended_error )
 {
+    IStream *stream = NULL;
+
     if (hr == HRESULT_FROM_WIN32( ERROR_FILE_NOT_FOUND )) return *extended_error = TRUST_E_NOSIGNATURE;
     if (FAILED(hr)) return hr;
-    if (signature) IAppxFile_Release( signature );
+    if (!signature) return E_UNEXPECTED;
+    hr = IAppxFile_GetStream( signature, &stream );
+    IAppxFile_Release( signature );
+    if (FAILED(hr)) return hr;
+    if (!stream) return E_UNEXPECTED;
+    TRACE( "opened signature footprint stream %p.\n", stream );
+    IStream_Release( stream );
     /* Signature verification and installation remain unimplemented. */
     return E_NOTIMPL;
 }
