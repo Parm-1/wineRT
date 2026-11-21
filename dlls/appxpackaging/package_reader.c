@@ -11,9 +11,7 @@ struct package_reader
 {
     IAppxPackageReader IAppxPackageReader_iface;
     LONG ref;
-    struct appx_file_data manifest;
-    UINT present_footprints;
-    BYTE *xml;
+    struct appx_package_view view;
 };
 
 static struct package_reader *impl_from_IAppxPackageReader(IAppxPackageReader *iface)
@@ -40,8 +38,7 @@ static ULONG WINAPI reader_Release(IAppxPackageReader *iface)
 
     if (!ref)
     {
-        free(reader->manifest.media_type);
-        free(reader->xml);
+        appx_package_view_clear(&reader->view);
         free(reader);
         appx_object_release();
     }
@@ -62,15 +59,17 @@ static HRESULT WINAPI reader_GetFootprintFile(IAppxPackageReader *iface, APPX_FO
 
     if (!out) return E_POINTER;
     /* Leave the caller's slot alone when an optional footprint is absent. */
-    if ((type == APPX_FOOTPRINT_FILE_TYPE_SIGNATURE || type == APPX_FOOTPRINT_FILE_TYPE_CODEINTEGRITY) &&
-        !(reader->present_footprints & (1u << type))) return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
+    if ((type == APPX_FOOTPRINT_FILE_TYPE_SIGNATURE && !reader->view.signature.data) ||
+        (type == APPX_FOOTPRINT_FILE_TYPE_CODEINTEGRITY && !reader->view.has_code_integrity))
+        return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
     *out = NULL;
     switch (type)
     {
     case APPX_FOOTPRINT_FILE_TYPE_MANIFEST:
-        return appx_file_create((IUnknown *)iface, &reader->manifest, TRUE, out);
-    case APPX_FOOTPRINT_FILE_TYPE_BLOCKMAP:
+        return appx_file_create((IUnknown *)iface, &reader->view.manifest, TRUE, out);
     case APPX_FOOTPRINT_FILE_TYPE_SIGNATURE:
+        return appx_file_create((IUnknown *)iface, &reader->view.signature, TRUE, out);
+    case APPX_FOOTPRINT_FILE_TYPE_BLOCKMAP:
     case APPX_FOOTPRINT_FILE_TYPE_CODEINTEGRITY:
     case APPX_FOOTPRINT_FILE_TYPE_CONTENTGROUPMAP:
         FIXME("Unsupported footprint type %u.\n", type);
@@ -121,12 +120,16 @@ HRESULT appx_package_reader_create_from_archive(const struct appx_archive *archi
     struct package_reader *reader;
     HRESULT hr;
 
-    if (!(reader = calloc(1, sizeof(*reader)))) return E_OUTOFMEMORY;
-    hr = appx_archive_get_package_manifest(archive, MAX_BUNDLE_MANIFEST_SIZE, &reader->manifest,
-                                          &reader->xml, &reader->present_footprints);
+    if (!(reader = calloc(1, sizeof(*reader))))
+    {
+        *out = NULL;
+        return E_OUTOFMEMORY;
+    }
+    hr = appx_archive_get_package_footprints(archive, MAX_BUNDLE_MANIFEST_SIZE, &reader->view);
     if (FAILED(hr))
     {
         free(reader);
+        if (hr != HRESULT_FROM_WIN32(ERROR_BAD_FORMAT)) *out = NULL;
         return hr;
     }
 

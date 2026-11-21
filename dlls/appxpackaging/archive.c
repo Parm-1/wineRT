@@ -280,6 +280,8 @@ HRESULT appx_archive_read_package_part(const struct appx_archive *archive, enum 
         [PART_CONTENT_TYPES] = "[Content_Types].xml",
         [PART_MANIFEST] = "AppxManifest.xml",
         [PART_BLOCK_MAP] = "AppxBlockMap.xml",
+        [PART_SIGNATURE] = "AppxSignature.p7x",
+        [PART_CODE_INTEGRITY] = "AppxMetadata/CodeIntegrity.cat",
     };
     HRESULT hr;
 
