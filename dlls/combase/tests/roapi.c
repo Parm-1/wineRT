@@ -310,6 +310,10 @@ static void test_implicit_mta(void)
 
     hr = RoGetActivationFactory(str, &IID_IActivationFactory, (void **)&factory);
     ok(hr == REGDB_E_CLASSNOTREG, "got %#lx.\n", hr);
+    /* Repeat without an explicit caller apartment. Both calls share one
+     * implicit reference, which the later STA uninitialization releases. */
+    hr = RoGetActivationFactory(str, &IID_IActivationFactory, (void **)&factory);
+    ok(hr == REGDB_E_CLASSNOTREG, "got %#lx.\n", hr);
     check_thread_apartment(S_OK);
 
     hr = CoGetApartmentType(&apttype, &aptqualifier);
