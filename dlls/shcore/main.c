@@ -1131,7 +1131,7 @@ static const IStreamVtbl filestreamvtbl =
 HRESULT WINAPI SHCreateStreamOnFileEx(const WCHAR *path, DWORD mode, DWORD attributes,
     BOOL create, IStream *template, IStream **ret)
 {
-    DWORD access, share, creation_disposition, len;
+    DWORD access, share, creation_disposition;
     struct shstream *stream;
     HANDLE hFile;
 
@@ -1189,19 +1189,25 @@ HRESULT WINAPI SHCreateStreamOnFileEx(const WCHAR *path, DWORD mode, DWORD attri
             return E_INVALIDARG;
     }
 
-    hFile = CreateFileW(path, access, share, NULL, creation_disposition, attributes, 0);
+    if (!(stream = malloc(sizeof(*stream)))) return E_OUTOFMEMORY;
+    if (!(stream->u.file.path = wcsdup(path)))
+    {
+        free(stream);
+        return E_OUTOFMEMORY;
+    }
+    hFile = CreateFileW(stream->u.file.path, access, share, NULL, creation_disposition, attributes, 0);
     if (hFile == INVALID_HANDLE_VALUE)
-        return HRESULT_FROM_WIN32(GetLastError());
+    {
+        HRESULT hr = HRESULT_FROM_WIN32(GetLastError());
+        free(stream->u.file.path);
+        free(stream);
+        return hr;
+    }
 
-    stream = malloc(sizeof(*stream));
     stream->IStream_iface.lpVtbl = &filestreamvtbl;
     stream->refcount = 1;
     stream->u.file.handle = hFile;
     stream->u.file.mode = mode;
-
-    len = lstrlenW(path);
-    stream->u.file.path = malloc((len + 1) * sizeof(WCHAR));
-    memcpy(stream->u.file.path, path, (len + 1) * sizeof(WCHAR));
 
     *ret = &stream->IStream_iface;
 
