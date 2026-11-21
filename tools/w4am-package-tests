@@ -377,7 +377,7 @@ class SealedConfigBoundary(unittest.TestCase):
                 controller = Path(__file__).with_name("w4am-managed").read_bytes()
                 self.add_file(archive, "tools/w4am-managed", controller, 0o755)
                 intake_tools = {name: Path(__file__).with_name(name).read_bytes()
-                                for name in ("w4am-fetch-vclibs", "w4am-fetch-apple")}
+                                for name in ("w4am-fetch-vclibs", "w4am-fetch-apple", "w4am-prepare-apple")}
                 for name, data in intake_tools.items():
                     self.add_file(archive, f"tools/{name}", data, 0o755)
             source_bytes = source_stream.getvalue()
@@ -505,6 +505,7 @@ package'''
         self.assertEqual(names.count("sdk-image-id"), 1)
         self.assertEqual(names.count("w4am-fetch-vclibs"), 1)
         self.assertEqual(names.count("w4am-fetch-apple"), 1)
+        self.assertEqual(names.count("w4am-prepare-apple"), 1)
 
 
 if __name__ == "__main__":

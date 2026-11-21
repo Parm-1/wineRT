@@ -227,3 +227,22 @@ apply the same checks to a local copy.
 Keep the ZIP outside the source checkout and package artifacts. This
 step stages framework inputs for later signature validation and signed
 deployment.
+
+### Prepare files copied from Windows
+
+For private testing, copy the Apple Music program directory from your
+Windows installation to a local directory you can read. The supported x64
+versions are 1.1540.23042.0 and 1.1792.39941.0. Include the original
+`AppxBlockMap.xml` and `AppxSignature.p7x` alongside the program files.
+Use a new destination in an existing directory.
+
+```sh
+w4am-prepare-apple /path/to/copied/AppleMusic /path/to/private/AppleMusic
+```
+
+This offline command checks the metadata against the pinned release and
+copies each program file listed in the block map, verifying its contents
+as it goes. Store the output privately. Keep the Microsoft framework
+packages available separately. Windows account data and unlisted files
+are excluded. Registration, sign-in and playback require separate
+runtime validation.
