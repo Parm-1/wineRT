@@ -275,10 +275,8 @@ static BOOL timestamp_read_cert_id(CRYPT_DATA_BLOB encoded, BOOL v2, struct time
         !timestamp_take_der(&list, ASN_SEQUENCEOF, NULL, &entry))
         return FALSE;
 
-    /* The first ESSCertID binds the signer for this signature check. Later
-     * IDs constrain path or authorization validation; this API returns the
-     * signer and supporting store but leaves trust validation to the caller.
-     * Parse later IDs without treating them as additional signer certificates. */
+    /* The first ESSCertID binds the signer. Later IDs constrain path or
+     * authorization validation, which this API leaves to the caller. */
     if (encoded.cbData) return timestamp_error(ERROR_NOT_SUPPORTED);
     if (!timestamp_read_cert_id_entry(entry, v2, id)) return FALSE;
     while (list.cbData)
@@ -456,7 +454,7 @@ BOOL WINAPI CryptVerifyTimeStampSignature(const BYTE *encoded, DWORD encoded_siz
 {
     CMSG_CTRL_VERIFY_SIGNATURE_EX_PARA verify = { sizeof(verify), 0, 0, CMSG_VERIFY_SIGNER_CERT, NULL };
     struct timestamp_cert_id ids[2] = {0};
-    struct timestamp_token token;
+    struct timestamp_token token = {0};
     CRYPT_DATA_BLOB message = { encoded_size, NULL };
     CRYPT_TIMESTAMP_CONTEXT *context;
     const CRYPT_ALGORITHM_IDENTIFIER *key_alg;
