@@ -12,6 +12,7 @@ struct package_reader
     IAppxPackageReader IAppxPackageReader_iface;
     LONG ref;
     struct appx_file_data manifest;
+    UINT present_footprints;
     BYTE *xml;
 };
 
@@ -60,6 +61,9 @@ static HRESULT WINAPI reader_GetFootprintFile(IAppxPackageReader *iface, APPX_FO
     struct package_reader *reader = impl_from_IAppxPackageReader(iface);
 
     if (!out) return E_POINTER;
+    /* Leave the caller's slot alone when an optional footprint is absent. */
+    if ((type == APPX_FOOTPRINT_FILE_TYPE_SIGNATURE || type == APPX_FOOTPRINT_FILE_TYPE_CODEINTEGRITY) &&
+        !(reader->present_footprints & (1u << type))) return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
     *out = NULL;
     switch (type)
     {
@@ -121,7 +125,8 @@ HRESULT appx_package_reader_create(unixlib_handle_t unixlib, IStream *input, IAp
     if (!(reader = calloc(1, sizeof(*reader)))) return E_OUTOFMEMORY;
     if (SUCCEEDED(hr = appx_archive_open_package(unixlib, input, INT_MAX, &archive)))
     {
-        hr = appx_archive_get_package_manifest(&archive, MAX_BUNDLE_MANIFEST_SIZE, &reader->manifest, &reader->xml);
+        hr = appx_archive_get_package_manifest(&archive, MAX_BUNDLE_MANIFEST_SIZE, &reader->manifest,
+                                              &reader->xml, &reader->present_footprints);
         appx_archive_close(&archive);
     }
     if (FAILED(hr))

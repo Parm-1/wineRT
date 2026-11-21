@@ -1197,7 +1197,7 @@ static HRESULT check_package_manifest(IXmlReader *reader)
 }
 
 HRESULT appx_archive_get_package_manifest(const struct appx_archive *archive, UINT limit,
-                                          struct appx_file_data *file, BYTE **xml)
+                                          struct appx_file_data *file, BYTE **xml, UINT *present_footprints)
 {
     const WCHAR *name = part_role(PART_MANIFEST, FALSE)->name;
     struct appx_opc_member *parts, *manifest;
@@ -1221,6 +1221,11 @@ HRESULT appx_archive_get_package_manifest(const struct appx_archive *archive, UI
         *file = (struct appx_file_data){name, manifest->media_type, data, length, span.method};
         manifest->media_type = NULL;
         *xml = data;
+        *present_footprints = 1u << APPX_FOOTPRINT_FILE_TYPE_MANIFEST;
+        if (find_part(parts, archive->count, part_role(PART_SIGNATURE, FALSE)->name))
+            *present_footprints |= 1u << APPX_FOOTPRINT_FILE_TYPE_SIGNATURE;
+        if (find_part(parts, archive->count, part_role(PART_CODE_INTEGRITY, FALSE)->name))
+            *present_footprints |= 1u << APPX_FOOTPRINT_FILE_TYPE_CODEINTEGRITY;
     }
     else free(data);
     free_inventory(parts, archive->count);

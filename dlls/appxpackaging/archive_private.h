@@ -151,7 +151,7 @@ HRESULT appx_archive_validate_bundle_with_map(const struct appx_archive *archive
 HRESULT appx_archive_validate_public_bundle(const struct appx_archive *archive, UINT limit,
                                             struct appx_bundle_view *view);
 HRESULT appx_archive_get_package_manifest(const struct appx_archive *archive, UINT limit,
-                                          struct appx_file_data *file, BYTE **xml);
+                                          struct appx_file_data *file, BYTE **xml, UINT *present_footprints);
 HRESULT appx_file_create(IUnknown *owner, const struct appx_file_data *desc, BOOL eof_success, IAppxFile **out);
 HRESULT appx_package_reader_create(unixlib_handle_t unixlib, IStream *input, IAppxPackageReader **out);
 void appx_bundle_view_clear(struct appx_bundle_view *view);
