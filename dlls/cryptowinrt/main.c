@@ -17,7 +17,7 @@
  */
 
 #include "initguid.h"
-#include "private.h"
+#include "cryptowinrt_private.h"
 
 #include <assert.h>
 
@@ -29,6 +29,11 @@
 
 #define WIDL_using_Windows_Security_Cryptography
 #include "windows.security.cryptography.h"
+#include "weakreference.h"
+
+/* The linked Buffer implementation defines IID_IBufferByteAccess. */
+#undef INITGUID
+#include "guiddef.h"
 #include "robuffer.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(crypto);
@@ -319,6 +324,10 @@ HRESULT WINAPI DllGetActivationFactory(HSTRING classid, IActivationFactory **fac
 
     if (!wcscmp(name, RuntimeClass_Windows_Security_Cryptography_Core_HashAlgorithmNames))
         IActivationFactory_QueryInterface(hash_algorithm_names_activation_factory, &IID_IActivationFactory,
+                                         (void **)factory);
+
+    if (!wcscmp(name, RuntimeClass_Windows_Security_Cryptography_Core_HashAlgorithmProvider))
+        IActivationFactory_QueryInterface(hash_algorithm_provider_activation_factory, &IID_IActivationFactory,
                                          (void **)factory);
 
     if (*factory) return S_OK;

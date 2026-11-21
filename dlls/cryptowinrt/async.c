@@ -19,7 +19,7 @@
  */
 
 #define WIDL_using_Wine_Internal
-#include "private.h"
+#include "cryptowinrt_private.h"
 #include "initguid.h"
 #include "async_private.h"
 
