@@ -15,14 +15,6 @@ struct bundle_reader
     struct appx_bundle_view view;
 };
 
-struct bundle_file
-{
-    IAppxFile IAppxFile_iface;
-    LONG ref;
-    struct bundle_reader *bundle;
-    const struct appx_bundle_file *file;
-};
-
 struct bundle_files_enum
 {
     IAppxFilesEnumerator IAppxFilesEnumerator_iface;
@@ -36,101 +28,14 @@ static struct bundle_reader *impl_from_IAppxBundleReader(IAppxBundleReader *ifac
     return CONTAINING_RECORD(iface, struct bundle_reader, IAppxBundleReader_iface);
 }
 
-static struct bundle_file *impl_from_IAppxFile(IAppxFile *iface)
-{
-    return CONTAINING_RECORD(iface, struct bundle_file, IAppxFile_iface);
-}
-
 static struct bundle_files_enum *impl_from_IAppxFilesEnumerator(IAppxFilesEnumerator *iface)
 {
     return CONTAINING_RECORD(iface, struct bundle_files_enum, IAppxFilesEnumerator_iface);
 }
 
-static HRESULT WINAPI file_QueryInterface(IAppxFile *iface, REFIID iid, void **out)
+static HRESULT bundle_file_create(struct bundle_reader *bundle, const struct appx_file_data *desc, IAppxFile **out)
 {
-    return appx_query_interface((IUnknown *)iface, iid, &IID_IAppxFile, out);
-}
-
-static ULONG WINAPI file_AddRef(IAppxFile *iface)
-{
-    struct bundle_file *file = impl_from_IAppxFile(iface);
-
-    return InterlockedIncrement(&file->ref);
-}
-
-static ULONG WINAPI file_Release(IAppxFile *iface)
-{
-    struct bundle_file *file = impl_from_IAppxFile(iface);
-    ULONG ref = InterlockedDecrement(&file->ref);
-
-    if (!ref)
-    {
-        IAppxBundleReader *owner = &file->bundle->IAppxBundleReader_iface;
-
-        free(file);
-        IAppxBundleReader_Release(owner);
-    }
-    return ref;
-}
-
-static HRESULT WINAPI file_GetCompressionOption(IAppxFile *iface, APPX_COMPRESSION_OPTION *out)
-{
-    const struct appx_bundle_file *file = impl_from_IAppxFile(iface)->file;
-
-    if (!out) return E_POINTER;
-    *out = file->method == APPX_COMPRESSION_STORE ? APPX_COMPRESSION_OPTION_NONE : APPX_COMPRESSION_OPTION_NORMAL;
-    return S_OK;
-}
-
-static HRESULT WINAPI file_GetContentType(IAppxFile *iface, WCHAR **out)
-{
-    return appx_copy_string(impl_from_IAppxFile(iface)->file->media_type, out);
-}
-
-static HRESULT WINAPI file_GetName(IAppxFile *iface, WCHAR **out)
-{
-    return appx_copy_string(impl_from_IAppxFile(iface)->file->name, out);
-}
-
-static HRESULT WINAPI file_GetSize(IAppxFile *iface, UINT64 *out)
-{
-    if (!out) return E_POINTER;
-    *out = impl_from_IAppxFile(iface)->file->size;
-    return S_OK;
-}
-
-static HRESULT WINAPI file_GetStream(IAppxFile *iface, IStream **out)
-{
-    struct bundle_file *file = impl_from_IAppxFile(iface);
-
-    return appx_readonly_stream_create((IUnknown *)&file->bundle->IAppxBundleReader_iface,
-                                       file->file->data, file->file->size, out);
-}
-
-static const IAppxFileVtbl file_vtbl =
-{
-    file_QueryInterface,
-    file_AddRef,
-    file_Release,
-    file_GetCompressionOption,
-    file_GetContentType,
-    file_GetName,
-    file_GetSize,
-    file_GetStream,
-};
-
-static HRESULT bundle_file_create(struct bundle_reader *bundle, const struct appx_bundle_file *desc, IAppxFile **out)
-{
-    struct bundle_file *file;
-
-    if (!(file = malloc(sizeof(*file)))) return E_OUTOFMEMORY;
-    file->IAppxFile_iface.lpVtbl = &file_vtbl;
-    file->ref = 1;
-    file->bundle = bundle;
-    file->file = desc;
-    IAppxBundleReader_AddRef(&bundle->IAppxBundleReader_iface);
-    *out = &file->IAppxFile_iface;
-    return S_OK;
+    return appx_file_create((IUnknown *)&bundle->IAppxBundleReader_iface, desc, FALSE, out);
 }
 
 static HRESULT WINAPI files_enum_QueryInterface(IAppxFilesEnumerator *iface, REFIID iid, void **out)

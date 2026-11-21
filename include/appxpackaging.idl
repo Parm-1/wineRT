@@ -1,5 +1,5 @@
 /*
- * App package bundle interfaces
+ * App package interfaces
  *
  * SPDX-License-Identifier: LGPL-2.1-or-later
  */
@@ -8,6 +8,8 @@ import "objidl.idl";
 import "urlmon.idl";
 
 interface IAppxBundleWriter;
+interface IAppxManifestReader;
+interface IAppxPackageWriter;
 
 interface IAppxBlockMapFile;
 interface IAppxBlockMapFilesEnumerator;
@@ -220,6 +222,60 @@ interface IAppxFilesEnumerator : IUnknown
     HRESULT GetCurrent([out, retval] IAppxFile **file);
     HRESULT GetHasCurrent([out, retval] BOOL *has_current);
     HRESULT MoveNext([out, retval] BOOL *has_next);
+}
+
+typedef [v1_enum] enum APPX_FOOTPRINT_FILE_TYPE
+{
+    APPX_FOOTPRINT_FILE_TYPE_MANIFEST = 0,
+    APPX_FOOTPRINT_FILE_TYPE_BLOCKMAP = 1,
+    APPX_FOOTPRINT_FILE_TYPE_SIGNATURE = 2,
+    APPX_FOOTPRINT_FILE_TYPE_CODEINTEGRITY = 3,
+    APPX_FOOTPRINT_FILE_TYPE_CONTENTGROUPMAP = 4
+} APPX_FOOTPRINT_FILE_TYPE;
+
+typedef struct APPX_PACKAGE_SETTINGS
+{
+    BOOL forceZip32;
+    IUri *hashMethod;
+} APPX_PACKAGE_SETTINGS;
+
+[
+    local,
+    object,
+    uuid(b5c49650-99bc-481c-9a34-3d53a4106708)
+]
+interface IAppxPackageReader : IUnknown
+{
+    HRESULT GetBlockMap([out, retval] IAppxBlockMapReader **block_map);
+    HRESULT GetFootprintFile([in] APPX_FOOTPRINT_FILE_TYPE type, [out, retval] IAppxFile **file);
+    HRESULT GetPayloadFile([in, string] LPCWSTR name, [out, retval] IAppxFile **file);
+    HRESULT GetPayloadFiles([out, retval] IAppxFilesEnumerator **files);
+    HRESULT GetManifest([out, retval] IAppxManifestReader **manifest);
+}
+
+[
+    local,
+    object,
+    uuid(beb94909-e451-438b-b5a7-d79e767b75d8)
+]
+interface IAppxFactory : IUnknown
+{
+    HRESULT CreatePackageWriter([in] IStream *stream, [in] APPX_PACKAGE_SETTINGS *settings,
+                                [out, retval] IAppxPackageWriter **writer);
+    HRESULT CreatePackageReader([in] IStream *stream, [out, retval] IAppxPackageReader **reader);
+    HRESULT CreateManifestReader([in] IStream *stream, [out, retval] IAppxManifestReader **reader);
+    HRESULT CreateBlockMapReader([in] IStream *stream, [out, retval] IAppxBlockMapReader **reader);
+    HRESULT CreateValidatedBlockMapReader([in] IStream *stream, [in, string] LPCWSTR signature,
+                                          [out, retval] IAppxBlockMapReader **reader);
+}
+
+[
+    threading(both),
+    uuid(5842a140-ff9f-4166-8f5c-62f5b7b0c781)
+]
+coclass AppxFactory
+{
+    [default] interface IAppxFactory;
 }
 
 [
