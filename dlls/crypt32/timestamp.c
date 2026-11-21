@@ -261,7 +261,7 @@ static BOOL timestamp_read_cert_id_entry(CRYPT_DATA_BLOB entry, BOOL v2, struct 
         issuer_serial.cbData)
         return timestamp_error(CRYPT_E_ASN1_CORRUPT);
     id->issuer = name;
-    return CryptDecodeObjectEx(X509_ASN_ENCODING, X509_INTEGER, serial.pbData, serial.cbData,
+    return CryptDecodeObjectEx(X509_ASN_ENCODING, X509_MULTI_BYTE_INTEGER, serial.pbData, serial.cbData,
                                CRYPT_DECODE_ALLOC_FLAG, NULL, &id->serial, &size);
 }
 
