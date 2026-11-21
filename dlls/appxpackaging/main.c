@@ -4,6 +4,7 @@
 #include "initguid.h"
 #include "private.h"
 #include "archive_private.h"
+#include "wine/appxpackaging.h"
 #include "wine/debug.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(appxpackaging);
@@ -11,6 +12,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(appxpackaging);
 static LONG module_refs, factory_refs, package_factory_refs, class_refs;
 static unixlib_handle_t archive_unixlib;
 static BOOL package_archive_supported;
+static BOOL deployment_archive_supported;
 
 BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, void *reserved)
 {
@@ -24,9 +26,31 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, void *reserved)
             archive_unixlib = __wine_unixlib_handle;
             probe.input_size = APPX_PACKAGE_ARCHIVE_UNIX_ABI;
             package_archive_supported = !WINE_UNIX_CALL(archive_unix_open, &probe);
+            probe.input_size = APPX_DEPLOYMENT_ARCHIVE_UNIX_ABI;
+            deployment_archive_supported = !WINE_UNIX_CALL(archive_unix_open, &probe);
         }
     }
     return TRUE;
+}
+
+HRESULT WINAPI __wine_create_appx_deployment_reader(IStream *stream, IAppxPackageReader **package,
+                                                   IAppxBundleReader **bundle)
+{
+    enum appx_archive_kind kind;
+    struct appx_archive archive;
+    HRESULT hr;
+
+    if (!package || !bundle) return E_POINTER;
+    *package = NULL;
+    *bundle = NULL;
+    if (!stream) return E_INVALIDARG;
+    if (!deployment_archive_supported) return E_NOTIMPL;
+    if (FAILED(hr = appx_archive_open_deployment(archive_unixlib, stream, INT_MAX, &archive, &kind))) return hr;
+    TRACE("deployment archive kind %s.\n", kind == APPX_ARCHIVE_BUNDLE ? "bundle" : "package");
+    if (kind == APPX_ARCHIVE_BUNDLE) hr = appx_bundle_reader_create_from_archive(&archive, bundle);
+    else hr = appx_package_reader_create_from_archive(&archive, package);
+    appx_archive_close(&archive);
+    return hr;
 }
 
 void appx_object_addref(void)

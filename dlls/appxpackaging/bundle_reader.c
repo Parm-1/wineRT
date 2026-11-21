@@ -212,7 +212,7 @@ static const IAppxBundleReaderVtbl bundle_reader_vtbl =
     reader_GetPayloadPackage,
 };
 
-HRESULT appx_bundle_reader_create(unixlib_handle_t unixlib, IStream *input, IAppxBundleReader **out)
+HRESULT appx_bundle_reader_create_from_archive(struct appx_archive *archive, IAppxBundleReader **out)
 {
     struct bundle_reader *bundle;
     HRESULT hr;
@@ -221,12 +221,24 @@ HRESULT appx_bundle_reader_create(unixlib_handle_t unixlib, IStream *input, IApp
     bundle->IAppxBundleReader_iface.lpVtbl = &bundle_reader_vtbl;
     bundle->ref = 1;
     appx_object_addref();
-    if (FAILED(hr = appx_archive_open(unixlib, input, MAX_BUNDLE_ARCHIVE_SIZE, &bundle->archive)) ||
-        FAILED(hr = appx_archive_validate_public_bundle(&bundle->archive, MAX_BUNDLE_FOOTPRINT_SIZE, &bundle->view)))
+    if (FAILED(hr = appx_archive_validate_public_bundle(archive, MAX_BUNDLE_FOOTPRINT_SIZE, &bundle->view)))
     {
         IAppxBundleReader_Release(&bundle->IAppxBundleReader_iface);
         return hr;
     }
+    bundle->archive = *archive;
+    *archive = (struct appx_archive){0};
     *out = &bundle->IAppxBundleReader_iface;
     return S_OK;
+}
+
+HRESULT appx_bundle_reader_create(unixlib_handle_t unixlib, IStream *input, IAppxBundleReader **out)
+{
+    struct appx_archive archive;
+    HRESULT hr;
+
+    if (FAILED(hr = appx_archive_open(unixlib, input, MAX_BUNDLE_ARCHIVE_SIZE, &archive))) return hr;
+    hr = appx_bundle_reader_create_from_archive(&archive, out);
+    appx_archive_close(&archive);
+    return hr;
 }
