@@ -12,14 +12,15 @@
 static HRESULT archive_error(NTSTATUS status);
 
 static HRESULT open_catalogue(unixlib_handle_t unixlib, enum archive_unix_call call, const BYTE *data,
-                              SIZE_T size, UINT64 *catalogue, SIZE_T *count)
+                              SIZE_T size, UINT64 *catalogue, SIZE_T *count, enum appx_archive_kind *kind)
 {
-    struct archive_request args = {.input = (ULONG_PTR)data, .input_size = size};
+    struct archive_deployment_request args = {.archive = {.input = (ULONG_PTR)data, .input_size = size}};
     NTSTATUS status = __wine_unix_call(unixlib, call, &args);
 
-    *catalogue = args.catalogue;
-    if (count) *count = args.size;
-    if (call == archive_unix_open_package && status == STATUS_NOT_FOUND)
+    *catalogue = args.archive.catalogue;
+    if (count) *count = args.archive.size;
+    if (kind) *kind = args.kind;
+    if (status == STATUS_NOT_FOUND && (call == archive_unix_open_package || call == archive_unix_open_deployment))
         return OPC_E_ZIP_MISSING_END_OF_CENTRAL_DIRECTORY;
     return archive_error(status);
 }
@@ -32,7 +33,7 @@ static void close_catalogue(unixlib_handle_t unixlib, UINT64 catalogue)
 }
 
 static HRESULT open_stream_archive(unixlib_handle_t unixlib, enum archive_unix_call call, IStream *input,
-                                   SIZE_T limit, struct appx_archive *archive)
+                                   SIZE_T limit, struct appx_archive *archive, enum appx_archive_kind *kind)
 {
     LARGE_INTEGER origin = {0};
     STATSTG stat = {0};
@@ -60,7 +61,7 @@ static HRESULT open_stream_archive(unixlib_handle_t unixlib, enum archive_unix_c
         }
         pos += got;
     }
-    if (FAILED(hr = open_catalogue(unixlib, call, data, size, &archive->catalogue, &archive->count))) goto failed;
+    if (FAILED(hr = open_catalogue(unixlib, call, data, size, &archive->catalogue, &archive->count, kind))) goto failed;
     archive->data = data;
     archive->size = size;
     archive->unixlib = unixlib;
@@ -73,12 +74,18 @@ failed:
 
 HRESULT appx_archive_open(unixlib_handle_t unixlib, IStream *input, SIZE_T limit, struct appx_archive *archive)
 {
-    return open_stream_archive(unixlib, archive_unix_open, input, limit, archive);
+    return open_stream_archive(unixlib, archive_unix_open, input, limit, archive, NULL);
 }
 
 HRESULT appx_archive_open_package(unixlib_handle_t unixlib, IStream *input, SIZE_T limit, struct appx_archive *archive)
 {
-    return open_stream_archive(unixlib, archive_unix_open_package, input, limit, archive);
+    return open_stream_archive(unixlib, archive_unix_open_package, input, limit, archive, NULL);
+}
+
+HRESULT appx_archive_open_deployment(unixlib_handle_t unixlib, IStream *input, SIZE_T limit,
+                                     struct appx_archive *archive, enum appx_archive_kind *kind)
+{
+    return open_stream_archive(unixlib, archive_unix_open_deployment, input, limit, archive, kind);
 }
 
 void appx_archive_close(struct appx_archive *archive)
@@ -140,7 +147,7 @@ HRESULT appx_archive_open_child(const struct appx_archive *parent, const WCHAR *
     if (!parent->data) return E_INVALIDARG;
     if (FAILED(hr = appx_archive_match_child(parent, name, range))) return hr;
     if (FAILED(hr = open_catalogue(parent->unixlib, archive_unix_open, parent->data + range->offset, range->size,
-                                   &child->catalogue, &child->count))) return hr;
+                                   &child->catalogue, &child->count, NULL))) return hr;
     child->view = parent->data + range->offset;
     child->size = range->size;
     child->unixlib = parent->unixlib;

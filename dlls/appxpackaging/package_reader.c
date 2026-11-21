@@ -116,19 +116,14 @@ static const IAppxPackageReaderVtbl reader_vtbl =
     reader_GetManifest,
 };
 
-HRESULT appx_package_reader_create(unixlib_handle_t unixlib, IStream *input, IAppxPackageReader **out)
+HRESULT appx_package_reader_create_from_archive(const struct appx_archive *archive, IAppxPackageReader **out)
 {
     struct package_reader *reader;
-    struct appx_archive archive;
     HRESULT hr;
 
     if (!(reader = calloc(1, sizeof(*reader)))) return E_OUTOFMEMORY;
-    if (SUCCEEDED(hr = appx_archive_open_package(unixlib, input, INT_MAX, &archive)))
-    {
-        hr = appx_archive_get_package_manifest(&archive, MAX_BUNDLE_MANIFEST_SIZE, &reader->manifest,
-                                              &reader->xml, &reader->present_footprints);
-        appx_archive_close(&archive);
-    }
+    hr = appx_archive_get_package_manifest(archive, MAX_BUNDLE_MANIFEST_SIZE, &reader->manifest,
+                                          &reader->xml, &reader->present_footprints);
     if (FAILED(hr))
     {
         free(reader);
@@ -140,4 +135,15 @@ HRESULT appx_package_reader_create(unixlib_handle_t unixlib, IStream *input, IAp
     appx_object_addref();
     *out = &reader->IAppxPackageReader_iface;
     return S_OK;
+}
+
+HRESULT appx_package_reader_create(unixlib_handle_t unixlib, IStream *input, IAppxPackageReader **out)
+{
+    struct appx_archive archive;
+    HRESULT hr;
+
+    if (FAILED(hr = appx_archive_open_package(unixlib, input, INT_MAX, &archive))) return hr;
+    hr = appx_package_reader_create_from_archive(&archive, out);
+    appx_archive_close(&archive);
+    return hr;
 }

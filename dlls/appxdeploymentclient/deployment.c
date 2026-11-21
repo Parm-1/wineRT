@@ -31,6 +31,7 @@
 #include "winioctl.h"
 #include "wine/appmodel.h"
 #include "wine/appx_recovery.h"
+#include "wine/appxpackaging.h"
 #include "wine/debug.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(appx);
@@ -1837,41 +1838,73 @@ static HRESULT inspect_package_manifest( IAppxPackageReader *reader, const WCHAR
     return hr;
 }
 
-static HRESULT inspect_package( IStream *stream, const WCHAR *path, HRESULT *extended_error )
+static HRESULT inspect_signature( HRESULT hr, IAppxFile *signature, HRESULT *extended_error )
 {
-    IAppxPackageReader *reader;
-    IAppxFactory *factory;
+    if (hr == HRESULT_FROM_WIN32( ERROR_FILE_NOT_FOUND )) return *extended_error = TRUST_E_NOSIGNATURE;
+    if (FAILED(hr)) return hr;
+    if (signature) IAppxFile_Release( signature );
+    /* Signature verification and installation remain unimplemented. */
+    return E_NOTIMPL;
+}
+
+static HRESULT inspect_package( IAppxPackageReader *reader, const WCHAR *path, HRESULT *extended_error )
+{
     IAppxFile *signature = NULL;
     HRESULT hr;
 
-    if (FAILED(hr = CoCreateInstance( &CLSID_AppxFactory, NULL, CLSCTX_INPROC_SERVER,
-                                     &IID_IAppxFactory, (void **)&factory ))) return hr;
-    hr = IAppxFactory_CreatePackageReader( factory, stream, &reader );
-    IAppxFactory_Release( factory );
+    if (FAILED(hr = inspect_package_manifest( reader, path, extended_error ))) return hr;
+    hr = IAppxPackageReader_GetFootprintFile( reader, APPX_FOOTPRINT_FILE_TYPE_SIGNATURE, &signature );
+    return inspect_signature( hr, signature, extended_error );
+}
+
+static HRESULT inspect_bundle( IAppxBundleReader *reader, HRESULT *extended_error )
+{
+    IAppxBundleManifestReader *manifest;
+    IAppxFile *signature = NULL;
+    HRESULT hr;
+
+    if (FAILED(hr = IAppxBundleReader_GetManifest( reader, &manifest ))) return hr;
+    IAppxBundleManifestReader_Release( manifest );
+    hr = IAppxBundleReader_GetFootprintFile( reader, APPX_BUNDLE_FOOTPRINT_FILE_TYPE_SIGNATURE, &signature );
+    return inspect_signature( hr, signature, extended_error );
+}
+
+static HRESULT inspect_archive( IStream *stream, const WCHAR *path, HRESULT *extended_error, BOOL *is_bundle )
+{
+    wine_create_appx_deployment_reader *create_reader;
+    IAppxPackageReader *package;
+    IAppxBundleReader *bundle;
+    HMODULE packaging;
+    HRESULT hr = E_NOTIMPL;
+
+    if (!(packaging = LoadLibraryExW( L"appxpackaging.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32 )))
+        return HRESULT_FROM_WIN32( GetLastError() );
+    if ((create_reader = (void *)GetProcAddress( packaging, "__wine_create_appx_deployment_reader" )) &&
+        SUCCEEDED(hr = create_reader( stream, &package, &bundle )))
+    {
+        if (bundle)
+        {
+            *is_bundle = TRUE;
+            hr = inspect_bundle( bundle, extended_error );
+            IAppxBundleReader_Release( bundle );
+        }
+        else
+        {
+            hr = inspect_package( package, path, extended_error );
+            IAppxPackageReader_Release( package );
+        }
+    }
+    FreeLibrary( packaging );
+
     if (hr == OPC_E_ZIP_MISSING_END_OF_CENTRAL_DIRECTORY || hr == OPC_E_MISSING_CONTENT_TYPES)
     {
         *extended_error = HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
         return HRESULT_FROM_WIN32( ERROR_INSTALL_OPEN_PACKAGE_FAILED );
     }
-    if (FAILED(hr)) return hr;
-
-    if (SUCCEEDED(hr = inspect_package_manifest( reader, path, extended_error )))
-    {
-        hr = IAppxPackageReader_GetFootprintFile( reader, APPX_FOOTPRINT_FILE_TYPE_SIGNATURE, &signature );
-        if (hr == HRESULT_FROM_WIN32( ERROR_FILE_NOT_FOUND ))
-            *extended_error = hr = TRUST_E_NOSIGNATURE;
-        else if (SUCCEEDED(hr))
-        {
-            if (signature) IAppxFile_Release( signature );
-            /* A signature footprint is not proof of trust. */
-            hr = E_NOTIMPL;
-        }
-    }
-    IAppxPackageReader_Release( reader );
     return hr;
 }
 
-static HRESULT open_package_file( const WCHAR *path, HRESULT *extended_error )
+static HRESULT open_package_file( const WCHAR *path, HRESULT *extended_error, BOOL *is_bundle )
 {
     IStream *stream;
     HRESULT hr;
@@ -1884,15 +1917,17 @@ static HRESULT open_package_file( const WCHAR *path, HRESULT *extended_error )
         return HRESULT_FROM_WIN32( ERROR_INSTALL_OPEN_PACKAGE_FAILED );
     }
 
-    hr = inspect_package( stream, path, extended_error );
+    hr = inspect_archive( stream, path, extended_error, is_bundle );
     IStream_Release( stream );
     return hr;
 }
 
-static void set_add_package_error_text( struct deployment_operation *impl, HRESULT hr, HRESULT error )
+static void set_add_package_error_text( struct deployment_operation *impl, HRESULT hr, HRESULT error, BOOL is_bundle )
 {
     static const WCHAR signature_error[] =
         L"error 0x800B0100: The app package must be digitally signed for signature validation.";
+    static const WCHAR bundle_signature_error[] =
+        L"error 0x800B0100: The app bundle must be digitally signed for signature validation.";
     static const WCHAR format[] = L"error 0x%08lX: Opening the package from location %s failed.";
     const WCHAR *name = PathFindFileNameW( impl->path );
     size_t size = wcslen( name ) + ARRAY_SIZE(format) + 8;
@@ -1901,7 +1936,10 @@ static void set_add_package_error_text( struct deployment_operation *impl, HRESU
 
     if (error == TRUST_E_NOSIGNATURE)
     {
-        WindowsCreateString( signature_error, ARRAY_SIZE(signature_error) - 1, &impl->result->error_text );
+        if (is_bundle)
+            WindowsCreateString( bundle_signature_error, ARRAY_SIZE(bundle_signature_error) - 1, &impl->result->error_text );
+        else
+            WindowsCreateString( signature_error, ARRAY_SIZE(signature_error) - 1, &impl->result->error_text );
         return;
     }
     if (hr != HRESULT_FROM_WIN32( ERROR_INSTALL_OPEN_PACKAGE_FAILED )) return;
@@ -1917,7 +1955,7 @@ static void CALLBACK deployment_callback( TP_CALLBACK_INSTANCE *instance, void *
     struct wine_package_data *data = NULL;
     HANDLE deployment_mutex = NULL;
     WCHAR *name = NULL;
-    BOOL completed, canceled;
+    BOOL completed, canceled, is_bundle = FALSE;
     HRESULT hr, init_hr, extended_error = S_OK;
 
     TRACE( "operation %p, kind %u.\n", impl, impl->kind );
@@ -1928,7 +1966,7 @@ static void CALLBACK deployment_callback( TP_CALLBACK_INSTANCE *instance, void *
         EnterCriticalSection( &impl->cs );
         canceled = impl->cancel_requested;
         LeaveCriticalSection( &impl->cs );
-        if (!canceled && impl->kind == DEPLOYMENT_ADD) hr = open_package_file( impl->path, &extended_error );
+        if (!canceled && impl->kind == DEPLOYMENT_ADD) hr = open_package_file( impl->path, &extended_error, &is_bundle );
         else if (!canceled && impl->kind == DEPLOYMENT_REGISTER)
         {
             hr = package_manifest_read( impl->path, &name, &data, &extended_error );
@@ -1948,7 +1986,7 @@ static void CALLBACK deployment_callback( TP_CALLBACK_INSTANCE *instance, void *
     {
         if (impl->kind == DEPLOYMENT_ADD)
         {
-            if (FAILED(extended_error)) set_add_package_error_text( impl, hr, extended_error );
+            if (FAILED(extended_error)) set_add_package_error_text( impl, hr, extended_error, is_bundle );
         }
         else if (SUCCEEDED(hr))
         {

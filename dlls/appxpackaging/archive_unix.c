@@ -47,6 +47,7 @@ struct zip_catalogue
 {
     void *stream, *zip;
     size_t count;
+    BOOL has_comment;
     pthread_mutex_t mutex;
     struct zip_member members[];
 };
@@ -347,6 +348,7 @@ static NTSTATUS create_catalogue(const BYTE *data, UINT64 size, BOOL package, st
     catalogue->zip = zip;
     catalogue->stream = stream;
     catalogue->count = entries;
+    catalogue->has_comment = trailer != size - END_RECORD_SIZE;
     position = envelope.directory;
     for (i = 0; i < catalogue->count; ++i)
     {
@@ -443,7 +445,8 @@ static NTSTATUS open_archive(void *params)
     struct archive_request *args = params;
 
     if (!args->input && (args->input_size == APPX_ARCHIVE_UNIX_ABI ||
-                        args->input_size == APPX_PACKAGE_ARCHIVE_UNIX_ABI)) return STATUS_SUCCESS;
+                        args->input_size == APPX_PACKAGE_ARCHIVE_UNIX_ABI ||
+                        args->input_size == APPX_DEPLOYMENT_ARCHIVE_UNIX_ABI)) return STATUS_SUCCESS;
     return open_catalogue(args, FALSE);
 }
 
@@ -452,13 +455,51 @@ static NTSTATUS open_package_archive(void *params)
     return open_catalogue(params, TRUE);
 }
 
-static NTSTATUS close_archive(void *params)
+static void destroy_catalogue(struct zip_catalogue *catalogue)
 {
-    struct archive_request *args = params;
-    struct zip_catalogue *catalogue = (struct zip_catalogue *)(ULONG_PTR)args->catalogue;
     close_zip(catalogue->zip, catalogue->stream);
     pthread_mutex_destroy(&catalogue->mutex);
     free(catalogue);
+}
+
+static NTSTATUS close_archive(void *params)
+{
+    struct archive_request *args = params;
+
+    destroy_catalogue((struct zip_catalogue *)(ULONG_PTR)args->catalogue);
+    return STATUS_SUCCESS;
+}
+
+static const struct zip_member *find_member(const struct zip_catalogue *catalogue, const char *name)
+{
+    struct zip_member key = {.name = name, .name_size = strlen(name)};
+
+    return bsearch(&key, catalogue->members, catalogue->count, sizeof(catalogue->members[0]), compare_name);
+}
+
+static NTSTATUS open_deployment_archive(void *params)
+{
+    struct archive_deployment_request *args = params;
+    struct archive_request *archive = &args->archive;
+    struct zip_catalogue *catalogue;
+    NTSTATUS status;
+
+    if ((status = create_catalogue((const BYTE *)(ULONG_PTR)archive->input, archive->input_size,
+                                   TRUE, &catalogue))) return status;
+    if (find_member(catalogue, "AppxMetadata/AppxBundleManifest.xml"))
+    {
+        if (catalogue->has_comment || find_member(catalogue, "AppxManifest.xml"))
+        {
+            destroy_catalogue(catalogue);
+            return STATUS_FILE_CORRUPT_ERROR;
+        }
+        args->kind = APPX_ARCHIVE_BUNDLE;
+    }
+    /* Use standalone validation for archives with neither manifest so it
+     * can report the existing missing-footprint errors. */
+    else args->kind = APPX_ARCHIVE_PACKAGE;
+    archive->catalogue = (ULONG_PTR)catalogue;
+    archive->size = catalogue->count;
     return STATUS_SUCCESS;
 }
 
@@ -469,13 +510,10 @@ static NTSTATUS find_entry(struct archive_request *args, enum read_action action
     struct zip_catalogue *catalogue = (struct zip_catalogue *)(ULONG_PTR)args->catalogue;
     const char *name = (const char *)(ULONG_PTR)args->name;
     BYTE *output = (BYTE *)(ULONG_PTR)args->output;
-    struct zip_member key = {0};
     const struct zip_member *member;
 
     if (!name || !*name || !catalogue) return STATUS_INVALID_PARAMETER;
-    key.name = name;
-    key.name_size = strlen(name);
-    member = bsearch(&key, catalogue->members, catalogue->count, sizeof(*member), compare_name);
+    member = find_member(catalogue, name);
     if (!member) return STATUS_OBJECT_NAME_NOT_FOUND;
     if (action != copy_entry && member->method != MZ_COMPRESS_METHOD_STORE) return STATUS_FILE_CORRUPT_ERROR;
     if (action == match_stored)
@@ -555,10 +593,12 @@ const unixlib_entry_t __wine_unix_call_funcs[] =
     get_member_name,
     get_member_span,
     open_package_archive,
+    open_deployment_archive,
 };
 C_ASSERT(ARRAY_SIZE(__wine_unix_call_funcs) == archive_unix_count);
 C_ASSERT(sizeof(struct archive_request) == 9 * sizeof(UINT64));
 C_ASSERT(sizeof(struct archive_member_request) == 8 * sizeof(UINT64));
+C_ASSERT(sizeof(struct archive_deployment_request) == 10 * sizeof(UINT64));
 
 #ifdef _WIN64
 const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
@@ -571,6 +611,7 @@ const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
     get_member_name,
     get_member_span,
     open_package_archive,
+    open_deployment_archive,
 };
 C_ASSERT(ARRAY_SIZE(__wine_unix_call_wow64_funcs) == archive_unix_count);
 #endif

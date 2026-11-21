@@ -22,6 +22,18 @@ struct archive_member_request
     UINT64 offset, compressed, size, header_size, crc, method;
 };
 
+enum appx_archive_kind
+{
+    APPX_ARCHIVE_PACKAGE,
+    APPX_ARCHIVE_BUNDLE,
+};
+
+struct archive_deployment_request
+{
+    struct archive_request archive;
+    UINT64 kind;
+};
+
 enum appx_compression
 {
     APPX_COMPRESSION_STORE,
@@ -32,6 +44,7 @@ enum appx_compression
  * backend rejects the null archive address before dereferencing it. */
 #define APPX_ARCHIVE_UNIX_ABI 1
 #define APPX_PACKAGE_ARCHIVE_UNIX_ABI 2
+#define APPX_DEPLOYMENT_ARCHIVE_UNIX_ABI 3
 
 enum archive_unix_call
 {
@@ -43,6 +56,7 @@ enum archive_unix_call
     archive_unix_get_member_name,
     archive_unix_get_member_span,
     archive_unix_open_package,
+    archive_unix_open_deployment,
     archive_unix_count
 };
 
@@ -154,14 +168,19 @@ HRESULT appx_archive_get_package_manifest(const struct appx_archive *archive, UI
                                           struct appx_file_data *file, BYTE **xml, UINT *present_footprints);
 HRESULT appx_file_create(IUnknown *owner, const struct appx_file_data *desc, BOOL eof_success, IAppxFile **out);
 HRESULT appx_package_reader_create(unixlib_handle_t unixlib, IStream *input, IAppxPackageReader **out);
+HRESULT appx_package_reader_create_from_archive(const struct appx_archive *archive, IAppxPackageReader **out);
 void appx_bundle_view_clear(struct appx_bundle_view *view);
 HRESULT appx_bundle_reader_create(unixlib_handle_t unixlib, IStream *input, IAppxBundleReader **out);
+/* Transfer the held archive into the reader on success. */
+HRESULT appx_bundle_reader_create_from_archive(struct appx_archive *archive, IAppxBundleReader **out);
 struct bundle_manifest;
 HRESULT appx_archive_check_bundle_parts(const struct appx_archive *archive, const struct bundle_manifest *manifest,
                                         const BYTE *types, UINT types_length);
 
 HRESULT appx_archive_open(unixlib_handle_t unixlib, IStream *input, SIZE_T limit, struct appx_archive *archive);
 HRESULT appx_archive_open_package(unixlib_handle_t unixlib, IStream *input, SIZE_T limit, struct appx_archive *archive);
+HRESULT appx_archive_open_deployment(unixlib_handle_t unixlib, IStream *input, SIZE_T limit,
+                                     struct appx_archive *archive, enum appx_archive_kind *kind);
 void appx_archive_close(struct appx_archive *archive);
 /* Pass both child arguments for a nested manifest, or neither for the bundle manifest. */
 HRESULT appx_archive_read_manifest(const struct appx_archive *archive, LPCWSTR child_name,
