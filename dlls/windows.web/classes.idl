@@ -22,9 +22,20 @@
 #pragma winrt ns_prefix
 
 import "windows.data.json.idl";
+import "windows.web.http.idl";
 
 namespace Windows.Data.Json {
     runtimeclass JsonArray;
     runtimeclass JsonObject;
     runtimeclass JsonValue;
+}
+
+namespace Windows.Web.Http
+{
+    runtimeclass HttpClient;
+}
+
+namespace Windows.Web.Http.Filters
+{
+    runtimeclass HttpBaseProtocolFilter;
 }
