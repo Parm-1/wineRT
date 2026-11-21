@@ -93,6 +93,23 @@ struct wine_package_data
     struct wine_package_application applications[1];
 };
 
+/* Optional loose-manifest metadata follows the last V1/V3 string. The
+ * UTF-16 filename is followed by this footer, copied without alignment
+ * assumptions. Old writers end the record with a UTF-16 NUL. */
+#define WINE_PACKAGE_MANIFEST_TRAILER_VERSION 1
+#define WINE_PACKAGE_MANIFEST_TRAILER_TAG 0x5453464d
+#define WINE_PACKAGE_MANIFEST_TRAILER_END 0xa1f1d3e5
+
+struct wine_package_manifest_trailer
+{
+    UINT32 offset;
+    UINT32 version;
+    UINT32 tag;
+    UINT32 end;
+};
+
+C_ASSERT(sizeof(struct wine_package_manifest_trailer) == 16);
+
 static inline BOOL wine_package_has_dependency_table( const struct wine_package_data *data )
 {
     return data->format == WINE_PACKAGE_DATA_VERSION_3 || data->format == WINE_PACKAGE_DATA_VERSION_4;
@@ -343,6 +360,32 @@ static inline BOOL wine_package_valid_executable( const WCHAR *path )
     return TRUE;
 }
 
+static inline BOOL wine_package_valid_manifest_filename( const WCHAR *filename )
+{
+    static const char *const devices[] = {"aux", "con", "nul", "prn", "conin$", "conout$"};
+    SIZE_T base, len;
+    const WCHAR *p;
+    unsigned int i;
+
+    for (p = filename; *p; ++p)
+        if (*p < 32 || (*p < 128 && strchr( "/\\<>:\"|?*", *p ))) return FALSE;
+    len = p - filename;
+    if (!len || len > 255 || p[-1] == '.' || p[-1] == ' ') return FALSE;
+
+    /* DOS treats the component before the first dot, without trailing
+     * spaces, as the potential device name. */
+    for (p = filename; *p && *p != '.'; ++p) {}
+    while (p > filename && p[-1] == ' ') --p;
+    base = p - filename;
+    for (i = 0; i < ARRAY_SIZE(devices); ++i)
+        if (base == strlen( devices[i] ) && !wine_package_ascii_compare( filename, devices[i], base )) return FALSE;
+    if (base == 4 &&
+        (!wine_package_ascii_compare( filename, "com", 3 ) || !wine_package_ascii_compare( filename, "lpt", 3 )) &&
+        ((filename[3] >= '1' && filename[3] <= '9') ||
+         filename[3] == 0xb9 || filename[3] == 0xb2 || filename[3] == 0xb3)) return FALSE;
+    return TRUE;
+}
+
 static inline BOOL wine_package_valid_publisher_id( const WCHAR *id )
 {
     static const char alphabet[] = "0123456789abcdefghjkmnpqrstvwxyz";
@@ -406,6 +449,70 @@ static inline BOOL wine_package_validate_extension( const struct wine_package_da
         (!(str = wine_package_string( data, extension->class_display_name )) || !wine_package_valid_com_display_name( str )))
         return FALSE;
     return TRUE;
+}
+
+static inline BOOL wine_package_read_manifest_trailer( const struct wine_package_data *data,
+                                                      struct wine_package_manifest_trailer *trailer )
+{
+    if ((data->format != WINE_PACKAGE_DATA_VERSION && data->format != WINE_PACKAGE_DATA_VERSION_3) ||
+        data->size < offsetof(struct wine_package_data, applications) + sizeof(*trailer)) return FALSE;
+    memcpy( trailer, (const BYTE *)data + data->size - sizeof(*trailer), sizeof(*trailer) );
+    return trailer->tag == WINE_PACKAGE_MANIFEST_TRAILER_TAG && trailer->end == WINE_PACKAGE_MANIFEST_TRAILER_END;
+}
+
+/* Call only for a validated record. */
+static inline const WCHAR *wine_package_manifest_filename( const struct wine_package_data *data )
+{
+    struct wine_package_manifest_trailer trailer;
+
+    if (!wine_package_read_manifest_trailer( data, &trailer )) return NULL;
+    return (const WCHAR *)((const BYTE *)data + trailer.offset);
+}
+
+static inline BOOL wine_package_read_packed_string( const struct wine_package_data *data, UINT32 field,
+                                                   SIZE_T limit, SIZE_T *offset )
+{
+    const BYTE *bytes = (const BYTE *)data;
+    const WCHAR *p, *end = (const WCHAR *)(bytes + limit);
+
+    if (field != *offset || field >= limit) return FALSE;
+    for (p = (const WCHAR *)(bytes + field); p < end; ++p)
+    {
+        if (*p) continue;
+        *offset = (const BYTE *)(p + 1) - bytes;
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static inline BOOL wine_package_validate_manifest_trailer( const struct wine_package_data *data,
+                                                          const struct wine_package_dependency *dependencies,
+                                                          UINT32 dependency_count )
+{
+    struct wine_package_manifest_trailer trailer;
+    SIZE_T offset, limit, end;
+    UINT32 i;
+
+    if (!wine_package_read_manifest_trailer( data, &trailer )) return TRUE;
+    offset = wine_package_strings_start( data );
+    limit = trailer.offset;
+    end = data->size - sizeof(trailer);
+    if (trailer.version != WINE_PACKAGE_MANIFEST_TRAILER_VERSION || !offset ||
+        limit % sizeof(WCHAR) || end % sizeof(WCHAR) || limit <= offset || limit >= end ||
+        !wine_package_read_packed_string( data, data->name, limit, &offset ) ||
+        !wine_package_read_packed_string( data, data->publisher, limit, &offset ) ||
+        !wine_package_read_packed_string( data, data->publisher_id, limit, &offset ) ||
+        !wine_package_read_packed_string( data, data->resource_id, limit, &offset ) ||
+        !wine_package_read_packed_string( data, data->path, limit, &offset )) return FALSE;
+    for (i = 0; i < data->application_count; ++i)
+        if (!wine_package_read_packed_string( data, data->applications[i].id, limit, &offset ) ||
+            !wine_package_read_packed_string( data, data->applications[i].executable, limit, &offset ) ||
+            !wine_package_read_packed_string( data, data->applications[i].entry_point, limit, &offset )) return FALSE;
+    for (i = 0; i < dependency_count; ++i)
+        if (!wine_package_read_packed_string( data, dependencies[i].name, limit, &offset ) ||
+            !wine_package_read_packed_string( data, dependencies[i].publisher, limit, &offset )) return FALSE;
+    return wine_package_read_packed_string( data, trailer.offset, end, &offset ) && offset == end &&
+           wine_package_valid_manifest_filename( (const WCHAR *)((const BYTE *)data + limit) );
 }
 
 static inline BOOL wine_package_validate( const struct wine_package_data *data, SIZE_T size )
@@ -473,7 +580,7 @@ static inline BOOL wine_package_validate( const struct wine_package_data *data, 
         for (j = 0; j < i; ++j)
             if (wine_package_names_equal( name, wine_package_string( data, dependencies[j].name ) )) return FALSE;
     }
-    return TRUE;
+    return wine_package_validate_manifest_trailer( data, dependencies, dependency_count );
 }
 
 /* Bind a catalog value to the identity serialized by the manifest producer.

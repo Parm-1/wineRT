@@ -1,5 +1,5 @@
 MODULE = windows.globalization.dll
-IMPORTS = combase uuid shlwapi xmllite
+IMPORTS = combase uuid shlwapi xmllite ntdll
 
 SOURCES = \
 	classes.idl \
