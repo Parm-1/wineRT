@@ -317,6 +317,10 @@ HRESULT WINAPI DllGetActivationFactory(HSTRING classid, IActivationFactory **fac
     if (!wcscmp(name, RuntimeClass_Windows_Security_Credentials_KeyCredentialManager))
         IActivationFactory_QueryInterface(credentials_activation_factory, &IID_IActivationFactory, (void **)factory);
 
+    if (!wcscmp(name, RuntimeClass_Windows_Security_Cryptography_Core_HashAlgorithmNames))
+        IActivationFactory_QueryInterface(hash_algorithm_names_activation_factory, &IID_IActivationFactory,
+                                         (void **)factory);
+
     if (*factory) return S_OK;
     return CLASS_E_CLASSNOTAVAILABLE;
 }

@@ -31,6 +31,9 @@ import "windows.storage.streams.idl";
 namespace Windows.Security.Cryptography.Core {
     typedef enum CryptographicPublicKeyBlobType CryptographicPublicKeyBlobType;
 
+    interface IHashAlgorithmNamesStatics;
+    runtimeclass HashAlgorithmNames;
+
     [
         contract(Windows.Foundation.UniversalApiContract, 1.0)
     ]
@@ -43,4 +46,28 @@ namespace Windows.Security.Cryptography.Core {
         [contract(Windows.Foundation.UniversalApiContract, 1.0)]
         BCryptEccFullPublicKey   = 4,
     };
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        exclusiveto(Windows.Security.Cryptography.Core.HashAlgorithmNames),
+        uuid(6b5e0516-de96-4f0a-8d57-dcc9dae36c76)
+    ]
+    interface IHashAlgorithmNamesStatics : IInspectable
+    {
+        [propget] HRESULT Md5([out, retval] HSTRING *name);
+        [propget] HRESULT Sha1([out, retval] HSTRING *name);
+        [propget] HRESULT Sha256([out, retval] HSTRING *name);
+        [propget] HRESULT Sha384([out, retval] HSTRING *name);
+        [propget] HRESULT Sha512([out, retval] HSTRING *name);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        marshaling_behavior(agile),
+        static(Windows.Security.Cryptography.Core.IHashAlgorithmNamesStatics, Windows.Foundation.UniversalApiContract, 1.0),
+        threading(both)
+    ]
+    runtimeclass HashAlgorithmNames
+    {
+    }
 }

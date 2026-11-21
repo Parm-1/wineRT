@@ -7,4 +7,5 @@ SOURCES = \
 	async_private.idl \
 	classes.idl \
 	credentials.c \
+	hash_algorithm_names.c \
 	main.c
