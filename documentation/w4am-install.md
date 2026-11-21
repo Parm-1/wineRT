@@ -228,21 +228,31 @@ Keep the ZIP outside the source checkout and package artifacts. This
 step stages framework inputs for later signature validation and signed
 deployment.
 
-### Prepare files copied from Windows
+### Prepare a private Apple Music program directory
 
-For private testing, copy the Apple Music program directory from your
-Windows installation to a local directory you can read. The supported x64
-versions are 1.1540.23042.0 and 1.1792.39941.0. Include the original
-`AppxBlockMap.xml` and `AppxSignature.p7x` alongside the program files.
-Use a new destination in an existing directory.
+Use a new destination in an existing private directory. As your regular
+user, pass your original Apple Music 1.1792.39941.0 Microsoft Store
+bundle to prepare its x64 program files offline:
+
+```sh
+w4am-prepare-apple /path/to/original.msixbundle /path/to/private/AppleMusic
+```
+
+The command checks the exact bundle size and SHA-256 before reading its
+x64 app package. It uses a temporary copy of the bundle in the destination's
+parent directory, so allow space for both the bundle and the program files.
+
+You can also pass a copy of the Apple Music program directory from your
+Windows installation. This input supports x64 versions 1.1540.23042.0
+and 1.1792.39941.0. Include the original `AppxBlockMap.xml` and
+`AppxSignature.p7x` alongside the program files.
 
 ```sh
 w4am-prepare-apple /path/to/copied/AppleMusic /path/to/private/AppleMusic
 ```
 
-This offline command checks the metadata against the pinned release and
-copies each program file listed in the block map, verifying its contents
-as it goes. Store the output privately. Keep the Microsoft framework
-packages available separately. Windows account data and unlisted files
-are excluded. Registration, sign-in and playback require separate
-runtime validation.
+Both inputs use the pinned release metadata and verify each program file
+listed in the block map. Store the output privately and keep the Microsoft
+framework packages available separately. The command copies only the
+declared program files and the two original metadata files. Registration,
+sign-in and playback require separate runtime validation.
