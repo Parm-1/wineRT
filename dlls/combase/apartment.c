@@ -367,7 +367,8 @@ static struct apartment *apartment_construct(DWORD model)
 
     TRACE("creating new apartment, model %ld\n", model);
 
-    apt = calloc(1, sizeof(*apt));
+    if (!(apt = calloc(1, sizeof(*apt))))
+        return NULL;
     apt->tid = GetCurrentThreadId();
 
     list_init(&apt->proxies);
@@ -639,7 +640,11 @@ static struct apartment *apartment_get_or_create(DWORD model)
         {
             EnterCriticalSection(&apt_cs);
 
-            apt = apartment_construct(model);
+            if (!(apt = apartment_construct(model)))
+            {
+                LeaveCriticalSection(&apt_cs);
+                return NULL;
+            }
             if (!main_sta)
             {
                 main_sta = apt;
@@ -671,9 +676,12 @@ static struct apartment *apartment_get_or_create(DWORD model)
             else
                 mta = apartment_construct(model);
 
+            if (!(apt = mta))
+            {
+                LeaveCriticalSection(&apt_cs);
+                return NULL;
+            }
             data->flags |= OLETLS_MULTITHREADED | OLETLS_DISABLE_OLE1DDE;
-
-            apt = mta;
 
             LeaveCriticalSection(&apt_cs);
         }
@@ -1229,6 +1237,14 @@ HRESULT enter_apartment(struct tlsdata *data, DWORD model)
     return hr;
 }
 
+void apartment_release_implicit_mta(struct tlsdata *data)
+{
+    struct apartment *apt = data->implicit_mta;
+
+    data->implicit_mta = NULL;
+    if (apt) apartment_release(apt);
+}
+
 void leave_apartment(struct tlsdata *data)
 {
     if (!--data->inits)
@@ -1237,11 +1253,7 @@ void leave_apartment(struct tlsdata *data)
             WARN( "Uninitializing apartment while Ole is still initialized\n" );
         apartment_release(data->apt);
         data->apt = NULL;
-        if (data->implicit_mta_cookie)
-        {
-            apartment_decrement_mta_usage(data->implicit_mta_cookie);
-            data->implicit_mta_cookie = NULL;
-        }
+        apartment_release_implicit_mta(data);
         data->flags &= ~(OLETLS_DISABLE_OLE1DDE | OLETLS_APARTMENTTHREADED | OLETLS_MULTITHREADED);
     }
 }
@@ -1458,23 +1470,28 @@ void apartment_global_cleanup(void)
 
 HRESULT ensure_mta(void)
 {
-    struct apartment *apt;
     struct tlsdata *data;
     HRESULT hr;
 
     if (FAILED(hr = com_get_tlsdata(&data)))
         return hr;
-    if ((apt = data->apt) && (data->implicit_mta_cookie || apt->multi_threaded))
+    if (data->implicit_mta || (data->apt && data->apt->multi_threaded))
         return S_OK;
 
-    if (!(apt = apartment_get_current_or_mta())) return CO_E_NOTINITIALIZED;
-    hr = apartment_increment_mta_usage(&data->implicit_mta_cookie);
-    apartment_release(apt);
-
-    if (FAILED(hr))
+    /* A WinRT caller owns one MTA reference until it uninitializes or exits.
+     * It can acquire that reference during DLL attach, when starting and
+     * waiting for the public MTA usage worker would block on the loader. */
+    if (data->detaching) return CO_E_NOTINITIALIZED;
+    EnterCriticalSection(&apt_cs);
+    if (mta)
+        apartment_addref(mta);
+    else if (data->apt && !(mta = apartment_construct(COINIT_MULTITHREADED)))
     {
-        ERR("Failed, hr %#lx.\n", hr);
-        return hr;
+        LeaveCriticalSection(&apt_cs);
+        return E_OUTOFMEMORY;
     }
-    return S_OK;
+    data->implicit_mta = mta;
+    LeaveCriticalSection(&apt_cs);
+
+    return data->implicit_mta ? S_OK : CO_E_NOTINITIALIZED;
 }
