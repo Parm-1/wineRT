@@ -19,6 +19,7 @@
 
 #include "initguid.h"
 #include "private.h"
+#include "appmodel.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(locale);
 
@@ -1087,7 +1088,17 @@ static HRESULT STDMETHODCALLTYPE application_languages_statics_get_Languages(
 static HRESULT STDMETHODCALLTYPE application_languages_statics_get_ManifestLanguages(
         IApplicationLanguagesStatics *iface, IVectorView_HSTRING **value)
 {
-    FIXME("iface %p, value %p stub!\n", iface, value);
+    UINT32 length = 0;
+    LONG status;
+
+    TRACE("iface %p, value %p.\n", iface, value);
+
+    if (!value) return E_POINTER;
+    *value = NULL;
+    status = GetCurrentPackagePath(&length, NULL);
+    if (status != ERROR_INSUFFICIENT_BUFFER) return HRESULT_FROM_WIN32(status);
+
+    FIXME("Package manifest languages are not implemented.\n");
     return E_NOTIMPL;
 }
 

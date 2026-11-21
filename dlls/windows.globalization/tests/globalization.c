@@ -462,6 +462,12 @@ static void test_ApplicationLanguages(void)
     hr = IActivationFactory_QueryInterface( factory, &IID_IApplicationLanguagesStatics, (void **)&application_languages_statics );
     ok( hr == S_OK, "got hr %#lx.\n", hr );
 
+    languages = NULL;
+    hr = IApplicationLanguagesStatics_get_ManifestLanguages( application_languages_statics, &languages );
+    ok( hr == HRESULT_FROM_WIN32(APPMODEL_ERROR_NO_PACKAGE), "got hr %#lx.\n", hr );
+    ok( !languages, "got languages %p.\n", languages );
+    if (languages) IVectorView_HSTRING_Release( languages );
+
     hr = IApplicationLanguagesStatics_get_Languages( application_languages_statics, &languages );
     ok( hr == S_OK || broken( hr == 0x80073d54 ) /* Win8 */, "got hr %#lx.\n", hr );
     if (FAILED( hr ))
