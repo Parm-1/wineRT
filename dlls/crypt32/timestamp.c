@@ -236,19 +236,11 @@ static BOOL timestamp_check_digest(const struct timestamp_digest *digest, const 
            timestamp_error(error);
 }
 
-static BOOL timestamp_read_cert_id(CRYPT_DATA_BLOB encoded, BOOL v2, struct timestamp_cert_id *id)
+static BOOL timestamp_read_cert_id_entry(CRYPT_DATA_BLOB entry, BOOL v2, struct timestamp_cert_id *id)
 {
-    CRYPT_DATA_BLOB list, entry, alg, oid, issuer_serial, names, name, serial;
+    CRYPT_DATA_BLOB alg, oid, issuer_serial, names, name, serial;
     DWORD size;
 
-    if (!timestamp_unwrap_der(encoded, ASN_SEQUENCEOF, &encoded) ||
-        !timestamp_take_der(&encoded, ASN_SEQUENCEOF, NULL, &list) ||
-        !timestamp_take_der(&list, ASN_SEQUENCEOF, NULL, &entry))
-        return FALSE;
-
-    /* Only one ESS certificate ID is supported. Further IDs and policies
-     * constrain validation paths, which this verifier does not evaluate. */
-    if (encoded.cbData || list.cbData) return timestamp_error(ERROR_NOT_SUPPORTED);
     id->digest = &timestamp_digests[v2 ? TIMESTAMP_SHA256 : TIMESTAMP_SHA1];
     if (v2 && entry.cbData && entry.pbData[0] == ASN_SEQUENCEOF)
     {
@@ -271,6 +263,36 @@ static BOOL timestamp_read_cert_id(CRYPT_DATA_BLOB encoded, BOOL v2, struct time
     id->issuer = name;
     return CryptDecodeObjectEx(X509_ASN_ENCODING, X509_INTEGER, serial.pbData, serial.cbData,
                                CRYPT_DECODE_ALLOC_FLAG, NULL, &id->serial, &size);
+}
+
+static BOOL timestamp_read_cert_id(CRYPT_DATA_BLOB encoded, BOOL v2, struct timestamp_cert_id *id)
+{
+    CRYPT_DATA_BLOB list, entry;
+    struct timestamp_cert_id additional;
+
+    if (!timestamp_unwrap_der(encoded, ASN_SEQUENCEOF, &encoded) ||
+        !timestamp_take_der(&encoded, ASN_SEQUENCEOF, NULL, &list) ||
+        !timestamp_take_der(&list, ASN_SEQUENCEOF, NULL, &entry))
+        return FALSE;
+
+    /* The first ESSCertID binds the signer for this signature check. Later
+     * IDs constrain path or authorization validation; this API returns the
+     * signer and supporting store but leaves trust validation to the caller.
+     * Parse later IDs without treating them as additional signer certificates. */
+    if (encoded.cbData) return timestamp_error(ERROR_NOT_SUPPORTED);
+    if (!timestamp_read_cert_id_entry(entry, v2, id)) return FALSE;
+    while (list.cbData)
+    {
+        memset(&additional, 0, sizeof(additional));
+        if (!timestamp_take_der(&list, ASN_SEQUENCEOF, NULL, &entry) ||
+            !timestamp_read_cert_id_entry(entry, v2, &additional))
+        {
+            LocalFree(additional.serial);
+            return FALSE;
+        }
+        LocalFree(additional.serial);
+    }
+    return TRUE;
 }
 
 static BOOL timestamp_check_attrs(const struct timestamp_token *token, const CRYPT_ATTRIBUTES *attrs,
