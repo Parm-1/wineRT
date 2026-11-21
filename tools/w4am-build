@@ -18,10 +18,17 @@ fi
 source_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
 output_dir=$(realpath -m -- "$1")
 jobs=${2:-2}
-case "$jobs" in ''|*[!0-9]*) echo "JOBS must be a positive integer" >&2; exit 2;; esac
-if [ "$jobs" -eq 0 ]; then
-    echo "JOBS must be a positive integer" >&2
+case "$jobs" in ''|*[!0-9]*) jobs=0;; esac
+# The inner build passes the value to GNU make, which stores it in an int.
+if ! [ "$jobs" -gt 0 ] 2>/dev/null || ! [ "$jobs" -le 2147483647 ]; then
+    echo "JOBS must be an integer from 1 to 2147483647" >&2
     exit 2
+fi
+if ! "$host_sdk"; then
+    case "$output_dir" in *:*)
+        echo "Podman bind-mount paths cannot contain a colon" >&2
+        exit 2
+    esac
 fi
 case "$output_dir/" in "$source_dir/"*)
     echo "Output must be outside the source checkout" >&2; exit 2;;
