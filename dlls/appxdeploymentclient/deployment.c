@@ -1222,6 +1222,20 @@ static BOOL same_package_record( const struct wine_package_data *left, const str
     return left->size == right->size && !memcmp( left, right, left->size );
 }
 
+/* A loose V3 retry may describe the same registration written before
+ * manifest filenames were recorded. Retry using the existing bytes and
+ * leave addition of the filename to a fresh registration. */
+static BOOL matches_legacy_v3_record( const struct wine_package_data *data, const struct wine_package_data *old )
+{
+    const SIZE_T payload = offsetof(struct wine_package_data, size) + sizeof(data->size);
+    const WCHAR *filename;
+
+    if (data->format != WINE_PACKAGE_DATA_VERSION_3 || old->format != WINE_PACKAGE_DATA_VERSION_3 ||
+        wine_package_manifest_filename( old ) || !(filename = wine_package_manifest_filename( data )) ||
+        old->size != (const BYTE *)filename - (const BYTE *)data) return FALSE;
+    return !memcmp( (const BYTE *)data + payload, (const BYTE *)old + payload, old->size - payload );
+}
+
 static BOOL package_may_depend_on( const struct wine_package_data *package, const struct wine_package_data *framework )
 {
     const struct wine_package_dependency *dependencies;
@@ -1529,6 +1543,7 @@ static HRESULT register_package( HKEY user, const WCHAR *name, const struct wine
             hr = HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
             goto done;
         }
+        if (matches_legacy_v3_record( data, old )) data = old;
         if (old->format != data->format ||
             (wine_package_has_dependency_table( data ) && !same_package_record( data, old )))
         {
