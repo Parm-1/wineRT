@@ -37,7 +37,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(crypt);
 
 struct timestamp_token
 {
-    CRYPT_DATA_BLOB signed_data, info, digest_algorithm, signer_digest, signature_algorithm, attrs;
+    CRYPT_DATA_BLOB signed_data, info, digest_algorithm, signer_digest, signature_algorithm, attrs, certificates;
 };
 
 struct timestamp_digest
@@ -165,7 +165,7 @@ static BOOL timestamp_read_token(CRYPT_DATA_BLOB encoded, struct timestamp_token
         return FALSE;
 
     if (data.cbData && data.pbData[0] == ASN_CONSTRUCTED_CONTEXT(0) &&
-        !timestamp_take_der(&data, ASN_CONSTRUCTED_CONTEXT(0), NULL, NULL))
+        !timestamp_take_der(&data, ASN_CONSTRUCTED_CONTEXT(0), NULL, &token->certificates))
         return FALSE;
     if (data.cbData && data.pbData[0] == ASN_CONSTRUCTED_CONTEXT(1) &&
         !timestamp_take_der(&data, ASN_CONSTRUCTED_CONTEXT(1), NULL, NULL))
@@ -381,6 +381,41 @@ static PCCERT_CONTEXT timestamp_find_signer(HCERTSTORE store, const CERT_ID *sig
     return NULL;
 }
 
+static HCERTSTORE timestamp_open_certificate_store(const CRYPT_DATA_BLOB *certificates)
+{
+    CRYPT_DATA_BLOB set = *certificates, encoded;
+    HCERTSTORE store;
+    BYTE tag;
+    DWORD error;
+
+    if (!(store = CertOpenStore(CERT_STORE_PROV_MEMORY, X509_ASN_ENCODING, 0, 0, NULL))) return NULL;
+    while (set.cbData)
+    {
+        tag = set.pbData[0];
+        if (!timestamp_take_der(&set, tag, &encoded, NULL)) goto error;
+        if (tag == ASN_SEQUENCEOF)
+        {
+            if (!CertAddEncodedCertificateToStore(store, X509_ASN_ENCODING, encoded.pbData,
+                                                  encoded.cbData, CERT_STORE_ADD_ALWAYS, NULL))
+                goto error;
+        }
+        else if (tag < ASN_CONSTRUCTED_CONTEXT(0) || tag > ASN_CONSTRUCTED_CONTEXT(3))
+        {
+            timestamp_error(CRYPT_E_ASN1_CORRUPT);
+            goto error;
+        }
+        /* Attribute and other CertificateChoices are not X.509 signer
+         * certificates. The original token remains available to the caller. */
+    }
+    return store;
+
+error:
+    error = GetLastError();
+    CertCloseStore(store, 0);
+    SetLastError(error);
+    return NULL;
+}
+
 
 static BOOL timestamp_null_parameters(const CRYPT_DATA_BLOB *parameters)
 {
@@ -504,7 +539,7 @@ BOOL WINAPI CryptVerifyTimeStampSignature(const BYTE *encoded, DWORD encoded_siz
     }
     if (!timestamp_check_attrs(&token, &signer->AuthAttrs, digest, ids)) goto done;
 
-    if (!(store = CertOpenStore(CERT_STORE_PROV_MSG, X509_ASN_ENCODING, 0, 0, msg))) goto done;
+    if (!(store = timestamp_open_certificate_store(&token.certificates))) goto done;
     cert = timestamp_find_signer(store, &signer->SignerId, ids);
     if (!cert && GetLastError() == (DWORD)CRYPT_E_NOT_FOUND && additional_store)
         cert = timestamp_find_signer(additional_store, &signer->SignerId, ids);
