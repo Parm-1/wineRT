@@ -31,6 +31,7 @@ enum appx_compression
 /* The open slot answers this request without creating a catalogue. An older
  * backend rejects the null archive address before dereferencing it. */
 #define APPX_ARCHIVE_UNIX_ABI 1
+#define APPX_PACKAGE_ARCHIVE_UNIX_ABI 2
 
 enum archive_unix_call
 {
@@ -41,6 +42,7 @@ enum archive_unix_call
     archive_unix_read_stored_entry,
     archive_unix_get_member_name,
     archive_unix_get_member_span,
+    archive_unix_open_package,
     archive_unix_count
 };
 
@@ -97,7 +99,7 @@ struct appx_opc_member
     BOOL bound; /* Outer bundle package binding. */
 };
 
-struct appx_bundle_file
+struct appx_file_data
 {
     const WCHAR *name;
     WCHAR *media_type;
@@ -110,7 +112,7 @@ struct appx_bundle_view
 {
     IAppxBundleManifestReader *manifest;
     IAppxBlockMapReader *block_map;
-    struct appx_bundle_file manifest_file, block_map_file, *payloads;
+    struct appx_file_data manifest_file, block_map_file, *payloads;
     ULONG payload_count;
 };
 
@@ -128,7 +130,7 @@ HRESULT appx_archive_match_child(const struct appx_archive *archive, const WCHAR
 /* Keep the parent open until the child catalogue has been closed. */
 HRESULT appx_archive_open_child(const struct appx_archive *parent, const WCHAR *name,
                                 const struct appx_archive_range *range, struct appx_archive *child);
-HRESULT appx_archive_read_child_part(const struct appx_archive *child, enum appx_part_role role,
+HRESULT appx_archive_read_package_part(const struct appx_archive *archive, enum appx_part_role role,
                                      SIZE_T limit, BYTE **data, SIZE_T *length, UINT *header_size);
 /* The parent must remain open throughout the synchronous call. The callback
  * borrows the child and its inventory only for the duration of the callback. */
@@ -148,6 +150,10 @@ HRESULT appx_archive_validate_bundle_with_map(const struct appx_archive *archive
  * Its payload spans borrow the held archive. */
 HRESULT appx_archive_validate_public_bundle(const struct appx_archive *archive, UINT limit,
                                             struct appx_bundle_view *view);
+HRESULT appx_archive_get_package_manifest(const struct appx_archive *archive, UINT limit,
+                                          struct appx_file_data *file, BYTE **xml);
+HRESULT appx_file_create(IUnknown *owner, const struct appx_file_data *desc, BOOL eof_success, IAppxFile **out);
+HRESULT appx_package_reader_create(unixlib_handle_t unixlib, IStream *input, IAppxPackageReader **out);
 void appx_bundle_view_clear(struct appx_bundle_view *view);
 HRESULT appx_bundle_reader_create(unixlib_handle_t unixlib, IStream *input, IAppxBundleReader **out);
 struct bundle_manifest;
@@ -155,6 +161,7 @@ HRESULT appx_archive_check_bundle_parts(const struct appx_archive *archive, cons
                                         const BYTE *types, UINT types_length);
 
 HRESULT appx_archive_open(unixlib_handle_t unixlib, IStream *input, SIZE_T limit, struct appx_archive *archive);
+HRESULT appx_archive_open_package(unixlib_handle_t unixlib, IStream *input, SIZE_T limit, struct appx_archive *archive);
 void appx_archive_close(struct appx_archive *archive);
 /* Pass both child arguments for a nested manifest, or neither for the bundle manifest. */
 HRESULT appx_archive_read_manifest(const struct appx_archive *archive, LPCWSTR child_name,

@@ -71,18 +71,38 @@ static BOOL matches_legacy(UINT32 field, UINT32 sentinel, UINT64 actual)
     return field == sentinel || field == actual;
 }
 
-/* APPNOTE 4.3.14-16. Only accept a terminal, comment-free EOCD and
- * its immediately preceding fixed ZIP64 records when applicable. */
-static BOOL read_envelope(const BYTE *data, UINT64 size, struct zip_envelope *envelope)
+/* The two-byte comment length bounds the search for a terminal ZIP end
+ * record. A present but incomplete or inconsistent record is corrupt. */
+static NTSTATUS find_package_end_record(const BYTE *data, UINT64 size, UINT64 *trailer)
 {
-    const BYTE *end, *locator, *end64;
-    UINT64 legacy_offset, legacy_size, directory_size, trailer;
+    UINT64 offset, start = size - min(size, END_RECORD_SIZE + UINT16_MAX);
+    BOOL found_signature = FALSE;
+
+    if (size < sizeof(UINT32)) return STATUS_NOT_FOUND;
+    for (offset = size - sizeof(UINT32);; --offset)
+    {
+        if (read_u32(data + offset) == END_RECORD_SIGNATURE)
+        {
+            found_signature = TRUE;
+            if (size - offset >= END_RECORD_SIZE && read_u16(data + offset + 20) == size - offset - END_RECORD_SIZE)
+            {
+                *trailer = offset;
+                return STATUS_SUCCESS;
+            }
+        }
+        if (offset == start) break;
+    }
+    return found_signature ? STATUS_FILE_CORRUPT_ERROR : STATUS_NOT_FOUND;
+}
+
+/* APPNOTE 4.3.14-16. The confirmed end record starts at trailer. Read its
+ * immediately preceding fixed ZIP64 records when applicable. */
+static BOOL read_envelope(const BYTE *data, UINT64 trailer, struct zip_envelope *envelope)
+{
+    const BYTE *end = data + trailer, *locator, *end64;
+    UINT64 legacy_offset, legacy_size, directory_size;
     UINT16 disk, directory_disk, disk_count, count;
 
-    if (size < END_RECORD_SIZE) return FALSE;
-    trailer = size - END_RECORD_SIZE;
-    end = data + trailer;
-    if (read_u32(end) != END_RECORD_SIGNATURE || read_u16(end + 20)) return FALSE;
     disk = read_u16(end + 4);
     directory_disk = read_u16(end + 6);
     disk_count = read_u16(end + 8);
@@ -279,11 +299,11 @@ static void close_zip(void *zip, void *stream)
     mz_stream_mem_delete(&stream);
 }
 
-static NTSTATUS create_catalogue(const BYTE *data, UINT64 size, struct zip_catalogue **out)
+static NTSTATUS create_catalogue(const BYTE *data, UINT64 size, BOOL package, struct zip_catalogue **out)
 {
     struct zip_catalogue *catalogue = NULL;
     struct zip_envelope envelope;
-    UINT64 entries, position;
+    UINT64 entries, position, trailer;
     UINT32 disk;
     size_t i;
     int result;
@@ -292,7 +312,19 @@ static NTSTATUS create_catalogue(const BYTE *data, UINT64 size, struct zip_catal
 
     *out = NULL;
     if (!data || !size || size > INT32_MAX) return STATUS_INVALID_PARAMETER;
-    if (!read_envelope(data, size, &envelope)) return STATUS_FILE_CORRUPT_ERROR;
+    if (package)
+    {
+        if ((status = find_package_end_record(data, size, &trailer))) return status;
+    }
+    else
+    {
+        if (size < END_RECORD_SIZE) return STATUS_FILE_CORRUPT_ERROR;
+        trailer = size - END_RECORD_SIZE;
+        if (read_u32(data + trailer) != END_RECORD_SIGNATURE || read_u16(data + trailer + 20))
+            return STATUS_FILE_CORRUPT_ERROR;
+    }
+    if (!read_envelope(data, trailer, &envelope)) return STATUS_FILE_CORRUPT_ERROR;
+    status = STATUS_NO_MEMORY;
     if (!(stream = mz_stream_mem_create()) || !(zip = mz_zip_create())) goto failed;
     mz_stream_mem_set_buffer(stream, (void *)data, size);
     if ((result = mz_stream_open(stream, NULL, MZ_OPEN_MODE_READ)) != MZ_OK ||
@@ -395,18 +427,29 @@ done:
     return status;
 }
 
-static NTSTATUS open_archive(void *params)
+static NTSTATUS open_catalogue(struct archive_request *args, BOOL package)
 {
-    struct archive_request *args = params;
     struct zip_catalogue *catalogue;
     NTSTATUS status;
 
-    if (!args->input && args->input_size == APPX_ARCHIVE_UNIX_ABI) return STATUS_SUCCESS;
-
-    status = create_catalogue((const BYTE *)(ULONG_PTR)args->input, args->input_size, &catalogue);
+    status = create_catalogue((const BYTE *)(ULONG_PTR)args->input, args->input_size, package, &catalogue);
     args->catalogue = (ULONG_PTR)catalogue;
     args->size = catalogue ? catalogue->count : 0;
     return status;
+}
+
+static NTSTATUS open_archive(void *params)
+{
+    struct archive_request *args = params;
+
+    if (!args->input && (args->input_size == APPX_ARCHIVE_UNIX_ABI ||
+                        args->input_size == APPX_PACKAGE_ARCHIVE_UNIX_ABI)) return STATUS_SUCCESS;
+    return open_catalogue(args, FALSE);
+}
+
+static NTSTATUS open_package_archive(void *params)
+{
+    return open_catalogue(params, TRUE);
 }
 
 static NTSTATUS close_archive(void *params)
@@ -511,6 +554,7 @@ const unixlib_entry_t __wine_unix_call_funcs[] =
     read_stored_archive_entry,
     get_member_name,
     get_member_span,
+    open_package_archive,
 };
 C_ASSERT(ARRAY_SIZE(__wine_unix_call_funcs) == archive_unix_count);
 C_ASSERT(sizeof(struct archive_request) == 9 * sizeof(UINT64));
@@ -526,6 +570,7 @@ const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
     read_stored_archive_entry,
     get_member_name,
     get_member_span,
+    open_package_archive,
 };
 C_ASSERT(ARRAY_SIZE(__wine_unix_call_wow64_funcs) == archive_unix_count);
 #endif

@@ -12,7 +12,9 @@ SOURCES = \
 	blockmap.c \
 	bundle.c \
 	bundle_reader.c \
+	file.c \
 	footprint.c \
 	main.c \
 	manifest.c \
+	package_reader.c \
 	stream.c

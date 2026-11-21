@@ -8,8 +8,9 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(appxpackaging);
 
-static LONG module_refs, factory_refs, class_refs;
+static LONG module_refs, factory_refs, package_factory_refs, class_refs;
 static unixlib_handle_t archive_unixlib;
+static BOOL package_archive_supported;
 
 BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, void *reserved)
 {
@@ -19,7 +20,11 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, void *reserved)
     {
         DisableThreadLibraryCalls(instance);
         if (!__wine_init_unix_call() && __wine_unixlib_handle && !WINE_UNIX_CALL(archive_unix_open, &probe))
+        {
             archive_unixlib = __wine_unixlib_handle;
+            probe.input_size = APPX_PACKAGE_ARCHIVE_UNIX_ABI;
+            package_archive_supported = !WINE_UNIX_CALL(archive_unix_open, &probe);
+        }
     }
     return TRUE;
 }
@@ -105,6 +110,92 @@ static const IAppxBundleFactoryVtbl bundle_factory_vtbl =
 
 static IAppxBundleFactory bundle_factory = {&bundle_factory_vtbl};
 
+static HRESULT WINAPI package_factory_QueryInterface(IAppxFactory *iface, REFIID iid, void **out)
+{
+    return appx_query_interface((IUnknown *)iface, iid, &IID_IAppxFactory, out);
+}
+
+static ULONG WINAPI package_factory_AddRef(IAppxFactory *iface)
+{
+    appx_object_addref();
+    return InterlockedIncrement(&package_factory_refs);
+}
+
+static ULONG WINAPI package_factory_Release(IAppxFactory *iface)
+{
+    ULONG ref = InterlockedDecrement(&package_factory_refs);
+
+    appx_object_release();
+    return ref;
+}
+
+static HRESULT WINAPI package_factory_CreatePackageWriter(IAppxFactory *iface, IStream *stream,
+                                                           APPX_PACKAGE_SETTINGS *settings, IAppxPackageWriter **out)
+{
+    FIXME("iface %p, stream %p, settings %p, out %p stub.\n", iface, stream, settings, out);
+    if (!out) return E_POINTER;
+    *out = NULL;
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI package_factory_CreatePackageReader(IAppxFactory *iface, IStream *stream,
+                                                           IAppxPackageReader **out)
+{
+    TRACE("iface %p, stream %p, out %p.\n", iface, stream, out);
+    if (!out) return E_POINTER;
+    *out = NULL;
+    if (!stream) return E_INVALIDARG;
+    if (!package_archive_supported) return E_NOTIMPL;
+    return appx_package_reader_create(archive_unixlib, stream, out);
+}
+
+static HRESULT WINAPI package_factory_CreateManifestReader(IAppxFactory *iface, IStream *stream,
+                                                            IAppxManifestReader **out)
+{
+    FIXME("iface %p, stream %p, out %p stub.\n", iface, stream, out);
+    if (!out) return E_POINTER;
+    *out = NULL;
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI package_factory_CreateBlockMapReader(IAppxFactory *iface, IStream *stream,
+                                                            IAppxBlockMapReader **out)
+{
+    FIXME("iface %p, stream %p, out %p stub.\n", iface, stream, out);
+    if (!out) return E_POINTER;
+    *out = NULL;
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI package_factory_CreateValidatedBlockMapReader(IAppxFactory *iface, IStream *stream,
+                                                                     LPCWSTR signature, IAppxBlockMapReader **out)
+{
+    FIXME("iface %p, stream %p, signature %s, out %p stub.\n", iface, stream, debugstr_w(signature), out);
+    if (!out) return E_POINTER;
+    *out = NULL;
+    return E_NOTIMPL;
+}
+
+static const IAppxFactoryVtbl package_factory_vtbl =
+{
+    package_factory_QueryInterface,
+    package_factory_AddRef,
+    package_factory_Release,
+    package_factory_CreatePackageWriter,
+    package_factory_CreatePackageReader,
+    package_factory_CreateManifestReader,
+    package_factory_CreateBlockMapReader,
+    package_factory_CreateValidatedBlockMapReader,
+};
+
+static IAppxFactory package_factory = {&package_factory_vtbl};
+
+struct class_factory
+{
+    IClassFactory IClassFactory_iface;
+    IUnknown *factory;
+};
+
 static HRESULT WINAPI class_factory_QueryInterface(IClassFactory *iface, REFIID iid, void **out)
 {
     if (!out) return E_POINTER;
@@ -131,10 +222,12 @@ static ULONG WINAPI class_factory_Release(IClassFactory *iface)
 
 static HRESULT WINAPI class_factory_CreateInstance(IClassFactory *iface, IUnknown *outer, REFIID iid, void **out)
 {
+    struct class_factory *factory = CONTAINING_RECORD(iface, struct class_factory, IClassFactory_iface);
+
     if (!out) return E_POINTER;
     *out = NULL;
     if (outer) return CLASS_E_NOAGGREGATION;
-    return IAppxBundleFactory_QueryInterface(&bundle_factory, iid, out);
+    return IUnknown_QueryInterface(factory->factory, iid, out);
 }
 
 static HRESULT WINAPI class_factory_LockServer(IClassFactory *iface, BOOL lock)
@@ -153,13 +246,17 @@ static const IClassFactoryVtbl class_factory_vtbl =
     class_factory_LockServer,
 };
 
-static IClassFactory class_factory = {&class_factory_vtbl};
+static struct class_factory bundle_class = {{&class_factory_vtbl}, (IUnknown *)&bundle_factory};
+static struct class_factory package_class = {{&class_factory_vtbl}, (IUnknown *)&package_factory};
 
 HRESULT WINAPI DllGetClassObject(REFCLSID clsid, REFIID iid, void **out)
 {
     TRACE("clsid %s, iid %s, out %p.\n", debugstr_guid(clsid), debugstr_guid(iid), out);
     if (!out) return E_POINTER;
     *out = NULL;
-    if (!IsEqualGUID(clsid, &CLSID_AppxBundleFactory)) return CLASS_E_CLASSNOTAVAILABLE;
-    return IClassFactory_QueryInterface(&class_factory, iid, out);
+    if (IsEqualGUID(clsid, &CLSID_AppxBundleFactory))
+        return IClassFactory_QueryInterface(&bundle_class.IClassFactory_iface, iid, out);
+    if (IsEqualGUID(clsid, &CLSID_AppxFactory))
+        return IClassFactory_QueryInterface(&package_class.IClassFactory_iface, iid, out);
+    return CLASS_E_CLASSNOTAVAILABLE;
 }

@@ -14,6 +14,7 @@ struct bundle_stream
     SRWLOCK lock;
     UINT64 position;
     LONG ref;
+    BOOL eof_success;
 };
 
 static struct bundle_stream *impl_from_IStream(IStream *iface)
@@ -57,9 +58,11 @@ static HRESULT WINAPI stream_Read(IStream *iface, void *data, ULONG size, ULONG 
 {
     struct bundle_stream *stream = impl_from_IStream(iface);
     ULONG read = 0;
+    BOOL at_eof;
 
     if (!data && size) return STG_E_INVALIDPOINTER;
     AcquireSRWLockExclusive(&stream->lock);
+    at_eof = stream->position == stream->size;
     if (size && stream->position < stream->size)
     {
         read = min(size, stream->size - stream->position);
@@ -68,7 +71,7 @@ static HRESULT WINAPI stream_Read(IStream *iface, void *data, ULONG size, ULONG 
     }
     ReleaseSRWLockExclusive(&stream->lock);
     if (out) *out = read;
-    return read == size ? S_OK : S_FALSE;
+    return read == size || (stream->eof_success && at_eof) ? S_OK : S_FALSE;
 }
 
 static HRESULT WINAPI stream_Write(IStream *iface, const void *data, ULONG size, ULONG *written)
@@ -177,13 +180,15 @@ static HRESULT WINAPI stream_Stat(IStream *iface, STATSTG *stat, DWORD flags)
     return S_OK;
 }
 
+static HRESULT stream_create(IUnknown *owner, const BYTE *data, SIZE_T size, BOOL eof_success, IStream **out);
+
 static HRESULT WINAPI stream_Clone(IStream *iface, IStream **out)
 {
     struct bundle_stream *stream = impl_from_IStream(iface);
     HRESULT hr;
 
     if (!out) return STG_E_INVALIDPOINTER;
-    if (FAILED(hr = appx_readonly_stream_create(stream->owner, stream->data, stream->size, out))) return hr;
+    if (FAILED(hr = stream_create(stream->owner, stream->data, stream->size, stream->eof_success, out))) return hr;
     AcquireSRWLockShared(&stream->lock);
     impl_from_IStream(*out)->position = stream->position;
     ReleaseSRWLockShared(&stream->lock);
@@ -208,7 +213,7 @@ static const IStreamVtbl stream_vtbl =
     stream_Clone,
 };
 
-HRESULT appx_readonly_stream_create(IUnknown *owner, const BYTE *data, SIZE_T size, IStream **out)
+static HRESULT stream_create(IUnknown *owner, const BYTE *data, SIZE_T size, BOOL eof_success, IStream **out)
 {
     struct bundle_stream *stream;
 
@@ -220,10 +225,22 @@ HRESULT appx_readonly_stream_create(IUnknown *owner, const BYTE *data, SIZE_T si
     stream->data = data;
     stream->size = size;
     stream->ref = 1;
+    stream->eof_success = eof_success;
     InitializeSRWLock(&stream->lock);
     IUnknown_AddRef(owner);
     *out = &stream->IStream_iface;
     return S_OK;
+}
+
+HRESULT appx_readonly_stream_create(IUnknown *owner, const BYTE *data, SIZE_T size, IStream **out)
+{
+    return stream_create(owner, data, size, FALSE, out);
+}
+
+HRESULT appx_package_stream_create(IUnknown *owner, const BYTE *data, SIZE_T size, IStream **out)
+{
+    /* Package manifest streams return success with zero bytes at EOF. */
+    return stream_create(owner, data, size, TRUE, out);
 }
 
 HRESULT bundle_stream_create(struct bundle_manifest *bundle, IStream **out)

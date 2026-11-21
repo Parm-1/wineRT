@@ -62,6 +62,7 @@ HRESULT appx_copy_string(const WCHAR *text, WCHAR **out);
 HRESULT appx_query_interface(IUnknown *iface, REFIID iid, REFIID interface_iid, void **out);
 HRESULT appx_enum_advance(LONG *current, ULONG total, BOOL *out);
 HRESULT appx_readonly_stream_create(IUnknown *owner, const BYTE *data, SIZE_T size, IStream **out);
+HRESULT appx_package_stream_create(IUnknown *owner, const BYTE *data, SIZE_T size, IStream **out);
 HRESULT bundle_stream_create(struct bundle_manifest *bundle, IStream **out);
 
 #endif

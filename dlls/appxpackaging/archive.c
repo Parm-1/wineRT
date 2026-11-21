@@ -6,17 +6,21 @@
 #undef WIN32_NO_STATUS
 #include "ntstatus.h"
 #include "archive_private.h"
+#include "msopc.h"
 #include <stdint.h>
 
 static HRESULT archive_error(NTSTATUS status);
 
-static HRESULT open_catalogue(unixlib_handle_t unixlib, const BYTE *data, SIZE_T size, UINT64 *catalogue, SIZE_T *count)
+static HRESULT open_catalogue(unixlib_handle_t unixlib, enum archive_unix_call call, const BYTE *data,
+                              SIZE_T size, UINT64 *catalogue, SIZE_T *count)
 {
     struct archive_request args = {.input = (ULONG_PTR)data, .input_size = size};
-    NTSTATUS status = __wine_unix_call(unixlib, archive_unix_open, &args);
+    NTSTATUS status = __wine_unix_call(unixlib, call, &args);
 
     *catalogue = args.catalogue;
     if (count) *count = args.size;
+    if (call == archive_unix_open_package && status == STATUS_NOT_FOUND)
+        return OPC_E_ZIP_MISSING_END_OF_CENTRAL_DIRECTORY;
     return archive_error(status);
 }
 
@@ -27,7 +31,8 @@ static void close_catalogue(unixlib_handle_t unixlib, UINT64 catalogue)
     if (catalogue) __wine_unix_call(unixlib, archive_unix_close, &args);
 }
 
-HRESULT appx_archive_open(unixlib_handle_t unixlib, IStream *input, SIZE_T limit, struct appx_archive *archive)
+static HRESULT open_stream_archive(unixlib_handle_t unixlib, enum archive_unix_call call, IStream *input,
+                                   SIZE_T limit, struct appx_archive *archive)
 {
     LARGE_INTEGER origin = {0};
     STATSTG stat = {0};
@@ -55,7 +60,7 @@ HRESULT appx_archive_open(unixlib_handle_t unixlib, IStream *input, SIZE_T limit
         }
         pos += got;
     }
-    if (FAILED(hr = open_catalogue(unixlib, data, size, &archive->catalogue, &archive->count))) goto failed;
+    if (FAILED(hr = open_catalogue(unixlib, call, data, size, &archive->catalogue, &archive->count))) goto failed;
     archive->data = data;
     archive->size = size;
     archive->unixlib = unixlib;
@@ -64,6 +69,16 @@ HRESULT appx_archive_open(unixlib_handle_t unixlib, IStream *input, SIZE_T limit
 failed:
     free(data);
     return hr;
+}
+
+HRESULT appx_archive_open(unixlib_handle_t unixlib, IStream *input, SIZE_T limit, struct appx_archive *archive)
+{
+    return open_stream_archive(unixlib, archive_unix_open, input, limit, archive);
+}
+
+HRESULT appx_archive_open_package(unixlib_handle_t unixlib, IStream *input, SIZE_T limit, struct appx_archive *archive)
+{
+    return open_stream_archive(unixlib, archive_unix_open_package, input, limit, archive);
 }
 
 void appx_archive_close(struct appx_archive *archive)
@@ -124,7 +139,7 @@ HRESULT appx_archive_open_child(const struct appx_archive *parent, const WCHAR *
     if (!parent->unixlib) return E_NOTIMPL;
     if (!parent->data) return E_INVALIDARG;
     if (FAILED(hr = appx_archive_match_child(parent, name, range))) return hr;
-    if (FAILED(hr = open_catalogue(parent->unixlib, parent->data + range->offset, range->size,
+    if (FAILED(hr = open_catalogue(parent->unixlib, archive_unix_open, parent->data + range->offset, range->size,
                                    &child->catalogue, &child->count))) return hr;
     child->view = parent->data + range->offset;
     child->size = range->size;
@@ -253,7 +268,7 @@ HRESULT appx_archive_read_manifest(const struct appx_archive *archive, LPCWSTR c
     return hr;
 }
 
-HRESULT appx_archive_read_child_part(const struct appx_archive *child, enum appx_part_role role,
+HRESULT appx_archive_read_package_part(const struct appx_archive *archive, enum appx_part_role role,
                                      SIZE_T limit, BYTE **data, SIZE_T *length, UINT *header_size)
 {
     static const char *const names[] =
@@ -268,8 +283,8 @@ HRESULT appx_archive_read_child_part(const struct appx_archive *child, enum appx
     *length = 0;
     if (header_size) *header_size = 0;
     if ((unsigned int)role >= ARRAY_SIZE(names) || !names[role]) return E_INVALIDARG;
-    if (!child->unixlib) return E_NOTIMPL;
-    hr = read_archive_part(child->unixlib, archive_unix_read_entry, child->catalogue,
+    if (!archive->unixlib) return E_NOTIMPL;
+    hr = read_archive_part(archive->unixlib, archive_unix_read_entry, archive->catalogue,
                            names[role], limit, data, length, header_size);
     return hr == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) ? APPX_E_MISSING_REQUIRED_FILE : hr;
 }
