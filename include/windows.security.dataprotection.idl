@@ -1,0 +1,183 @@
+/*
+ * Copyright 2026 W4AM contributors
+ *
+ * SPDX-License-Identifier: LGPL-2.1-or-later
+ */
+
+#ifdef __WIDL__
+#pragma winrt ns_prefix
+#endif
+
+import "inspectable.idl";
+import "eventtoken.idl";
+import "windowscontracts.idl";
+import "windows.foundation.idl";
+import "windows.storage.idl";
+import "windows.storage.streams.idl";
+import "windows.system.idl";
+
+namespace Windows.Security.DataProtection {
+    typedef enum UserDataAvailability UserDataAvailability;
+    typedef enum UserDataBufferUnprotectStatus UserDataBufferUnprotectStatus;
+    typedef enum UserDataStorageItemProtectionStatus UserDataStorageItemProtectionStatus;
+
+    interface IUserDataAvailabilityStateChangedEventArgs;
+    interface IUserDataBufferUnprotectResult;
+    interface IUserDataProtectionManager;
+    interface IUserDataProtectionManagerStatics;
+    interface IUserDataStorageItemProtectionInfo;
+
+    runtimeclass UserDataAvailabilityStateChangedEventArgs;
+    runtimeclass UserDataBufferUnprotectResult;
+    runtimeclass UserDataProtectionManager;
+    runtimeclass UserDataStorageItemProtectionInfo;
+
+    declare {
+        interface Windows.Foundation.AsyncOperationCompletedHandler<Windows.Security.DataProtection.UserDataBufferUnprotectResult *>;
+        interface Windows.Foundation.IAsyncOperation<Windows.Security.DataProtection.UserDataBufferUnprotectResult *>;
+        interface Windows.Foundation.AsyncOperationCompletedHandler<Windows.Security.DataProtection.UserDataStorageItemProtectionInfo *>;
+        interface Windows.Foundation.IAsyncOperation<Windows.Security.DataProtection.UserDataStorageItemProtectionInfo *>;
+        interface Windows.Foundation.AsyncOperationCompletedHandler<Windows.Security.DataProtection.UserDataStorageItemProtectionStatus>;
+        interface Windows.Foundation.IAsyncOperation<Windows.Security.DataProtection.UserDataStorageItemProtectionStatus>;
+        interface Windows.Foundation.TypedEventHandler<Windows.Security.DataProtection.UserDataProtectionManager *,
+            Windows.Security.DataProtection.UserDataAvailabilityStateChangedEventArgs *>;
+    }
+
+    [contract(Windows.Foundation.UniversalApiContract, 8.0)]
+    enum UserDataAvailability
+    {
+        Always           = 0,
+        AfterFirstUnlock = 1,
+        WhileUnlocked    = 2,
+    };
+
+    [contract(Windows.Foundation.UniversalApiContract, 8.0)]
+    enum UserDataBufferUnprotectStatus
+    {
+        Succeeded   = 0,
+        Unavailable = 1,
+    };
+
+    [contract(Windows.Foundation.UniversalApiContract, 8.0)]
+    enum UserDataStorageItemProtectionStatus
+    {
+        Succeeded       = 0,
+        NotProtectable  = 1,
+        DataUnavailable = 2,
+    };
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 8.0),
+        exclusiveto(Windows.Security.DataProtection.UserDataAvailabilityStateChangedEventArgs),
+        uuid(a76582c9-06a2-4273-a803-834c9f87fbeb)
+    ]
+    interface IUserDataAvailabilityStateChangedEventArgs : IInspectable
+    {
+        HRESULT GetDeferral([out, retval] Windows.Foundation.Deferral **result);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 8.0),
+        exclusiveto(Windows.Security.DataProtection.UserDataBufferUnprotectResult),
+        uuid(8efd0e90-fa9a-46a4-a377-01cebf1e74d8)
+    ]
+    interface IUserDataBufferUnprotectResult : IInspectable
+    {
+        [propget] HRESULT Status([out, retval] Windows.Security.DataProtection.UserDataBufferUnprotectStatus *value);
+        [propget] HRESULT UnprotectedBuffer([out, retval] Windows.Storage.Streams.IBuffer **value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 8.0),
+        exclusiveto(Windows.Security.DataProtection.UserDataProtectionManager),
+        uuid(1f13237d-b42e-4a88-9480-0f240924c876)
+    ]
+    interface IUserDataProtectionManager : IInspectable
+    {
+        HRESULT ProtectStorageItemAsync(
+            [in] Windows.Storage.IStorageItem *item,
+            [in] Windows.Security.DataProtection.UserDataAvailability availability,
+            [out, retval] Windows.Foundation.IAsyncOperation<Windows.Security.DataProtection.UserDataStorageItemProtectionStatus> **operation);
+        HRESULT GetStorageItemProtectionInfoAsync(
+            [in] Windows.Storage.IStorageItem *item,
+            [out, retval] Windows.Foundation.IAsyncOperation<Windows.Security.DataProtection.UserDataStorageItemProtectionInfo *> **operation);
+        HRESULT ProtectBufferAsync(
+            [in] Windows.Storage.Streams.IBuffer *buffer,
+            [in] Windows.Security.DataProtection.UserDataAvailability availability,
+            [out, retval] Windows.Foundation.IAsyncOperation<Windows.Storage.Streams.IBuffer *> **operation);
+        HRESULT UnprotectBufferAsync(
+            [in] Windows.Storage.Streams.IBuffer *buffer,
+            [out, retval] Windows.Foundation.IAsyncOperation<Windows.Security.DataProtection.UserDataBufferUnprotectResult *> **operation);
+        HRESULT IsContinuedDataAvailabilityExpected(
+            [in] Windows.Security.DataProtection.UserDataAvailability availability,
+            [out, retval] boolean *result);
+        [eventadd] HRESULT DataAvailabilityStateChanged(
+            [in] Windows.Foundation.TypedEventHandler<Windows.Security.DataProtection.UserDataProtectionManager *,
+                Windows.Security.DataProtection.UserDataAvailabilityStateChangedEventArgs *> *handler,
+            [out, retval] EventRegistrationToken *token);
+        [eventremove] HRESULT DataAvailabilityStateChanged([in] EventRegistrationToken token);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 8.0),
+        exclusiveto(Windows.Security.DataProtection.UserDataProtectionManager),
+        uuid(977780e8-6dce-4fae-af85-782ac2cf4572)
+    ]
+    interface IUserDataProtectionManagerStatics : IInspectable
+    {
+        HRESULT TryGetDefault([out, retval] Windows.Security.DataProtection.UserDataProtectionManager **result);
+        HRESULT TryGetForUser([in] Windows.System.User *user,
+                              [out, retval] Windows.Security.DataProtection.UserDataProtectionManager **result);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 8.0),
+        exclusiveto(Windows.Security.DataProtection.UserDataStorageItemProtectionInfo),
+        uuid(5b6680f6-e87f-40a1-b19d-a6187a0c662f)
+    ]
+    interface IUserDataStorageItemProtectionInfo : IInspectable
+    {
+        [propget] HRESULT Availability([out, retval] Windows.Security.DataProtection.UserDataAvailability *value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 8.0),
+        marshaling_behavior(agile),
+        threading(both)
+    ]
+    runtimeclass UserDataAvailabilityStateChangedEventArgs
+    {
+        [default] interface Windows.Security.DataProtection.IUserDataAvailabilityStateChangedEventArgs;
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 8.0),
+        marshaling_behavior(agile),
+        threading(both)
+    ]
+    runtimeclass UserDataBufferUnprotectResult
+    {
+        [default] interface Windows.Security.DataProtection.IUserDataBufferUnprotectResult;
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 8.0),
+        marshaling_behavior(agile),
+        static(Windows.Security.DataProtection.IUserDataProtectionManagerStatics, Windows.Foundation.UniversalApiContract, 8.0),
+        threading(both)
+    ]
+    runtimeclass UserDataProtectionManager
+    {
+        [default] interface Windows.Security.DataProtection.IUserDataProtectionManager;
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 8.0),
+        marshaling_behavior(agile),
+        threading(both)
+    ]
+    runtimeclass UserDataStorageItemProtectionInfo
+    {
+        [default] interface Windows.Security.DataProtection.IUserDataStorageItemProtectionInfo;
+    }
+}

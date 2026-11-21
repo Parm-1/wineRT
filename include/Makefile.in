@@ -1088,6 +1088,7 @@ SOURCES = \
 	windows.security.credentials.ui.idl \
 	windows.security.cryptography.core.idl \
 	windows.security.cryptography.idl \
+	windows.security.dataprotection.idl \
 	windows.security.enterprisedata.idl \
 	windows.security.exchangeactivesyncprovisioning.idl \
 	windows.security.isolation.idl \
