@@ -34,21 +34,30 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, void *reserved)
 }
 
 HRESULT WINAPI __wine_create_appx_deployment_reader(IStream *stream, IAppxPackageReader **package,
-                                                   IAppxBundleReader **bundle)
+                                                   IAppxBundleReader **bundle, PCCERT_CONTEXT *signer)
 {
     enum appx_archive_kind kind;
     struct appx_archive archive;
     HRESULT hr;
 
-    if (!package || !bundle) return E_POINTER;
+    if (!package || !bundle || !signer) return E_POINTER;
     *package = NULL;
     *bundle = NULL;
+    *signer = NULL;
     if (!stream) return E_INVALIDARG;
     if (!deployment_archive_supported) return E_NOTIMPL;
     if (FAILED(hr = appx_archive_open_deployment(archive_unixlib, stream, INT_MAX, &archive, &kind))) return hr;
     TRACE("deployment archive kind %s.\n", kind == APPX_ARCHIVE_BUNDLE ? "bundle" : "package");
-    if (kind == APPX_ARCHIVE_BUNDLE) hr = appx_bundle_reader_create_from_archive(&archive, bundle);
-    else hr = appx_package_reader_create_from_archive(&archive, package);
+    if (SUCCEEDED(hr = appx_archive_authenticate(&archive, kind, signer)))
+    {
+        if (kind == APPX_ARCHIVE_BUNDLE) hr = appx_bundle_reader_create_from_archive(&archive, bundle);
+        else hr = appx_package_reader_create_from_archive(&archive, package);
+        if (FAILED(hr))
+        {
+            CertFreeCertificateContext(*signer);
+            *signer = NULL;
+        }
+    }
     appx_archive_close(&archive);
     return hr;
 }

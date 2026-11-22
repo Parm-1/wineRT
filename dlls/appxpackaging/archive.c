@@ -176,6 +176,33 @@ HRESULT appx_archive_get_member_span(const struct appx_archive *archive, SIZE_T 
     return S_OK;
 }
 
+HRESULT appx_archive_get_signature_layout(const struct appx_archive *archive, struct appx_signature_layout *layout)
+{
+    struct archive_signature_request args = {.catalogue = archive->catalogue};
+    const BYTE *data = archive->data ? archive->data : archive->view;
+    NTSTATUS status;
+
+    *layout = (struct appx_signature_layout){0};
+    if (!data || !archive->catalogue) return E_INVALIDARG;
+    status = __wine_unix_call(archive->unixlib, archive_unix_get_signature_layout, &args);
+    if (status) return archive_error(status);
+    if (!args.count || args.count != archive->count ||
+        args.signature_header >= args.directory ||
+        args.directory > args.signature_central ||
+        args.signature_central >= args.directory_end ||
+        args.directory_end > args.legacy_end || args.legacy_end >= archive->size ||
+        (args.zip64_end && (args.directory_end != args.zip64_end || args.zip64_end >= args.legacy_end)) ||
+        (!args.zip64_end && args.directory_end != args.legacy_end))
+        return APPX_E_INVALID_PACKAGING_LAYOUT;
+    *layout = (struct appx_signature_layout)
+    {
+        args.signature_header, args.signature_central,
+        args.directory, args.directory_end,
+        args.zip64_end, args.legacy_end, args.count
+    };
+    return S_OK;
+}
+
 /* The Unix catalogue is immutable. The two calls carry an ordinal and then
  * copy a NUL-terminated name into caller storage, with capacity in WCHARs. */
 HRESULT appx_archive_get_member_name(const struct appx_archive *archive, SIZE_T index, WCHAR **name)
