@@ -3602,11 +3602,11 @@ static void com_cleanup_tlsdata(void)
     if (!tlsdata)
         return;
 
-    tlsdata->detaching = TRUE;
     if (tlsdata->apt)
         apartment_release(tlsdata->apt);
     tlsdata->apt = NULL;
-    apartment_release_implicit_mta(tlsdata);
+    if (tlsdata->implicit_mta_cookie)
+        apartment_decrement_mta_usage(tlsdata->implicit_mta_cookie);
 
     if (tlsdata->errorinfo)
         IErrorInfo_Release(tlsdata->errorinfo);
