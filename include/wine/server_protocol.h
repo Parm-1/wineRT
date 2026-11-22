@@ -1147,6 +1147,7 @@ struct new_process_reply
     char __pad_20[4];
 };
 
+
 #define DESKTOP_APP_POLICY_ENABLE   0x01
 #define DESKTOP_APP_POLICY_DISABLE  0x02
 #define DESKTOP_APP_POLICY_OVERRIDE 0x04
@@ -6450,6 +6451,56 @@ struct describe_appx_file_transaction_reply
 };
 
 
+
+struct create_wait_completion_request
+{
+    struct request_header __header;
+    unsigned int access;
+    /* VARARG(objattr,object_attributes); */
+};
+struct create_wait_completion_reply
+{
+    struct reply_header __header;
+    obj_handle_t handle;
+    char __pad_12[4];
+};
+
+
+
+struct associate_wait_completion_request
+{
+    struct request_header __header;
+    obj_handle_t packet;
+    obj_handle_t completion;
+    obj_handle_t target;
+    apc_param_t  ckey;
+    apc_param_t  cvalue;
+    apc_param_t  information;
+    unsigned int status;
+    char __pad_52[4];
+};
+struct associate_wait_completion_reply
+{
+    struct reply_header __header;
+    int already_signaled;
+    char __pad_12[4];
+};
+
+
+
+struct cancel_wait_completion_request
+{
+    struct request_header __header;
+    obj_handle_t packet;
+    int remove_signaled;
+    char __pad_20[4];
+};
+struct cancel_wait_completion_reply
+{
+    struct reply_header __header;
+};
+
+
 enum request
 {
     REQ_new_process,
@@ -6769,6 +6820,9 @@ enum request
     REQ_execute_appx_file_transaction,
     REQ_rollback_appx_file_transaction,
     REQ_describe_appx_file_transaction,
+    REQ_create_wait_completion,
+    REQ_associate_wait_completion,
+    REQ_cancel_wait_completion,
     REQ_NB_REQUESTS
 };
 
@@ -7093,6 +7147,9 @@ union generic_request
     struct execute_appx_file_transaction_request execute_appx_file_transaction_request;
     struct rollback_appx_file_transaction_request rollback_appx_file_transaction_request;
     struct describe_appx_file_transaction_request describe_appx_file_transaction_request;
+    struct create_wait_completion_request create_wait_completion_request;
+    struct associate_wait_completion_request associate_wait_completion_request;
+    struct cancel_wait_completion_request cancel_wait_completion_request;
 };
 union generic_reply
 {
@@ -7415,8 +7472,11 @@ union generic_reply
     struct execute_appx_file_transaction_reply execute_appx_file_transaction_reply;
     struct rollback_appx_file_transaction_reply rollback_appx_file_transaction_reply;
     struct describe_appx_file_transaction_reply describe_appx_file_transaction_reply;
+    struct create_wait_completion_reply create_wait_completion_reply;
+    struct associate_wait_completion_reply associate_wait_completion_reply;
+    struct cancel_wait_completion_reply cancel_wait_completion_reply;
 };
 
-#define SERVER_PROTOCOL_VERSION 989
+#define SERVER_PROTOCOL_VERSION 990
 
 #endif /* __WINE_WINE_SERVER_PROTOCOL_H */

@@ -3661,6 +3661,39 @@ static void dump_describe_appx_file_transaction_reply( const struct describe_app
     dump_varargs_appx_recovery( ", data=", cur_size );
 }
 
+static void dump_create_wait_completion_request( const struct create_wait_completion_request *req )
+{
+    fprintf( stderr, " access=%08x", req->access );
+    dump_varargs_object_attributes( ", objattr=", cur_size );
+}
+
+static void dump_create_wait_completion_reply( const struct create_wait_completion_reply *req )
+{
+    fprintf( stderr, " handle=%04x", req->handle );
+}
+
+static void dump_associate_wait_completion_request( const struct associate_wait_completion_request *req )
+{
+    fprintf( stderr, " packet=%04x", req->packet );
+    fprintf( stderr, ", completion=%04x", req->completion );
+    fprintf( stderr, ", target=%04x", req->target );
+    dump_uint64( ", ckey=", &req->ckey );
+    dump_uint64( ", cvalue=", &req->cvalue );
+    dump_uint64( ", information=", &req->information );
+    fprintf( stderr, ", status=%08x", req->status );
+}
+
+static void dump_associate_wait_completion_reply( const struct associate_wait_completion_reply *req )
+{
+    fprintf( stderr, " already_signaled=%d", req->already_signaled );
+}
+
+static void dump_cancel_wait_completion_request( const struct cancel_wait_completion_request *req )
+{
+    fprintf( stderr, " packet=%04x", req->packet );
+    fprintf( stderr, ", remove_signaled=%d", req->remove_signaled );
+}
+
 typedef void (*dump_func)( const void *req );
 
 static const dump_func req_dumpers[REQ_NB_REQUESTS] =
@@ -3982,6 +4015,9 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_execute_appx_file_transaction_request,
     (dump_func)dump_rollback_appx_file_transaction_request,
     (dump_func)dump_describe_appx_file_transaction_request,
+    (dump_func)dump_create_wait_completion_request,
+    (dump_func)dump_associate_wait_completion_request,
+    (dump_func)dump_cancel_wait_completion_request,
 };
 
 static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
@@ -4303,6 +4339,9 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_execute_appx_file_transaction_reply,
     (dump_func)dump_rollback_appx_file_transaction_reply,
     (dump_func)dump_describe_appx_file_transaction_reply,
+    (dump_func)dump_create_wait_completion_reply,
+    (dump_func)dump_associate_wait_completion_reply,
+    NULL,
 };
 
 static const char * const req_names[REQ_NB_REQUESTS] =
@@ -4624,6 +4663,9 @@ static const char * const req_names[REQ_NB_REQUESTS] =
     "execute_appx_file_transaction",
     "rollback_appx_file_transaction",
     "describe_appx_file_transaction",
+    "create_wait_completion",
+    "associate_wait_completion",
+    "cancel_wait_completion",
 };
 
 static const struct
@@ -4702,6 +4744,7 @@ static const struct
     { "INVALID_LOCK_SEQUENCE",       STATUS_INVALID_LOCK_SEQUENCE },
     { "INVALID_OWNER",               STATUS_INVALID_OWNER },
     { "INVALID_PARAMETER",           STATUS_INVALID_PARAMETER },
+    { "INVALID_PARAMETER_1",         STATUS_INVALID_PARAMETER_1 },
     { "INVALID_PARAMETER_2",         STATUS_INVALID_PARAMETER_2 },
     { "INVALID_PARAMETER_3",         STATUS_INVALID_PARAMETER_3 },
     { "INVALID_PIPE_STATE",          STATUS_INVALID_PIPE_STATE },

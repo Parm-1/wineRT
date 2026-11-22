@@ -324,6 +324,9 @@ DECL_HANDLER(package_registry_transaction);
 DECL_HANDLER(execute_appx_file_transaction);
 DECL_HANDLER(rollback_appx_file_transaction);
 DECL_HANDLER(describe_appx_file_transaction);
+DECL_HANDLER(create_wait_completion);
+DECL_HANDLER(associate_wait_completion);
+DECL_HANDLER(cancel_wait_completion);
 
 typedef void (*req_handler)( const void *req, void *reply );
 static const req_handler req_handlers[REQ_NB_REQUESTS] =
@@ -645,6 +648,9 @@ static const req_handler req_handlers[REQ_NB_REQUESTS] =
     (req_handler)req_execute_appx_file_transaction,
     (req_handler)req_rollback_appx_file_transaction,
     (req_handler)req_describe_appx_file_transaction,
+    (req_handler)req_create_wait_completion,
+    (req_handler)req_associate_wait_completion,
+    (req_handler)req_cancel_wait_completion,
 };
 
 C_ASSERT( sizeof(abstime_t) == 8 );
@@ -2475,3 +2481,20 @@ C_ASSERT( offsetof(struct describe_appx_file_transaction_reply, has_outside) == 
 C_ASSERT( offsetof(struct describe_appx_file_transaction_reply, path_size) == 28 );
 C_ASSERT( offsetof(struct describe_appx_file_transaction_reply, root_access) == 32 );
 C_ASSERT( sizeof(struct describe_appx_file_transaction_reply) == 40 );
+C_ASSERT( offsetof(struct create_wait_completion_request, access) == 12 );
+C_ASSERT( sizeof(struct create_wait_completion_request) == 16 );
+C_ASSERT( offsetof(struct create_wait_completion_reply, handle) == 8 );
+C_ASSERT( sizeof(struct create_wait_completion_reply) == 16 );
+C_ASSERT( offsetof(struct associate_wait_completion_request, packet) == 12 );
+C_ASSERT( offsetof(struct associate_wait_completion_request, completion) == 16 );
+C_ASSERT( offsetof(struct associate_wait_completion_request, target) == 20 );
+C_ASSERT( offsetof(struct associate_wait_completion_request, ckey) == 24 );
+C_ASSERT( offsetof(struct associate_wait_completion_request, cvalue) == 32 );
+C_ASSERT( offsetof(struct associate_wait_completion_request, information) == 40 );
+C_ASSERT( offsetof(struct associate_wait_completion_request, status) == 48 );
+C_ASSERT( sizeof(struct associate_wait_completion_request) == 56 );
+C_ASSERT( offsetof(struct associate_wait_completion_reply, already_signaled) == 8 );
+C_ASSERT( sizeof(struct associate_wait_completion_reply) == 16 );
+C_ASSERT( offsetof(struct cancel_wait_completion_request, packet) == 12 );
+C_ASSERT( offsetof(struct cancel_wait_completion_request, remove_signaled) == 16 );
+C_ASSERT( sizeof(struct cancel_wait_completion_request) == 24 );

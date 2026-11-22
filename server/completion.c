@@ -50,6 +50,26 @@ struct type_descr completion_type =
     },
 };
 
+static const WCHAR wait_completion_packet_name[] =
+    {'W','a','i','t','C','o','m','p','l','e','t','i','o','n','P','a','c','k','e','t'};
+
+#define WAIT_COMPLETION_PACKET_MODIFY_STATE 0x0001
+#define WAIT_COMPLETION_PACKET_ALL_ACCESS (STANDARD_RIGHTS_REQUIRED | SYNCHRONIZE | 0x0003)
+
+struct type_descr wait_completion_packet_type =
+{
+    { wait_completion_packet_name, sizeof(wait_completion_packet_name) },
+    WAIT_COMPLETION_PACKET_ALL_ACCESS,
+    {
+        STANDARD_RIGHTS_READ | SYNCHRONIZE,
+        STANDARD_RIGHTS_WRITE | WAIT_COMPLETION_PACKET_MODIFY_STATE,
+        STANDARD_RIGHTS_EXECUTE | SYNCHRONIZE,
+        WAIT_COMPLETION_PACKET_ALL_ACCESS
+    },
+};
+
+struct wait_completion_packet;
+
 struct comp_msg
 {
     struct   list queue_entry;
@@ -57,6 +77,7 @@ struct comp_msg
     apc_param_t   cvalue;
     apc_param_t   information;
     unsigned int  status;
+    struct wait_completion_packet *packet;
 };
 
 struct completion_wait
@@ -78,6 +99,78 @@ struct completion
     unsigned int        depth;
     unsigned int        concurrent;
 };
+
+struct wait_completion_packet
+{
+    struct object            obj;
+    struct object_wait_entry wait_entry;
+    struct object           *target;
+    struct completion       *completion;
+    struct comp_msg         *msg; /* reserved while waiting, otherwise owned by the completion queue */
+};
+
+static void wait_completion_packet_dump( struct object *obj, int verbose );
+static bool wait_completion_packet_init( struct object *obj, const void *init_data );
+static void wait_completion_packet_destroy( struct object *obj );
+static int wait_completion_packet_signaled( struct object_wait_entry *entry );
+
+static const struct object_ops wait_completion_packet_ops =
+{
+    .size    = sizeof(struct wait_completion_packet),
+    .type    = &wait_completion_packet_type,
+    .dump    = wait_completion_packet_dump,
+    .init    = wait_completion_packet_init,
+    .destroy = wait_completion_packet_destroy,
+};
+
+static void wait_completion_packet_dump( struct object *obj, int verbose )
+{
+    struct wait_completion_packet *packet = (struct wait_completion_packet *)obj;
+
+    fprintf( stderr, "Wait completion packet target=%p completion=%p queued=%u\n",
+             packet->target, packet->completion, packet->msg && !packet->target );
+}
+
+static bool wait_completion_packet_init( struct object *obj, const void *init_data )
+{
+    struct wait_completion_packet *packet = (struct wait_completion_packet *)obj;
+
+    packet->wait_entry.callback = wait_completion_packet_signaled;
+    list_init( &packet->wait_entry.entry );
+    packet->target = NULL;
+    packet->completion = NULL;
+    packet->msg = NULL;
+    return true;
+}
+
+static void wait_completion_packet_destroy( struct object *obj )
+{
+    struct wait_completion_packet *packet = (struct wait_completion_packet *)obj;
+
+    if (packet->target)
+    {
+        remove_object_wait( &packet->wait_entry );
+        release_object( packet->target );
+        free( packet->msg );
+    }
+    else if (packet->msg) packet->msg->packet = NULL;
+    if (packet->completion) release_object( packet->completion );
+}
+
+static void wait_completion_message_removed( struct comp_msg *msg )
+{
+    struct wait_completion_packet *packet = msg->packet;
+    struct completion *completion;
+
+    if (!packet) return;
+    assert( packet->msg == msg );
+    assert( packet->completion );
+    completion = packet->completion;
+    packet->msg = NULL;
+    msg->packet = NULL;
+    packet->completion = NULL;
+    release_object( completion );
+}
 
 static void completion_wait_dump( struct object*, int );
 static int completion_wait_signaled( struct object *obj, struct wait_queue_entry *entry );
@@ -137,6 +230,7 @@ static void completion_wait_satisfied( struct object *obj, struct wait_queue_ent
     msg = LIST_ENTRY( msg_entry, struct comp_msg, queue_entry );
     --wait->completion->depth;
     list_remove( &msg->queue_entry );
+    wait_completion_message_removed( msg );
     if (wait->msg) free( wait->msg );
     wait->msg = msg;
 }
@@ -170,6 +264,7 @@ static void completion_destroy( struct object *obj)
 
     LIST_FOR_EACH_ENTRY_SAFE( tmp, next, &completion->queue, struct comp_msg, queue_entry )
     {
+        assert( !tmp->packet );
         free( tmp );
     }
 
@@ -260,19 +355,9 @@ struct completion *get_completion_obj( struct process *process, obj_handle_t han
     return (struct completion *) get_handle_obj( process, handle, access, &completion_ops );
 }
 
-void add_completion( struct completion *completion, apc_param_t ckey, apc_param_t cvalue,
-                     unsigned int status, apc_param_t information )
+static void queue_completion( struct completion *completion, struct comp_msg *msg )
 {
-    struct comp_msg *msg = mem_alloc( sizeof( *msg ) );
     struct completion_wait *wait;
-
-    if (!msg)
-        return;
-
-    msg->ckey = ckey;
-    msg->cvalue = cvalue;
-    msg->status = status;
-    msg->information = information;
 
     list_add_tail( &completion->queue, &msg->queue_entry );
     completion->depth++;
@@ -282,6 +367,148 @@ void add_completion( struct completion *completion, apc_param_t ckey, apc_param_
         if (list_empty( &completion->queue )) return;
     }
     if (!list_empty( &completion->queue )) signal_sync( completion->sync );
+}
+
+void add_completion( struct completion *completion, apc_param_t ckey, apc_param_t cvalue,
+                     unsigned int status, apc_param_t information )
+{
+    struct comp_msg *msg = mem_alloc( sizeof( *msg ) );
+
+    if (!msg) return;
+    msg->ckey = ckey;
+    msg->cvalue = cvalue;
+    msg->status = status;
+    msg->information = information;
+    msg->packet = NULL;
+    queue_completion( completion, msg );
+}
+
+static int wait_completion_packet_signaled( struct object_wait_entry *entry )
+{
+    struct wait_completion_packet *packet =
+        CONTAINING_RECORD( entry, struct wait_completion_packet, wait_entry );
+    struct object *target = packet->target;
+    struct completion *completion;
+
+    assert( target );
+    assert( packet->completion );
+    assert( packet->msg );
+    if (!target->ops->signaled( target, NULL )) return 0;
+    completion = (struct completion *)grab_object( packet->completion );
+    remove_object_wait( &packet->wait_entry );
+    packet->target = NULL;
+    if (target->ops->satisfied) target->ops->satisfied( target, NULL );
+    release_object( target );
+
+    /* A waiting consumer may immediately detach the packet and release its port. */
+    queue_completion( completion, packet->msg );
+    release_object( completion );
+    return 1;
+}
+
+DECL_HANDLER(create_wait_completion)
+{
+    struct object_params params = { .ops = &wait_completion_packet_ops, .access = req->access };
+
+    if (!get_req_object_attributes( &params )) return;
+    reply->handle = create_named_obj_handle( current->process, &params );
+    if (params.root) release_object( params.root );
+}
+
+DECL_HANDLER(associate_wait_completion)
+{
+    struct wait_completion_packet *packet;
+    struct completion *completion = NULL;
+    struct object *target_obj = NULL, *target = NULL;
+    struct comp_msg *msg;
+
+    reply->already_signaled = 0;
+    if (!(packet = (struct wait_completion_packet *)get_handle_obj(
+              current->process, req->packet, WAIT_COMPLETION_PACKET_MODIFY_STATE,
+              &wait_completion_packet_ops ))) return;
+
+    if (packet->target || packet->completion || packet->msg)
+    {
+        set_error( STATUS_INVALID_PARAMETER_1 );
+        goto done;
+    }
+    if (!(completion = get_completion_obj( current->process, req->completion,
+                                           IO_COMPLETION_MODIFY_STATE ))) goto done;
+    if (!(target_obj = get_handle_obj( current->process, req->target, SYNCHRONIZE, NULL ))) goto done;
+    if (!(target = get_obj_sync( target_obj ))) goto done;
+    if (!target->ops->signaled)
+    {
+        set_error( STATUS_OBJECT_TYPE_MISMATCH );
+        goto done;
+    }
+
+    /* Reserve the notification before consuming a signal or publishing the association. */
+    if (!(msg = mem_alloc( sizeof(*msg) ))) goto done;
+    msg->ckey = req->ckey;
+    msg->cvalue = req->cvalue;
+    msg->status = req->status;
+    msg->information = req->information;
+    msg->packet = packet;
+    packet->msg = msg;
+    packet->completion = completion;
+    completion = NULL;
+    packet->target = target;
+    target = NULL;
+    add_object_wait( packet->target, &packet->wait_entry );
+
+    if ((reply->already_signaled = packet->target->ops->signaled( packet->target, NULL )))
+        wait_completion_packet_signaled( &packet->wait_entry );
+
+done:
+    if (target) release_object( target );
+    if (target_obj) release_object( target_obj );
+    if (completion) release_object( completion );
+    release_object( packet );
+}
+
+DECL_HANDLER(cancel_wait_completion)
+{
+    struct wait_completion_packet *packet;
+
+    if (!(packet = (struct wait_completion_packet *)get_handle_obj(
+              current->process, req->packet, WAIT_COMPLETION_PACKET_MODIFY_STATE,
+              &wait_completion_packet_ops ))) return;
+
+    if (packet->target)
+    {
+        remove_object_wait( &packet->wait_entry );
+        release_object( packet->target );
+        packet->target = NULL;
+        free( packet->msg );
+        packet->msg = NULL;
+        release_object( packet->completion );
+        packet->completion = NULL;
+    }
+    else if (packet->msg)
+    {
+        struct completion *completion = packet->completion;
+        struct comp_msg *msg = packet->msg;
+
+        if (!req->remove_signaled)
+        {
+            set_error( STATUS_PENDING );
+            release_object( packet );
+            return;
+        }
+
+        list_remove( &msg->queue_entry );
+        assert( completion->depth );
+        completion->depth--;
+        if (!completion->depth) reset_sync( completion->sync );
+        packet->msg = NULL;
+        msg->packet = NULL;
+        free( msg );
+        packet->completion = NULL;
+        release_object( completion );
+    }
+    else set_error( STATUS_CANCELLED );
+
+    release_object( packet );
 }
 
 /* create a completion */
@@ -365,6 +592,7 @@ DECL_HANDLER(remove_completion)
         reply->cvalue = msg->cvalue;
         reply->status = msg->status;
         reply->information = msg->information;
+        wait_completion_message_removed( msg );
         free( msg );
         reply->wait_handle = 0;
         if (list_empty( &completion->queue )) reset_sync( completion->sync );
