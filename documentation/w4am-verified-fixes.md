@@ -18,3 +18,12 @@ backend, package state, and exact path exercised.
 - Apple Music acquisition, authenticated package deployment, sign-in,
   persistence and playback need release validation. No Apple or
   Microsoft proprietary package belongs in the Wine release archive.
+- Wine 11.22 commit `928d7b40b4033cf35678696eb33011ea1bf69ccb`
+  integrates the reviewed standalone signature-footprint reader with the
+  compressed outer bundle-manifest and RFC 3161 timestamp paths. The exact
+  signed, unsigned, malformed, stream-failure, timestamp, compressed-block
+  and CRC controls passed in isolated component overlays; the accepted source
+  and evidence are recorded under
+  `wine-11.22-signed-reader-repair-integration-r2`. This is a reader/API
+  milestone only. Package authentication, signed-bundle admission and the
+  deployment transaction remain unverified.
