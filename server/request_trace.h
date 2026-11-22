@@ -3549,6 +3549,73 @@ static void dump_alpc_create_port_reply( const struct alpc_create_port_reply *re
     fprintf( stderr, " handle=%04x", req->handle );
 }
 
+static void dump_alpc_connect_request( const struct alpc_connect_request *req )
+{
+    fprintf( stderr, " flags=%08x", req->flags );
+    dump_uint64( ", max_msg_len=", &req->max_msg_len );
+    dump_uint64( ", message_context=", &req->message_context );
+    fprintf( stderr, ", name_len=%u", req->name_len );
+    fprintf( stderr, ", message_len=%u", req->message_len );
+    dump_varargs_bytes( ", data=", cur_size );
+}
+
+static void dump_alpc_connect_reply( const struct alpc_connect_reply *req )
+{
+    fprintf( stderr, " handle=%04x", req->handle );
+}
+
+static void dump_alpc_accept_request( const struct alpc_accept_request *req )
+{
+    fprintf( stderr, " connection=%04x", req->connection );
+    fprintf( stderr, ", message_id=%08x", req->message_id );
+    dump_uint64( ", port_context=", &req->port_context );
+    fprintf( stderr, ", accept=%d", req->accept );
+}
+
+static void dump_alpc_accept_reply( const struct alpc_accept_reply *req )
+{
+    fprintf( stderr, " handle=%04x", req->handle );
+}
+
+static void dump_alpc_send_request( const struct alpc_send_request *req )
+{
+    fprintf( stderr, " port=%04x", req->port );
+    fprintf( stderr, ", flags=%08x", req->flags );
+    fprintf( stderr, ", valid_attributes=%08x", req->valid_attributes );
+    dump_uint64( ", message_context=", &req->message_context );
+    fprintf( stderr, ", message_len=%u", req->message_len );
+    dump_varargs_bytes( ", message=", cur_size );
+}
+
+static void dump_alpc_receive_request( const struct alpc_receive_request *req )
+{
+    fprintf( stderr, " port=%04x", req->port );
+}
+
+static void dump_alpc_receive_reply( const struct alpc_receive_reply *req )
+{
+    fprintf( stderr, " wait_handle=%04x", req->wait_handle );
+    fprintf( stderr, ", message_len=%u", req->message_len );
+    dump_uint64( ", port_context=", &req->port_context );
+    dump_uint64( ", message_context=", &req->message_context );
+    fprintf( stderr, ", sequence=%08x", req->sequence );
+    fprintf( stderr, ", callback_id=%08x", req->callback_id );
+    fprintf( stderr, ", valid_attributes=%08x", req->valid_attributes );
+    dump_uint64( ", work_on_behalf=", &req->work_on_behalf );
+    dump_varargs_bytes( ", message=", cur_size );
+}
+
+static void dump_alpc_disconnect_request( const struct alpc_disconnect_request *req )
+{
+    fprintf( stderr, " port=%04x", req->port );
+}
+
+static void dump_alpc_impersonate_request( const struct alpc_impersonate_request *req )
+{
+    fprintf( stderr, " port=%04x", req->port );
+    fprintf( stderr, ", message_id=%08x", req->message_id );
+}
+
 static void dump_register_process_pidfd_request( const struct register_process_pidfd_request *req )
 {
     fprintf( stderr, " fd=%d", req->fd );
@@ -4006,6 +4073,12 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_d3dkmt_sync_wait_request,
     (dump_func)dump_d3dkmt_sync_signal_request,
     (dump_func)dump_alpc_create_port_request,
+    (dump_func)dump_alpc_connect_request,
+    (dump_func)dump_alpc_accept_request,
+    (dump_func)dump_alpc_send_request,
+    (dump_func)dump_alpc_receive_request,
+    (dump_func)dump_alpc_disconnect_request,
+    (dump_func)dump_alpc_impersonate_request,
     (dump_func)dump_register_process_pidfd_request,
     (dump_func)dump_create_package_token_request,
     (dump_func)dump_get_token_package_request,
@@ -4330,6 +4403,12 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_d3dkmt_sync_wait_reply,
     NULL,
     (dump_func)dump_alpc_create_port_reply,
+    (dump_func)dump_alpc_connect_reply,
+    (dump_func)dump_alpc_accept_reply,
+    NULL,
+    (dump_func)dump_alpc_receive_reply,
+    NULL,
+    NULL,
     NULL,
     (dump_func)dump_create_package_token_reply,
     (dump_func)dump_get_token_package_reply,
@@ -4654,6 +4733,12 @@ static const char * const req_names[REQ_NB_REQUESTS] =
     "d3dkmt_sync_wait",
     "d3dkmt_sync_signal",
     "alpc_create_port",
+    "alpc_connect",
+    "alpc_accept",
+    "alpc_send",
+    "alpc_receive",
+    "alpc_disconnect",
+    "alpc_impersonate",
     "register_process_pidfd",
     "create_package_token",
     "get_token_package",
@@ -4748,6 +4833,7 @@ static const struct
     { "INVALID_PARAMETER_2",         STATUS_INVALID_PARAMETER_2 },
     { "INVALID_PARAMETER_3",         STATUS_INVALID_PARAMETER_3 },
     { "INVALID_PIPE_STATE",          STATUS_INVALID_PIPE_STATE },
+    { "INVALID_PORT_HANDLE",         STATUS_INVALID_PORT_HANDLE },
     { "INVALID_READ_MODE",           STATUS_INVALID_READ_MODE },
     { "INVALID_SECURITY_DESCR",      STATUS_INVALID_SECURITY_DESCR },
     { "INVALID_SID",                 STATUS_INVALID_SID },
@@ -4799,6 +4885,9 @@ static const struct
     { "PIPE_EMPTY",                  STATUS_PIPE_EMPTY },
     { "PIPE_LISTENING",              STATUS_PIPE_LISTENING },
     { "PIPE_NOT_AVAILABLE",          STATUS_PIPE_NOT_AVAILABLE },
+    { "PORT_CONNECTION_REFUSED",     STATUS_PORT_CONNECTION_REFUSED },
+    { "PORT_DISCONNECTED",           STATUS_PORT_DISCONNECTED },
+    { "PORT_MESSAGE_TOO_LONG",       STATUS_PORT_MESSAGE_TOO_LONG },
     { "PORT_NOT_SET",                STATUS_PORT_NOT_SET },
     { "PREDEFINED_HANDLE",           STATUS_PREDEFINED_HANDLE },
     { "PRIVILEGE_NOT_HELD",          STATUS_PRIVILEGE_NOT_HELD },
@@ -4808,6 +4897,7 @@ static const struct
     { "QUOTA_EXCEEDED",              STATUS_QUOTA_EXCEEDED },
     { "RANGE_NOT_LOCKED",            STATUS_RANGE_NOT_LOCKED },
     { "REPARSE_POINT_NOT_RESOLVED",  STATUS_REPARSE_POINT_NOT_RESOLVED },
+    { "REPLY_MESSAGE_MISMATCH",      STATUS_REPLY_MESSAGE_MISMATCH },
     { "RETRY",                       STATUS_RETRY },
     { "REVISION_MISMATCH",           STATUS_REVISION_MISMATCH },
     { "SECTION_TOO_BIG",             STATUS_SECTION_TOO_BIG },
