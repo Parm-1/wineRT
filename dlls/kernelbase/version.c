@@ -2051,7 +2051,8 @@ static const UINT32 package_info_filters = PACKAGE_FILTER_HEAD | PACKAGE_FILTER_
 static LONG validate_package_info_query( UINT32 flags, UINT32 *length, BYTE *buffer, UINT32 *count )
 {
     if (!length || (!buffer && *length) || (buffer && !count)) return ERROR_INVALID_PARAMETER;
-    if (flags & ~(package_info_filters | PACKAGE_FILTER_STATIC | PACKAGE_INFORMATION_FULL)) return ERROR_NOT_SUPPORTED;
+    if (flags & ~(package_info_filters | PACKAGE_FILTER_STATIC | PACKAGE_FILTER_DYNAMIC | PACKAGE_INFORMATION_FULL))
+        return ERROR_NOT_SUPPORTED;
     return ERROR_SUCCESS;
 }
 
