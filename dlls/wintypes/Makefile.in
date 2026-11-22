@@ -1,6 +1,6 @@
 MODULE    = wintypes.dll
 IMPORTLIB = wintypes
-IMPORTS   = combase kernelbase
+IMPORTS   = combase kernelbase rometadata
 
 SOURCES = \
 	buffer.c \
