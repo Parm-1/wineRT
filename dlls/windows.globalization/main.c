@@ -1386,6 +1386,11 @@ HRESULT WINAPI DllGetActivationFactory(HSTRING classid, IActivationFactory **fac
         *factory = date_time_formatter_factory;
         IUnknown_AddRef(*factory);
     }
+    else if (!wcscmp(name, RuntimeClass_Windows_Globalization_Fonts_LanguageFontGroup))
+    {
+        *factory = language_font_group_factory;
+        IUnknown_AddRef(*factory);
+    }
 
     if (*factory) return S_OK;
     return CLASS_E_CLASSNOTAVAILABLE;

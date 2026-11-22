@@ -39,11 +39,16 @@
 #define WIDL_using_Windows_Globalization_NumberFormatting
 #define WIDL_using_Windows_System_UserProfile
 #include "windows.globalization.h"
+#define WIDL_using_Windows_UI_Text
+#include "windows.ui.text.h"
+#define WIDL_using_Windows_Globalization_Fonts
+#include "windows.globalization.fonts.h"
 #include "windows.system.userprofile.h"
 
 extern IActivationFactory *geographic_region_factory;
 extern IActivationFactory *date_time_formatter_factory;
 extern IActivationFactory *numeral_system_translator_factory;
+extern IActivationFactory *language_font_group_factory;
 
 /* Takes ownership of the strings only on success. */
 HRESULT hstring_vector_create(HSTRING *values, SIZE_T count, IVectorView_HSTRING **out);
