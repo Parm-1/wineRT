@@ -147,7 +147,7 @@ HRESULT appx_package_reader_create(unixlib_handle_t unixlib, IStream *input, IAp
 
     if (FAILED(hr = appx_archive_open_package(unixlib, input, INT_MAX, &archive)))
     {
-        if (hr != HRESULT_FROM_WIN32(ERROR_BAD_FORMAT)) *out = NULL;
+        *out = NULL;
         return hr;
     }
     hr = appx_package_reader_create_from_archive(&archive, out);
