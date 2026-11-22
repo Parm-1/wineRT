@@ -652,77 +652,6 @@ HRESULT appx_check_block_hash(BCRYPT_ALG_HANDLE alg, const BYTE *data, UINT size
     return memcmp(digest, expected, sizeof(digest)) ? APPX_E_BLOCK_HASH_INVALID : S_OK;
 }
 
-static HRESULT check_block(IXmlReader *reader, BCRYPT_ALG_HANDLE alg, const BYTE *data, UINT size,
-                           struct outer_map_block *block)
-{
-    static const HRESULT invalid = APPX_E_INVALID_BLOCKMAP;
-    struct xml_attribute attrs[] = {{L"Hash"}};
-    BYTE expected[32];
-    HRESULT hr;
-
-    if (SUCCEEDED(hr = read_attributes(reader, attrs, ARRAY_SIZE(attrs), invalid)))
-    {
-        if (!decode_hash(attrs[0].value, expected)) hr = invalid;
-        else if (SUCCEEDED(hr = close_leaf(reader, invalid)))
-        {
-            hr = appx_check_block_hash(alg, data, size, expected);
-            /* Preserve the legacy manifest-only BCrypt error mapping. */
-            if (!block && hr == E_OUTOFMEMORY) hr = E_FAIL;
-            if (SUCCEEDED(hr) && block)
-            {
-                memcpy(block->digest, expected, sizeof(expected));
-                block->length = size;
-            }
-        }
-    }
-    free_attributes(attrs, ARRAY_SIZE(attrs));
-    return hr;
-}
-
-static HRESULT check_manifest_file(IXmlReader *reader, BCRYPT_ALG_HANDLE alg, const WCHAR *ns,
-                                   const BYTE *data, UINT length, UINT header_size, struct outer_block_map *map)
-{
-    static const HRESULT invalid = APPX_E_INVALID_BLOCKMAP;
-    struct xml_attribute attrs[] = {{L"Name"}, {L"Size"}, {L"LfhSize"}};
-    XmlNodeType node;
-    UINT size, lfh_size, pos = 0, index = 0;
-    HRESULT hr;
-
-    if (SUCCEEDED(hr = read_attributes(reader, attrs, ARRAY_SIZE(attrs), invalid)))
-    {
-        if (wcscmp(attrs[0].value, L"AppxMetadata\\AppxBundleManifest.xml") ||
-            !parse_uint(attrs[1].value, &size) || size != length ||
-            !parse_uint(attrs[2].value, &lfh_size) || lfh_size < 30 || lfh_size > 65536 || lfh_size != header_size ||
-            IXmlReader_IsEmptyElement(reader))
-            hr = invalid;
-        else if (map)
-        {
-            map->name = attrs[0].value;
-            attrs[0].value = NULL;
-            map->lfh_size = lfh_size;
-            map->size = size;
-            map->block_count = size / APPX_BLOCK_SIZE + !!(size % APPX_BLOCK_SIZE);
-            if (map->block_count && !(map->blocks = calloc(map->block_count, sizeof(*map->blocks))))
-                hr = E_OUTOFMEMORY;
-        }
-    }
-    free_attributes(attrs, ARRAY_SIZE(attrs));
-    if (FAILED(hr)) return hr;
-
-    while ((hr = next_node(reader, &node, invalid)) == S_OK && node == XmlNodeType_Element)
-    {
-        UINT block_size = min(length - pos, APPX_BLOCK_SIZE);
-
-        if (!block_size || !element_is(reader, ns, L"Block")) return invalid;
-        if (FAILED(hr = check_block(reader, alg, data + pos, block_size, map ? map->blocks + index : NULL))) return hr;
-        ++index;
-        pos += block_size;
-    }
-    if (FAILED(hr)) return hr;
-    return hr == S_OK && node == XmlNodeType_EndElement && element_is(reader, ns, L"File") &&
-           pos == length ? S_OK : invalid;
-}
-
 static const WCHAR sha256_uri[] = L"http://www.w3.org/2001/04/xmlenc#sha256";
 
 static HRESULT read_block_map_root(IXmlReader *reader)
@@ -741,31 +670,6 @@ static HRESULT read_block_map_root(IXmlReader *reader)
     return hr;
 }
 
-static HRESULT check_block_map(IXmlReader *reader, const BYTE *data, UINT length, UINT header_size,
-                               struct outer_block_map *map)
-{
-    static const HRESULT invalid = APPX_E_INVALID_BLOCKMAP;
-    BCRYPT_ALG_HANDLE alg;
-    XmlNodeType node;
-    NTSTATUS status;
-    HRESULT hr;
-
-    if (FAILED(hr = read_block_map_root(reader))) return hr;
-    if (map) map->hash_method = sha256_uri;
-    if ((hr = next_node(reader, &node, invalid)) != S_OK) return FAILED(hr) ? hr : invalid;
-    if (node != XmlNodeType_Element || !element_is(reader, block_map_ns, L"File")) return invalid;
-
-    if ((status = BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, NULL, 0)))
-        return map ? appx_block_crypto_failure(status) : E_FAIL;
-    hr = check_manifest_file(reader, alg, block_map_ns, data, length, header_size, map);
-    BCryptCloseAlgorithmProvider(alg, 0);
-    if (FAILED(hr)) return hr;
-    if ((hr = next_node(reader, &node, invalid)) != S_OK) return FAILED(hr) ? hr : invalid;
-    if (node != XmlNodeType_EndElement || !element_is(reader, block_map_ns, L"BlockMap")) return invalid;
-    hr = next_node(reader, &node, invalid);
-    return hr == S_FALSE ? S_OK : FAILED(hr) ? hr : invalid;
-}
-
 static void *block_alloc(void *opaque, unsigned int items, unsigned int size)
 {
     return calloc(items, size);
@@ -780,6 +684,8 @@ struct block_stream
 {
     struct appx_member_span span;
     z_stream inflater;
+    struct outer_block_map *map;
+    BYTE *output;
     SIZE_T wire_offset, decoded_offset;
     UINT crc;
     BOOL ended;
@@ -829,7 +735,7 @@ static HRESULT finish_block_stream(struct block_stream *stream, BYTE *buffer)
     SIZE_T remainder = stream->span.compressed - stream->wire_offset;
     int result;
 
-    if (stream->crc != stream->span.crc) return APPX_E_INVALID_BLOCKMAP;
+    if (remainder > UINT_MAX || stream->crc != stream->span.crc) return APPX_E_INVALID_BLOCKMAP;
     if (stream->span.method == APPX_COMPRESSION_STORE || stream->ended)
         return remainder ? APPX_E_INVALID_BLOCKMAP : S_OK;
 
@@ -849,8 +755,8 @@ static HRESULT finish_block_stream(struct block_stream *stream, BYTE *buffer)
     } while (TRUE);
 }
 
-static HRESULT check_child_block(IXmlReader *reader, BCRYPT_ALG_HANDLE alg, struct block_stream *stream,
-                                 BYTE *buffer)
+static HRESULT check_stream_block(IXmlReader *reader, BCRYPT_ALG_HANDLE alg, struct block_stream *stream,
+                                  BYTE *buffer)
 {
     static const HRESULT invalid = APPX_E_INVALID_BLOCKMAP;
     struct xml_attribute attrs[] = {{L"Hash"}, {.name = L"Size", .optional = TRUE}};
@@ -873,7 +779,7 @@ static HRESULT check_child_block(IXmlReader *reader, BCRYPT_ALG_HANDLE alg, stru
     }
     free_attributes(attrs, ARRAY_SIZE(attrs));
     if (FAILED(hr) || FAILED(hr = close_leaf(reader, invalid))) return hr;
-    if (wire_size > stream->span.compressed - stream->wire_offset) return invalid;
+    if (wire_size > UINT_MAX || wire_size > stream->span.compressed - stream->wire_offset) return invalid;
 
     data = stream->span.data + stream->wire_offset;
     if (stream->span.method == APPX_COMPRESSION_DEFLATE)
@@ -881,15 +787,28 @@ static HRESULT check_child_block(IXmlReader *reader, BCRYPT_ALG_HANDLE alg, stru
         if (FAILED(hr = inflate_range(stream, buffer, wire_size, decoded_size))) return hr;
         data = buffer;
     }
-    if (FAILED(hr = appx_check_block_hash(alg, data, decoded_size, expected))) return hr;
+    if (FAILED(hr = appx_check_block_hash(alg, data, decoded_size, expected)))
+    {
+        /* Preserve the legacy manifest-only BCrypt error mapping. */
+        return stream->output && !stream->map && hr == E_OUTOFMEMORY ? E_FAIL : hr;
+    }
+    if (stream->output) memcpy(stream->output + stream->decoded_offset, data, decoded_size);
+    if (stream->map)
+    {
+        struct outer_map_block *block = &stream->map->blocks[stream->decoded_offset / APPX_BLOCK_SIZE];
+
+        memcpy(block->digest, expected, sizeof(expected));
+        block->length = decoded_size;
+        block->compressed_length = wire_size;
+    }
     stream->crc = crc32(stream->crc, data, decoded_size);
     stream->wire_offset += wire_size;
     stream->decoded_offset += decoded_size;
     return S_OK;
 }
 
-static HRESULT check_child_blocks(IXmlReader *reader, BCRYPT_ALG_HANDLE alg, struct block_stream *stream,
-                                  BYTE *buffer)
+static HRESULT check_stream_blocks(IXmlReader *reader, BCRYPT_ALG_HANDLE alg, struct block_stream *stream,
+                                   BYTE *buffer)
 {
     static const HRESULT invalid = APPX_E_INVALID_BLOCKMAP;
     XmlNodeType node;
@@ -898,13 +817,94 @@ static HRESULT check_child_blocks(IXmlReader *reader, BCRYPT_ALG_HANDLE alg, str
     if (!IXmlReader_IsEmptyElement(reader))
     {
         while ((hr = next_node(reader, &node, invalid)) == S_OK && node == XmlNodeType_Element)
-            if (FAILED(hr = check_child_block(reader, alg, stream, buffer))) return hr;
+            if (FAILED(hr = check_stream_block(reader, alg, stream, buffer))) return hr;
         if (FAILED(hr)) return hr;
         if (hr != S_OK || node != XmlNodeType_EndElement || !element_is(reader, block_map_ns, L"File"))
             return invalid;
     }
     if (stream->decoded_offset != stream->span.size) return invalid;
     return finish_block_stream(stream, buffer);
+}
+
+static HRESULT check_file_blocks(IXmlReader *reader, BCRYPT_ALG_HANDLE alg, struct block_stream *stream,
+                                 BYTE *buffer)
+{
+    HRESULT hr;
+    int result;
+
+    if (stream->span.method == APPX_COMPRESSION_DEFLATE)
+    {
+        stream->inflater.zalloc = block_alloc;
+        stream->inflater.zfree = block_free;
+        result = inflateInit2(&stream->inflater, -MAX_WBITS);
+        if (result != Z_OK) return result == Z_MEM_ERROR ? E_OUTOFMEMORY : E_FAIL;
+    }
+    hr = check_stream_blocks(reader, alg, stream, buffer);
+    if (stream->span.method == APPX_COMPRESSION_DEFLATE) inflateEnd(&stream->inflater);
+    return hr;
+}
+
+static HRESULT check_manifest_file(IXmlReader *reader, BCRYPT_ALG_HANDLE alg,
+                                   struct block_stream *stream)
+{
+    static const HRESULT invalid = APPX_E_INVALID_BLOCKMAP;
+    struct xml_attribute attrs[] = {{L"Name"}, {L"Size"}, {L"LfhSize"}};
+    struct outer_block_map *map = stream->map;
+    BYTE *buffer = NULL;
+    UINT size, lfh_size;
+    HRESULT hr;
+
+    if (SUCCEEDED(hr = read_attributes(reader, attrs, ARRAY_SIZE(attrs), invalid)))
+    {
+        if (wcscmp(attrs[0].value, L"AppxMetadata\\AppxBundleManifest.xml") ||
+            !parse_uint(attrs[1].value, &size) || size != stream->span.size ||
+            !parse_uint(attrs[2].value, &lfh_size) || lfh_size < 30 || lfh_size > 65536 ||
+            lfh_size != stream->span.header_size || IXmlReader_IsEmptyElement(reader))
+            hr = invalid;
+        else if (map)
+        {
+            map->name = attrs[0].value;
+            attrs[0].value = NULL;
+            map->lfh_size = lfh_size;
+            map->size = size;
+            map->block_count = size / APPX_BLOCK_SIZE + !!(size % APPX_BLOCK_SIZE);
+            if (map->block_count && !(map->blocks = calloc(map->block_count, sizeof(*map->blocks))))
+                hr = E_OUTOFMEMORY;
+        }
+    }
+    free_attributes(attrs, ARRAY_SIZE(attrs));
+    if (FAILED(hr)) return hr;
+
+    if (stream->span.method == APPX_COMPRESSION_DEFLATE && !(buffer = malloc(APPX_BLOCK_SIZE + 1)))
+        return E_OUTOFMEMORY;
+    hr = check_file_blocks(reader, alg, stream, buffer);
+    free(buffer);
+    return hr;
+}
+
+static HRESULT check_block_map(IXmlReader *reader, struct block_stream *stream)
+{
+    static const HRESULT invalid = APPX_E_INVALID_BLOCKMAP;
+    struct outer_block_map *map = stream->map;
+    BCRYPT_ALG_HANDLE alg;
+    XmlNodeType node;
+    NTSTATUS status;
+    HRESULT hr;
+
+    if (FAILED(hr = read_block_map_root(reader))) return hr;
+    if (map) map->hash_method = sha256_uri;
+    if ((hr = next_node(reader, &node, invalid)) != S_OK) return FAILED(hr) ? hr : invalid;
+    if (node != XmlNodeType_Element || !element_is(reader, block_map_ns, L"File")) return invalid;
+
+    if ((status = BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, NULL, 0)))
+        return map ? appx_block_crypto_failure(status) : E_FAIL;
+    hr = check_manifest_file(reader, alg, stream);
+    BCryptCloseAlgorithmProvider(alg, 0);
+    if (FAILED(hr)) return hr;
+    if ((hr = next_node(reader, &node, invalid)) != S_OK) return FAILED(hr) ? hr : invalid;
+    if (node != XmlNodeType_EndElement || !element_is(reader, block_map_ns, L"BlockMap")) return invalid;
+    hr = next_node(reader, &node, invalid);
+    return hr == S_FALSE ? S_OK : FAILED(hr) ? hr : invalid;
 }
 
 static HRESULT check_child_file(IXmlReader *reader, BCRYPT_ALG_HANDLE alg, const struct appx_archive *child,
@@ -919,7 +919,6 @@ static HRESULT check_child_file(IXmlReader *reader, BCRYPT_ALG_HANDLE alg, const
     WCHAR *slash;
     SIZE_T index;
     HRESULT hr;
-    int result;
 
     if (!element_is(reader, block_map_ns, L"File")) return invalid;
     if (SUCCEEDED(hr = read_attributes(reader, attrs, ARRAY_SIZE(attrs), invalid)))
@@ -939,15 +938,7 @@ static HRESULT check_child_file(IXmlReader *reader, BCRYPT_ALG_HANDLE alg, const
     index = part - parts;
     if (FAILED(hr = appx_archive_get_member_span(child, index, &stream.span))) return hr;
     if (stream.span.size != size || stream.span.header_size != lfh_size) return invalid;
-    if (stream.span.method == APPX_COMPRESSION_DEFLATE)
-    {
-        stream.inflater.zalloc = block_alloc;
-        stream.inflater.zfree = block_free;
-        result = inflateInit2(&stream.inflater, -MAX_WBITS);
-        if (result != Z_OK) return result == Z_MEM_ERROR ? E_OUTOFMEMORY : E_FAIL;
-    }
-    hr = check_child_blocks(reader, alg, &stream, buffer);
-    if (stream.span.method == APPX_COMPRESSION_DEFLATE) inflateEnd(&stream.inflater);
+    hr = check_file_blocks(reader, alg, &stream, buffer);
     if (SUCCEEDED(hr)) seen[index] = TRUE;
     return hr;
 }
@@ -1242,7 +1233,7 @@ HRESULT appx_archive_visit_child_parts(const struct appx_archive *parent, const 
 
 static HRESULT describe_footprints(const struct appx_archive *archive, struct appx_opc_member *parts,
                                    const struct bundle_manifest *manifest, const struct outer_block_map *map,
-                                   struct appx_bundle_view *view)
+                                   enum appx_compression manifest_method, struct appx_bundle_view *view)
 {
     struct appx_opc_member *manifest_part, *map_part;
     struct appx_member_span span;
@@ -1253,7 +1244,7 @@ static HRESULT describe_footprints(const struct appx_archive *archive, struct ap
     if (FAILED(hr = appx_archive_get_member_span(archive, map_part - parts, &span))) return hr;
     view->manifest_file = (struct appx_file_data)
     {
-        map->name, manifest_part->media_type, manifest->xml, manifest->xml_size, APPX_COMPRESSION_STORE,
+        map->name, manifest_part->media_type, manifest->xml, manifest->xml_size, manifest_method,
     };
     view->block_map_file = (struct appx_file_data)
     {
@@ -1280,13 +1271,13 @@ static HRESULT validate_bundle(const struct appx_archive *archive, UINT limit,
                                struct appx_bundle_view *public_view)
 {
     struct outer_block_map verified = {0};
+    struct block_stream blocks = {.map = block_map ? &verified : NULL};
     struct appx_bundle_view view = {0};
     BYTE *types = NULL, *map = NULL, *xml = NULL;
-    SIZE_T types_length, map_length, xml_length;
+    SIZE_T types_length, map_length;
     IAppxBundleManifestReader *snapshot;
-    struct appx_opc_member *parts;
+    struct appx_opc_member *parts, *manifest_part;
     struct bundle_manifest *bundle;
-    UINT header_size;
     IXmlReader *reader;
     IStream *stream;
     HRESULT hr;
@@ -1294,17 +1285,29 @@ static HRESULT validate_bundle(const struct appx_archive *archive, UINT limit,
     *manifest = NULL;
     if (block_map) *block_map = NULL;
     if (FAILED(hr = capture_inventory(archive, OPC_BUNDLE, !!public_view, &parts))) return hr;
-    if (FAILED(hr = appx_archive_read_bundle_part(archive, APPX_BUNDLE_CONTENT_TYPES, limit, &types, &types_length, NULL)) ||
-        FAILED(hr = appx_archive_read_bundle_part(archive, APPX_BUNDLE_BLOCK_MAP, limit, &map, &map_length, NULL)) ||
-        FAILED(hr = appx_archive_read_bundle_part(archive, APPX_BUNDLE_MANIFEST, limit, &xml, &xml_length, &header_size)))
+    manifest_part = find_part(parts, archive->count, part_role(PART_MANIFEST, TRUE)->name);
+    if (FAILED(hr = appx_archive_get_member_span(archive, manifest_part - parts, &blocks.span))) goto done;
+    if (!blocks.span.size || blocks.span.size > limit)
+    {
+        hr = APPX_E_INVALID_PACKAGING_LAYOUT;
+        goto done;
+    }
+    if (FAILED(hr = appx_archive_read_bundle_part(archive, APPX_BUNDLE_CONTENT_TYPES, limit, &types, &types_length)) ||
+        FAILED(hr = appx_archive_read_bundle_part(archive, APPX_BUNDLE_BLOCK_MAP, limit, &map, &map_length)))
         goto done;
 
+    if (!(xml = malloc(blocks.span.size)))
+    {
+        hr = E_OUTOFMEMORY;
+        goto done;
+    }
+    blocks.output = xml;
     if (FAILED(hr = create_reader(map, map_length, &reader))) goto done;
-    hr = check_block_map(reader, xml, xml_length, header_size, block_map ? &verified : NULL);
+    hr = check_block_map(reader, &blocks);
     IXmlReader_Release(reader);
     if (FAILED(hr)) goto done;
 
-    if (!(stream = SHCreateMemStream(xml, xml_length)))
+    if (!(stream = SHCreateMemStream(xml, blocks.span.size)))
     {
         hr = E_OUTOFMEMORY;
         goto done;
@@ -1319,7 +1322,7 @@ static HRESULT validate_bundle(const struct appx_archive *archive, UINT limit,
     {
         verified.xml = map;
         verified.xml_size = map_length;
-        if (public_view) hr = describe_footprints(archive, parts, bundle, &verified, &view);
+        if (public_view) hr = describe_footprints(archive, parts, bundle, &verified, blocks.span.method, &view);
         if (SUCCEEDED(hr))
         {
             hr = appx_outer_block_map_create(&verified, block_map);

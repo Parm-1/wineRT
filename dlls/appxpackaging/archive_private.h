@@ -92,8 +92,7 @@ struct appx_archive_range
 enum appx_bundle_part
 {
     APPX_BUNDLE_CONTENT_TYPES,
-    APPX_BUNDLE_BLOCK_MAP,
-    APPX_BUNDLE_MANIFEST
+    APPX_BUNDLE_BLOCK_MAP
 };
 
 enum appx_part_role
@@ -135,7 +134,7 @@ int appx_archive_compare_name(const WCHAR *a, const WCHAR *b);
 HRESULT appx_bundle_classify_members(struct appx_opc_member *parts, SIZE_T count);
 HRESULT appx_bundle_classify_unsigned_members(struct appx_opc_member *parts, SIZE_T count);
 HRESULT appx_archive_read_bundle_part(const struct appx_archive *archive, enum appx_bundle_part part,
-                                     SIZE_T limit, BYTE **data, SIZE_T *length, UINT *header_size);
+                                     SIZE_T limit, BYTE **data, SIZE_T *length);
 HRESULT appx_archive_get_member_name(const struct appx_archive *archive, SIZE_T index, WCHAR **name);
 /* The span borrows bytes for the lifetime of the held outer or child catalogue. */
 HRESULT appx_archive_get_member_span(const struct appx_archive *archive, SIZE_T index, struct appx_member_span *span);

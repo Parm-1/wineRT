@@ -235,23 +235,20 @@ static HRESULT read_archive_part(unixlib_handle_t unixlib, enum archive_unix_cal
 }
 
 HRESULT appx_archive_read_bundle_part(const struct appx_archive *archive, enum appx_bundle_part part,
-                                     SIZE_T limit, BYTE **data, SIZE_T *length, UINT *header_size)
+                                     SIZE_T limit, BYTE **data, SIZE_T *length)
 {
     static const char *const names[] =
     {
-        "[Content_Types].xml", "AppxBlockMap.xml", "AppxMetadata/AppxBundleManifest.xml"
+        "[Content_Types].xml", "AppxBlockMap.xml"
     };
     HRESULT hr;
 
     *data = NULL;
     *length = 0;
-    if (header_size) *header_size = 0;
     if ((unsigned int)part >= ARRAY_SIZE(names)) return E_INVALIDARG;
     if (!archive->unixlib) return E_NOTIMPL;
-    /* This footprint validator supports a stored bundle manifest. */
-    hr = read_archive_part(archive->unixlib,
-                           part == APPX_BUNDLE_MANIFEST ? archive_unix_read_stored_entry : archive_unix_read_entry,
-                           archive->catalogue, names[part], limit, data, length, header_size);
+    hr = read_archive_part(archive->unixlib, archive_unix_read_entry,
+                           archive->catalogue, names[part], limit, data, length, NULL);
     return hr == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) ? APPX_E_MISSING_REQUIRED_FILE : hr;
 }
 
