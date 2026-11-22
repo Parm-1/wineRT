@@ -33,6 +33,7 @@ DEFINE_GUID(IID_IUIExportDispatcherQueueInterop, 0x8dfddcea, 0x6bfd, 0x4323, 0x8
 DEFINE_GUID(IID_IExportMessageSessionFeatures, 0xda3f325f, 0xb84e, 0x456a, 0xab, 0x0a, 0x54, 0x8f, 0xf2, 0x73, 0xcb, 0xec);
 DEFINE_GUID(IID_IExportMessageSessionStable, 0x710a0204, 0x4683, 0x4f67, 0x9c, 0x69, 0x43, 0x2a, 0xf5, 0xba, 0x36, 0x83);
 DEFINE_GUID(IID_IExportMessagePort, 0xfcd9d50d, 0x0902, 0x4a2d, 0xac, 0x94, 0xb9, 0x5c, 0x33, 0x16, 0xf6, 0xa0);
+DEFINE_GUID(IID_IMessageRegistrar, 0x37a94c05, 0x1aa6, 0x4cea, 0x90, 0x49, 0x08, 0x3b, 0xba, 0x05, 0x5c, 0xec);
 
 struct core_ui_interface;
 
@@ -52,13 +53,17 @@ struct core_ui_message_session_vtbl
     HRESULT (WINAPI *QueryInterface)(struct core_ui_interface *iface, REFIID iid, void **out);
     ULONG (WINAPI *AddRef)(struct core_ui_interface *iface);
     ULONG (WINAPI *Release)(struct core_ui_interface *iface);
-    core_ui_method methods_3_to_7[5];
+    HRESULT (WINAPI *GetMessageRegistrar)(struct core_ui_interface *iface, void **registrar);
+    core_ui_method methods_4_to_7[4];
     HRESULT (WINAPI *CreatePort)(struct core_ui_interface *iface, void *security_descriptor, void **port);
-    core_ui_method methods_9_to_12[4];
+    core_ui_method methods_9_to_11[3];
     HRESULT (WINAPI *CreateEndpoint)(struct core_ui_interface *iface, core_ui_message_callback callback,
             void *context, void *port, ULONGLONG *endpoint);
-    core_ui_method methods_14_to_20[7];
+    HRESULT (WINAPI *CreateEndpointLegacy)(struct core_ui_interface *iface,
+            core_ui_message_callback callback, void *context, void *port, ULONGLONG *endpoint);
+    core_ui_method methods_14_to_19[6];
     HRESULT (WINAPI *CloseEndpoint)(struct core_ui_interface *iface, ULONGLONG endpoint);
+    HRESULT (WINAPI *CloseEndpointLegacy)(struct core_ui_interface *iface, ULONGLONG endpoint);
     core_ui_method methods_22_to_66[45];
 };
 
@@ -87,6 +92,13 @@ struct core_ui_port
     HANDLE handle;
 };
 
+struct core_ui_registrar
+{
+    struct core_ui_interface IUnknown_iface;
+    struct core_ui_interface IMessageRegistrar_iface;
+    LONG ref;
+};
+
 struct core_ui_endpoint_target
 {
     LONG ref;
@@ -103,8 +115,11 @@ struct core_ui_endpoint
 };
 
 static struct core_ui_session core_ui_session_singleton;
+static struct core_ui_registrar core_ui_registrar_singleton;
 static const struct core_ui_vtbl core_ui_port_identity_vtbl;
 static const struct core_ui_vtbl core_ui_message_port_vtbl;
+static const struct core_ui_vtbl core_ui_registrar_identity_vtbl;
+static const struct core_ui_vtbl core_ui_message_registrar_vtbl;
 static SRWLOCK core_ui_endpoint_lock = SRWLOCK_INIT;
 static struct core_ui_endpoint *core_ui_endpoints;
 static ULONGLONG core_ui_next_endpoint;
@@ -175,6 +190,79 @@ static HRESULT WINAPI core_ui_session_method(struct core_ui_interface *iface)
     FIXME("iface %p (%s), caller %p, method contract not implemented.\n", iface,
             core_ui_interface_name(iface), __builtin_return_address(0));
     return E_NOTIMPL;
+}
+
+static struct core_ui_registrar *core_ui_registrar_from_iface(struct core_ui_interface *iface)
+{
+    if (iface->lpVtbl == &core_ui_registrar_identity_vtbl)
+        return CONTAINING_RECORD(iface, struct core_ui_registrar, IUnknown_iface);
+    return CONTAINING_RECORD(iface, struct core_ui_registrar, IMessageRegistrar_iface);
+}
+
+static const char *core_ui_registrar_interface_name(struct core_ui_interface *iface)
+{
+    if (iface->lpVtbl == &core_ui_registrar_identity_vtbl) return "IUnknown";
+    if (iface->lpVtbl == &core_ui_message_registrar_vtbl) return "IMessageRegistrar";
+    return "unknown";
+}
+
+static ULONG WINAPI core_ui_registrar_AddRef(struct core_ui_interface *iface)
+{
+    struct core_ui_registrar *registrar = core_ui_registrar_from_iface(iface);
+    ULONG ref = InterlockedIncrement(&registrar->ref);
+
+    TRACE("iface %p (%s), ref %lu.\n", iface, core_ui_registrar_interface_name(iface), ref);
+    return ref;
+}
+
+static ULONG WINAPI core_ui_registrar_Release(struct core_ui_interface *iface)
+{
+    struct core_ui_registrar *registrar = core_ui_registrar_from_iface(iface);
+    ULONG ref = InterlockedDecrement(&registrar->ref);
+
+    TRACE("iface %p (%s), ref %lu.\n", iface, core_ui_registrar_interface_name(iface), ref);
+    return ref;
+}
+
+static HRESULT WINAPI core_ui_registrar_QueryInterface(struct core_ui_interface *iface, REFIID iid, void **out)
+{
+    struct core_ui_registrar *registrar = core_ui_registrar_from_iface(iface);
+
+    TRACE("iface %p (%s), iid %s, out %p.\n", iface, core_ui_registrar_interface_name(iface),
+            debugstr_guid(iid), out);
+    if (!out) return E_POINTER;
+    *out = NULL;
+
+    if (IsEqualGUID(iid, &IID_IUnknown))
+        *out = &registrar->IUnknown_iface;
+    else if (IsEqualGUID(iid, &IID_IMessageRegistrar))
+        *out = &registrar->IMessageRegistrar_iface;
+    else
+    {
+        FIXME("iface %p (%s), unsupported iid %s.\n", iface,
+                core_ui_registrar_interface_name(iface), debugstr_guid(iid));
+        return E_NOINTERFACE;
+    }
+
+    core_ui_registrar_AddRef(*out);
+    return S_OK;
+}
+
+static HRESULT WINAPI core_ui_registrar_method(struct core_ui_interface *iface)
+{
+    FIXME("iface %p (%s), caller %p, method contract not implemented.\n", iface,
+            core_ui_registrar_interface_name(iface), __builtin_return_address(0));
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI core_ui_session_GetMessageRegistrar(struct core_ui_interface *iface, void **out)
+{
+    TRACE("iface %p (%s), out %p.\n", iface, core_ui_interface_name(iface), out);
+    if (!out) return E_POINTER;
+
+    *out = &core_ui_registrar_singleton.IMessageRegistrar_iface;
+    core_ui_registrar_AddRef(*out);
+    return S_OK;
 }
 
 static struct core_ui_port *core_ui_port_from_iface(struct core_ui_interface *iface)
@@ -421,6 +509,12 @@ static HRESULT WINAPI core_ui_session_CloseEndpoint(struct core_ui_interface *if
 #define CORE_UI_PORT_METHODS_16 CORE_UI_PORT_METHODS_8, CORE_UI_PORT_METHODS_8
 #define CORE_UI_PORT_METHODS_32 CORE_UI_PORT_METHODS_16, CORE_UI_PORT_METHODS_16
 #define CORE_UI_PORT_METHODS_64 CORE_UI_PORT_METHODS_32, CORE_UI_PORT_METHODS_32
+#define CORE_UI_REGISTRAR_METHODS_2 core_ui_registrar_method, core_ui_registrar_method
+#define CORE_UI_REGISTRAR_METHODS_4 CORE_UI_REGISTRAR_METHODS_2, CORE_UI_REGISTRAR_METHODS_2
+#define CORE_UI_REGISTRAR_METHODS_8 CORE_UI_REGISTRAR_METHODS_4, CORE_UI_REGISTRAR_METHODS_4
+#define CORE_UI_REGISTRAR_METHODS_16 CORE_UI_REGISTRAR_METHODS_8, CORE_UI_REGISTRAR_METHODS_8
+#define CORE_UI_REGISTRAR_METHODS_32 CORE_UI_REGISTRAR_METHODS_16, CORE_UI_REGISTRAR_METHODS_16
+#define CORE_UI_REGISTRAR_METHODS_64 CORE_UI_REGISTRAR_METHODS_32, CORE_UI_REGISTRAR_METHODS_32
 #define CORE_UI_VTBL_INIT \
     {core_ui_session_QueryInterface, core_ui_session_AddRef, core_ui_session_Release, {CORE_UI_METHODS_64}}
 
@@ -430,11 +524,14 @@ static const struct core_ui_message_session_vtbl core_ui_message_session_vtbl =
     core_ui_session_QueryInterface,
     core_ui_session_AddRef,
     core_ui_session_Release,
-    {CORE_UI_METHODS_4, core_ui_session_method},
-    core_ui_session_CreatePort,
+    core_ui_session_GetMessageRegistrar,
     {CORE_UI_METHODS_4},
+    core_ui_session_CreatePort,
+    {CORE_UI_METHODS_2, core_ui_session_method},
     core_ui_session_CreateEndpoint,
-    {CORE_UI_METHODS_4, CORE_UI_METHODS_2, core_ui_session_method},
+    core_ui_session_CreateEndpoint,
+    {CORE_UI_METHODS_4, CORE_UI_METHODS_2},
+    core_ui_session_CloseEndpoint,
     core_ui_session_CloseEndpoint,
     {CORE_UI_METHODS_32, CORE_UI_METHODS_8, CORE_UI_METHODS_4, core_ui_session_method},
 };
@@ -457,6 +554,20 @@ static const struct core_ui_vtbl core_ui_message_port_vtbl =
     core_ui_port_Release,
     {CORE_UI_PORT_METHODS_64},
 };
+static const struct core_ui_vtbl core_ui_registrar_identity_vtbl =
+{
+    core_ui_registrar_QueryInterface,
+    core_ui_registrar_AddRef,
+    core_ui_registrar_Release,
+    {CORE_UI_REGISTRAR_METHODS_64},
+};
+static const struct core_ui_vtbl core_ui_message_registrar_vtbl =
+{
+    core_ui_registrar_QueryInterface,
+    core_ui_registrar_AddRef,
+    core_ui_registrar_Release,
+    {CORE_UI_REGISTRAR_METHODS_64},
+};
 
 static struct core_ui_session core_ui_session_singleton =
 {
@@ -467,6 +578,13 @@ static struct core_ui_session core_ui_session_singleton =
     {&core_ui_dispatcher_queue_interop_vtbl},
     {&core_ui_message_session_features_vtbl},
     {&core_ui_message_session_stable_vtbl},
+    1,
+};
+
+static struct core_ui_registrar core_ui_registrar_singleton =
+{
+    {&core_ui_registrar_identity_vtbl},
+    {&core_ui_message_registrar_vtbl},
     1,
 };
 

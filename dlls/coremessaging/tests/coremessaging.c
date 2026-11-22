@@ -48,13 +48,17 @@ struct message_session_vtbl
     HRESULT (WINAPI *QueryInterface)(struct message_session *iface, REFIID iid, void **out);
     ULONG (WINAPI *AddRef)(struct message_session *iface);
     ULONG (WINAPI *Release)(struct message_session *iface);
-    HRESULT (WINAPI *methods_3_to_7[5])(struct message_session *iface);
+    HRESULT (WINAPI *GetMessageRegistrar)(struct message_session *iface, IUnknown **registrar);
+    HRESULT (WINAPI *methods_4_to_7[4])(struct message_session *iface);
     HRESULT (WINAPI *CreatePort)(struct message_session *iface, void *security_descriptor, IUnknown **port);
-    HRESULT (WINAPI *methods_9_to_12[4])(struct message_session *iface);
+    HRESULT (WINAPI *methods_9_to_11[3])(struct message_session *iface);
     HRESULT (WINAPI *CreateEndpoint)(struct message_session *iface, message_callback_fn callback,
             void *context, IUnknown *port, ULONGLONG *endpoint);
-    HRESULT (WINAPI *methods_14_to_20[7])(struct message_session *iface);
+    HRESULT (WINAPI *CreateEndpointLegacy)(struct message_session *iface, message_callback_fn callback,
+            void *context, IUnknown *port, ULONGLONG *endpoint);
+    HRESULT (WINAPI *methods_14_to_19[6])(struct message_session *iface);
     HRESULT (WINAPI *CloseEndpoint)(struct message_session *iface, ULONGLONG endpoint);
+    HRESULT (WINAPI *CloseEndpointLegacy)(struct message_session *iface, ULONGLONG endpoint);
 };
 
 struct message_session
@@ -128,6 +132,8 @@ static void test_CoreUICreate(void)
         {0x4b2edab9, 0x129b, 0x4733, {0xbe, 0x15, 0x35, 0x68, 0x53, 0xd5, 0x5a, 0xce}};
     static const IID message_port_iid =
         {0xfcd9d50d, 0x0902, 0x4a2d, {0xac, 0x94, 0xb9, 0x5c, 0x33, 0x16, 0xf6, 0xa0}};
+    static const IID message_registrar_iid =
+        {0x37a94c05, 0x1aa6, 0x4cea, {0x90, 0x49, 0x08, 0x3b, 0xba, 0x05, 0x5c, 0xec}};
     core_ui_create_fn core_ui_create;
     core_ui_create_ex_fn core_ui_create_ex;
     IUnknown *first = NULL, *second = NULL, *ex = NULL, *iface, *identity, *first_identity = NULL;
@@ -135,6 +141,9 @@ static void test_CoreUICreate(void)
     IUnknown *first_port_identity = NULL, *second_port_identity = NULL;
     IUnknown *valid_port = NULL;
     IUnknown *endpoint_port = NULL;
+    IUnknown *first_registrar = NULL, *second_registrar = NULL;
+    IUnknown *first_registrar_identity = NULL, *second_registrar_identity = NULL;
+    IUnknown *registrar_iface = NULL;
     IUnknown *loop_ports[16] = {0};
     struct message_session *message_session = NULL;
     SECURITY_DESCRIPTOR descriptor;
@@ -220,6 +229,42 @@ static void test_CoreUICreate(void)
     ok(message_session != NULL, "got message session %p.\n", message_session);
     if (message_session)
     {
+        hr = message_session->lpVtbl->GetMessageRegistrar(message_session, NULL);
+        ok(hr == E_POINTER, "got GetMessageRegistrar(NULL output) hr %#lx.\n", hr);
+        hr = message_session->lpVtbl->GetMessageRegistrar(message_session, &first_registrar);
+        ok(hr == S_OK, "got first GetMessageRegistrar hr %#lx.\n", hr);
+        ok(first_registrar != NULL, "got first registrar %p.\n", first_registrar);
+        if (first_registrar)
+        {
+            hr = IUnknown_QueryInterface(first_registrar, &IID_IUnknown,
+                    (void **)&first_registrar_identity);
+            ok(hr == S_OK, "got first registrar identity hr %#lx.\n", hr);
+            ok(first_registrar_identity != NULL, "got first registrar identity %p.\n",
+                    first_registrar_identity);
+            ok(first_registrar_identity != first_registrar,
+                    "registrar interface reused IUnknown identity %p.\n", first_registrar_identity);
+            ok(first_registrar_identity != first_identity,
+                    "registrar reused session identity %p.\n", first_registrar_identity);
+            hr = IUnknown_QueryInterface(first_registrar, &message_registrar_iid,
+                    (void **)&registrar_iface);
+            ok(hr == S_OK, "got registrar interface hr %#lx.\n", hr);
+            ok(registrar_iface == first_registrar, "got registrar interface %p, expected %p.\n",
+                    registrar_iface, first_registrar);
+        }
+        hr = message_session->lpVtbl->GetMessageRegistrar(message_session, &second_registrar);
+        ok(hr == S_OK, "got second GetMessageRegistrar hr %#lx.\n", hr);
+        ok(second_registrar == first_registrar, "registrar changed, first %p, second %p.\n",
+                first_registrar, second_registrar);
+        if (second_registrar)
+        {
+            hr = IUnknown_QueryInterface(second_registrar, &IID_IUnknown,
+                    (void **)&second_registrar_identity);
+            ok(hr == S_OK, "got second registrar identity hr %#lx.\n", hr);
+            ok(second_registrar_identity == first_registrar_identity,
+                    "registrar identity changed, first %p, second %p.\n",
+                    first_registrar_identity, second_registrar_identity);
+        }
+
         hr = message_session->lpVtbl->CreatePort(message_session, NULL, NULL);
         ok(hr == E_POINTER, "got CreatePort(NULL output) hr %#lx.\n", hr);
 
@@ -325,9 +370,9 @@ static void test_CoreUICreate(void)
                     &callback_count, endpoint_port, &first_endpoint);
             ok(hr == S_OK, "got first CreateEndpoint hr %#lx.\n", hr);
             ok(first_endpoint != 0, "got first endpoint %#I64x.\n", first_endpoint);
-            hr = message_session->lpVtbl->CreateEndpoint(message_session, message_endpoint_callback,
+            hr = message_session->lpVtbl->CreateEndpointLegacy(message_session, message_endpoint_callback,
                     &callback_count, endpoint_port, &second_endpoint);
-            ok(hr == S_OK, "got second CreateEndpoint hr %#lx.\n", hr);
+            ok(hr == S_OK, "got legacy CreateEndpoint hr %#lx.\n", hr);
             ok(second_endpoint != 0 && second_endpoint != first_endpoint,
                     "got endpoints %#I64x and %#I64x.\n", first_endpoint, second_endpoint);
             ok(callback_count == 0, "callback count %ld.\n", callback_count);
@@ -341,12 +386,12 @@ static void test_CoreUICreate(void)
 
             hr = message_session->lpVtbl->CloseEndpoint(message_session, first_endpoint);
             ok(hr == S_OK, "got first CloseEndpoint hr %#lx.\n", hr);
-            hr = message_session->lpVtbl->CloseEndpoint(message_session, second_endpoint);
-            ok(hr == S_OK, "got second CloseEndpoint hr %#lx.\n", hr);
+            hr = message_session->lpVtbl->CloseEndpointLegacy(message_session, second_endpoint);
+            ok(hr == S_OK, "got legacy CloseEndpoint hr %#lx.\n", hr);
             hr = message_session->lpVtbl->CloseEndpoint(message_session, first_endpoint);
             ok(hr == 0x87b20806, "got stale CloseEndpoint hr %#lx.\n", hr);
-            hr = message_session->lpVtbl->CloseEndpoint(message_session, 0);
-            ok(hr == 0x87b20806, "got zero CloseEndpoint hr %#lx.\n", hr);
+            hr = message_session->lpVtbl->CloseEndpointLegacy(message_session, 0);
+            ok(hr == 0x87b20806, "got zero legacy CloseEndpoint hr %#lx.\n", hr);
             ok(callback_count == 0, "callback count %ld.\n", callback_count);
 
             ret = get_current_process_handle_count(&handle_count_after);
@@ -362,6 +407,11 @@ static void test_CoreUICreate(void)
     if (port_iface) IUnknown_Release(port_iface);
     if (first_port) IUnknown_Release(first_port);
     if (endpoint_port) IUnknown_Release(endpoint_port);
+    if (second_registrar_identity) IUnknown_Release(second_registrar_identity);
+    if (second_registrar) IUnknown_Release(second_registrar);
+    if (registrar_iface) IUnknown_Release(registrar_iface);
+    if (first_registrar_identity) IUnknown_Release(first_registrar_identity);
+    if (first_registrar) IUnknown_Release(first_registrar);
     if (message_session) message_session->lpVtbl->Release(message_session);
     if (ex) IUnknown_Release(ex);
     if (second) IUnknown_Release(second);
