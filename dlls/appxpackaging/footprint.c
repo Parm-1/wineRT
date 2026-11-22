@@ -1200,7 +1200,7 @@ static BOOL valid_phone_identity_guid(const WCHAR *value)
     if (wcslen(value) != 36) return FALSE;
     memcpy(braced + 1, value, 36 * sizeof(WCHAR));
     braced[37] = L'}';
-    return SUCCEEDED(CLSIDFromString(braced, &guid));
+    return SUCCEEDED(IIDFromString(braced, &guid));
 }
 
 static HRESULT check_phone_identity(IXmlReader *reader)
@@ -1299,25 +1299,40 @@ static HRESULT read_package_footprint(const struct appx_archive *archive, struct
     return S_OK;
 }
 
+static HRESULT signature_decode_error(HRESULT fallback)
+{
+    HRESULT hr = HRESULT_FROM_WIN32(GetLastError());
+
+    return FAILED(hr) ? hr : fallback;
+}
+
 static HRESULT check_signature_format(const struct appx_file_data *signature)
 {
     static const BYTE p7x_header[] = {'P', 'K', 'C', 'X'};
     const HRESULT bad_format = HRESULT_FROM_WIN32(ERROR_BAD_FORMAT);
     DWORD type, type_size = sizeof(type);
     HCRYPTMSG message;
-    HRESULT hr = S_OK;
+    HRESULT hr;
 
     if (signature->size <= sizeof(p7x_header) || memcmp(signature->data, p7x_header, sizeof(p7x_header)))
         return bad_format;
-    /* Decode the message framing only. Trust and content authentication
-     * belong to the deployment verifier. */
-    if (!(message = CryptMsgOpenToDecode(X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, 0, 0, 0, NULL, NULL)))
-        return HRESULT_FROM_WIN32(GetLastError());
-    if (!CryptMsgUpdate(message, signature->data + sizeof(p7x_header), signature->size - sizeof(p7x_header), TRUE) ||
-        !CryptMsgGetParam(message, CMSG_TYPE_PARAM, 0, &type, &type_size))
-        hr = HRESULT_FROM_WIN32(GetLastError());
-    else if (type != CMSG_SIGNED)
-        hr = bad_format;
+    /* The first detached update decodes the CMS envelope. A second update
+     * would finalize the message and set up the signers' digest providers. */
+    SetLastError(ERROR_SUCCESS);
+    if (!(message = CryptMsgOpenToDecode(X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, CMSG_DETACHED_FLAG,
+                                         0, 0, NULL, NULL))) return signature_decode_error(E_OUTOFMEMORY);
+
+    SetLastError(ERROR_SUCCESS);
+    if (!CryptMsgUpdate(message, signature->data + sizeof(p7x_header), signature->size - sizeof(p7x_header), TRUE))
+        hr = signature_decode_error(E_OUTOFMEMORY);
+    else
+    {
+        SetLastError(ERROR_SUCCESS);
+        if (!CryptMsgGetParam(message, CMSG_TYPE_PARAM, 0, &type, &type_size))
+            hr = signature_decode_error(E_FAIL);
+        else
+            hr = type == CMSG_SIGNED ? S_OK : bad_format;
+    }
     CryptMsgClose(message);
     return hr;
 }
