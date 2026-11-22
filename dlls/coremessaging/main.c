@@ -23,6 +23,158 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(messaging);
 
+DEFINE_GUID(IID_IExportMessageSessionPrivate, 0xbbba0bd0, 0x9e1a, 0x4ce1, 0x82, 0x3e, 0x18, 0x11, 0x1b, 0x3d, 0x08, 0x37);
+DEFINE_GUID(IID_IExportMessageSessionPrivate2, 0x84b02fd3, 0xb2e6, 0x4824, 0xba, 0x70, 0x2d, 0xb6, 0x5a, 0x64, 0x22, 0xfe);
+DEFINE_GUID(IID_IExportMessageSession, 0x4b2edab9, 0x129b, 0x4733, 0xbe, 0x15, 0x35, 0x68, 0x53, 0xd5, 0x5a, 0xce);
+DEFINE_GUID(IID_IUIExportDispatcherQueueInterop, 0x8dfddcea, 0x6bfd, 0x4323, 0x83, 0x2b, 0x17, 0x58, 0x1d, 0x16, 0xac, 0x52);
+DEFINE_GUID(IID_IExportMessageSessionFeatures, 0xda3f325f, 0xb84e, 0x456a, 0xab, 0x0a, 0x54, 0x8f, 0xf2, 0x73, 0xcb, 0xec);
+DEFINE_GUID(IID_IExportMessageSessionStable, 0x710a0204, 0x4683, 0x4f67, 0x9c, 0x69, 0x43, 0x2a, 0xf5, 0xba, 0x36, 0x83);
+
+struct core_ui_interface;
+
+typedef HRESULT (WINAPI *core_ui_method)(struct core_ui_interface *iface);
+
+struct core_ui_vtbl
+{
+    HRESULT (WINAPI *QueryInterface)(struct core_ui_interface *iface, REFIID iid, void **out);
+    ULONG (WINAPI *AddRef)(struct core_ui_interface *iface);
+    ULONG (WINAPI *Release)(struct core_ui_interface *iface);
+    core_ui_method methods[64];
+};
+
+struct core_ui_interface
+{
+    const struct core_ui_vtbl *lpVtbl;
+};
+
+struct core_ui_session
+{
+    struct core_ui_interface IUnknown_iface;
+    struct core_ui_interface IExportMessageSession_iface;
+    struct core_ui_interface IExportMessageSessionPrivate_iface;
+    struct core_ui_interface IExportMessageSessionPrivate2_iface;
+    struct core_ui_interface IUIExportDispatcherQueueInterop_iface;
+    struct core_ui_interface IExportMessageSessionFeatures_iface;
+    struct core_ui_interface IExportMessageSessionStable_iface;
+    LONG ref;
+};
+
+static struct core_ui_session core_ui_session_singleton;
+
+static const char *core_ui_interface_name(struct core_ui_interface *iface)
+{
+    if (iface == &core_ui_session_singleton.IUnknown_iface) return "IUnknown";
+    if (iface == &core_ui_session_singleton.IExportMessageSession_iface) return "IExportMessageSession";
+    if (iface == &core_ui_session_singleton.IExportMessageSessionPrivate_iface) return "IExportMessageSessionPrivate";
+    if (iface == &core_ui_session_singleton.IExportMessageSessionPrivate2_iface) return "IExportMessageSessionPrivate2";
+    if (iface == &core_ui_session_singleton.IUIExportDispatcherQueueInterop_iface) return "IUIExportDispatcherQueueInterop";
+    if (iface == &core_ui_session_singleton.IExportMessageSessionFeatures_iface) return "IExportMessageSessionFeatures";
+    if (iface == &core_ui_session_singleton.IExportMessageSessionStable_iface) return "IExportMessageSessionStable";
+    return "unknown";
+}
+
+static ULONG WINAPI core_ui_session_AddRef(struct core_ui_interface *iface)
+{
+    ULONG ref = InterlockedIncrement(&core_ui_session_singleton.ref);
+
+    TRACE("iface %p (%s), ref %lu.\n", iface, core_ui_interface_name(iface), ref);
+    return ref;
+}
+
+static ULONG WINAPI core_ui_session_Release(struct core_ui_interface *iface)
+{
+    ULONG ref = InterlockedDecrement(&core_ui_session_singleton.ref);
+
+    TRACE("iface %p (%s), ref %lu.\n", iface, core_ui_interface_name(iface), ref);
+    return ref;
+}
+
+static HRESULT WINAPI core_ui_session_QueryInterface(struct core_ui_interface *iface, REFIID iid, void **out)
+{
+    TRACE("iface %p (%s), iid %s, out %p.\n", iface, core_ui_interface_name(iface), debugstr_guid(iid), out);
+
+    if (!out) return E_POINTER;
+    *out = NULL;
+
+    if (IsEqualGUID(iid, &IID_IUnknown))
+        *out = &core_ui_session_singleton.IUnknown_iface;
+    else if (IsEqualGUID(iid, &IID_IExportMessageSession))
+        *out = &core_ui_session_singleton.IExportMessageSession_iface;
+    else if (IsEqualGUID(iid, &IID_IExportMessageSessionPrivate))
+        *out = &core_ui_session_singleton.IExportMessageSessionPrivate_iface;
+    else if (IsEqualGUID(iid, &IID_IExportMessageSessionPrivate2))
+        *out = &core_ui_session_singleton.IExportMessageSessionPrivate2_iface;
+    else if (IsEqualGUID(iid, &IID_IUIExportDispatcherQueueInterop))
+        *out = &core_ui_session_singleton.IUIExportDispatcherQueueInterop_iface;
+    else if (IsEqualGUID(iid, &IID_IExportMessageSessionFeatures))
+        *out = &core_ui_session_singleton.IExportMessageSessionFeatures_iface;
+    else if (IsEqualGUID(iid, &IID_IExportMessageSessionStable))
+        *out = &core_ui_session_singleton.IExportMessageSessionStable_iface;
+    else
+    {
+        FIXME("iface %p (%s), unsupported iid %s.\n", iface, core_ui_interface_name(iface), debugstr_guid(iid));
+        return E_NOINTERFACE;
+    }
+
+    core_ui_session_AddRef(*out);
+    return S_OK;
+}
+
+static HRESULT WINAPI core_ui_session_method(struct core_ui_interface *iface)
+{
+    FIXME("iface %p (%s), caller %p, method contract not implemented.\n", iface,
+            core_ui_interface_name(iface), __builtin_return_address(0));
+    return E_NOTIMPL;
+}
+
+#define CORE_UI_METHODS_8 \
+    core_ui_session_method, core_ui_session_method, core_ui_session_method, core_ui_session_method, \
+    core_ui_session_method, core_ui_session_method, core_ui_session_method, core_ui_session_method
+#define CORE_UI_METHODS_64 \
+    CORE_UI_METHODS_8, CORE_UI_METHODS_8, CORE_UI_METHODS_8, CORE_UI_METHODS_8, \
+    CORE_UI_METHODS_8, CORE_UI_METHODS_8, CORE_UI_METHODS_8, CORE_UI_METHODS_8
+#define CORE_UI_VTBL_INIT \
+    {core_ui_session_QueryInterface, core_ui_session_AddRef, core_ui_session_Release, {CORE_UI_METHODS_64}}
+
+static const struct core_ui_vtbl core_ui_identity_vtbl = CORE_UI_VTBL_INIT;
+static const struct core_ui_vtbl core_ui_message_session_vtbl = CORE_UI_VTBL_INIT;
+static const struct core_ui_vtbl core_ui_message_session_private_vtbl = CORE_UI_VTBL_INIT;
+static const struct core_ui_vtbl core_ui_message_session_private2_vtbl = CORE_UI_VTBL_INIT;
+static const struct core_ui_vtbl core_ui_dispatcher_queue_interop_vtbl = CORE_UI_VTBL_INIT;
+static const struct core_ui_vtbl core_ui_message_session_features_vtbl = CORE_UI_VTBL_INIT;
+static const struct core_ui_vtbl core_ui_message_session_stable_vtbl = CORE_UI_VTBL_INIT;
+
+static struct core_ui_session core_ui_session_singleton =
+{
+    {&core_ui_identity_vtbl},
+    {&core_ui_message_session_vtbl},
+    {&core_ui_message_session_private_vtbl},
+    {&core_ui_message_session_private2_vtbl},
+    {&core_ui_dispatcher_queue_interop_vtbl},
+    {&core_ui_message_session_features_vtbl},
+    {&core_ui_message_session_stable_vtbl},
+    1,
+};
+
+HRESULT WINAPI CoreUICreateEx(DWORD flags, void **session)
+{
+    TRACE("flags %#lx, session %p.\n", flags, session);
+
+    if (!session) return E_POINTER;
+    *session = NULL;
+    if ((flags & ~7u) || (flags & 6u) == 6u) return E_INVALIDARG;
+    if (flags) return E_NOTIMPL;
+
+    *session = &core_ui_session_singleton.IExportMessageSession_iface;
+    core_ui_session_AddRef(*session);
+    return S_OK;
+}
+
+HRESULT WINAPI CoreUICreate(void **session)
+{
+    return CoreUICreateEx(0, session);
+}
+
 struct dispatcher_queue_controller_statics
 {
     IActivationFactory IActivationFactory_iface;

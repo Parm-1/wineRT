@@ -34,6 +34,105 @@
 
 #include "wine/test.h"
 
+typedef HRESULT (WINAPI *core_ui_create_fn)(void **session);
+typedef HRESULT (WINAPI *core_ui_create_ex_fn)(DWORD flags, void **session);
+
+static const IID core_ui_session_iids[] =
+{
+    {0xbbba0bd0, 0x9e1a, 0x4ce1, {0x82, 0x3e, 0x18, 0x11, 0x1b, 0x3d, 0x08, 0x37}},
+    {0x84b02fd3, 0xb2e6, 0x4824, {0xba, 0x70, 0x2d, 0xb6, 0x5a, 0x64, 0x22, 0xfe}},
+    {0x4b2edab9, 0x129b, 0x4733, {0xbe, 0x15, 0x35, 0x68, 0x53, 0xd5, 0x5a, 0xce}},
+    {0x8dfddcea, 0x6bfd, 0x4323, {0x83, 0x2b, 0x17, 0x58, 0x1d, 0x16, 0xac, 0x52}},
+    {0xda3f325f, 0xb84e, 0x456a, {0xab, 0x0a, 0x54, 0x8f, 0xf2, 0x73, 0xcb, 0xec}},
+    {0x710a0204, 0x4683, 0x4f67, {0x9c, 0x69, 0x43, 0x2a, 0xf5, 0xba, 0x36, 0x83}},
+};
+
+static void test_CoreUICreate(void)
+{
+    static const IID unsupported_iid =
+        {0xdeadbeef, 0xdead, 0xbeef, {0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe, 0xef}};
+    core_ui_create_fn core_ui_create;
+    core_ui_create_ex_fn core_ui_create_ex;
+    IUnknown *first = NULL, *second = NULL, *ex = NULL, *iface, *identity, *first_identity = NULL;
+    void *invalid = (void *)0xdeadbeef;
+    unsigned int i;
+    HMODULE module;
+    HRESULT hr;
+
+    module = GetModuleHandleW(L"coremessaging.dll");
+    ok(module != NULL, "coremessaging.dll is not loaded.\n");
+    if (!module) return;
+
+    core_ui_create = (core_ui_create_fn)(void *)GetProcAddress(module, "CoreUICreate");
+    core_ui_create_ex = (core_ui_create_ex_fn)(void *)GetProcAddress(module, "CoreUICreateEx");
+    ok(core_ui_create != NULL, "CoreUICreate is not exported.\n");
+    ok(core_ui_create_ex != NULL, "CoreUICreateEx is not exported.\n");
+    if (!core_ui_create || !core_ui_create_ex) return;
+
+    hr = core_ui_create(NULL);
+    ok(hr == E_POINTER, "got CoreUICreate(NULL) hr %#lx.\n", hr);
+    hr = core_ui_create((void **)&first);
+    ok(hr == S_OK, "got CoreUICreate hr %#lx.\n", hr);
+    ok(first != NULL, "got first %p.\n", first);
+    if (FAILED(hr) || !first) return;
+
+    hr = IUnknown_QueryInterface(first, &IID_IUnknown, (void **)&first_identity);
+    ok(hr == S_OK, "got first identity hr %#lx.\n", hr);
+    ok(first_identity != NULL, "got first identity %p.\n", first_identity);
+
+    for (i = 0; i < ARRAY_SIZE(core_ui_session_iids); ++i)
+    {
+        iface = NULL;
+        identity = NULL;
+        hr = IUnknown_QueryInterface(first, &core_ui_session_iids[i], (void **)&iface);
+        ok(hr == S_OK, "interface %u returned hr %#lx.\n", i, hr);
+        ok(iface != NULL, "interface %u returned %p.\n", i, iface);
+        if (!iface) continue;
+        hr = IUnknown_QueryInterface(iface, &IID_IUnknown, (void **)&identity);
+        ok(hr == S_OK, "interface %u identity returned hr %#lx.\n", i, hr);
+        ok(identity == first_identity, "interface %u identity %p, expected %p.\n",
+                i, identity, first_identity);
+        if (identity) IUnknown_Release(identity);
+        IUnknown_Release(iface);
+    }
+
+    iface = (void *)0xdeadbeef;
+    hr = IUnknown_QueryInterface(first, &unsupported_iid, (void **)&iface);
+    ok(hr == E_NOINTERFACE, "got unsupported QI hr %#lx.\n", hr);
+    ok(iface == NULL, "got unsupported result %p.\n", iface);
+
+    hr = core_ui_create((void **)&second);
+    ok(hr == S_OK, "got second CoreUICreate hr %#lx.\n", hr);
+    identity = NULL;
+    if (second) hr = IUnknown_QueryInterface(second, &IID_IUnknown, (void **)&identity);
+    ok(second && hr == S_OK, "got second identity hr %#lx, object %p.\n", hr, second);
+    ok(identity == first_identity, "second identity %p, expected %p.\n", identity, first_identity);
+    if (identity) IUnknown_Release(identity);
+
+    hr = core_ui_create_ex(0, (void **)&ex);
+    ok(hr == S_OK, "got CoreUICreateEx(0) hr %#lx.\n", hr);
+    identity = NULL;
+    if (ex) hr = IUnknown_QueryInterface(ex, &IID_IUnknown, (void **)&identity);
+    ok(ex && hr == S_OK, "got CoreUICreateEx identity hr %#lx, object %p.\n", hr, ex);
+    ok(identity == first_identity, "CoreUICreateEx identity %p, expected %p.\n", identity, first_identity);
+    if (identity) IUnknown_Release(identity);
+
+    hr = core_ui_create_ex(0, NULL);
+    ok(hr == E_POINTER, "got CoreUICreateEx(0, NULL) hr %#lx.\n", hr);
+    hr = core_ui_create_ex(1, &invalid);
+    ok(hr == E_NOTIMPL, "got CoreUICreateEx(valid unsupported mode) hr %#lx.\n", hr);
+    ok(invalid == NULL, "got unsupported mode result %p.\n", invalid);
+    invalid = (void *)0xdeadbeef;
+    hr = core_ui_create_ex(0x80000000, &invalid);
+    ok(hr == E_INVALIDARG, "got CoreUICreateEx(invalid mode) hr %#lx.\n", hr);
+    ok(invalid == NULL, "got invalid mode result %p.\n", invalid);
+
+    if (ex) IUnknown_Release(ex);
+    if (second) IUnknown_Release(second);
+    if (first_identity) IUnknown_Release(first_identity);
+    IUnknown_Release(first);
+}
+
 #define check_interface( obj, iid ) check_interface_( __LINE__, obj, iid )
 static void check_interface_( unsigned int line, void *obj, const IID *iid )
 {
@@ -545,6 +644,7 @@ START_TEST(coremessaging)
 
     test_CreateDispatcherQueueController();
     test_DispatcherQueueController_Statics();
+    test_CoreUICreate();
 
     RoUninitialize();
 }
