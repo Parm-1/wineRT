@@ -2309,6 +2309,49 @@ LONG WINAPI PackageIdFromFullName(const WCHAR *full_name, UINT32 flags, UINT32 *
 }
 
 /***********************************************************************
+ *         PackageFamilyNameFromFullName   (kernelbase.@)
+ */
+LONG WINAPI PackageFamilyNameFromFullName(const WCHAR *full_name, UINT32 *length, WCHAR *family_name)
+{
+    UINT32 package_id_length = 0, available, required;
+    PACKAGE_ID *id;
+    LONG ret;
+
+    TRACE("full_name %s, length %p/%u, family_name %p.\n", debugstr_w(full_name),
+            length, length ? *length : 0, family_name);
+
+    if (!full_name || !length || (!family_name && *length)) return ERROR_INVALID_PARAMETER;
+
+    ret = PackageIdFromFullName(full_name, 0, &package_id_length, NULL);
+    if (ret != ERROR_INSUFFICIENT_BUFFER) return ret;
+    if (!(id = RtlAllocateHeap(GetProcessHeap(), 0, package_id_length)))
+        return ERROR_NOT_ENOUGH_MEMORY;
+    if ((ret = PackageIdFromFullName(full_name, 0, &package_id_length, (BYTE *)id)))
+    {
+        RtlFreeHeap(GetProcessHeap(), 0, id);
+        return ret;
+    }
+
+    required = lstrlenW(id->name) + 1 + lstrlenW(id->publisherId) + 1;
+    available = *length;
+    *length = required;
+    if (!family_name || available < required)
+        ret = ERROR_INSUFFICIENT_BUFFER;
+    else
+    {
+        WCHAR *next;
+
+        lstrcpyW(family_name, id->name);
+        next = family_name + lstrlenW(family_name);
+        *next++ = '_';
+        lstrcpyW(next, id->publisherId);
+        ret = ERROR_SUCCESS;
+    }
+    RtlFreeHeap(GetProcessHeap(), 0, id);
+    return ret;
+}
+
+/***********************************************************************
  *         PackageFullNameFromId   (kernelbase.@)
  */
 LONG WINAPI PackageFullNameFromId(const PACKAGE_ID *id, UINT32 *length, WCHAR *buffer)
