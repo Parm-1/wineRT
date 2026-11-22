@@ -31,7 +31,7 @@
 @ stub DllGetActivationFactory
 @ stub DllGetClassObject
 @ stub GetApplicationLanguageOverride
-@ stub GetApplicationLanguages
+@ stdcall GetApplicationLanguages(wstr long ptr)
 @ stub GetApplicationManifestLanguages
 @ stub GetAppropriateUserLocaleForUserLanguages
 @ stub GetAppropriateUserPreferredAndDisplayLanguagesForUser
