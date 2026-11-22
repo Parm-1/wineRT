@@ -4365,70 +4365,6 @@ enum inproc_sync_type
 @END
 
 
-/* Connect to a named ALPC port */
-@REQ(alpc_connect)
-    unsigned int        flags;          /* connection flags */
-    mem_size_t          max_msg_len;    /* requested maximum message length */
-    client_ptr_t        message_context;/* client connection message context */
-    data_size_t         name_len;       /* connection port name length */
-    data_size_t         message_len;    /* connection message length */
-    VARARG(data,bytes);                 /* name followed by connection message */
-@REPLY
-    obj_handle_t        handle;         /* client communication port */
-@END
-
-
-/* Accept or reject a pending ALPC connection */
-@REQ(alpc_accept)
-    obj_handle_t        connection;     /* named connection port */
-    unsigned int        message_id;     /* connection request message id */
-    client_ptr_t        port_context;   /* server context for this connection */
-    int                 accept;         /* whether to accept the connection */
-@REPLY
-    obj_handle_t        handle;         /* server communication port */
-@END
-
-
-/* Send an ALPC message */
-@REQ(alpc_send)
-    obj_handle_t        port;           /* communication port */
-    unsigned int        flags;          /* send flags */
-    unsigned int        valid_attributes; /* caller-provided valid ALPC attributes */
-    client_ptr_t        message_context;/* context to return with a reply */
-    data_size_t         message_len;    /* message length */
-    VARARG(message,bytes);              /* message bytes */
-@END
-
-
-/* Receive an ALPC message */
-@REQ(alpc_receive)
-    obj_handle_t        port;           /* connection or communication port */
-@REPLY
-    obj_handle_t        wait_handle;    /* handle to wait on when queue is empty */
-    data_size_t         message_len;    /* returned or required message length */
-    client_ptr_t        port_context;   /* receiving endpoint context */
-    client_ptr_t        message_context;/* originating message context */
-    unsigned int        sequence;       /* endpoint message sequence */
-    unsigned int        callback_id;    /* message callback identifier */
-    unsigned int        valid_attributes; /* valid ALPC attributes */
-    apc_param_t         work_on_behalf; /* generated sender work ticket */
-    VARARG(message,bytes);              /* message bytes */
-@END
-
-
-/* Disconnect an ALPC communication port */
-@REQ(alpc_disconnect)
-    obj_handle_t        port;           /* communication port */
-@END
-
-
-/* Impersonate the sender of a received ALPC message */
-@REQ(alpc_impersonate)
-    obj_handle_t        port;           /* receiving port */
-    unsigned int        message_id;     /* delivered message identifier */
-@END
-
-
 /* Register a descriptor for the current Unix process lifetime. */
 @REQ(register_process_pidfd)
     int                 fd;             /* client-created whole-process pidfd */
@@ -4584,4 +4520,68 @@ struct appx_reopen_entry
 @REQ(cancel_wait_completion)
     obj_handle_t packet;          /* wait completion packet */
     int remove_signaled;          /* remove a packet already queued to the port */
+@END
+
+
+/* Connect to a named ALPC port */
+@REQ(alpc_connect)
+    unsigned int        flags;          /* connection flags */
+    mem_size_t          max_msg_len;    /* requested maximum message length */
+    client_ptr_t        message_context;/* client connection message context */
+    data_size_t         name_len;       /* connection port name length */
+    data_size_t         message_len;    /* connection message length */
+    VARARG(data,bytes);                 /* name followed by connection message */
+@REPLY
+    obj_handle_t        handle;         /* client communication port */
+@END
+
+
+/* Accept or reject a pending ALPC connection */
+@REQ(alpc_accept)
+    obj_handle_t        connection;     /* named connection port */
+    unsigned int        message_id;     /* connection request message id */
+    client_ptr_t        port_context;   /* server context for this connection */
+    int                 accept;         /* whether to accept the connection */
+@REPLY
+    obj_handle_t        handle;         /* server communication port */
+@END
+
+
+/* Send an ALPC message */
+@REQ(alpc_send)
+    obj_handle_t        port;           /* communication port */
+    unsigned int        flags;          /* send flags */
+    unsigned int        valid_attributes; /* caller-provided valid ALPC attributes */
+    client_ptr_t        message_context;/* context to return with a reply */
+    data_size_t         message_len;    /* message length */
+    VARARG(message,bytes);              /* message bytes */
+@END
+
+
+/* Receive an ALPC message */
+@REQ(alpc_receive)
+    obj_handle_t        port;           /* connection or communication port */
+@REPLY
+    obj_handle_t        wait_handle;    /* handle to wait on when queue is empty */
+    data_size_t         message_len;    /* returned or required message length */
+    client_ptr_t        port_context;   /* receiving endpoint context */
+    client_ptr_t        message_context;/* originating message context */
+    unsigned int        sequence;       /* endpoint message sequence */
+    unsigned int        callback_id;    /* message callback identifier */
+    unsigned int        valid_attributes; /* valid ALPC attributes */
+    apc_param_t         work_on_behalf; /* generated sender work ticket */
+    VARARG(message,bytes);              /* message bytes */
+@END
+
+
+/* Disconnect an ALPC communication port */
+@REQ(alpc_disconnect)
+    obj_handle_t        port;           /* communication port */
+@END
+
+
+/* Impersonate the sender of a received ALPC message */
+@REQ(alpc_impersonate)
+    obj_handle_t        port;           /* receiving port */
+    unsigned int        message_id;     /* delivered message identifier */
 @END
