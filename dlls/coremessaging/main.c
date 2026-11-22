@@ -67,6 +67,20 @@ struct core_ui_message_session_vtbl
     core_ui_method methods_22_to_66[45];
 };
 
+struct core_ui_message_registrar_vtbl
+{
+    HRESULT (WINAPI *QueryInterface)(struct core_ui_interface *iface, REFIID iid, void **out);
+    ULONG (WINAPI *AddRef)(struct core_ui_interface *iface);
+    ULONG (WINAPI *Release)(struct core_ui_interface *iface);
+    HRESULT (WINAPI *FindEndpoint)(struct core_ui_interface *iface, const WCHAR *name,
+            UINT32 scope, ULONGLONG *endpoint);
+    core_ui_method FindProcessEndpoint;
+    HRESULT (WINAPI *PublishEndpoint)(struct core_ui_interface *iface, const WCHAR *name,
+            ULONGLONG endpoint, UINT32 scope);
+    HRESULT (WINAPI *RevokeEndpoint)(struct core_ui_interface *iface, const WCHAR *name, UINT32 scope);
+    core_ui_method methods_7_to_66[60];
+};
+
 struct core_ui_interface
 {
     const void *lpVtbl;
@@ -114,17 +128,29 @@ struct core_ui_endpoint
     struct core_ui_endpoint_target *target;
 };
 
+struct core_ui_registration
+{
+    struct core_ui_registration *next;
+    WCHAR *name;
+    UINT32 scope;
+    struct core_ui_endpoint_target *target;
+};
+
 static struct core_ui_session core_ui_session_singleton;
 static struct core_ui_registrar core_ui_registrar_singleton;
 static const struct core_ui_vtbl core_ui_port_identity_vtbl;
 static const struct core_ui_vtbl core_ui_message_port_vtbl;
 static const struct core_ui_vtbl core_ui_registrar_identity_vtbl;
-static const struct core_ui_vtbl core_ui_message_registrar_vtbl;
+static const struct core_ui_message_registrar_vtbl core_ui_message_registrar_vtbl;
 static SRWLOCK core_ui_endpoint_lock = SRWLOCK_INIT;
 static struct core_ui_endpoint *core_ui_endpoints;
+static struct core_ui_registration *core_ui_registrations;
 static ULONGLONG core_ui_next_endpoint;
 
+#define CORE_UI_E_REGISTRATION_EXISTS ((HRESULT)0x87b20803)
 #define CORE_UI_E_ENDPOINT_NOT_FOUND ((HRESULT)0x87b20806)
+#define CORE_UI_E_REGISTRATION_NOT_FOUND ((HRESULT)0x87b20809)
+#define CORE_UI_SUPPORTED_REGISTRATION_SCOPE 2
 
 static const char *core_ui_interface_name(struct core_ui_interface *iface)
 {
@@ -416,6 +442,11 @@ static ULONGLONG core_ui_allocate_endpoint_id_locked(void)
     return id;
 }
 
+static void core_ui_endpoint_target_AddRef(struct core_ui_endpoint_target *target)
+{
+    InterlockedIncrement(&target->ref);
+}
+
 static void core_ui_endpoint_target_Release(struct core_ui_endpoint_target *target)
 {
     if (!InterlockedDecrement(&target->ref))
@@ -495,6 +526,123 @@ static HRESULT WINAPI core_ui_session_CloseEndpoint(struct core_ui_interface *if
     return S_OK;
 }
 
+static HRESULT WINAPI core_ui_registrar_FindEndpoint(struct core_ui_interface *iface,
+        const WCHAR *name, UINT32 scope, ULONGLONG *out)
+{
+    struct core_ui_registration *registration;
+    struct core_ui_endpoint *endpoint = NULL;
+    HRESULT hr = CORE_UI_E_REGISTRATION_NOT_FOUND;
+
+    TRACE("iface %p (%s), name %s, scope %u, out %p.\n", iface,
+            core_ui_registrar_interface_name(iface), debugstr_w(name), scope, out);
+    if (out) *out = 0;
+    if (scope != CORE_UI_SUPPORTED_REGISTRATION_SCOPE) return E_NOTIMPL;
+    if (!name) return E_INVALIDARG;
+    if (out && !(endpoint = calloc(1, sizeof(*endpoint)))) return E_OUTOFMEMORY;
+
+    AcquireSRWLockExclusive(&core_ui_endpoint_lock);
+    for (registration = core_ui_registrations; registration; registration = registration->next)
+        if (registration->scope == scope && !wcscmp(registration->name, name)) break;
+    if (registration)
+    {
+        hr = S_OK;
+        if (out)
+        {
+            endpoint->id = core_ui_allocate_endpoint_id_locked();
+            endpoint->target = registration->target;
+            core_ui_endpoint_target_AddRef(endpoint->target);
+            endpoint->next = core_ui_endpoints;
+            core_ui_endpoints = endpoint;
+            *out = endpoint->id;
+            endpoint = NULL;
+        }
+    }
+    ReleaseSRWLockExclusive(&core_ui_endpoint_lock);
+
+    free(endpoint);
+    return hr;
+}
+
+static HRESULT WINAPI core_ui_registrar_PublishEndpoint(struct core_ui_interface *iface,
+        const WCHAR *name, ULONGLONG id, UINT32 scope)
+{
+    struct core_ui_registration *registration, *cursor;
+    struct core_ui_endpoint *endpoint;
+    size_t name_size;
+    HRESULT hr = S_OK;
+
+    TRACE("iface %p (%s), name %s, endpoint %#I64x, scope %u.\n", iface,
+            core_ui_registrar_interface_name(iface), debugstr_w(name), id, scope);
+    if (scope != CORE_UI_SUPPORTED_REGISTRATION_SCOPE) return E_NOTIMPL;
+    if (!name) return E_INVALIDARG;
+
+    name_size = (wcslen(name) + 1) * sizeof(*name);
+    if (!(registration = calloc(1, sizeof(*registration)))) return E_OUTOFMEMORY;
+    if (!(registration->name = malloc(name_size)))
+    {
+        free(registration);
+        return E_OUTOFMEMORY;
+    }
+    memcpy(registration->name, name, name_size);
+    registration->scope = scope;
+
+    AcquireSRWLockExclusive(&core_ui_endpoint_lock);
+    for (cursor = core_ui_registrations; cursor; cursor = cursor->next)
+        if (cursor->scope == scope && !wcscmp(cursor->name, name)) break;
+    if (cursor)
+        hr = CORE_UI_E_REGISTRATION_EXISTS;
+    else
+    {
+        for (endpoint = core_ui_endpoints; endpoint && endpoint->id != id; endpoint = endpoint->next)
+            ;
+        if (!endpoint)
+            hr = CORE_UI_E_ENDPOINT_NOT_FOUND;
+        else
+        {
+            registration->target = endpoint->target;
+            core_ui_endpoint_target_AddRef(registration->target);
+            registration->next = core_ui_registrations;
+            core_ui_registrations = registration;
+            registration = NULL;
+        }
+    }
+    ReleaseSRWLockExclusive(&core_ui_endpoint_lock);
+
+    if (registration)
+    {
+        free(registration->name);
+        free(registration);
+    }
+    return hr;
+}
+
+static HRESULT WINAPI core_ui_registrar_RevokeEndpoint(struct core_ui_interface *iface,
+        const WCHAR *name, UINT32 scope)
+{
+    struct core_ui_registration **cursor, *registration = NULL;
+
+    TRACE("iface %p (%s), name %s, scope %u.\n", iface,
+            core_ui_registrar_interface_name(iface), debugstr_w(name), scope);
+    if (scope != CORE_UI_SUPPORTED_REGISTRATION_SCOPE) return E_NOTIMPL;
+    if (!name) return E_INVALIDARG;
+
+    AcquireSRWLockExclusive(&core_ui_endpoint_lock);
+    for (cursor = &core_ui_registrations; *cursor; cursor = &(*cursor)->next)
+    {
+        if ((*cursor)->scope != scope || wcscmp((*cursor)->name, name)) continue;
+        registration = *cursor;
+        *cursor = registration->next;
+        break;
+    }
+    ReleaseSRWLockExclusive(&core_ui_endpoint_lock);
+
+    if (!registration) return CORE_UI_E_REGISTRATION_NOT_FOUND;
+    core_ui_endpoint_target_Release(registration->target);
+    free(registration->name);
+    free(registration);
+    return S_OK;
+}
+
 #define CORE_UI_METHODS_2 core_ui_session_method, core_ui_session_method
 #define CORE_UI_METHODS_4 CORE_UI_METHODS_2, CORE_UI_METHODS_2
 #define CORE_UI_METHODS_8 \
@@ -561,12 +709,17 @@ static const struct core_ui_vtbl core_ui_registrar_identity_vtbl =
     core_ui_registrar_Release,
     {CORE_UI_REGISTRAR_METHODS_64},
 };
-static const struct core_ui_vtbl core_ui_message_registrar_vtbl =
+static const struct core_ui_message_registrar_vtbl core_ui_message_registrar_vtbl =
 {
     core_ui_registrar_QueryInterface,
     core_ui_registrar_AddRef,
     core_ui_registrar_Release,
-    {CORE_UI_REGISTRAR_METHODS_64},
+    core_ui_registrar_FindEndpoint,
+    core_ui_registrar_method,
+    core_ui_registrar_PublishEndpoint,
+    core_ui_registrar_RevokeEndpoint,
+    {CORE_UI_REGISTRAR_METHODS_32, CORE_UI_REGISTRAR_METHODS_16,
+            CORE_UI_REGISTRAR_METHODS_8, CORE_UI_REGISTRAR_METHODS_4},
 };
 
 static struct core_ui_session core_ui_session_singleton =

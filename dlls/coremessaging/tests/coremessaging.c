@@ -66,6 +66,26 @@ struct message_session
     const struct message_session_vtbl *lpVtbl;
 };
 
+struct message_registrar;
+
+struct message_registrar_vtbl
+{
+    HRESULT (WINAPI *QueryInterface)(struct message_registrar *iface, REFIID iid, void **out);
+    ULONG (WINAPI *AddRef)(struct message_registrar *iface);
+    ULONG (WINAPI *Release)(struct message_registrar *iface);
+    HRESULT (WINAPI *FindEndpoint)(struct message_registrar *iface, const WCHAR *name,
+            UINT32 scope, ULONGLONG *endpoint);
+    HRESULT (WINAPI *FindProcessEndpoint)(struct message_registrar *iface);
+    HRESULT (WINAPI *PublishEndpoint)(struct message_registrar *iface, const WCHAR *name,
+            ULONGLONG endpoint, UINT32 scope);
+    HRESULT (WINAPI *RevokeEndpoint)(struct message_registrar *iface, const WCHAR *name, UINT32 scope);
+};
+
+struct message_registrar
+{
+    const struct message_registrar_vtbl *lpVtbl;
+};
+
 static BOOL get_current_process_handle_count(ULONG_PTR *count)
 {
     SYSTEM_HANDLE_INFORMATION_EX *info = NULL, *new_info;
@@ -126,6 +146,7 @@ static const IID core_ui_session_iids[] =
 
 static void test_CoreUICreate(void)
 {
+    static const WCHAR endpoint_name[] = L"WineCoreMessagingEndpoint";
     static const IID unsupported_iid =
         {0xdeadbeef, 0xdead, 0xbeef, {0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe, 0xef}};
     static const IID message_session_iid =
@@ -146,9 +167,11 @@ static void test_CoreUICreate(void)
     IUnknown *registrar_iface = NULL;
     IUnknown *loop_ports[16] = {0};
     struct message_session *message_session = NULL;
+    struct message_registrar *message_registrar = NULL;
     SECURITY_DESCRIPTOR descriptor;
     ULONG_PTR handle_count_before, handle_count_live, handle_count_after;
-    ULONGLONG first_endpoint = 0, second_endpoint = 0;
+    ULONGLONG first_endpoint = 0, second_endpoint = 0, lookup_endpoint = 0;
+    ULONGLONG second_lookup_endpoint = 0, closed_endpoint = 0;
     LONG callback_count = 0;
     BOOL ret;
     void *invalid = (void *)0xdeadbeef;
@@ -250,6 +273,7 @@ static void test_CoreUICreate(void)
             ok(hr == S_OK, "got registrar interface hr %#lx.\n", hr);
             ok(registrar_iface == first_registrar, "got registrar interface %p, expected %p.\n",
                     registrar_iface, first_registrar);
+            message_registrar = (struct message_registrar *)first_registrar;
         }
         hr = message_session->lpVtbl->GetMessageRegistrar(message_session, &second_registrar);
         ok(hr == S_OK, "got second GetMessageRegistrar hr %#lx.\n", hr);
@@ -384,11 +408,100 @@ static void test_CoreUICreate(void)
             if (ret) ok(handle_count_live == handle_count_before + 1,
                     "handle count changed from %Iu to %Iu.\n", handle_count_before, handle_count_live);
 
-            hr = message_session->lpVtbl->CloseEndpoint(message_session, first_endpoint);
-            ok(hr == S_OK, "got first CloseEndpoint hr %#lx.\n", hr);
+            if (message_registrar)
+            {
+                lookup_endpoint = 0xdeadbeef;
+                hr = message_registrar->lpVtbl->FindEndpoint(message_registrar,
+                        endpoint_name, 2, &lookup_endpoint);
+                ok(hr == 0x87b20809, "got initial FindEndpoint hr %#lx.\n", hr);
+                ok(!lookup_endpoint, "got initial lookup endpoint %#I64x.\n", lookup_endpoint);
+                lookup_endpoint = 0xdeadbeef;
+                hr = message_registrar->lpVtbl->FindEndpoint(message_registrar,
+                        NULL, 2, &lookup_endpoint);
+                ok(hr == E_INVALIDARG, "got FindEndpoint(NULL name) hr %#lx.\n", hr);
+                ok(!lookup_endpoint, "got NULL-name lookup endpoint %#I64x.\n", lookup_endpoint);
+                lookup_endpoint = 0xdeadbeef;
+                hr = message_registrar->lpVtbl->FindEndpoint(message_registrar,
+                        endpoint_name, 1, &lookup_endpoint);
+                ok(hr == E_NOTIMPL, "got unsupported-scope FindEndpoint hr %#lx.\n", hr);
+                ok(!lookup_endpoint, "got unsupported-scope lookup endpoint %#I64x.\n",
+                        lookup_endpoint);
+
+                hr = message_registrar->lpVtbl->PublishEndpoint(message_registrar,
+                        NULL, first_endpoint, 2);
+                ok(hr == E_INVALIDARG, "got PublishEndpoint(NULL name) hr %#lx.\n", hr);
+                hr = message_registrar->lpVtbl->PublishEndpoint(message_registrar,
+                        endpoint_name, first_endpoint, 1);
+                ok(hr == E_NOTIMPL, "got unsupported-scope PublishEndpoint hr %#lx.\n", hr);
+                hr = message_registrar->lpVtbl->PublishEndpoint(message_registrar,
+                        endpoint_name, 0, 2);
+                ok(hr == 0x87b20806, "got invalid-endpoint PublishEndpoint hr %#lx.\n", hr);
+                hr = message_registrar->lpVtbl->PublishEndpoint(message_registrar,
+                        endpoint_name, first_endpoint, 2);
+                ok(hr == S_OK, "got PublishEndpoint hr %#lx.\n", hr);
+                hr = message_registrar->lpVtbl->PublishEndpoint(message_registrar,
+                        endpoint_name, first_endpoint, 2);
+                ok(hr == 0x87b20803, "got duplicate PublishEndpoint hr %#lx.\n", hr);
+                hr = message_registrar->lpVtbl->PublishEndpoint(message_registrar,
+                        endpoint_name, second_endpoint, 2);
+                ok(hr == 0x87b20803, "got conflicting PublishEndpoint hr %#lx.\n", hr);
+                hr = message_registrar->lpVtbl->FindEndpoint(message_registrar,
+                        endpoint_name, 2, NULL);
+                ok(hr == S_OK, "got FindEndpoint(NULL output) hr %#lx.\n", hr);
+
+                closed_endpoint = first_endpoint;
+                hr = message_session->lpVtbl->CloseEndpoint(message_session, first_endpoint);
+                ok(hr == S_OK, "got published CloseEndpoint hr %#lx.\n", hr);
+                hr = message_registrar->lpVtbl->FindEndpoint(message_registrar,
+                        endpoint_name, 2, &lookup_endpoint);
+                ok(hr == S_OK, "got retained FindEndpoint hr %#lx.\n", hr);
+                ok(lookup_endpoint != 0 && lookup_endpoint != second_endpoint,
+                        "got retained lookup endpoint %#I64x.\n", lookup_endpoint);
+                hr = message_registrar->lpVtbl->FindEndpoint(message_registrar,
+                        endpoint_name, 2, &second_lookup_endpoint);
+                ok(hr == S_OK, "got second retained FindEndpoint hr %#lx.\n", hr);
+                ok(second_lookup_endpoint != 0 && second_lookup_endpoint != lookup_endpoint &&
+                        second_lookup_endpoint != second_endpoint,
+                        "got lookup endpoints %#I64x and %#I64x.\n",
+                        lookup_endpoint, second_lookup_endpoint);
+                hr = message_session->lpVtbl->CloseEndpoint(message_session, lookup_endpoint);
+                ok(hr == S_OK, "got first lookup CloseEndpoint hr %#lx.\n", hr);
+                lookup_endpoint = 0;
+                hr = message_registrar->lpVtbl->FindEndpoint(message_registrar,
+                        endpoint_name, 2, NULL);
+                ok(hr == S_OK, "got post-alias-close FindEndpoint hr %#lx.\n", hr);
+
+                hr = message_registrar->lpVtbl->RevokeEndpoint(message_registrar, NULL, 2);
+                ok(hr == E_INVALIDARG, "got RevokeEndpoint(NULL name) hr %#lx.\n", hr);
+                hr = message_registrar->lpVtbl->RevokeEndpoint(message_registrar,
+                        endpoint_name, 1);
+                ok(hr == E_NOTIMPL, "got unsupported-scope RevokeEndpoint hr %#lx.\n", hr);
+                hr = message_registrar->lpVtbl->RevokeEndpoint(message_registrar,
+                        endpoint_name, 2);
+                ok(hr == S_OK, "got RevokeEndpoint hr %#lx.\n", hr);
+                hr = message_registrar->lpVtbl->RevokeEndpoint(message_registrar,
+                        endpoint_name, 2);
+                ok(hr == 0x87b20809, "got stale RevokeEndpoint hr %#lx.\n", hr);
+                first_endpoint = 0xdeadbeef;
+                hr = message_registrar->lpVtbl->FindEndpoint(message_registrar,
+                        endpoint_name, 2, &first_endpoint);
+                ok(hr == 0x87b20809, "got final FindEndpoint hr %#lx.\n", hr);
+                ok(!first_endpoint, "got final lookup endpoint %#I64x.\n", first_endpoint);
+
+                hr = message_session->lpVtbl->CloseEndpoint(message_session, second_lookup_endpoint);
+                ok(hr == S_OK, "got retained lookup CloseEndpoint hr %#lx.\n", hr);
+                second_lookup_endpoint = 0;
+            }
+            else
+            {
+                closed_endpoint = first_endpoint;
+                hr = message_session->lpVtbl->CloseEndpoint(message_session, first_endpoint);
+                ok(hr == S_OK, "got first CloseEndpoint hr %#lx.\n", hr);
+            }
             hr = message_session->lpVtbl->CloseEndpointLegacy(message_session, second_endpoint);
             ok(hr == S_OK, "got legacy CloseEndpoint hr %#lx.\n", hr);
-            hr = message_session->lpVtbl->CloseEndpoint(message_session, first_endpoint);
+            second_endpoint = 0;
+            hr = message_session->lpVtbl->CloseEndpoint(message_session, closed_endpoint);
             ok(hr == 0x87b20806, "got stale CloseEndpoint hr %#lx.\n", hr);
             hr = message_session->lpVtbl->CloseEndpointLegacy(message_session, 0);
             ok(hr == 0x87b20806, "got zero legacy CloseEndpoint hr %#lx.\n", hr);
