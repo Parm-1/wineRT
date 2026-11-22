@@ -1156,6 +1156,7 @@ typedef volatile struct
     obj_handle_t handle;         /* process handle (in the current process) */
 @END
 
+
 #define DESKTOP_APP_POLICY_ENABLE   0x01
 #define DESKTOP_APP_POLICY_DISABLE  0x02
 #define DESKTOP_APP_POLICY_OVERRIDE 0x04
@@ -4489,4 +4490,34 @@ struct appx_reopen_entry
     data_size_t         path_size;      /* unpadded UTF-16 path bytes, without NUL */
     unsigned int        root_access;    /* exact Windows access for root */
     VARARG(data,appx_recovery);         /* path, then with root: DWORD padding and nameless entries */
+@END
+
+
+/* Create a wait completion packet */
+@REQ(create_wait_completion)
+    unsigned int access;          /* desired access to the packet */
+    VARARG(objattr,object_attributes); /* object attributes */
+@REPLY
+    obj_handle_t handle;          /* packet handle */
+@END
+
+
+/* Associate a wait completion packet with a completion port and target */
+@REQ(associate_wait_completion)
+    obj_handle_t packet;          /* wait completion packet */
+    obj_handle_t completion;      /* I/O completion port */
+    obj_handle_t target;          /* object to wait for */
+    apc_param_t  ckey;            /* completion key */
+    apc_param_t  cvalue;          /* APC context */
+    apc_param_t  information;     /* IO_STATUS_BLOCK Information */
+    unsigned int status;          /* completion status */
+@REPLY
+    int already_signaled;         /* target was signaled during association */
+@END
+
+
+/* Cancel an associated wait completion packet */
+@REQ(cancel_wait_completion)
+    obj_handle_t packet;          /* wait completion packet */
+    int remove_signaled;          /* remove a packet already queued to the port */
 @END

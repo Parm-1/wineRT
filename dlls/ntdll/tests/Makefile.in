@@ -30,4 +30,5 @@ SOURCES = \
 	time.c \
 	unwind.c \
 	virtual.c \
+	wait_completion.c \
 	wow64.c

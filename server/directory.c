@@ -132,6 +132,7 @@ static struct type_descr *types[] =
     &desktop_type,
     &device_type,
     &completion_type,
+    &wait_completion_packet_type,
     &file_type,
     &mapping_type,
     &key_type,

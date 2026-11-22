@@ -40,6 +40,7 @@ struct token;
 struct file;
 struct fd;
 struct wait_queue_entry;
+struct object_wait_entry;
 struct async;
 struct async_queue;
 struct winstation;
@@ -147,6 +148,7 @@ struct object
     unsigned int              handle_count;/* handle count */
     const struct object_ops  *ops;
     struct list               wait_queue;
+    struct list               object_wait_queue;
     struct object_name       *name;
     struct security_descriptor *sd;
     unsigned int              is_permanent:1;
@@ -169,6 +171,13 @@ struct wait_queue_entry
     struct list         entry;
     struct object      *obj;
     struct thread_wait *wait;
+};
+
+struct object_wait_entry
+{
+    struct list entry;
+    /* Return nonzero if the object wait queue may have changed. */
+    int (*callback)(struct object_wait_entry *);
 };
 
 extern void mark_block_noaccess( void *ptr, size_t size );
@@ -198,6 +207,9 @@ extern struct object *find_object( const struct namespace *namespace, struct uni
 extern struct object *find_object_index( const struct namespace *namespace, unsigned int index );
 extern struct fd *get_obj_fd( struct object *obj );
 extern struct object *get_obj_sync( struct object *obj );
+extern void add_object_wait( struct object *obj, struct object_wait_entry *entry );
+extern void remove_object_wait( struct object_wait_entry *entry );
+extern void notify_object_waits( struct object *obj );
 extern struct security_descriptor *merge_security_descriptor( const struct security_descriptor *old_sd,
                                                               const struct security_descriptor *sd,
                                                               unsigned int set_info, struct token *token );
@@ -396,6 +408,7 @@ extern struct type_descr winstation_type;
 extern struct type_descr desktop_type;
 extern struct type_descr device_type;
 extern struct type_descr completion_type;
+extern struct type_descr wait_completion_packet_type;
 extern struct type_descr file_type;
 extern struct type_descr mapping_type;
 extern struct type_descr key_type;

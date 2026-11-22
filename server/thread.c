@@ -1370,6 +1370,7 @@ void wake_up( struct object *obj, int max )
     struct list *ptr;
     int ret;
 
+    notify_object_waits( obj );
     LIST_FOR_EACH( ptr, &obj->wait_queue )
     {
         struct wait_queue_entry *entry = LIST_ENTRY( ptr, struct wait_queue_entry, entry );
