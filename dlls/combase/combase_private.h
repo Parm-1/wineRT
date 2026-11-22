@@ -51,6 +51,9 @@ struct apartment
     HWND win;                /* message window (LOCK) */
     IMessageFilter *filter;  /* message filter (CS cs) */
     BOOL main;               /* is this a main-threaded-apartment? (RO) */
+
+    /* MTA-only */
+    struct list usage_cookies; /* CoIncrementMTAUsage() apartment references */
 };
 
 HRESULT open_key_for_clsid(REFCLSID clsid, const WCHAR *keyname, REGSAM access, HKEY *subkey);
@@ -92,8 +95,7 @@ struct tlsdata
     struct list       spies;         /* Spies installed with CoRegisterInitializeSpy */
     DWORD             spies_lock;
     DWORD             cancelcount;
-    struct apartment *implicit_mta;   /* MTA reference owned by a WinRT caller */
-    BOOL              detaching;      /* thread TLS is being destroyed */
+    CO_MTA_USAGE_COOKIE implicit_mta_cookie; /* MTA referenced by a WinRT caller */
 };
 
 extern HRESULT WINAPI InternalTlsAllocData(struct tlsdata **data);
@@ -175,7 +177,6 @@ void apartment_release(struct apartment *apt);
 struct apartment * apartment_get_current_or_mta(void);
 HRESULT apartment_increment_mta_usage(CO_MTA_USAGE_COOKIE *cookie);
 void apartment_decrement_mta_usage(CO_MTA_USAGE_COOKIE cookie);
-void apartment_release_implicit_mta(struct tlsdata *data);
 HRESULT ensure_mta(void);
 struct apartment * apartment_get_mta(void);
 HRESULT apartment_get_inproc_class_object(struct apartment *apt, const struct class_reg_data *regdata,
