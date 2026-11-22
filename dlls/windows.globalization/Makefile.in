@@ -3,6 +3,7 @@ IMPORTS = combase uuid shlwapi xmllite ntdll
 
 SOURCES = \
 	classes.idl \
+	datetime_formatter.c \
 	geographic_region.c \
 	main.c \
 	numeral_system_translator.c
