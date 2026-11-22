@@ -246,6 +246,20 @@ static void test_Language(void)
         {L"en-US", LanguageLayoutDirection_Ltr},
         {L"ar-SA", LanguageLayoutDirection_Rtl},
     };
+    static const struct
+    {
+        const WCHAR *tag;
+        const WCHAR *script;
+    }
+    script_tests[] =
+    {
+        {L"en-US", L"Latn"},
+        {L"ru-RU", L"Cyrl"},
+        {L"el-GR", L"Grek"},
+        {L"ja-JP", L"Jpan"},
+        {L"zh-Hans", L"Hans"},
+        {L"ar-SA", L"Arab"},
+    };
     IAgileObject *agile_object, *tmp_agile_object;
     IInspectable *inspectable, *tmp_inspectable;
     enum LanguageLayoutDirection direction;
@@ -254,7 +268,7 @@ static void test_Language(void)
     IActivationFactory *factory;
     ILanguage2 *language2;
     ILanguage *language;
-    HSTRING tag, str;
+    HSTRING script, script2, tag, str;
     const WCHAR *buf;
     unsigned int i;
     HRESULT hr;
@@ -315,6 +329,44 @@ static void test_Language(void)
     WindowsDeleteString(tag);
 
     ILanguage_Release(language);
+
+    for (i = 0; i < ARRAY_SIZE(script_tests); i++)
+    {
+        winetest_push_context("%s", wine_dbgstr_w(script_tests[i].tag));
+
+        hr = WindowsCreateString(script_tests[i].tag, wcslen(script_tests[i].tag), &str);
+        ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+        hr = ILanguageFactory_CreateLanguage(language_factory, str, &language);
+        ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+        WindowsDeleteString(str);
+
+        script = NULL;
+        hr = ILanguage_get_Script(language, &script);
+        ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+        if (SUCCEEDED(hr))
+        {
+            buf = WindowsGetStringRawBuffer(script, NULL);
+            ok(!wcscmp(buf, script_tests[i].script), "Unexpected script %s.\n", debugstr_w(buf));
+        }
+
+        script2 = NULL;
+        hr = ILanguage_get_Script(language, &script2);
+        ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+        if (SUCCEEDED(hr))
+        {
+            ok(script2 != script, "Expected a distinct HSTRING handle.\n");
+            buf = WindowsGetStringRawBuffer(script2, NULL);
+            ok(!wcscmp(buf, script_tests[i].script), "Unexpected repeated script %s.\n", debugstr_w(buf));
+        }
+
+        hr = ILanguage_get_Script(language, NULL);
+        ok(hr == E_POINTER, "Unexpected hr %#lx.\n", hr);
+
+        WindowsDeleteString(script2);
+        WindowsDeleteString(script);
+        ILanguage_Release(language);
+        winetest_pop_context();
+    }
 
     /* ILanguage2 */
     for (i = 0; i < ARRAY_SIZE(lang_layout_direction_tests); i++)
