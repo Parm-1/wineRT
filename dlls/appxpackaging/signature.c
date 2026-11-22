@@ -372,6 +372,12 @@ static const CRYPT_ATTRIBUTE *single_attribute(const CRYPT_ATTRIBUTES *attrs, co
     return found && found->cValue == 1 ? found : NULL;
 }
 
+static HRESULT crypt_error(HRESULT fallback)
+{
+    HRESULT hr = HRESULT_FROM_WIN32(GetLastError());
+    return FAILED(hr) ? hr : fallback;
+}
+
 static HRESULT check_signed_content(HCRYPTMSG message, const CMSG_SIGNER_INFO *info,
                                     enum appx_archive_kind kind, struct appx_digests *digests)
 {
@@ -399,12 +405,26 @@ static HRESULT check_signed_content(HCRYPTMSG message, const CMSG_SIGNER_INFO *i
         TRACE("signed contentType check failed.\n");
         goto done;
     }
-    if (!CryptMsgGetParam(message, CMSG_INNER_CONTENT_TYPE_PARAM, 0, NULL, &size) ||
-        !(inner_type = malloc(size)) ||
-        !CryptMsgGetParam(message, CMSG_INNER_CONTENT_TYPE_PARAM, 0, inner_type, &size) ||
-        strcmp(inner_type, SPC_INDIRECT_DATA_OBJID))
+    if (!CryptMsgGetParam(message, CMSG_INNER_CONTENT_TYPE_PARAM, 0, NULL, &size))
     {
-        TRACE("inner content type check failed, error %lu type %s.\n", GetLastError(), debugstr_a(inner_type));
+        hr = crypt_error(TRUST_E_BAD_DIGEST);
+        TRACE("inner content type size query failed %#lx.\n", hr);
+        goto done;
+    }
+    if (!(inner_type = malloc(size)))
+    {
+        hr = E_OUTOFMEMORY;
+        goto done;
+    }
+    if (!CryptMsgGetParam(message, CMSG_INNER_CONTENT_TYPE_PARAM, 0, inner_type, &size))
+    {
+        hr = crypt_error(TRUST_E_BAD_DIGEST);
+        TRACE("inner content type fetch failed %#lx.\n", hr);
+        goto done;
+    }
+    if (strcmp(inner_type, SPC_INDIRECT_DATA_OBJID))
+    {
+        TRACE("inner content type check failed type %s.\n", debugstr_a(inner_type));
         goto done;
     }
     if (FAILED(der_value(digest_attr->rgValue[0].pbData, digest_attr->rgValue[0].cbData, 0x04,
@@ -414,12 +434,26 @@ static HRESULT check_signed_content(HCRYPTMSG message, const CMSG_SIGNER_INFO *i
         TRACE("signed messageDigest check failed.\n");
         goto done;
     }
-    if (!CryptMsgGetParam(message, CMSG_CONTENT_PARAM, 0, NULL, &content_size) ||
-        !(content = malloc(content_size)) ||
-        !CryptMsgGetParam(message, CMSG_CONTENT_PARAM, 0, content, &content_size) ||
-        FAILED(hr = der_sequence_value(content, content_size, &value, &value_size)))
+    if (!CryptMsgGetParam(message, CMSG_CONTENT_PARAM, 0, NULL, &content_size))
     {
-        TRACE("SPC content extraction failed, error %lu size %lu hr %#lx.\n", GetLastError(), content_size, hr);
+        hr = crypt_error(TRUST_E_BAD_DIGEST);
+        TRACE("SPC content size query failed %#lx.\n", hr);
+        goto done;
+    }
+    if (!(content = malloc(content_size)))
+    {
+        hr = E_OUTOFMEMORY;
+        goto done;
+    }
+    if (!CryptMsgGetParam(message, CMSG_CONTENT_PARAM, 0, content, &content_size))
+    {
+        hr = crypt_error(TRUST_E_BAD_DIGEST);
+        TRACE("SPC content fetch failed %#lx.\n", hr);
+        goto done;
+    }
+    if (FAILED(hr = der_sequence_value(content, content_size, &value, &value_size)))
+    {
+        TRACE("SPC content extraction failed size %lu hr %#lx.\n", content_size, hr);
         goto done;
     }
     if ((status = BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, NULL, 0)))
@@ -446,12 +480,6 @@ done:
     free(inner_type);
     free(content);
     return hr;
-}
-
-static HRESULT crypt_error(HRESULT fallback)
-{
-    HRESULT hr = HRESULT_FROM_WIN32(GetLastError());
-    return FAILED(hr) ? hr : fallback;
 }
 
 HRESULT appx_archive_authenticate(const struct appx_archive *archive, enum appx_archive_kind kind,
@@ -508,10 +536,16 @@ HRESULT appx_archive_authenticate(const struct appx_archive *archive, enum appx_
         hr = E_OUTOFMEMORY;
         goto done;
     }
-    if (!CryptMsgGetParam(message, CMSG_SIGNER_INFO_PARAM, 0, info, &size) ||
-        !CryptMsgGetAndVerifySigner(message, 0, NULL, CMSG_USE_SIGNER_INDEX_FLAG, &cert, &(DWORD){0}))
+    if (!CryptMsgGetParam(message, CMSG_SIGNER_INFO_PARAM, 0, info, &size))
     {
         hr = crypt_error(TRUST_E_BAD_DIGEST);
+        goto done;
+    }
+    SetLastError(ERROR_SUCCESS);
+    if (!CryptMsgGetAndVerifySigner(message, 0, NULL, CMSG_USE_SIGNER_INDEX_FLAG, &cert, &(DWORD){0}))
+    {
+        hr = crypt_error(TRUST_E_BAD_DIGEST);
+        TRACE("CMS signer verification failed %#lx.\n", hr);
         goto done;
     }
     if (!cert)
