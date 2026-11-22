@@ -19,11 +19,13 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
+#include "appmodel.h"
 #include "winstring.h"
 
 #include "wine/test.h"
 
 HRESULT WINAPI GetFontFallbackLanguageList(const WCHAR *, size_t, WCHAR *, size_t *);
+HRESULT WINAPI GetApplicationLanguages(const WCHAR *, WCHAR, HSTRING *);
 DWORD WINAPI GetUserLanguages(WCHAR, HSTRING *);
 
 static void test_GetFontFallbackLanguageList(void)
@@ -87,8 +89,46 @@ static void test_GetUserLanguages(void)
     WindowsDeleteString(usrlangs);
 }
 
+static void test_GetApplicationLanguages(void)
+{
+    HSTRING first = (HSTRING)(ULONG_PTR)0xdeadbeef, second = NULL;
+    const WCHAR *first_value, *second_value;
+    UINT32 first_length, second_length;
+    HRESULT hr;
+
+    hr = GetApplicationLanguages(NULL, ';', NULL);
+    ok(hr == E_POINTER, "Got unexpected hr %#lx.\n", hr);
+
+    hr = GetApplicationLanguages(NULL, ';', &first);
+    ok(hr == HRESULT_FROM_WIN32(APPMODEL_ERROR_NO_PACKAGE), "Got unexpected hr %#lx.\n", hr);
+    ok(!first, "Got unexpected string %p.\n", first);
+
+    hr = GetApplicationLanguages(L"invalid-package-name", ';', &first);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    ok(!!first, "Expected a language string.\n");
+    if (FAILED(hr) || !first) return;
+
+    first_value = WindowsGetStringRawBuffer(first, &first_length);
+    ok(!!first_length, "Expected a nonempty language string.\n");
+    ok(IsValidLocaleName(first_value), "Got invalid locale %s.\n", wine_dbgstr_w(first_value));
+
+    hr = GetApplicationLanguages(L"invalid-package-name", ',', &second);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    ok(!!second, "Expected a second language string.\n");
+    if (SUCCEEDED(hr) && second)
+    {
+        second_value = WindowsGetStringRawBuffer(second, &second_length);
+        ok(first_length == second_length && !wcsncmp(first_value, second_value, first_length),
+           "Got language %s, expected %s.\n", wine_dbgstr_w(second_value), wine_dbgstr_w(first_value));
+    }
+
+    WindowsDeleteString(second);
+    WindowsDeleteString(first);
+}
+
 START_TEST(bcp47langs)
 {
     test_GetFontFallbackLanguageList();
     test_GetUserLanguages();
+    test_GetApplicationLanguages();
 }

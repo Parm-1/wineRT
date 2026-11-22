@@ -20,6 +20,7 @@
 
 #include "windef.h"
 #include "winbase.h"
+#include "appmodel.h"
 #include "winnls.h"
 #include "winstring.h"
 
@@ -55,6 +56,37 @@ HRESULT WINAPI GetFontFallbackLanguageList(const WCHAR *lang, size_t buffer_leng
 
     memcpy(buffer, lang, lang_length * sizeof(WCHAR));
     return S_OK;
+}
+
+static HRESULT create_locale_language_list(HSTRING *langs)
+{
+    WCHAR locale[LOCALE_NAME_MAX_LENGTH];
+
+    if (!langs) return E_POINTER;
+    *langs = NULL;
+    if (!GetUserDefaultLocaleName(locale, ARRAY_SIZE(locale)))
+        return HRESULT_FROM_WIN32(GetLastError());
+
+    return WindowsCreateString(locale, wcslen(locale), langs);
+}
+
+HRESULT WINAPI GetApplicationLanguages(const WCHAR *package_name, WCHAR delim, HSTRING *langs)
+{
+    UINT32 length = 0;
+    LONG ret;
+
+    TRACE("package_name %s, delim %lc, langs %p\n", wine_dbgstr_w(package_name), delim, langs);
+    if (!langs) return E_POINTER;
+    *langs = NULL;
+
+    if (!package_name)
+    {
+        ret = GetCurrentPackageFullName(&length, NULL);
+        if (ret != ERROR_INSUFFICIENT_BUFFER)
+            return HRESULT_FROM_WIN32(ret ? ret : ERROR_INVALID_DATA);
+    }
+
+    return create_locale_language_list(langs);
 }
 
 HRESULT WINAPI GetUserLanguages(WCHAR delim, HSTRING *langs)
