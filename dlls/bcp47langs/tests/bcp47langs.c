@@ -27,6 +27,7 @@
 HRESULT WINAPI GetFontFallbackLanguageList(const WCHAR *, size_t, WCHAR *, size_t *);
 HRESULT WINAPI GetApplicationLanguages(const WCHAR *, WCHAR, HSTRING *);
 DWORD WINAPI GetUserLanguages(WCHAR, HSTRING *);
+HRESULT WINAPI LanguageListAsMuiForm(WCHAR, HSTRING, WCHAR, HSTRING *);
 
 static void test_GetFontFallbackLanguageList(void)
 {
@@ -126,9 +127,80 @@ static void test_GetApplicationLanguages(void)
     WindowsDeleteString(first);
 }
 
+static void test_LanguageListAsMuiForm(void)
+{
+    static const WCHAR embedded[] = {'e','n','-','U','S',0,'f','r','-','F','R'};
+    HSTRING input = NULL, output = (HSTRING)(ULONG_PTR)0xdeadbeef;
+    const WCHAR *value;
+    UINT32 length, i, separators;
+    HRESULT hr;
+
+    hr = LanguageListAsMuiForm(';', NULL, ';', NULL);
+    ok(hr == E_POINTER, "Got unexpected hr %#lx.\n", hr);
+
+    hr = LanguageListAsMuiForm(';', NULL, ';', &output);
+    ok(hr == E_POINTER, "Got unexpected hr %#lx.\n", hr);
+    ok(!output, "Got unexpected string %p.\n", output);
+
+    hr = WindowsCreateString(L"_;--", wcslen(L"_;--"), &input);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    output = (HSTRING)(ULONG_PTR)0xdeadbeef;
+    hr = LanguageListAsMuiForm(';', input, ';', &output);
+    ok(hr == E_INVALIDARG, "Got unexpected hr %#lx.\n", hr);
+    ok(!output, "Got unexpected string %p.\n", output);
+    WindowsDeleteString(input);
+
+    hr = WindowsCreateString(L"en-US;en-US", wcslen(L"en-US;en-US"), &input);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = LanguageListAsMuiForm(';', input, ';', &output);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    ok(!!output, "Expected a language string.\n");
+    value = WindowsGetStringRawBuffer(output, &length);
+    ok(!!length, "Expected a nonempty language string.\n");
+    ok(!wcschr(value, ';'), "Got duplicate language list %s.\n", wine_dbgstr_w(value));
+    ok(IsValidLocaleName(value), "Got invalid locale %s.\n", wine_dbgstr_w(value));
+    WindowsDeleteString(output);
+    WindowsDeleteString(input);
+
+    hr = WindowsCreateString(L"_;en-US;;fr-FR;en-US", wcslen(L"_;en-US;;fr-FR;en-US"), &input);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = LanguageListAsMuiForm(';', input, ',', &output);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    value = WindowsGetStringRawBuffer(output, &length);
+    separators = 0;
+    for (i = 0; i < length; ++i) if (value[i] == ',') ++separators;
+    ok(separators == 1, "Got %u separators in %s.\n", separators, wine_dbgstr_w(value));
+    WindowsDeleteString(output);
+    WindowsDeleteString(input);
+
+    hr = WindowsCreateString(embedded, ARRAY_SIZE(embedded), &input);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = LanguageListAsMuiForm(0, input, ';', &output);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    value = WindowsGetStringRawBuffer(output, &length);
+    separators = 0;
+    for (i = 0; i < length; ++i) if (value[i] == ';') ++separators;
+    ok(separators == 1, "Got %u separators in %s.\n", separators, wine_dbgstr_wn(value, length));
+    WindowsDeleteString(output);
+    WindowsDeleteString(input);
+
+    hr = WindowsCreateString(L"en-US;fr-FR", wcslen(L"en-US;fr-FR"), &input);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = LanguageListAsMuiForm(';', input, 0, &output);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    value = WindowsGetStringRawBuffer(output, &length);
+    separators = 0;
+    for (i = 0; i < length; ++i) if (!value[i]) ++separators;
+    ok(separators == 2, "Got %u null separators.\n", separators);
+    ok(length && !value[length - 1], "Expected a null-terminated multi-string.\n");
+    WindowsDeleteString(output);
+    WindowsDeleteString(input);
+}
+
 START_TEST(bcp47langs)
 {
     test_GetFontFallbackLanguageList();
     test_GetUserLanguages();
     test_GetApplicationLanguages();
+    test_LanguageListAsMuiForm();
 }
