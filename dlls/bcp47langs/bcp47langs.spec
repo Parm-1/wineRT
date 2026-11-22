@@ -53,7 +53,7 @@
 @ stub GetUserLanguagesForUser
 @ stub GetUserLocaleFromLanguageProfileOptOut
 @ stub IsTransientLcid
-@ stub LanguageListAsMuiForm
+@ stdcall LanguageListAsMuiForm(long ptr long ptr)
 @ stub LcidFromBcp47
 @ stub RemoveInputsForAllLanguagesInternal
 @ stub RemoveUserLanguageInputMethods
