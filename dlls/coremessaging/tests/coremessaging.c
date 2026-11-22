@@ -37,6 +37,22 @@
 typedef HRESULT (WINAPI *core_ui_create_fn)(void **session);
 typedef HRESULT (WINAPI *core_ui_create_ex_fn)(DWORD flags, void **session);
 
+struct message_session;
+
+struct message_session_vtbl
+{
+    HRESULT (WINAPI *QueryInterface)(struct message_session *iface, REFIID iid, void **out);
+    ULONG (WINAPI *AddRef)(struct message_session *iface);
+    ULONG (WINAPI *Release)(struct message_session *iface);
+    HRESULT (WINAPI *methods_3_to_7[5])(struct message_session *iface);
+    HRESULT (WINAPI *CreatePort)(struct message_session *iface, void *security_descriptor, IUnknown **port);
+};
+
+struct message_session
+{
+    const struct message_session_vtbl *lpVtbl;
+};
+
 static const IID core_ui_session_iids[] =
 {
     {0xbbba0bd0, 0x9e1a, 0x4ce1, {0x82, 0x3e, 0x18, 0x11, 0x1b, 0x3d, 0x08, 0x37}},
@@ -51,9 +67,16 @@ static void test_CoreUICreate(void)
 {
     static const IID unsupported_iid =
         {0xdeadbeef, 0xdead, 0xbeef, {0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe, 0xef}};
+    static const IID message_session_iid =
+        {0x4b2edab9, 0x129b, 0x4733, {0xbe, 0x15, 0x35, 0x68, 0x53, 0xd5, 0x5a, 0xce}};
+    static const IID message_port_iid =
+        {0xfcd9d50d, 0x0902, 0x4a2d, {0xac, 0x94, 0xb9, 0x5c, 0x33, 0x16, 0xf6, 0xa0}};
     core_ui_create_fn core_ui_create;
     core_ui_create_ex_fn core_ui_create_ex;
     IUnknown *first = NULL, *second = NULL, *ex = NULL, *iface, *identity, *first_identity = NULL;
+    IUnknown *first_port = NULL, *second_port = NULL, *port_iface = NULL;
+    IUnknown *first_port_identity = NULL, *second_port_identity = NULL;
+    struct message_session *message_session = NULL;
     void *invalid = (void *)0xdeadbeef;
     unsigned int i;
     HMODULE module;
@@ -127,6 +150,51 @@ static void test_CoreUICreate(void)
     ok(hr == E_INVALIDARG, "got CoreUICreateEx(invalid mode) hr %#lx.\n", hr);
     ok(invalid == NULL, "got invalid mode result %p.\n", invalid);
 
+    hr = IUnknown_QueryInterface(first, &message_session_iid, (void **)&message_session);
+    ok(hr == S_OK, "got message session hr %#lx.\n", hr);
+    ok(message_session != NULL, "got message session %p.\n", message_session);
+    if (message_session)
+    {
+        hr = message_session->lpVtbl->CreatePort(message_session, NULL, NULL);
+        ok(hr == E_POINTER, "got CreatePort(NULL output) hr %#lx.\n", hr);
+
+        invalid = (void *)0xdeadbeef;
+        hr = message_session->lpVtbl->CreatePort(message_session, (void *)1, (IUnknown **)&invalid);
+        ok(hr == E_NOTIMPL, "got CreatePort(non-null security) hr %#lx.\n", hr);
+        ok(invalid == NULL, "got non-null security result %p.\n", invalid);
+
+        hr = message_session->lpVtbl->CreatePort(message_session, NULL, &first_port);
+        ok(hr == S_OK, "got first CreatePort hr %#lx.\n", hr);
+        ok(first_port != NULL, "got first port %p.\n", first_port);
+        if (first_port)
+        {
+            hr = IUnknown_QueryInterface(first_port, &message_port_iid, (void **)&port_iface);
+            ok(hr == S_OK, "got port interface hr %#lx.\n", hr);
+            ok(port_iface == first_port, "got port interface %p, expected %p.\n", port_iface, first_port);
+            hr = IUnknown_QueryInterface(first_port, &IID_IUnknown, (void **)&first_port_identity);
+            ok(hr == S_OK, "got first port identity hr %#lx.\n", hr);
+            ok(first_port_identity != NULL, "got first port identity %p.\n", first_port_identity);
+        }
+
+        hr = message_session->lpVtbl->CreatePort(message_session, NULL, &second_port);
+        ok(hr == S_OK, "got second CreatePort hr %#lx.\n", hr);
+        ok(second_port != NULL, "got second port %p.\n", second_port);
+        if (second_port)
+        {
+            hr = IUnknown_QueryInterface(second_port, &IID_IUnknown, (void **)&second_port_identity);
+            ok(hr == S_OK, "got second port identity hr %#lx.\n", hr);
+            ok(second_port_identity != NULL, "got second port identity %p.\n", second_port_identity);
+            ok(second_port_identity != first_port_identity, "port identity was reused, first %p, second %p.\n",
+                    first_port_identity, second_port_identity);
+        }
+    }
+
+    if (second_port_identity) IUnknown_Release(second_port_identity);
+    if (second_port) IUnknown_Release(second_port);
+    if (first_port_identity) IUnknown_Release(first_port_identity);
+    if (port_iface) IUnknown_Release(port_iface);
+    if (first_port) IUnknown_Release(first_port);
+    if (message_session) message_session->lpVtbl->Release(message_session);
     if (ex) IUnknown_Release(ex);
     if (second) IUnknown_Release(second);
     if (first_identity) IUnknown_Release(first_identity);

@@ -29,6 +29,7 @@ DEFINE_GUID(IID_IExportMessageSession, 0x4b2edab9, 0x129b, 0x4733, 0xbe, 0x15, 0
 DEFINE_GUID(IID_IUIExportDispatcherQueueInterop, 0x8dfddcea, 0x6bfd, 0x4323, 0x83, 0x2b, 0x17, 0x58, 0x1d, 0x16, 0xac, 0x52);
 DEFINE_GUID(IID_IExportMessageSessionFeatures, 0xda3f325f, 0xb84e, 0x456a, 0xab, 0x0a, 0x54, 0x8f, 0xf2, 0x73, 0xcb, 0xec);
 DEFINE_GUID(IID_IExportMessageSessionStable, 0x710a0204, 0x4683, 0x4f67, 0x9c, 0x69, 0x43, 0x2a, 0xf5, 0xba, 0x36, 0x83);
+DEFINE_GUID(IID_IExportMessagePort, 0xfcd9d50d, 0x0902, 0x4a2d, 0xac, 0x94, 0xb9, 0x5c, 0x33, 0x16, 0xf6, 0xa0);
 
 struct core_ui_interface;
 
@@ -42,9 +43,19 @@ struct core_ui_vtbl
     core_ui_method methods[64];
 };
 
+struct core_ui_message_session_vtbl
+{
+    HRESULT (WINAPI *QueryInterface)(struct core_ui_interface *iface, REFIID iid, void **out);
+    ULONG (WINAPI *AddRef)(struct core_ui_interface *iface);
+    ULONG (WINAPI *Release)(struct core_ui_interface *iface);
+    core_ui_method methods_3_to_7[5];
+    HRESULT (WINAPI *CreatePort)(struct core_ui_interface *iface, void *security_descriptor, void **port);
+    core_ui_method methods_9_to_66[58];
+};
+
 struct core_ui_interface
 {
-    const struct core_ui_vtbl *lpVtbl;
+    const void *lpVtbl;
 };
 
 struct core_ui_session
@@ -59,7 +70,16 @@ struct core_ui_session
     LONG ref;
 };
 
+struct core_ui_port
+{
+    struct core_ui_interface IUnknown_iface;
+    struct core_ui_interface IExportMessagePort_iface;
+    LONG ref;
+};
+
 static struct core_ui_session core_ui_session_singleton;
+static const struct core_ui_vtbl core_ui_port_identity_vtbl;
+static const struct core_ui_vtbl core_ui_message_port_vtbl;
 
 static const char *core_ui_interface_name(struct core_ui_interface *iface)
 {
@@ -127,22 +147,135 @@ static HRESULT WINAPI core_ui_session_method(struct core_ui_interface *iface)
     return E_NOTIMPL;
 }
 
+static struct core_ui_port *core_ui_port_from_iface(struct core_ui_interface *iface)
+{
+    if (iface->lpVtbl == &core_ui_port_identity_vtbl)
+        return CONTAINING_RECORD(iface, struct core_ui_port, IUnknown_iface);
+    return CONTAINING_RECORD(iface, struct core_ui_port, IExportMessagePort_iface);
+}
+
+static const char *core_ui_port_interface_name(struct core_ui_interface *iface)
+{
+    if (iface->lpVtbl == &core_ui_port_identity_vtbl) return "IUnknown";
+    if (iface->lpVtbl == &core_ui_message_port_vtbl) return "IExportMessagePort";
+    return "unknown";
+}
+
+static ULONG WINAPI core_ui_port_AddRef(struct core_ui_interface *iface)
+{
+    struct core_ui_port *port = core_ui_port_from_iface(iface);
+    ULONG ref = InterlockedIncrement(&port->ref);
+
+    TRACE("iface %p (%s), ref %lu.\n", iface, core_ui_port_interface_name(iface), ref);
+    return ref;
+}
+
+static ULONG WINAPI core_ui_port_Release(struct core_ui_interface *iface)
+{
+    struct core_ui_port *port = core_ui_port_from_iface(iface);
+    ULONG ref = InterlockedDecrement(&port->ref);
+
+    TRACE("iface %p (%s), ref %lu.\n", iface, core_ui_port_interface_name(iface), ref);
+    if (!ref) free(port);
+    return ref;
+}
+
+static HRESULT WINAPI core_ui_port_QueryInterface(struct core_ui_interface *iface, REFIID iid, void **out)
+{
+    struct core_ui_port *port = core_ui_port_from_iface(iface);
+
+    TRACE("iface %p (%s), iid %s, out %p.\n", iface, core_ui_port_interface_name(iface),
+            debugstr_guid(iid), out);
+    if (!out) return E_POINTER;
+    *out = NULL;
+
+    if (IsEqualGUID(iid, &IID_IUnknown))
+        *out = &port->IUnknown_iface;
+    else if (IsEqualGUID(iid, &IID_IExportMessagePort))
+        *out = &port->IExportMessagePort_iface;
+    else
+    {
+        FIXME("iface %p (%s), unsupported iid %s.\n", iface, core_ui_port_interface_name(iface),
+                debugstr_guid(iid));
+        return E_NOINTERFACE;
+    }
+
+    core_ui_port_AddRef(*out);
+    return S_OK;
+}
+
+static HRESULT WINAPI core_ui_port_method(struct core_ui_interface *iface)
+{
+    FIXME("iface %p (%s), caller %p, method contract not implemented.\n", iface,
+            core_ui_port_interface_name(iface), __builtin_return_address(0));
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI core_ui_session_CreatePort(struct core_ui_interface *iface,
+        void *security_descriptor, void **out)
+{
+    struct core_ui_port *port;
+
+    TRACE("iface %p (%s), security_descriptor %p, out %p.\n", iface,
+            core_ui_interface_name(iface), security_descriptor, out);
+    if (!out) return E_POINTER;
+    *out = NULL;
+    if (security_descriptor) return E_NOTIMPL;
+    if (!(port = calloc(1, sizeof(*port)))) return E_OUTOFMEMORY;
+
+    port->IUnknown_iface.lpVtbl = &core_ui_port_identity_vtbl;
+    port->IExportMessagePort_iface.lpVtbl = &core_ui_message_port_vtbl;
+    port->ref = 1;
+    *out = &port->IExportMessagePort_iface;
+    return S_OK;
+}
+
+#define CORE_UI_METHODS_2 core_ui_session_method, core_ui_session_method
+#define CORE_UI_METHODS_4 CORE_UI_METHODS_2, CORE_UI_METHODS_2
 #define CORE_UI_METHODS_8 \
-    core_ui_session_method, core_ui_session_method, core_ui_session_method, core_ui_session_method, \
-    core_ui_session_method, core_ui_session_method, core_ui_session_method, core_ui_session_method
+    CORE_UI_METHODS_4, CORE_UI_METHODS_4
+#define CORE_UI_METHODS_16 CORE_UI_METHODS_8, CORE_UI_METHODS_8
+#define CORE_UI_METHODS_32 CORE_UI_METHODS_16, CORE_UI_METHODS_16
 #define CORE_UI_METHODS_64 \
-    CORE_UI_METHODS_8, CORE_UI_METHODS_8, CORE_UI_METHODS_8, CORE_UI_METHODS_8, \
-    CORE_UI_METHODS_8, CORE_UI_METHODS_8, CORE_UI_METHODS_8, CORE_UI_METHODS_8
+    CORE_UI_METHODS_32, CORE_UI_METHODS_32
+#define CORE_UI_PORT_METHODS_2 core_ui_port_method, core_ui_port_method
+#define CORE_UI_PORT_METHODS_4 CORE_UI_PORT_METHODS_2, CORE_UI_PORT_METHODS_2
+#define CORE_UI_PORT_METHODS_8 CORE_UI_PORT_METHODS_4, CORE_UI_PORT_METHODS_4
+#define CORE_UI_PORT_METHODS_16 CORE_UI_PORT_METHODS_8, CORE_UI_PORT_METHODS_8
+#define CORE_UI_PORT_METHODS_32 CORE_UI_PORT_METHODS_16, CORE_UI_PORT_METHODS_16
+#define CORE_UI_PORT_METHODS_64 CORE_UI_PORT_METHODS_32, CORE_UI_PORT_METHODS_32
 #define CORE_UI_VTBL_INIT \
     {core_ui_session_QueryInterface, core_ui_session_AddRef, core_ui_session_Release, {CORE_UI_METHODS_64}}
 
 static const struct core_ui_vtbl core_ui_identity_vtbl = CORE_UI_VTBL_INIT;
-static const struct core_ui_vtbl core_ui_message_session_vtbl = CORE_UI_VTBL_INIT;
+static const struct core_ui_message_session_vtbl core_ui_message_session_vtbl =
+{
+    core_ui_session_QueryInterface,
+    core_ui_session_AddRef,
+    core_ui_session_Release,
+    {CORE_UI_METHODS_4, core_ui_session_method},
+    core_ui_session_CreatePort,
+    {CORE_UI_METHODS_32, CORE_UI_METHODS_16, CORE_UI_METHODS_8, CORE_UI_METHODS_2},
+};
 static const struct core_ui_vtbl core_ui_message_session_private_vtbl = CORE_UI_VTBL_INIT;
 static const struct core_ui_vtbl core_ui_message_session_private2_vtbl = CORE_UI_VTBL_INIT;
 static const struct core_ui_vtbl core_ui_dispatcher_queue_interop_vtbl = CORE_UI_VTBL_INIT;
 static const struct core_ui_vtbl core_ui_message_session_features_vtbl = CORE_UI_VTBL_INIT;
 static const struct core_ui_vtbl core_ui_message_session_stable_vtbl = CORE_UI_VTBL_INIT;
+static const struct core_ui_vtbl core_ui_port_identity_vtbl =
+{
+    core_ui_port_QueryInterface,
+    core_ui_port_AddRef,
+    core_ui_port_Release,
+    {CORE_UI_PORT_METHODS_64},
+};
+static const struct core_ui_vtbl core_ui_message_port_vtbl =
+{
+    core_ui_port_QueryInterface,
+    core_ui_port_AddRef,
+    core_ui_port_Release,
+    {CORE_UI_PORT_METHODS_64},
+};
 
 static struct core_ui_session core_ui_session_singleton =
 {
