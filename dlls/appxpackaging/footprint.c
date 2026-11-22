@@ -1285,6 +1285,10 @@ static HRESULT validate_bundle(const struct appx_archive *archive, UINT limit,
     *manifest = NULL;
     if (block_map) *block_map = NULL;
     if (FAILED(hr = capture_inventory(archive, OPC_BUNDLE, !!public_view, &parts))) return hr;
+    if (FAILED(hr = appx_archive_read_bundle_part(archive, APPX_BUNDLE_CONTENT_TYPES, limit, &types, &types_length)) ||
+        FAILED(hr = appx_archive_read_bundle_part(archive, APPX_BUNDLE_BLOCK_MAP, limit, &map, &map_length)))
+        goto done;
+
     manifest_part = find_part(parts, archive->count, part_role(PART_MANIFEST, TRUE)->name);
     if (FAILED(hr = appx_archive_get_member_span(archive, manifest_part - parts, &blocks.span))) goto done;
     if (!blocks.span.size || blocks.span.size > limit)
@@ -1292,9 +1296,14 @@ static HRESULT validate_bundle(const struct appx_archive *archive, UINT limit,
         hr = APPX_E_INVALID_PACKAGING_LAYOUT;
         goto done;
     }
-    if (FAILED(hr = appx_archive_read_bundle_part(archive, APPX_BUNDLE_CONTENT_TYPES, limit, &types, &types_length)) ||
-        FAILED(hr = appx_archive_read_bundle_part(archive, APPX_BUNDLE_BLOCK_MAP, limit, &map, &map_length)))
+
+    /* Preserve the archive error and its precedence over block map errors for STORE. */
+    if (blocks.span.method == APPX_COMPRESSION_STORE &&
+        crc32(0, blocks.span.data, blocks.span.size) != blocks.span.crc)
+    {
+        hr = APPX_E_INVALID_PACKAGING_LAYOUT;
         goto done;
+    }
 
     if (!(xml = malloc(blocks.span.size)))
     {
