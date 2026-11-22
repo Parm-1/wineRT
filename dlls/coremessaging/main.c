@@ -20,6 +20,9 @@
 #include "initguid.h"
 #include "private.h"
 #include "dispatcherqueue.h"
+#include "objbase.h"
+#include "roerrorapi.h"
+#include "winternl.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(messaging);
 
@@ -75,6 +78,7 @@ struct core_ui_port
     struct core_ui_interface IUnknown_iface;
     struct core_ui_interface IExportMessagePort_iface;
     LONG ref;
+    HANDLE handle;
 };
 
 static struct core_ui_session core_ui_session_singleton;
@@ -176,7 +180,11 @@ static ULONG WINAPI core_ui_port_Release(struct core_ui_interface *iface)
     ULONG ref = InterlockedDecrement(&port->ref);
 
     TRACE("iface %p (%s), ref %lu.\n", iface, core_ui_port_interface_name(iface), ref);
-    if (!ref) free(port);
+    if (!ref)
+    {
+        if (port->handle) NtClose(port->handle);
+        free(port);
+    }
     return ref;
 }
 
@@ -214,14 +222,63 @@ static HRESULT WINAPI core_ui_port_method(struct core_ui_interface *iface)
 static HRESULT WINAPI core_ui_session_CreatePort(struct core_ui_interface *iface,
         void *security_descriptor, void **out)
 {
+    static const ULONG core_ui_alpc_port_flags = 0x00070000;
+    ALPC_PORT_ATTRIBUTES port_attributes = {0};
+    OBJECT_ATTRIBUTES object_attributes;
+    WCHAR name_buffer[128];
+    UNICODE_STRING name;
     struct core_ui_port *port;
+    NTSTATUS status;
+    HRESULT hr;
+    GUID guid;
+    int length;
 
     TRACE("iface %p (%s), security_descriptor %p, out %p.\n", iface,
             core_ui_interface_name(iface), security_descriptor, out);
     if (!out) return E_POINTER;
     *out = NULL;
-    if (security_descriptor) return E_NOTIMPL;
     if (!(port = calloc(1, sizeof(*port)))) return E_OUTOFMEMORY;
+
+    if (FAILED(hr = CoCreateGuid(&guid)))
+    {
+        free(port);
+        RoFailFastWithErrorContext(hr);
+        return hr;
+    }
+    length = swprintf(name_buffer, ARRAY_SIZE(name_buffer),
+            L"\\BaseNamedObjects\\[CoreUI]-PID(%lu)-TID(%lu) "
+            L"%08lx-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+            (unsigned long)GetCurrentProcessId(), (unsigned long)GetCurrentThreadId(),
+            (unsigned long)guid.Data1, (unsigned int)guid.Data2, (unsigned int)guid.Data3,
+            (unsigned int)guid.Data4[0], (unsigned int)guid.Data4[1],
+            (unsigned int)guid.Data4[2], (unsigned int)guid.Data4[3],
+            (unsigned int)guid.Data4[4], (unsigned int)guid.Data4[5],
+            (unsigned int)guid.Data4[6], (unsigned int)guid.Data4[7]);
+    if (length < 0 || (size_t)length >= ARRAY_SIZE(name_buffer))
+    {
+        free(port);
+        RoFailFastWithErrorContext(E_FAIL);
+        return E_FAIL;
+    }
+
+    RtlInitUnicodeString(&name, name_buffer);
+    InitializeObjectAttributes(&object_attributes, &name, 0, NULL, security_descriptor);
+    port_attributes.Flags = core_ui_alpc_port_flags;
+    port_attributes.SecurityQos.Length = sizeof(port_attributes.SecurityQos);
+    port_attributes.SecurityQos.ImpersonationLevel = SecurityIdentification;
+    port_attributes.SecurityQos.ContextTrackingMode = SECURITY_STATIC_TRACKING;
+    port_attributes.SecurityQos.EffectiveOnly = TRUE;
+    port_attributes.MaxMessageLength = 0xffff;
+
+    status = NtAlpcCreatePort(&port->handle, &object_attributes, &port_attributes);
+    if (status < 0)
+    {
+        hr = HRESULT_FROM_NT(status);
+        if (port->handle) NtClose(port->handle);
+        free(port);
+        RoFailFastWithErrorContext(hr);
+        return hr;
+    }
 
     port->IUnknown_iface.lpVtbl = &core_ui_port_identity_vtbl;
     port->IExportMessagePort_iface.lpVtbl = &core_ui_message_port_vtbl;

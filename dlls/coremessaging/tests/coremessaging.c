@@ -19,9 +19,12 @@
 #include "initguid.h"
 #include <stdarg.h>
 
+#include "ntstatus.h"
+#define WIN32_NO_STATUS
 #include "windef.h"
 #include "winbase.h"
 #include "winstring.h"
+#include "winternl.h"
 
 #include "roapi.h"
 
@@ -53,6 +56,44 @@ struct message_session
     const struct message_session_vtbl *lpVtbl;
 };
 
+static BOOL get_current_process_handle_count(ULONG_PTR *count)
+{
+    SYSTEM_HANDLE_INFORMATION_EX *info = NULL, *new_info;
+    ULONG size = 4096, return_length = 0;
+    ULONG_PTR i, process_id = GetCurrentProcessId();
+    NTSTATUS status;
+
+    for (;;)
+    {
+        if (!(new_info = realloc(info, size)))
+        {
+            free(info);
+            SetLastError(ERROR_OUTOFMEMORY);
+            return FALSE;
+        }
+        info = new_info;
+        status = NtQuerySystemInformation(SystemExtendedHandleInformation, info, size, &return_length);
+        if (status != STATUS_INFO_LENGTH_MISMATCH) break;
+        if (return_length > size)
+            size = return_length;
+        else
+            size *= 2;
+    }
+
+    if (status)
+    {
+        free(info);
+        SetLastError(RtlNtStatusToDosError(status));
+        return FALSE;
+    }
+
+    *count = 0;
+    for (i = 0; i < info->NumberOfHandles; ++i)
+        if (info->Handles[i].UniqueProcessId == process_id) ++*count;
+    free(info);
+    return TRUE;
+}
+
 static const IID core_ui_session_iids[] =
 {
     {0xbbba0bd0, 0x9e1a, 0x4ce1, {0x82, 0x3e, 0x18, 0x11, 0x1b, 0x3d, 0x08, 0x37}},
@@ -76,7 +117,12 @@ static void test_CoreUICreate(void)
     IUnknown *first = NULL, *second = NULL, *ex = NULL, *iface, *identity, *first_identity = NULL;
     IUnknown *first_port = NULL, *second_port = NULL, *port_iface = NULL;
     IUnknown *first_port_identity = NULL, *second_port_identity = NULL;
+    IUnknown *valid_port = NULL;
+    IUnknown *loop_ports[16] = {0};
     struct message_session *message_session = NULL;
+    SECURITY_DESCRIPTOR descriptor;
+    ULONG_PTR handle_count_before, handle_count_live, handle_count_after;
+    BOOL ret;
     void *invalid = (void *)0xdeadbeef;
     unsigned int i;
     HMODULE module;
@@ -158,10 +204,63 @@ static void test_CoreUICreate(void)
         hr = message_session->lpVtbl->CreatePort(message_session, NULL, NULL);
         ok(hr == E_POINTER, "got CreatePort(NULL output) hr %#lx.\n", hr);
 
-        invalid = (void *)0xdeadbeef;
-        hr = message_session->lpVtbl->CreatePort(message_session, (void *)1, (IUnknown **)&invalid);
-        ok(hr == E_NOTIMPL, "got CreatePort(non-null security) hr %#lx.\n", hr);
-        ok(invalid == NULL, "got non-null security result %p.\n", invalid);
+        ret = InitializeSecurityDescriptor(&descriptor, SECURITY_DESCRIPTOR_REVISION);
+        ok(ret, "InitializeSecurityDescriptor failed, error %lu.\n", GetLastError());
+        if (ret)
+        {
+            ret = SetSecurityDescriptorDacl(&descriptor, TRUE, NULL, FALSE);
+            ok(ret, "SetSecurityDescriptorDacl failed, error %lu.\n", GetLastError());
+        }
+        if (ret)
+        {
+            ret = get_current_process_handle_count(&handle_count_before);
+            ok(ret, "handle count before CreatePort failed, error %lu.\n", GetLastError());
+            hr = message_session->lpVtbl->CreatePort(message_session, &descriptor, &valid_port);
+            ok(hr == S_OK, "got CreatePort(valid security) hr %#lx.\n", hr);
+            ok(valid_port != NULL, "got valid-security port %p.\n", valid_port);
+            if (ret && valid_port)
+            {
+                ret = get_current_process_handle_count(&handle_count_live);
+                ok(ret, "live handle count failed, error %lu.\n", GetLastError());
+                if (ret) ok(handle_count_live == handle_count_before + 1,
+                        "handle count changed from %Iu to %Iu.\n", handle_count_before, handle_count_live);
+                IUnknown_Release(valid_port);
+                valid_port = NULL;
+                ret = get_current_process_handle_count(&handle_count_after);
+                ok(ret, "handle count after release failed, error %lu.\n", GetLastError());
+                if (ret) ok(handle_count_after == handle_count_before,
+                        "handle count changed from %Iu to %Iu.\n", handle_count_before, handle_count_after);
+            }
+
+            ret = get_current_process_handle_count(&handle_count_before);
+            ok(ret, "handle count before loop failed, error %lu.\n", GetLastError());
+            if (ret)
+            {
+                for (i = 0; i < ARRAY_SIZE(loop_ports); ++i)
+                {
+                    hr = message_session->lpVtbl->CreatePort(message_session, &descriptor, &loop_ports[i]);
+                    ok(hr == S_OK, "iteration %u CreatePort hr %#lx.\n", i, hr);
+                    ok(loop_ports[i] != NULL, "iteration %u got port %p.\n", i, loop_ports[i]);
+                }
+
+                ret = get_current_process_handle_count(&handle_count_live);
+                ok(ret, "live loop handle count failed, error %lu.\n", GetLastError());
+                if (ret) ok(handle_count_live == handle_count_before + ARRAY_SIZE(loop_ports),
+                        "live handle count changed from %Iu to %Iu.\n", handle_count_before, handle_count_live);
+
+                for (i = 0; i < ARRAY_SIZE(loop_ports); ++i)
+                    if (loop_ports[i])
+                    {
+                        IUnknown_Release(loop_ports[i]);
+                        loop_ports[i] = NULL;
+                    }
+
+                ret = get_current_process_handle_count(&handle_count_after);
+                ok(ret, "handle count after loop failed, error %lu.\n", GetLastError());
+                if (ret) ok(handle_count_after == handle_count_before,
+                        "handle count changed from %Iu to %Iu.\n", handle_count_before, handle_count_after);
+            }
+        }
 
         hr = message_session->lpVtbl->CreatePort(message_session, NULL, &first_port);
         ok(hr == S_OK, "got first CreatePort hr %#lx.\n", hr);
