@@ -3549,73 +3549,6 @@ static void dump_alpc_create_port_reply( const struct alpc_create_port_reply *re
     fprintf( stderr, " handle=%04x", req->handle );
 }
 
-static void dump_alpc_connect_request( const struct alpc_connect_request *req )
-{
-    fprintf( stderr, " flags=%08x", req->flags );
-    dump_uint64( ", max_msg_len=", &req->max_msg_len );
-    dump_uint64( ", message_context=", &req->message_context );
-    fprintf( stderr, ", name_len=%u", req->name_len );
-    fprintf( stderr, ", message_len=%u", req->message_len );
-    dump_varargs_bytes( ", data=", cur_size );
-}
-
-static void dump_alpc_connect_reply( const struct alpc_connect_reply *req )
-{
-    fprintf( stderr, " handle=%04x", req->handle );
-}
-
-static void dump_alpc_accept_request( const struct alpc_accept_request *req )
-{
-    fprintf( stderr, " connection=%04x", req->connection );
-    fprintf( stderr, ", message_id=%08x", req->message_id );
-    dump_uint64( ", port_context=", &req->port_context );
-    fprintf( stderr, ", accept=%d", req->accept );
-}
-
-static void dump_alpc_accept_reply( const struct alpc_accept_reply *req )
-{
-    fprintf( stderr, " handle=%04x", req->handle );
-}
-
-static void dump_alpc_send_request( const struct alpc_send_request *req )
-{
-    fprintf( stderr, " port=%04x", req->port );
-    fprintf( stderr, ", flags=%08x", req->flags );
-    fprintf( stderr, ", valid_attributes=%08x", req->valid_attributes );
-    dump_uint64( ", message_context=", &req->message_context );
-    fprintf( stderr, ", message_len=%u", req->message_len );
-    dump_varargs_bytes( ", message=", cur_size );
-}
-
-static void dump_alpc_receive_request( const struct alpc_receive_request *req )
-{
-    fprintf( stderr, " port=%04x", req->port );
-}
-
-static void dump_alpc_receive_reply( const struct alpc_receive_reply *req )
-{
-    fprintf( stderr, " wait_handle=%04x", req->wait_handle );
-    fprintf( stderr, ", message_len=%u", req->message_len );
-    dump_uint64( ", port_context=", &req->port_context );
-    dump_uint64( ", message_context=", &req->message_context );
-    fprintf( stderr, ", sequence=%08x", req->sequence );
-    fprintf( stderr, ", callback_id=%08x", req->callback_id );
-    fprintf( stderr, ", valid_attributes=%08x", req->valid_attributes );
-    dump_uint64( ", work_on_behalf=", &req->work_on_behalf );
-    dump_varargs_bytes( ", message=", cur_size );
-}
-
-static void dump_alpc_disconnect_request( const struct alpc_disconnect_request *req )
-{
-    fprintf( stderr, " port=%04x", req->port );
-}
-
-static void dump_alpc_impersonate_request( const struct alpc_impersonate_request *req )
-{
-    fprintf( stderr, " port=%04x", req->port );
-    fprintf( stderr, ", message_id=%08x", req->message_id );
-}
-
 static void dump_register_process_pidfd_request( const struct register_process_pidfd_request *req )
 {
     fprintf( stderr, " fd=%d", req->fd );
@@ -3759,6 +3692,73 @@ static void dump_cancel_wait_completion_request( const struct cancel_wait_comple
 {
     fprintf( stderr, " packet=%04x", req->packet );
     fprintf( stderr, ", remove_signaled=%d", req->remove_signaled );
+}
+
+static void dump_alpc_connect_request( const struct alpc_connect_request *req )
+{
+    fprintf( stderr, " flags=%08x", req->flags );
+    dump_uint64( ", max_msg_len=", &req->max_msg_len );
+    dump_uint64( ", message_context=", &req->message_context );
+    fprintf( stderr, ", name_len=%u", req->name_len );
+    fprintf( stderr, ", message_len=%u", req->message_len );
+    dump_varargs_bytes( ", data=", cur_size );
+}
+
+static void dump_alpc_connect_reply( const struct alpc_connect_reply *req )
+{
+    fprintf( stderr, " handle=%04x", req->handle );
+}
+
+static void dump_alpc_accept_request( const struct alpc_accept_request *req )
+{
+    fprintf( stderr, " connection=%04x", req->connection );
+    fprintf( stderr, ", message_id=%08x", req->message_id );
+    dump_uint64( ", port_context=", &req->port_context );
+    fprintf( stderr, ", accept=%d", req->accept );
+}
+
+static void dump_alpc_accept_reply( const struct alpc_accept_reply *req )
+{
+    fprintf( stderr, " handle=%04x", req->handle );
+}
+
+static void dump_alpc_send_request( const struct alpc_send_request *req )
+{
+    fprintf( stderr, " port=%04x", req->port );
+    fprintf( stderr, ", flags=%08x", req->flags );
+    fprintf( stderr, ", valid_attributes=%08x", req->valid_attributes );
+    dump_uint64( ", message_context=", &req->message_context );
+    fprintf( stderr, ", message_len=%u", req->message_len );
+    dump_varargs_bytes( ", message=", cur_size );
+}
+
+static void dump_alpc_receive_request( const struct alpc_receive_request *req )
+{
+    fprintf( stderr, " port=%04x", req->port );
+}
+
+static void dump_alpc_receive_reply( const struct alpc_receive_reply *req )
+{
+    fprintf( stderr, " wait_handle=%04x", req->wait_handle );
+    fprintf( stderr, ", message_len=%u", req->message_len );
+    dump_uint64( ", port_context=", &req->port_context );
+    dump_uint64( ", message_context=", &req->message_context );
+    fprintf( stderr, ", sequence=%08x", req->sequence );
+    fprintf( stderr, ", callback_id=%08x", req->callback_id );
+    fprintf( stderr, ", valid_attributes=%08x", req->valid_attributes );
+    dump_uint64( ", work_on_behalf=", &req->work_on_behalf );
+    dump_varargs_bytes( ", message=", cur_size );
+}
+
+static void dump_alpc_disconnect_request( const struct alpc_disconnect_request *req )
+{
+    fprintf( stderr, " port=%04x", req->port );
+}
+
+static void dump_alpc_impersonate_request( const struct alpc_impersonate_request *req )
+{
+    fprintf( stderr, " port=%04x", req->port );
+    fprintf( stderr, ", message_id=%08x", req->message_id );
 }
 
 typedef void (*dump_func)( const void *req );
@@ -4073,12 +4073,6 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_d3dkmt_sync_wait_request,
     (dump_func)dump_d3dkmt_sync_signal_request,
     (dump_func)dump_alpc_create_port_request,
-    (dump_func)dump_alpc_connect_request,
-    (dump_func)dump_alpc_accept_request,
-    (dump_func)dump_alpc_send_request,
-    (dump_func)dump_alpc_receive_request,
-    (dump_func)dump_alpc_disconnect_request,
-    (dump_func)dump_alpc_impersonate_request,
     (dump_func)dump_register_process_pidfd_request,
     (dump_func)dump_create_package_token_request,
     (dump_func)dump_get_token_package_request,
@@ -4091,6 +4085,12 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_create_wait_completion_request,
     (dump_func)dump_associate_wait_completion_request,
     (dump_func)dump_cancel_wait_completion_request,
+    (dump_func)dump_alpc_connect_request,
+    (dump_func)dump_alpc_accept_request,
+    (dump_func)dump_alpc_send_request,
+    (dump_func)dump_alpc_receive_request,
+    (dump_func)dump_alpc_disconnect_request,
+    (dump_func)dump_alpc_impersonate_request,
 };
 
 static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
@@ -4403,12 +4403,6 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_d3dkmt_sync_wait_reply,
     NULL,
     (dump_func)dump_alpc_create_port_reply,
-    (dump_func)dump_alpc_connect_reply,
-    (dump_func)dump_alpc_accept_reply,
-    NULL,
-    (dump_func)dump_alpc_receive_reply,
-    NULL,
-    NULL,
     NULL,
     (dump_func)dump_create_package_token_reply,
     (dump_func)dump_get_token_package_reply,
@@ -4420,6 +4414,12 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_describe_appx_file_transaction_reply,
     (dump_func)dump_create_wait_completion_reply,
     (dump_func)dump_associate_wait_completion_reply,
+    NULL,
+    (dump_func)dump_alpc_connect_reply,
+    (dump_func)dump_alpc_accept_reply,
+    NULL,
+    (dump_func)dump_alpc_receive_reply,
+    NULL,
     NULL,
 };
 
@@ -4733,12 +4733,6 @@ static const char * const req_names[REQ_NB_REQUESTS] =
     "d3dkmt_sync_wait",
     "d3dkmt_sync_signal",
     "alpc_create_port",
-    "alpc_connect",
-    "alpc_accept",
-    "alpc_send",
-    "alpc_receive",
-    "alpc_disconnect",
-    "alpc_impersonate",
     "register_process_pidfd",
     "create_package_token",
     "get_token_package",
@@ -4751,6 +4745,12 @@ static const char * const req_names[REQ_NB_REQUESTS] =
     "create_wait_completion",
     "associate_wait_completion",
     "cancel_wait_completion",
+    "alpc_connect",
+    "alpc_accept",
+    "alpc_send",
+    "alpc_receive",
+    "alpc_disconnect",
+    "alpc_impersonate",
 };
 
 static const struct
