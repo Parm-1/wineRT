@@ -1,0 +1,4 @@
+MODULE = webauthn.dll
+
+SOURCES = \
+	main.c
