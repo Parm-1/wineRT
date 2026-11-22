@@ -560,8 +560,45 @@ static HRESULT STDMETHODCALLTYPE language_get_NativeName(
 static HRESULT STDMETHODCALLTYPE language_get_Script(
         ILanguage *iface, HSTRING *value)
 {
-    FIXME("iface %p, value %p stub!\n", iface, value);
-    return E_NOTIMPL;
+    static const WCHAR * const composite_scripts[] = {L"Hanb", L"Hrkt", L"Jpan", L"Kore"};
+    struct language *language = impl_from_ILanguage(iface);
+    const WCHAR *segment, *segment_end;
+    WCHAR scripts[LOCALE_NAME_MAX_LENGTH], *separator, *script;
+    UINT32 length;
+    unsigned int i;
+
+    TRACE("iface %p, value %p.\n", iface, value);
+
+    if (!value) return E_POINTER;
+    *value = NULL;
+
+    if (!GetLocaleInfoEx(language->name, LOCALE_SSCRIPTS, scripts, ARRAY_SIZE(scripts)))
+        return HRESULT_FROM_WIN32(GetLastError());
+
+    segment = language->name;
+    while ((segment = wcschr(segment, '-')))
+    {
+        segment++;
+        segment_end = wcschr(segment, '-');
+        length = segment_end ? segment_end - segment : wcslen(segment);
+        if (length == 4 && iswalpha(segment[0]) && iswalpha(segment[1]) &&
+                iswalpha(segment[2]) && iswalpha(segment[3]))
+            return WindowsCreateString(segment, length, value);
+    }
+
+    for (i = 0; i < ARRAY_SIZE(composite_scripts); ++i)
+    {
+        script = wcsstr(scripts, composite_scripts[i]);
+        if (script && (script == scripts || script[-1] == ';') &&
+                (script[4] == ';' || !script[4]))
+            return WindowsCreateString(script, 4, value);
+    }
+
+    separator = wcschr(scripts, ';');
+    length = separator ? separator - scripts : wcslen(scripts);
+    if (length != 4) return E_FAIL;
+
+    return WindowsCreateString(scripts, length, value);
 }
 
 static const struct ILanguageVtbl language_vtbl =
