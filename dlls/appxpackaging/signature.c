@@ -34,9 +34,18 @@ static const BYTE bundle_sip[] = {0xb3,0x58,0x5f,0x0f,0xde,0xaa,0x9a,0x4b,0xa4,0
 
 struct appx_digests
 {
-    const BYTE *file_records, *central_directory, *content_types, *block_map, *code_integrity;
+    BYTE file_records[APPX_DIGEST_SIZE], central_directory[APPX_DIGEST_SIZE];
+    BYTE content_types[APPX_DIGEST_SIZE], block_map[APPX_DIGEST_SIZE], code_integrity[APPX_DIGEST_SIZE];
+    UINT32 present;
     BOOL has_code_integrity;
 };
+
+#define APPX_DIGEST_PRESENT_AXPC 0x01
+#define APPX_DIGEST_PRESENT_AXCD 0x02
+#define APPX_DIGEST_PRESENT_AXCT 0x04
+#define APPX_DIGEST_PRESENT_AXBM 0x08
+#define APPX_DIGEST_PRESENT_AXCI 0x10
+#define APPX_DIGEST_PRESENT_REQUIRED 0x0f
 
 static UINT16 read_u16(const BYTE *data)
 {
@@ -110,24 +119,39 @@ static HRESULT parse_digest_records(const CRYPT_HASH_BLOB *blob, struct appx_dig
     if (count != 4 && count != 5) return TRUST_E_BAD_DIGEST;
     for (i = 0, record = blob->pbData + sizeof(UINT32); i < count; ++i, record += APPX_DIGEST_RECORD_SIZE)
     {
-        const BYTE **slot;
+        BYTE *slot;
+        UINT32 present;
         switch (read_u32(record))
         {
-        case APPX_DIGEST_AXPC: slot = &digests->file_records; break;
-        case APPX_DIGEST_AXCD: slot = &digests->central_directory; break;
-        case APPX_DIGEST_AXCT: slot = &digests->content_types; break;
-        case APPX_DIGEST_AXBM: slot = &digests->block_map; break;
+        case APPX_DIGEST_AXPC:
+            slot = digests->file_records;
+            present = APPX_DIGEST_PRESENT_AXPC;
+            break;
+        case APPX_DIGEST_AXCD:
+            slot = digests->central_directory;
+            present = APPX_DIGEST_PRESENT_AXCD;
+            break;
+        case APPX_DIGEST_AXCT:
+            slot = digests->content_types;
+            present = APPX_DIGEST_PRESENT_AXCT;
+            break;
+        case APPX_DIGEST_AXBM:
+            slot = digests->block_map;
+            present = APPX_DIGEST_PRESENT_AXBM;
+            break;
         case APPX_DIGEST_AXCI:
-            slot = &digests->code_integrity;
+            slot = digests->code_integrity;
+            present = APPX_DIGEST_PRESENT_AXCI;
             digests->has_code_integrity = TRUE;
             break;
         default: return TRUST_E_BAD_DIGEST;
         }
-        if (*slot) return TRUST_E_BAD_DIGEST;
-        *slot = record + sizeof(UINT32);
+        if (digests->present & present) return TRUST_E_BAD_DIGEST;
+        memcpy(slot, record + sizeof(UINT32), APPX_DIGEST_SIZE);
+        digests->present |= present;
     }
-    if (!digests->file_records || !digests->central_directory ||
-        !digests->content_types || !digests->block_map || count != 4 + digests->has_code_integrity)
+    if ((digests->present & APPX_DIGEST_PRESENT_REQUIRED) != APPX_DIGEST_PRESENT_REQUIRED ||
+        count != 4 + digests->has_code_integrity)
         return TRUST_E_BAD_DIGEST;
     return S_OK;
 }
@@ -210,14 +234,15 @@ static HRESULT check_archive_digests(const struct appx_archive *archive, const s
         enum appx_part_role role = roles[i];
         const BYTE *wanted = role == PART_CONTENT_TYPES ? expected->content_types :
                              role == PART_BLOCK_MAP ? expected->block_map : expected->code_integrity;
-        hr = appx_archive_read_package_part(archive, role, INT_MAX, &part, &size, NULL);
+        hr = appx_archive_read_package_part(archive, role, MAX_BUNDLE_MANIFEST_SIZE, &part, &size, NULL);
         if (role == PART_CODE_INTEGRITY && hr == APPX_E_MISSING_REQUIRED_FILE)
         {
             hr = expected->has_code_integrity ? TRUST_E_BAD_DIGEST : S_OK;
             break;
         }
         if (FAILED(hr)) break;
-        if (!wanted || FAILED(hr = hash_data(alg, part, size, digest)) || memcmp(digest, wanted, sizeof(digest)))
+        if ((role == PART_CODE_INTEGRITY && !expected->has_code_integrity) ||
+            FAILED(hr = hash_data(alg, part, size, digest)) || memcmp(digest, wanted, sizeof(digest)))
         {
             if (SUCCEEDED(hr)) hr = TRUST_E_BAD_DIGEST;
             TRACE("decoded part role %u check failed %#lx.\n", role, hr);
@@ -235,11 +260,12 @@ done:
     return hr;
 }
 
-static HRESULT der_sequence_value(const BYTE *data, DWORD size, const BYTE **value, DWORD *value_size)
+static HRESULT der_value(const BYTE *data, DWORD size, BYTE tag, const BYTE **value,
+                         DWORD *value_size, DWORD *consumed)
 {
     DWORD bytes, length = 0, i, header;
 
-    if (size < 2 || data[0] != 0x30) return TRUST_E_BAD_DIGEST;
+    if (size < 2 || data[0] != tag) return TRUST_E_BAD_DIGEST;
     if (!(data[1] & 0x80))
     {
         header = 2;
@@ -253,10 +279,20 @@ static HRESULT der_sequence_value(const BYTE *data, DWORD size, const BYTE **val
         if (length < 128) return TRUST_E_BAD_DIGEST;
         header = 2 + bytes;
     }
-    if (length != size - header) return TRUST_E_BAD_DIGEST;
+    if (length > size - header) return TRUST_E_BAD_DIGEST;
     *value = data + header;
     *value_size = length;
+    *consumed = header + length;
     return S_OK;
+}
+
+static HRESULT der_sequence_value(const BYTE *data, DWORD size, const BYTE **value, DWORD *value_size)
+{
+    DWORD consumed;
+    HRESULT hr;
+
+    if (FAILED(hr = der_value(data, size, 0x30, value, value_size, &consumed))) return hr;
+    return consumed == size ? S_OK : TRUST_E_BAD_DIGEST;
 }
 
 static BOOL check_sip_info(const CRYPT_OBJID_BLOB *encoded, enum appx_archive_kind kind)
@@ -276,6 +312,52 @@ static BOOL check_sip_info(const CRYPT_OBJID_BLOB *encoded, enum appx_archive_ki
     return TRUE;
 }
 
+static HRESULT parse_spc_content(const BYTE *content, DWORD content_size, enum appx_archive_kind kind,
+                                 struct appx_digests *digests)
+{
+    static const BYTE siginfo_oid[] = {0x2b,0x06,0x01,0x04,0x01,0x82,0x37,0x02,0x01,0x1e};
+    static const BYTE sha256_oid[] = {0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x02,0x01};
+    const BYTE *outer, *data, *digest_info, *value;
+    DWORD outer_size, data_size, digest_size, value_size, consumed, offset = 0;
+    CRYPT_OBJID_BLOB sip, digest;
+    HRESULT hr;
+
+    if (FAILED(hr = der_sequence_value(content, content_size, &outer, &outer_size)) ||
+        FAILED(hr = der_value(outer, outer_size, 0x30, &data, &data_size, &consumed)))
+        return TRUST_E_BAD_DIGEST;
+    offset += consumed;
+    if (FAILED(hr = der_value(data, data_size, 0x06, &value, &value_size, &consumed)) ||
+        value_size != sizeof(siginfo_oid) || memcmp(value, siginfo_oid, sizeof(siginfo_oid)))
+        return TRUST_E_BAD_DIGEST;
+    data += consumed;
+    data_size -= consumed;
+    if (FAILED(hr = der_value(data, data_size, 0x30, &value, &value_size, &consumed)) || consumed != data_size)
+        return TRUST_E_BAD_DIGEST;
+    sip.pbData = (BYTE *)data;
+    sip.cbData = consumed;
+    if (!check_sip_info(&sip, kind)) return TRUST_E_BAD_DIGEST;
+
+    if (offset >= outer_size ||
+        FAILED(hr = der_value(outer + offset, outer_size - offset, 0x30, &digest_info,
+                              &digest_size, &consumed)) || offset + consumed != outer_size)
+        return TRUST_E_BAD_DIGEST;
+    if (FAILED(hr = der_value(digest_info, digest_size, 0x30, &data, &data_size, &consumed)))
+        return TRUST_E_BAD_DIGEST;
+    offset = consumed;
+    if (FAILED(hr = der_value(data, data_size, 0x06, &value, &value_size, &consumed)) ||
+        value_size != sizeof(sha256_oid) || memcmp(value, sha256_oid, sizeof(sha256_oid)))
+        return TRUST_E_BAD_DIGEST;
+    if (data_size - consumed != 2 || data[consumed] != 0x05 || data[consumed + 1] != 0)
+        return TRUST_E_BAD_DIGEST;
+    if (offset >= digest_size ||
+        FAILED(hr = der_value(digest_info + offset, digest_size - offset, 0x04, &value,
+                              &value_size, &consumed)) || offset + consumed != digest_size)
+        return TRUST_E_BAD_DIGEST;
+    digest.pbData = (BYTE *)value;
+    digest.cbData = value_size;
+    return parse_digest_records(&digest, digests);
+}
+
 static const CRYPT_ATTRIBUTE *single_attribute(const CRYPT_ATTRIBUTES *attrs, const char *oid)
 {
     const CRYPT_ATTRIBUTE *found = NULL;
@@ -291,20 +373,18 @@ static const CRYPT_ATTRIBUTE *single_attribute(const CRYPT_ATTRIBUTES *attrs, co
 }
 
 static HRESULT check_signed_content(HCRYPTMSG message, const CMSG_SIGNER_INFO *info,
-                                    enum appx_archive_kind kind, SPC_INDIRECT_DATA_CONTENT **indirect)
+                                    enum appx_archive_kind kind, struct appx_digests *digests)
 {
+    static const BYTE indirect_oid[] = {0x2b,0x06,0x01,0x04,0x01,0x82,0x37,0x02,0x01,0x04};
     const CRYPT_ATTRIBUTE *type_attr, *digest_attr;
-    CRYPT_DATA_BLOB *signed_digest = NULL;
-    const BYTE *value;
+    const BYTE *value, *signed_digest;
     BYTE *content = NULL, digest[APPX_DIGEST_SIZE];
-    char **signed_type = NULL;
     char *inner_type = NULL;
-    DWORD content_size = 0, value_size, size;
+    DWORD content_size = 0, value_size, size, consumed;
     HRESULT hr = TRUST_E_BAD_DIGEST;
     BCRYPT_ALG_HANDLE alg;
     NTSTATUS status;
 
-    *indirect = NULL;
     type_attr = single_attribute(&info->AuthAttrs, szOID_RSA_contentType);
     digest_attr = single_attribute(&info->AuthAttrs, szOID_RSA_messageDigest);
     if (!type_attr || !digest_attr)
@@ -312,12 +392,11 @@ static HRESULT check_signed_content(HCRYPTMSG message, const CMSG_SIGNER_INFO *i
         TRACE("required signed attributes missing.\n");
         return TRUST_E_BAD_DIGEST;
     }
-    if (!CryptDecodeObjectEx(X509_ASN_ENCODING, X509_OBJECT_IDENTIFIER, type_attr->rgValue[0].pbData,
-                             type_attr->rgValue[0].cbData, CRYPT_DECODE_ALLOC_FLAG, NULL,
-                             &signed_type, &size) || !*signed_type || strcmp(*signed_type, SPC_INDIRECT_DATA_OBJID))
+    if (FAILED(der_value(type_attr->rgValue[0].pbData, type_attr->rgValue[0].cbData, 0x06,
+                         &value, &value_size, &consumed)) || consumed != type_attr->rgValue[0].cbData ||
+        value_size != sizeof(indirect_oid) || memcmp(value, indirect_oid, sizeof(indirect_oid)))
     {
-        TRACE("signed contentType check failed, error %lu type %s.\n", GetLastError(),
-              signed_type ? debugstr_a(*signed_type) : "(null)");
+        TRACE("signed contentType check failed.\n");
         goto done;
     }
     if (!CryptMsgGetParam(message, CMSG_INNER_CONTENT_TYPE_PARAM, 0, NULL, &size) ||
@@ -328,12 +407,11 @@ static HRESULT check_signed_content(HCRYPTMSG message, const CMSG_SIGNER_INFO *i
         TRACE("inner content type check failed, error %lu type %s.\n", GetLastError(), debugstr_a(inner_type));
         goto done;
     }
-    if (!CryptDecodeObjectEx(X509_ASN_ENCODING, X509_OCTET_STRING, digest_attr->rgValue[0].pbData,
-                             digest_attr->rgValue[0].cbData, CRYPT_DECODE_ALLOC_FLAG, NULL,
-                             &signed_digest, &size) || signed_digest->cbData != sizeof(digest))
+    if (FAILED(der_value(digest_attr->rgValue[0].pbData, digest_attr->rgValue[0].cbData, 0x04,
+                         &signed_digest, &size, &consumed)) || consumed != digest_attr->rgValue[0].cbData ||
+        size != sizeof(digest))
     {
-        TRACE("signed messageDigest decode failed, error %lu size %lu.\n", GetLastError(),
-              signed_digest ? signed_digest->cbData : 0);
+        TRACE("signed messageDigest check failed.\n");
         goto done;
     }
     if (!CryptMsgGetParam(message, CMSG_CONTENT_PARAM, 0, NULL, &content_size) ||
@@ -351,39 +429,20 @@ static HRESULT check_signed_content(HCRYPTMSG message, const CMSG_SIGNER_INFO *i
     }
     hr = hash_data(alg, value, value_size, digest);
     BCryptCloseAlgorithmProvider(alg, 0);
-    if (FAILED(hr) || memcmp(digest, signed_digest->pbData, sizeof(digest)))
+    if (FAILED(hr) || memcmp(digest, signed_digest, sizeof(digest)))
     {
         if (SUCCEEDED(hr)) hr = TRUST_E_BAD_DIGEST;
         TRACE("signed SPC sequence value hash failed %#lx.\n", hr);
         goto done;
     }
-    if (!CryptDecodeObjectEx(X509_ASN_ENCODING, SPC_INDIRECT_DATA_CONTENT_STRUCT, content, content_size,
-                             CRYPT_DECODE_ALLOC_FLAG, NULL, indirect, &size))
+    if (FAILED(hr = parse_spc_content(content, content_size, kind, digests)))
     {
-        TRACE("SPC indirect data decode failed, error %lu.\n", GetLastError());
-        goto done;
-    }
-    if (strcmp((*indirect)->Data.pszObjId, SPC_SIGINFO_OBJID) ||
-        strcmp((*indirect)->DigestAlgorithm.pszObjId, szOID_NIST_sha256))
-    {
-        TRACE("SPC indirect identifiers failed, data %s digest %s.\n",
-              debugstr_a((*indirect)->Data.pszObjId), debugstr_a((*indirect)->DigestAlgorithm.pszObjId));
-        goto invalid;
-    }
-    if (!check_sip_info(&(*indirect)->Data.Value, kind))
-    {
-        TRACE("SPC SIP info check failed.\n");
-invalid:
-        LocalFree(*indirect);
-        *indirect = NULL;
-        hr = TRUST_E_BAD_DIGEST;
+        TRACE("SPC content check failed %#lx.\n", hr);
         goto done;
     }
     hr = S_OK;
     TRACE("signed content and SIP binding passed for kind %u.\n", kind);
 done:
-    LocalFree(signed_digest);
-    LocalFree(signed_type);
     free(inner_type);
     free(content);
     return hr;
@@ -400,7 +459,6 @@ HRESULT appx_archive_authenticate(const struct appx_archive *archive, enum appx_
 {
     static const BYTE header[] = {'P','K','C','X'};
     CMSG_SIGNER_INFO *info = NULL;
-    SPC_INDIRECT_DATA_CONTENT *indirect = NULL;
     struct appx_digests digests;
     HCRYPTMSG message = NULL;
     PCCERT_CONTEXT cert = NULL;
@@ -410,7 +468,8 @@ HRESULT appx_archive_authenticate(const struct appx_archive *archive, enum appx_
     HRESULT hr;
 
     *signer = NULL;
-    hr = appx_archive_read_package_part(archive, PART_SIGNATURE, INT_MAX, &signature, &signature_size, NULL);
+    hr = appx_archive_read_package_part(archive, PART_SIGNATURE, MAX_BUNDLE_MANIFEST_SIZE,
+                                        &signature, &signature_size, NULL);
     if (hr == APPX_E_MISSING_REQUIRED_FILE) return TRUST_E_NOSIGNATURE;
     if (FAILED(hr)) return hr;
     if (signature_size <= sizeof(header) || memcmp(signature, header, sizeof(header)))
@@ -418,24 +477,50 @@ HRESULT appx_archive_authenticate(const struct appx_archive *archive, enum appx_
         hr = TRUST_E_BAD_DIGEST;
         goto done;
     }
-    if (!(message = CryptMsgOpenToDecode(X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, 0, 0, 0, NULL, NULL)) ||
-        !CryptMsgUpdate(message, signature + sizeof(header), signature_size - sizeof(header), TRUE))
+    if (!(message = CryptMsgOpenToDecode(X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, 0, 0, 0, NULL, NULL)))
+    {
+        hr = crypt_error(TRUST_E_BAD_DIGEST);
+        goto done;
+    }
+    if (!CryptMsgUpdate(message, signature + sizeof(header), signature_size - sizeof(header), TRUE))
     {
         hr = crypt_error(TRUST_E_BAD_DIGEST);
         goto done;
     }
     size = sizeof(count);
-    if (!CryptMsgGetParam(message, CMSG_SIGNER_COUNT_PARAM, 0, &count, &size) || count != 1 ||
-        !CryptMsgGetParam(message, CMSG_SIGNER_INFO_PARAM, 0, NULL, &size) || !(info = malloc(size)) ||
-        !CryptMsgGetParam(message, CMSG_SIGNER_INFO_PARAM, 0, info, &size) ||
+    if (!CryptMsgGetParam(message, CMSG_SIGNER_COUNT_PARAM, 0, &count, &size))
+    {
+        hr = crypt_error(TRUST_E_BAD_DIGEST);
+        goto done;
+    }
+    if (count != 1)
+    {
+        hr = TRUST_E_BAD_DIGEST;
+        goto done;
+    }
+    if (!CryptMsgGetParam(message, CMSG_SIGNER_INFO_PARAM, 0, NULL, &size))
+    {
+        hr = crypt_error(TRUST_E_BAD_DIGEST);
+        goto done;
+    }
+    if (!(info = malloc(size)))
+    {
+        hr = E_OUTOFMEMORY;
+        goto done;
+    }
+    if (!CryptMsgGetParam(message, CMSG_SIGNER_INFO_PARAM, 0, info, &size) ||
         !CryptMsgGetAndVerifySigner(message, 0, NULL, CMSG_USE_SIGNER_INDEX_FLAG, &cert, &(DWORD){0}))
     {
         hr = crypt_error(TRUST_E_BAD_DIGEST);
         goto done;
     }
+    if (!cert)
+    {
+        hr = TRUST_E_BAD_DIGEST;
+        goto done;
+    }
     TRACE("CMS signer signature passed.\n");
-    if (FAILED(hr = check_signed_content(message, info, kind, &indirect)) ||
-        FAILED(hr = parse_digest_records(&indirect->Digest, &digests)) ||
+    if (FAILED(hr = check_signed_content(message, info, kind, &digests)) ||
         FAILED(hr = check_archive_digests(archive, &digests)))
     {
         TRACE("package authentication failed %#lx.\n", hr);
@@ -446,7 +531,6 @@ HRESULT appx_archive_authenticate(const struct appx_archive *archive, enum appx_
     cert = NULL;
 done:
     CertFreeCertificateContext(cert);
-    LocalFree(indirect);
     free(info);
     if (message) CryptMsgClose(message);
     free(signature);

@@ -1851,8 +1851,7 @@ static HRESULT inspect_signature( HRESULT hr, IAppxFile *signature, HRESULT *ext
     if (!stream) return E_UNEXPECTED;
     TRACE( "opened signature footprint stream %p.\n", stream );
     IStream_Release( stream );
-    /* Signature verification and installation remain unimplemented. */
-    return E_NOTIMPL;
+    return S_OK;
 }
 
 static HRESULT inspect_package( IAppxPackageReader *reader, const WCHAR *path, HRESULT *extended_error )
@@ -1880,27 +1879,43 @@ static HRESULT inspect_bundle( IAppxBundleReader *reader, HRESULT *extended_erro
 static HRESULT inspect_archive( IStream *stream, const WCHAR *path, HRESULT *extended_error, BOOL *is_bundle )
 {
     wine_create_appx_deployment_reader *create_reader;
-    IAppxPackageReader *package;
-    IAppxBundleReader *bundle;
+    wine_create_appx_deployment_reader_v2 *create_authenticated_reader;
+    IAppxPackageReader *package = NULL;
+    IAppxBundleReader *bundle = NULL;
     PCCERT_CONTEXT signer = NULL;
     HMODULE packaging;
     HRESULT hr = E_NOTIMPL;
 
     if (!(packaging = LoadLibraryExW( L"appxpackaging.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32 )))
         return HRESULT_FROM_WIN32( GetLastError() );
-    if ((create_reader = (void *)GetProcAddress( packaging, "__wine_create_appx_deployment_reader" )) &&
-        SUCCEEDED(hr = create_reader( stream, &package, &bundle, &signer )))
+    create_reader = (void *)GetProcAddress( packaging, "__wine_create_appx_deployment_reader" );
+    create_authenticated_reader = (void *)GetProcAddress( packaging, "__wine_create_appx_deployment_reader_v2" );
+    if (!create_reader || !create_authenticated_reader)
+        TRACE( "deployment reader ABI unavailable, structural %p authenticated %p.\n",
+               create_reader, create_authenticated_reader );
+    if (create_reader && create_authenticated_reader && SUCCEEDED(hr = create_reader( stream, &package, &bundle )))
     {
-        if (bundle)
+        if (!!package == !!bundle) hr = E_UNEXPECTED;
+        else if (bundle)
         {
             *is_bundle = TRUE;
             hr = inspect_bundle( bundle, extended_error );
-            IAppxBundleReader_Release( bundle );
         }
         else
         {
             hr = inspect_package( package, path, extended_error );
-            IAppxPackageReader_Release( package );
+        }
+        if (package) IAppxPackageReader_Release( package );
+        if (bundle) IAppxBundleReader_Release( bundle );
+        package = NULL;
+        bundle = NULL;
+        if (SUCCEEDED(hr))
+        {
+            hr = create_authenticated_reader( stream, &package, &bundle, &signer );
+            if (SUCCEEDED(hr) && (!signer || (!!package == !!bundle) || (!!bundle != *is_bundle))) hr = E_UNEXPECTED;
+            if (SUCCEEDED(hr)) hr = E_NOTIMPL; /* Trust policy and installation remain unimplemented. */
+            if (package) IAppxPackageReader_Release( package );
+            if (bundle) IAppxBundleReader_Release( bundle );
         }
     }
     CertFreeCertificateContext( signer );

@@ -57,6 +57,7 @@ enum appx_compression
 #define APPX_ARCHIVE_UNIX_ABI 1
 #define APPX_PACKAGE_ARCHIVE_UNIX_ABI 2
 #define APPX_DEPLOYMENT_ARCHIVE_UNIX_ABI 3
+#define APPX_AUTHENTICATION_ARCHIVE_UNIX_ABI 4
 
 enum archive_unix_call
 {

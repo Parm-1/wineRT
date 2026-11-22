@@ -452,7 +452,8 @@ static NTSTATUS open_archive(void *params)
 
     if (!args->input && (args->input_size == APPX_ARCHIVE_UNIX_ABI ||
                         args->input_size == APPX_PACKAGE_ARCHIVE_UNIX_ABI ||
-                        args->input_size == APPX_DEPLOYMENT_ARCHIVE_UNIX_ABI)) return STATUS_SUCCESS;
+                        args->input_size == APPX_DEPLOYMENT_ARCHIVE_UNIX_ABI ||
+                        args->input_size == APPX_AUTHENTICATION_ARCHIVE_UNIX_ABI)) return STATUS_SUCCESS;
     return open_catalogue(args, FALSE);
 }
 
