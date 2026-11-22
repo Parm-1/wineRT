@@ -34,6 +34,7 @@
 #define WIDL_using_Windows_Foundation_Numerics
 #include "windows.foundation.h"
 
+#define WIDL_using_Windows_Globalization_DateTimeFormatting
 #define WIDL_using_Windows_Globalization
 #define WIDL_using_Windows_Globalization_NumberFormatting
 #define WIDL_using_Windows_System_UserProfile
@@ -41,6 +42,7 @@
 #include "windows.system.userprofile.h"
 
 extern IActivationFactory *geographic_region_factory;
+extern IActivationFactory *date_time_formatter_factory;
 extern IActivationFactory *numeral_system_translator_factory;
 
 /* Takes ownership of the strings only on success. */

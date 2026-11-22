@@ -42,3 +42,6 @@ namespace Windows.Globalization {
 namespace Windows.Globalization.NumberFormatting {
     runtimeclass NumeralSystemTranslator;
 }
+namespace Windows.Globalization.DateTimeFormatting {
+    runtimeclass DateTimeFormatter;
+}
