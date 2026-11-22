@@ -1882,13 +1882,14 @@ static HRESULT inspect_archive( IStream *stream, const WCHAR *path, HRESULT *ext
     wine_create_appx_deployment_reader *create_reader;
     IAppxPackageReader *package;
     IAppxBundleReader *bundle;
+    PCCERT_CONTEXT signer = NULL;
     HMODULE packaging;
     HRESULT hr = E_NOTIMPL;
 
     if (!(packaging = LoadLibraryExW( L"appxpackaging.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32 )))
         return HRESULT_FROM_WIN32( GetLastError() );
     if ((create_reader = (void *)GetProcAddress( packaging, "__wine_create_appx_deployment_reader" )) &&
-        SUCCEEDED(hr = create_reader( stream, &package, &bundle )))
+        SUCCEEDED(hr = create_reader( stream, &package, &bundle, &signer )))
     {
         if (bundle)
         {
@@ -1902,6 +1903,7 @@ static HRESULT inspect_archive( IStream *stream, const WCHAR *path, HRESULT *ext
             IAppxPackageReader_Release( package );
         }
     }
+    CertFreeCertificateContext( signer );
     FreeLibrary( packaging );
 
     if (hr == OPC_E_ZIP_MISSING_END_OF_CENTRAL_DIRECTORY || hr == OPC_E_MISSING_CONTENT_TYPES)

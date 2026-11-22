@@ -17,4 +17,5 @@ SOURCES = \
 	main.c \
 	manifest.c \
 	package_reader.c \
+	signature.c \
 	stream.c

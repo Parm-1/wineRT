@@ -34,6 +34,7 @@
 struct zip_envelope
 {
     UINT64 directory, directory_end, count;
+    UINT64 zip64_end, legacy_end;
 };
 
 struct zip_member
@@ -48,6 +49,7 @@ struct zip_catalogue
     void *stream, *zip;
     size_t count;
     BOOL has_comment;
+    struct zip_envelope envelope;
     pthread_mutex_t mutex;
     struct zip_member members[];
 };
@@ -104,6 +106,8 @@ static BOOL read_envelope(const BYTE *data, UINT64 trailer, struct zip_envelope 
     UINT64 legacy_offset, legacy_size, directory_size;
     UINT16 disk, directory_disk, disk_count, count;
 
+    envelope->legacy_end = trailer;
+    envelope->zip64_end = 0;
     disk = read_u16(end + 4);
     directory_disk = read_u16(end + 6);
     disk_count = read_u16(end + 8);
@@ -124,6 +128,7 @@ static BOOL read_envelope(const BYTE *data, UINT64 trailer, struct zip_envelope 
         if (trailer < ZIP64_LOCATOR_SIZE + ZIP64_END_RECORD_SIZE) return FALSE;
         locator = end - ZIP64_LOCATOR_SIZE;
         trailer -= ZIP64_LOCATOR_SIZE + ZIP64_END_RECORD_SIZE;
+        envelope->zip64_end = trailer;
         end64 = data + trailer;
         if (read_u32(locator) != ZIP64_LOCATOR_SIGNATURE || read_u32(locator + 4) ||
             read_u64(locator + 8) != trailer || read_u32(locator + 16) != 1 ||
@@ -349,6 +354,7 @@ static NTSTATUS create_catalogue(const BYTE *data, UINT64 size, BOOL package, st
     catalogue->stream = stream;
     catalogue->count = entries;
     catalogue->has_comment = trailer != size - END_RECORD_SIZE;
+    catalogue->envelope = envelope;
     position = envelope.directory;
     for (i = 0; i < catalogue->count; ++i)
     {
@@ -583,6 +589,40 @@ static NTSTATUS get_member_span(void *params)
     return STATUS_SUCCESS;
 }
 
+static NTSTATUS get_signature_layout(void *params)
+{
+    struct archive_signature_request *args = params;
+    const struct zip_catalogue *catalogue = (const struct zip_catalogue *)(ULONG_PTR)args->catalogue;
+    const struct zip_member *member, *signature;
+    size_t i;
+
+    if (!catalogue || !(signature = find_member(catalogue, "AppxSignature.p7x")))
+        return STATUS_OBJECT_NAME_NOT_FOUND;
+
+    /* The signed digest format observed from the platform producer removes a
+     * terminal signature local record and its terminal central record.  Do
+     * not generalize a different ordering without an independently checked
+     * producer contract. */
+    for (i = 0; i < catalogue->count; ++i)
+    {
+        member = catalogue->members + i;
+        if (member->header > signature->header || member->central > signature->central)
+            return STATUS_NOT_SUPPORTED;
+    }
+    if (signature->header >= catalogue->envelope.directory ||
+        signature->central >= catalogue->envelope.directory_end)
+        return STATUS_FILE_CORRUPT_ERROR;
+
+    args->signature_header = signature->header;
+    args->signature_central = signature->central;
+    args->directory = catalogue->envelope.directory;
+    args->directory_end = catalogue->envelope.directory_end;
+    args->zip64_end = catalogue->envelope.zip64_end;
+    args->legacy_end = catalogue->envelope.legacy_end;
+    args->count = catalogue->envelope.count;
+    return STATUS_SUCCESS;
+}
+
 const unixlib_entry_t __wine_unix_call_funcs[] =
 {
     open_archive,
@@ -594,11 +634,13 @@ const unixlib_entry_t __wine_unix_call_funcs[] =
     get_member_span,
     open_package_archive,
     open_deployment_archive,
+    get_signature_layout,
 };
 C_ASSERT(ARRAY_SIZE(__wine_unix_call_funcs) == archive_unix_count);
 C_ASSERT(sizeof(struct archive_request) == 9 * sizeof(UINT64));
 C_ASSERT(sizeof(struct archive_member_request) == 8 * sizeof(UINT64));
 C_ASSERT(sizeof(struct archive_deployment_request) == 10 * sizeof(UINT64));
+C_ASSERT(sizeof(struct archive_signature_request) == 8 * sizeof(UINT64));
 
 #ifdef _WIN64
 const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
@@ -612,6 +654,7 @@ const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
     get_member_span,
     open_package_archive,
     open_deployment_archive,
+    get_signature_layout,
 };
 C_ASSERT(ARRAY_SIZE(__wine_unix_call_wow64_funcs) == archive_unix_count);
 #endif

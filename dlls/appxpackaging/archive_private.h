@@ -22,6 +22,18 @@ struct archive_member_request
     UINT64 offset, compressed, size, header_size, crc, method;
 };
 
+/* Raw archive spans used to reproduce the package-signing digest.  The Unix
+ * catalogue has already proved that every local and central record is bounded
+ * and contiguous before publishing these offsets. */
+struct archive_signature_request
+{
+    UINT64 catalogue;
+    UINT64 signature_header, signature_central;
+    UINT64 directory, directory_end;
+    UINT64 zip64_end, legacy_end;
+    UINT64 count;
+};
+
 enum appx_archive_kind
 {
     APPX_ARCHIVE_PACKAGE,
@@ -57,6 +69,7 @@ enum archive_unix_call
     archive_unix_get_member_span,
     archive_unix_open_package,
     archive_unix_open_deployment,
+    archive_unix_get_signature_layout,
     archive_unix_count
 };
 
@@ -66,6 +79,8 @@ static inline int archive_ascii_lower(unsigned int c)
 }
 
 #ifndef WINE_UNIX_LIB
+
+#include "wincrypt.h"
 
 struct appx_archive
 {
@@ -87,6 +102,14 @@ struct appx_member_span
 struct appx_archive_range
 {
     UINT64 offset, size;
+};
+
+struct appx_signature_layout
+{
+    UINT64 signature_header, signature_central;
+    UINT64 directory, directory_end;
+    UINT64 zip64_end, legacy_end;
+    UINT64 count;
 };
 
 enum appx_bundle_part
@@ -144,6 +167,9 @@ HRESULT appx_archive_read_bundle_part(const struct appx_archive *archive, enum a
 HRESULT appx_archive_get_member_name(const struct appx_archive *archive, SIZE_T index, WCHAR **name);
 /* The span borrows bytes for the lifetime of the held outer or child catalogue. */
 HRESULT appx_archive_get_member_span(const struct appx_archive *archive, SIZE_T index, struct appx_member_span *span);
+HRESULT appx_archive_get_signature_layout(const struct appx_archive *archive, struct appx_signature_layout *layout);
+HRESULT appx_archive_authenticate(const struct appx_archive *archive, enum appx_archive_kind kind,
+                                  PCCERT_CONTEXT *signer);
 HRESULT appx_archive_match_child(const struct appx_archive *archive, const WCHAR *name,
                                  const struct appx_archive_range *declared);
 /* Keep the parent open until the child catalogue has been closed. */
