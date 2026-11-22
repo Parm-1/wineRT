@@ -315,6 +315,12 @@ DECL_HANDLER(d3dkmt_mutex_release);
 DECL_HANDLER(d3dkmt_sync_wait);
 DECL_HANDLER(d3dkmt_sync_signal);
 DECL_HANDLER(alpc_create_port);
+DECL_HANDLER(alpc_connect);
+DECL_HANDLER(alpc_accept);
+DECL_HANDLER(alpc_send);
+DECL_HANDLER(alpc_receive);
+DECL_HANDLER(alpc_disconnect);
+DECL_HANDLER(alpc_impersonate);
 DECL_HANDLER(register_process_pidfd);
 DECL_HANDLER(create_package_token);
 DECL_HANDLER(get_token_package);
@@ -639,6 +645,12 @@ static const req_handler req_handlers[REQ_NB_REQUESTS] =
     (req_handler)req_d3dkmt_sync_wait,
     (req_handler)req_d3dkmt_sync_signal,
     (req_handler)req_alpc_create_port,
+    (req_handler)req_alpc_connect,
+    (req_handler)req_alpc_accept,
+    (req_handler)req_alpc_send,
+    (req_handler)req_alpc_receive,
+    (req_handler)req_alpc_disconnect,
+    (req_handler)req_alpc_impersonate,
     (req_handler)req_register_process_pidfd,
     (req_handler)req_create_package_token,
     (req_handler)req_get_token_package,
@@ -2424,6 +2436,43 @@ C_ASSERT( offsetof(struct alpc_create_port_request, max_msg_len) == 16 );
 C_ASSERT( sizeof(struct alpc_create_port_request) == 24 );
 C_ASSERT( offsetof(struct alpc_create_port_reply, handle) == 8 );
 C_ASSERT( sizeof(struct alpc_create_port_reply) == 16 );
+C_ASSERT( offsetof(struct alpc_connect_request, flags) == 12 );
+C_ASSERT( offsetof(struct alpc_connect_request, max_msg_len) == 16 );
+C_ASSERT( offsetof(struct alpc_connect_request, message_context) == 24 );
+C_ASSERT( offsetof(struct alpc_connect_request, name_len) == 32 );
+C_ASSERT( offsetof(struct alpc_connect_request, message_len) == 36 );
+C_ASSERT( sizeof(struct alpc_connect_request) == 40 );
+C_ASSERT( offsetof(struct alpc_connect_reply, handle) == 8 );
+C_ASSERT( sizeof(struct alpc_connect_reply) == 16 );
+C_ASSERT( offsetof(struct alpc_accept_request, connection) == 12 );
+C_ASSERT( offsetof(struct alpc_accept_request, message_id) == 16 );
+C_ASSERT( offsetof(struct alpc_accept_request, port_context) == 24 );
+C_ASSERT( offsetof(struct alpc_accept_request, accept) == 32 );
+C_ASSERT( sizeof(struct alpc_accept_request) == 40 );
+C_ASSERT( offsetof(struct alpc_accept_reply, handle) == 8 );
+C_ASSERT( sizeof(struct alpc_accept_reply) == 16 );
+C_ASSERT( offsetof(struct alpc_send_request, port) == 12 );
+C_ASSERT( offsetof(struct alpc_send_request, flags) == 16 );
+C_ASSERT( offsetof(struct alpc_send_request, valid_attributes) == 20 );
+C_ASSERT( offsetof(struct alpc_send_request, message_context) == 24 );
+C_ASSERT( offsetof(struct alpc_send_request, message_len) == 32 );
+C_ASSERT( sizeof(struct alpc_send_request) == 40 );
+C_ASSERT( offsetof(struct alpc_receive_request, port) == 12 );
+C_ASSERT( sizeof(struct alpc_receive_request) == 16 );
+C_ASSERT( offsetof(struct alpc_receive_reply, wait_handle) == 8 );
+C_ASSERT( offsetof(struct alpc_receive_reply, message_len) == 12 );
+C_ASSERT( offsetof(struct alpc_receive_reply, port_context) == 16 );
+C_ASSERT( offsetof(struct alpc_receive_reply, message_context) == 24 );
+C_ASSERT( offsetof(struct alpc_receive_reply, sequence) == 32 );
+C_ASSERT( offsetof(struct alpc_receive_reply, callback_id) == 36 );
+C_ASSERT( offsetof(struct alpc_receive_reply, valid_attributes) == 40 );
+C_ASSERT( offsetof(struct alpc_receive_reply, work_on_behalf) == 48 );
+C_ASSERT( sizeof(struct alpc_receive_reply) == 56 );
+C_ASSERT( offsetof(struct alpc_disconnect_request, port) == 12 );
+C_ASSERT( sizeof(struct alpc_disconnect_request) == 16 );
+C_ASSERT( offsetof(struct alpc_impersonate_request, port) == 12 );
+C_ASSERT( offsetof(struct alpc_impersonate_request, message_id) == 16 );
+C_ASSERT( sizeof(struct alpc_impersonate_request) == 24 );
 C_ASSERT( offsetof(struct register_process_pidfd_request, fd) == 12 );
 C_ASSERT( sizeof(struct register_process_pidfd_request) == 16 );
 C_ASSERT( offsetof(struct create_package_token_request, token) == 12 );

@@ -6265,6 +6265,110 @@ struct alpc_create_port_reply
 
 
 
+struct alpc_connect_request
+{
+    struct request_header __header;
+    unsigned int        flags;
+    mem_size_t          max_msg_len;
+    client_ptr_t        message_context;
+    data_size_t         name_len;
+    data_size_t         message_len;
+    /* VARARG(data,bytes); */
+};
+struct alpc_connect_reply
+{
+    struct reply_header __header;
+    obj_handle_t        handle;
+    char __pad_12[4];
+};
+
+
+
+struct alpc_accept_request
+{
+    struct request_header __header;
+    obj_handle_t        connection;
+    unsigned int        message_id;
+    char __pad_20[4];
+    client_ptr_t        port_context;
+    int                 accept;
+    char __pad_36[4];
+};
+struct alpc_accept_reply
+{
+    struct reply_header __header;
+    obj_handle_t        handle;
+    char __pad_12[4];
+};
+
+
+
+struct alpc_send_request
+{
+    struct request_header __header;
+    obj_handle_t        port;
+    unsigned int        flags;
+    unsigned int        valid_attributes;
+    client_ptr_t        message_context;
+    data_size_t         message_len;
+    /* VARARG(message,bytes); */
+    char __pad_36[4];
+};
+struct alpc_send_reply
+{
+    struct reply_header __header;
+};
+
+
+
+struct alpc_receive_request
+{
+    struct request_header __header;
+    obj_handle_t        port;
+};
+struct alpc_receive_reply
+{
+    struct reply_header __header;
+    obj_handle_t        wait_handle;
+    data_size_t         message_len;
+    client_ptr_t        port_context;
+    client_ptr_t        message_context;
+    unsigned int        sequence;
+    unsigned int        callback_id;
+    unsigned int        valid_attributes;
+    char __pad_44[4];
+    apc_param_t         work_on_behalf;
+    /* VARARG(message,bytes); */
+};
+
+
+
+struct alpc_disconnect_request
+{
+    struct request_header __header;
+    obj_handle_t        port;
+};
+struct alpc_disconnect_reply
+{
+    struct reply_header __header;
+};
+
+
+
+struct alpc_impersonate_request
+{
+    struct request_header __header;
+    obj_handle_t        port;
+    unsigned int        message_id;
+    char __pad_20[4];
+};
+struct alpc_impersonate_reply
+{
+    struct reply_header __header;
+};
+
+
+
 struct register_process_pidfd_request
 {
     struct request_header __header;
@@ -6811,6 +6915,12 @@ enum request
     REQ_d3dkmt_sync_wait,
     REQ_d3dkmt_sync_signal,
     REQ_alpc_create_port,
+    REQ_alpc_connect,
+    REQ_alpc_accept,
+    REQ_alpc_send,
+    REQ_alpc_receive,
+    REQ_alpc_disconnect,
+    REQ_alpc_impersonate,
     REQ_register_process_pidfd,
     REQ_create_package_token,
     REQ_get_token_package,
@@ -7138,6 +7248,12 @@ union generic_request
     struct d3dkmt_sync_wait_request d3dkmt_sync_wait_request;
     struct d3dkmt_sync_signal_request d3dkmt_sync_signal_request;
     struct alpc_create_port_request alpc_create_port_request;
+    struct alpc_connect_request alpc_connect_request;
+    struct alpc_accept_request alpc_accept_request;
+    struct alpc_send_request alpc_send_request;
+    struct alpc_receive_request alpc_receive_request;
+    struct alpc_disconnect_request alpc_disconnect_request;
+    struct alpc_impersonate_request alpc_impersonate_request;
     struct register_process_pidfd_request register_process_pidfd_request;
     struct create_package_token_request create_package_token_request;
     struct get_token_package_request get_token_package_request;
@@ -7463,6 +7579,12 @@ union generic_reply
     struct d3dkmt_sync_wait_reply d3dkmt_sync_wait_reply;
     struct d3dkmt_sync_signal_reply d3dkmt_sync_signal_reply;
     struct alpc_create_port_reply alpc_create_port_reply;
+    struct alpc_connect_reply alpc_connect_reply;
+    struct alpc_accept_reply alpc_accept_reply;
+    struct alpc_send_reply alpc_send_reply;
+    struct alpc_receive_reply alpc_receive_reply;
+    struct alpc_disconnect_reply alpc_disconnect_reply;
+    struct alpc_impersonate_reply alpc_impersonate_reply;
     struct register_process_pidfd_reply register_process_pidfd_reply;
     struct create_package_token_reply create_package_token_reply;
     struct get_token_package_reply get_token_package_reply;
@@ -7477,6 +7599,6 @@ union generic_reply
     struct cancel_wait_completion_reply cancel_wait_completion_reply;
 };
 
-#define SERVER_PROTOCOL_VERSION 990
+#define SERVER_PROTOCOL_VERSION 991
 
 #endif /* __WINE_WINE_SERVER_PROTOCOL_H */
