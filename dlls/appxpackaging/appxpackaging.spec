@@ -2,4 +2,5 @@
 @ stdcall -private DllGetClassObject(ptr ptr ptr)
 @ stdcall -private DllRegisterServer()
 @ stdcall -private DllUnregisterServer()
-@ stdcall -private __wine_create_appx_deployment_reader(ptr ptr ptr ptr)
+@ stdcall -private __wine_create_appx_deployment_reader(ptr ptr ptr)
+@ stdcall -private __wine_create_appx_deployment_reader_v2(ptr ptr ptr ptr)
