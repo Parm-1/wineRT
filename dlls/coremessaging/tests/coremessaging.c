@@ -39,6 +39,7 @@
 
 typedef HRESULT (WINAPI *core_ui_create_fn)(void **session);
 typedef HRESULT (WINAPI *core_ui_create_ex_fn)(DWORD flags, void **session);
+typedef HRESULT (WINAPI *message_callback_fn)(void *context, const void *message, int size);
 
 struct message_session;
 
@@ -49,6 +50,11 @@ struct message_session_vtbl
     ULONG (WINAPI *Release)(struct message_session *iface);
     HRESULT (WINAPI *methods_3_to_7[5])(struct message_session *iface);
     HRESULT (WINAPI *CreatePort)(struct message_session *iface, void *security_descriptor, IUnknown **port);
+    HRESULT (WINAPI *methods_9_to_12[4])(struct message_session *iface);
+    HRESULT (WINAPI *CreateEndpoint)(struct message_session *iface, message_callback_fn callback,
+            void *context, IUnknown *port, ULONGLONG *endpoint);
+    HRESULT (WINAPI *methods_14_to_20[7])(struct message_session *iface);
+    HRESULT (WINAPI *CloseEndpoint)(struct message_session *iface, ULONGLONG endpoint);
 };
 
 struct message_session
@@ -94,6 +100,16 @@ static BOOL get_current_process_handle_count(ULONG_PTR *count)
     return TRUE;
 }
 
+static HRESULT WINAPI message_endpoint_callback(void *context, const void *message, int size)
+{
+    LONG *calls = context;
+
+    (void)message;
+    (void)size;
+    InterlockedIncrement(calls);
+    return S_OK;
+}
+
 static const IID core_ui_session_iids[] =
 {
     {0xbbba0bd0, 0x9e1a, 0x4ce1, {0x82, 0x3e, 0x18, 0x11, 0x1b, 0x3d, 0x08, 0x37}},
@@ -118,10 +134,13 @@ static void test_CoreUICreate(void)
     IUnknown *first_port = NULL, *second_port = NULL, *port_iface = NULL;
     IUnknown *first_port_identity = NULL, *second_port_identity = NULL;
     IUnknown *valid_port = NULL;
+    IUnknown *endpoint_port = NULL;
     IUnknown *loop_ports[16] = {0};
     struct message_session *message_session = NULL;
     SECURITY_DESCRIPTOR descriptor;
     ULONG_PTR handle_count_before, handle_count_live, handle_count_after;
+    ULONGLONG first_endpoint = 0, second_endpoint = 0;
+    LONG callback_count = 0;
     BOOL ret;
     void *invalid = (void *)0xdeadbeef;
     unsigned int i;
@@ -286,6 +305,55 @@ static void test_CoreUICreate(void)
             ok(second_port_identity != first_port_identity, "port identity was reused, first %p, second %p.\n",
                     first_port_identity, second_port_identity);
         }
+
+        ret = get_current_process_handle_count(&handle_count_before);
+        ok(ret, "endpoint handle count before failed, error %lu.\n", GetLastError());
+        hr = message_session->lpVtbl->CreatePort(message_session, NULL, &endpoint_port);
+        ok(hr == S_OK, "got endpoint CreatePort hr %#lx.\n", hr);
+        ok(endpoint_port != NULL, "got endpoint port %p.\n", endpoint_port);
+        if (endpoint_port)
+        {
+            hr = message_session->lpVtbl->CreateEndpoint(message_session, NULL,
+                    &callback_count, endpoint_port, &first_endpoint);
+            ok(hr == E_INVALIDARG, "got CreateEndpoint(NULL callback) hr %#lx.\n", hr);
+            ok(first_endpoint == 0, "got endpoint %#I64x.\n", first_endpoint);
+            hr = message_session->lpVtbl->CreateEndpoint(message_session, message_endpoint_callback,
+                    &callback_count, endpoint_port, NULL);
+            ok(hr == E_POINTER, "got CreateEndpoint(NULL output) hr %#lx.\n", hr);
+
+            hr = message_session->lpVtbl->CreateEndpoint(message_session, message_endpoint_callback,
+                    &callback_count, endpoint_port, &first_endpoint);
+            ok(hr == S_OK, "got first CreateEndpoint hr %#lx.\n", hr);
+            ok(first_endpoint != 0, "got first endpoint %#I64x.\n", first_endpoint);
+            hr = message_session->lpVtbl->CreateEndpoint(message_session, message_endpoint_callback,
+                    &callback_count, endpoint_port, &second_endpoint);
+            ok(hr == S_OK, "got second CreateEndpoint hr %#lx.\n", hr);
+            ok(second_endpoint != 0 && second_endpoint != first_endpoint,
+                    "got endpoints %#I64x and %#I64x.\n", first_endpoint, second_endpoint);
+            ok(callback_count == 0, "callback count %ld.\n", callback_count);
+
+            IUnknown_Release(endpoint_port);
+            endpoint_port = NULL;
+            ret = get_current_process_handle_count(&handle_count_live);
+            ok(ret, "retained endpoint handle count failed, error %lu.\n", GetLastError());
+            if (ret) ok(handle_count_live == handle_count_before + 1,
+                    "handle count changed from %Iu to %Iu.\n", handle_count_before, handle_count_live);
+
+            hr = message_session->lpVtbl->CloseEndpoint(message_session, first_endpoint);
+            ok(hr == S_OK, "got first CloseEndpoint hr %#lx.\n", hr);
+            hr = message_session->lpVtbl->CloseEndpoint(message_session, second_endpoint);
+            ok(hr == S_OK, "got second CloseEndpoint hr %#lx.\n", hr);
+            hr = message_session->lpVtbl->CloseEndpoint(message_session, first_endpoint);
+            ok(hr == 0x87b20806, "got stale CloseEndpoint hr %#lx.\n", hr);
+            hr = message_session->lpVtbl->CloseEndpoint(message_session, 0);
+            ok(hr == 0x87b20806, "got zero CloseEndpoint hr %#lx.\n", hr);
+            ok(callback_count == 0, "callback count %ld.\n", callback_count);
+
+            ret = get_current_process_handle_count(&handle_count_after);
+            ok(ret, "endpoint handle count after failed, error %lu.\n", GetLastError());
+            if (ret) ok(handle_count_after == handle_count_before,
+                    "handle count changed from %Iu to %Iu.\n", handle_count_before, handle_count_after);
+        }
     }
 
     if (second_port_identity) IUnknown_Release(second_port_identity);
@@ -293,6 +361,7 @@ static void test_CoreUICreate(void)
     if (first_port_identity) IUnknown_Release(first_port_identity);
     if (port_iface) IUnknown_Release(port_iface);
     if (first_port) IUnknown_Release(first_port);
+    if (endpoint_port) IUnknown_Release(endpoint_port);
     if (message_session) message_session->lpVtbl->Release(message_session);
     if (ex) IUnknown_Release(ex);
     if (second) IUnknown_Release(second);

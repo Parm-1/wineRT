@@ -37,6 +37,7 @@ DEFINE_GUID(IID_IExportMessagePort, 0xfcd9d50d, 0x0902, 0x4a2d, 0xac, 0x94, 0xb9
 struct core_ui_interface;
 
 typedef HRESULT (WINAPI *core_ui_method)(struct core_ui_interface *iface);
+typedef HRESULT (WINAPI *core_ui_message_callback)(void *context, const void *message, int size);
 
 struct core_ui_vtbl
 {
@@ -53,7 +54,12 @@ struct core_ui_message_session_vtbl
     ULONG (WINAPI *Release)(struct core_ui_interface *iface);
     core_ui_method methods_3_to_7[5];
     HRESULT (WINAPI *CreatePort)(struct core_ui_interface *iface, void *security_descriptor, void **port);
-    core_ui_method methods_9_to_66[58];
+    core_ui_method methods_9_to_12[4];
+    HRESULT (WINAPI *CreateEndpoint)(struct core_ui_interface *iface, core_ui_message_callback callback,
+            void *context, void *port, ULONGLONG *endpoint);
+    core_ui_method methods_14_to_20[7];
+    HRESULT (WINAPI *CloseEndpoint)(struct core_ui_interface *iface, ULONGLONG endpoint);
+    core_ui_method methods_22_to_66[45];
 };
 
 struct core_ui_interface
@@ -81,9 +87,29 @@ struct core_ui_port
     HANDLE handle;
 };
 
+struct core_ui_endpoint_target
+{
+    LONG ref;
+    core_ui_message_callback callback;
+    void *context;
+    struct core_ui_interface *port;
+};
+
+struct core_ui_endpoint
+{
+    struct core_ui_endpoint *next;
+    ULONGLONG id;
+    struct core_ui_endpoint_target *target;
+};
+
 static struct core_ui_session core_ui_session_singleton;
 static const struct core_ui_vtbl core_ui_port_identity_vtbl;
 static const struct core_ui_vtbl core_ui_message_port_vtbl;
+static SRWLOCK core_ui_endpoint_lock = SRWLOCK_INIT;
+static struct core_ui_endpoint *core_ui_endpoints;
+static ULONGLONG core_ui_next_endpoint;
+
+#define CORE_UI_E_ENDPOINT_NOT_FOUND ((HRESULT)0x87b20806)
 
 static const char *core_ui_interface_name(struct core_ui_interface *iface)
 {
@@ -287,6 +313,100 @@ static HRESULT WINAPI core_ui_session_CreatePort(struct core_ui_interface *iface
     return S_OK;
 }
 
+static ULONGLONG core_ui_allocate_endpoint_id_locked(void)
+{
+    struct core_ui_endpoint *endpoint;
+    ULONGLONG id;
+
+    do
+    {
+        if (!(id = ++core_ui_next_endpoint)) continue;
+        for (endpoint = core_ui_endpoints; endpoint && endpoint->id != id; endpoint = endpoint->next)
+            ;
+    } while (!id || endpoint);
+
+    return id;
+}
+
+static void core_ui_endpoint_target_Release(struct core_ui_endpoint_target *target)
+{
+    if (!InterlockedDecrement(&target->ref))
+    {
+        core_ui_port_Release(target->port);
+        free(target);
+    }
+}
+
+static HRESULT WINAPI core_ui_session_CreateEndpoint(struct core_ui_interface *iface,
+        core_ui_message_callback callback, void *context, void *message_port, ULONGLONG *out)
+{
+    struct core_ui_interface *port_iface = NULL;
+    struct core_ui_endpoint_target *target;
+    struct core_ui_endpoint *endpoint;
+    HRESULT hr;
+
+    TRACE("iface %p (%s), callback %p, context %p, message_port %p, out %p.\n", iface,
+            core_ui_interface_name(iface), callback, context, message_port, out);
+    if (!out) return E_POINTER;
+    *out = 0;
+    if (!callback || !message_port) return E_INVALIDARG;
+
+    hr = IUnknown_QueryInterface((IUnknown *)message_port, &IID_IExportMessagePort,
+            (void **)&port_iface);
+    if (FAILED(hr)) return hr;
+    if (port_iface->lpVtbl != &core_ui_message_port_vtbl)
+    {
+        IUnknown_Release((IUnknown *)port_iface);
+        return E_NOINTERFACE;
+    }
+
+    if (!(target = calloc(1, sizeof(*target))))
+    {
+        core_ui_port_Release(port_iface);
+        return E_OUTOFMEMORY;
+    }
+    if (!(endpoint = calloc(1, sizeof(*endpoint))))
+    {
+        core_ui_port_Release(port_iface);
+        free(target);
+        return E_OUTOFMEMORY;
+    }
+    target->ref = 1;
+    target->callback = callback;
+    target->context = context;
+    target->port = port_iface;
+    endpoint->target = target;
+
+    AcquireSRWLockExclusive(&core_ui_endpoint_lock);
+    endpoint->id = core_ui_allocate_endpoint_id_locked();
+    endpoint->next = core_ui_endpoints;
+    core_ui_endpoints = endpoint;
+    *out = endpoint->id;
+    ReleaseSRWLockExclusive(&core_ui_endpoint_lock);
+    return S_OK;
+}
+
+static HRESULT WINAPI core_ui_session_CloseEndpoint(struct core_ui_interface *iface, ULONGLONG id)
+{
+    struct core_ui_endpoint **cursor, *endpoint = NULL;
+
+    TRACE("iface %p (%s), endpoint %#I64x.\n", iface, core_ui_interface_name(iface), id);
+    AcquireSRWLockExclusive(&core_ui_endpoint_lock);
+    for (cursor = &core_ui_endpoints; *cursor; cursor = &(*cursor)->next)
+    {
+        if ((*cursor)->id != id) continue;
+        endpoint = *cursor;
+        *cursor = endpoint->next;
+        break;
+    }
+    ReleaseSRWLockExclusive(&core_ui_endpoint_lock);
+
+    if (!endpoint) return CORE_UI_E_ENDPOINT_NOT_FOUND;
+    core_ui_endpoint_target_Release(endpoint->target);
+    free(endpoint);
+    return S_OK;
+}
+
 #define CORE_UI_METHODS_2 core_ui_session_method, core_ui_session_method
 #define CORE_UI_METHODS_4 CORE_UI_METHODS_2, CORE_UI_METHODS_2
 #define CORE_UI_METHODS_8 \
@@ -312,7 +432,11 @@ static const struct core_ui_message_session_vtbl core_ui_message_session_vtbl =
     core_ui_session_Release,
     {CORE_UI_METHODS_4, core_ui_session_method},
     core_ui_session_CreatePort,
-    {CORE_UI_METHODS_32, CORE_UI_METHODS_16, CORE_UI_METHODS_8, CORE_UI_METHODS_2},
+    {CORE_UI_METHODS_4},
+    core_ui_session_CreateEndpoint,
+    {CORE_UI_METHODS_4, CORE_UI_METHODS_2, core_ui_session_method},
+    core_ui_session_CloseEndpoint,
+    {CORE_UI_METHODS_32, CORE_UI_METHODS_8, CORE_UI_METHODS_4, core_ui_session_method},
 };
 static const struct core_ui_vtbl core_ui_message_session_private_vtbl = CORE_UI_VTBL_INIT;
 static const struct core_ui_vtbl core_ui_message_session_private2_vtbl = CORE_UI_VTBL_INIT;
