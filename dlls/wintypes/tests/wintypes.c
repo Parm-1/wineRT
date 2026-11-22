@@ -544,10 +544,18 @@ static void test_IApiInformationStatics(void)
 
     ret = FALSE;
     hr = IApiInformationStatics_IsTypePresent(statics, str, &ret);
-    todo_wine
     ok(hr == S_OK, "IsTypePresent failed, hr %#lx.\n", hr);
-    todo_wine
     ok(ret == TRUE, "IsTypePresent returned FALSE.\n");
+
+    WindowsDeleteString(str);
+
+    hr = WindowsCreateString(L"Wine.Does.Not.Exist", wcslen(L"Wine.Does.Not.Exist"), &str);
+    ok(hr == S_OK, "WindowsCreateString failed, hr %#lx.\n", hr);
+
+    ret = TRUE;
+    hr = IApiInformationStatics_IsTypePresent(statics, str, &ret);
+    ok(hr == S_OK, "IsTypePresent failed, hr %#lx.\n", hr);
+    ok(ret == FALSE, "IsTypePresent returned TRUE.\n");
 
     WindowsDeleteString(str);
 

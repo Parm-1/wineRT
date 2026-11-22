@@ -23,7 +23,12 @@
 
 #include "initguid.h"
 #include "private.h"
+#include "appmodel.h"
+#include "cor.h"
 #include "pathcch.h"
+#include "roapi.h"
+#include "rometadata.h"
+#include "rometadataapi.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(wintypes);
 
@@ -35,6 +40,12 @@ static const struct
 present_contracts[] =
 {
     { L"Windows.Foundation.UniversalApiContract", 10, },
+};
+
+static const WCHAR *present_types[] =
+{
+    L"Windows.Foundation.FoundationContract",
+    L"Windows.Foundation.UniversalApiContract",
 };
 
 static BOOLEAN is_api_contract_present( const HSTRING hname, unsigned int version )
@@ -148,15 +159,121 @@ static const struct IActivationFactoryVtbl api_information_statics_factory_vtbl 
 
 DEFINE_IINSPECTABLE(api_information_statics, IApiInformationStatics, struct api_information_statics, IActivationFactory_iface)
 
+static HRESULT metadata_file_has_type( const WCHAR *path, const WCHAR *type_name, BOOLEAN *value )
+{
+    IMetaDataDispenser *dispenser = NULL;
+    IMetaDataImport *metadata = NULL;
+    mdTypeDef type_def;
+    HRESULT hr;
+
+    hr = MetaDataGetDispenser( &CLSID_CorMetaDataDispenser, &IID_IMetaDataDispenser, (void **)&dispenser );
+    if (FAILED(hr)) return hr;
+
+    hr = IMetaDataDispenser_OpenScope( dispenser, path, 0, &IID_IMetaDataImport, (IUnknown **)&metadata );
+    if (SUCCEEDED(hr))
+    {
+        hr = IMetaDataImport_FindTypeDefByName( metadata, type_name, mdTokenNil, &type_def );
+        if (hr == CLDB_E_RECORD_NOTFOUND) hr = S_OK;
+        else if (SUCCEEDED(hr)) *value = TRUE;
+        IMetaDataImport_Release( metadata );
+    }
+    IMetaDataDispenser_Release( dispenser );
+    return hr;
+}
+
+static HRESULT metadata_root_has_type( const WCHAR *root, const WCHAR *type_name, BOOLEAN *value )
+{
+    WCHAR *namespace, *filename, *path, *dot;
+    SIZE_T type_len = wcslen( type_name );
+    HRESULT hr = S_OK;
+
+    if (!(namespace = malloc( (type_len + 1) * sizeof(*namespace) ))) return E_OUTOFMEMORY;
+    wcscpy( namespace, type_name );
+
+    while ((dot = wcsrchr( namespace, '.' )))
+    {
+        *dot = 0;
+        if (!(filename = malloc( (wcslen( namespace ) + 7) * sizeof(*filename) )))
+        {
+            hr = E_OUTOFMEMORY;
+            break;
+        }
+        wcscpy( filename, namespace );
+        wcscat( filename, L".winmd" );
+
+        path = NULL;
+        hr = PathAllocCombine( root, filename, PATHCCH_ALLOW_LONG_PATHS, &path );
+        free( filename );
+        if (FAILED(hr)) break;
+
+        if (GetFileAttributesW( path ) != INVALID_FILE_ATTRIBUTES)
+        {
+            hr = metadata_file_has_type( path, type_name, value );
+            LocalFree( path );
+            if (FAILED(hr) || *value) break;
+        }
+        else LocalFree( path );
+    }
+
+    free( namespace );
+    return hr;
+}
+
 static HRESULT STDMETHODCALLTYPE api_information_statics_IsTypePresent(
         IApiInformationStatics *iface, HSTRING type_name, BOOLEAN *value)
 {
-    FIXME("iface %p, type_name %s, value %p stub!\n", iface, debugstr_hstring(type_name), value);
+    IActivationFactory *factory;
+    WCHAR system_root[MAX_PATH], *package_root = NULL;
+    const WCHAR *name;
+    UINT32 package_path_len = 0;
+    LONG error;
+    HRESULT hr;
+    unsigned int i;
+
+    TRACE("iface %p, type_name %s, value %p.\n", iface, debugstr_hstring(type_name), value);
 
     if (!type_name)
         return E_INVALIDARG;
 
-    return E_NOTIMPL;
+    *value = FALSE;
+    name = WindowsGetStringRawBuffer( type_name, NULL );
+
+    for (i = 0; i < ARRAY_SIZE(present_types); ++i)
+        if (!wcscmp( name, present_types[i] ))
+        {
+            *value = TRUE;
+            return S_OK;
+        }
+
+    hr = RoGetActivationFactory( type_name, &IID_IActivationFactory, (void **)&factory );
+    if (SUCCEEDED(hr))
+    {
+        IActivationFactory_Release( factory );
+        *value = TRUE;
+        return S_OK;
+    }
+
+    error = GetCurrentPackagePath( &package_path_len, NULL );
+    if (error == ERROR_INSUFFICIENT_BUFFER)
+    {
+        if (!(package_root = malloc( package_path_len * sizeof(*package_root) ))) return E_OUTOFMEMORY;
+        error = GetCurrentPackagePath( &package_path_len, package_root );
+        if (error)
+        {
+            free( package_root );
+            return HRESULT_FROM_WIN32( error );
+        }
+        hr = metadata_root_has_type( package_root, name, value );
+        free( package_root );
+        if (FAILED(hr) || *value) return hr;
+    }
+
+    if (!GetSystemDirectoryW( system_root, ARRAY_SIZE(system_root) ))
+        return HRESULT_FROM_WIN32( GetLastError() );
+    if (FAILED(hr = PathCchAppend( system_root, ARRAY_SIZE(system_root), L"WinMetadata" )))
+        return hr;
+
+    return metadata_root_has_type( system_root, name, value );
 }
 
 static HRESULT STDMETHODCALLTYPE api_information_statics_IsMethodPresent(
