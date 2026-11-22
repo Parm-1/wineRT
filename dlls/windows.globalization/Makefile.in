@@ -5,5 +5,6 @@ SOURCES = \
 	classes.idl \
 	datetime_formatter.c \
 	geographic_region.c \
+	language_font_group.c \
 	main.c \
 	numeral_system_translator.c
