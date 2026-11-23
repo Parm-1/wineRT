@@ -1,9 +1,23 @@
-# Clean distribution source
+# Wine compatibility source
 
-This repository owns the independent Wine source reconstruction, builds,
-packaging and validation. The separate frontier research task owns ongoing
-experiments. Do not use that task for joint planning, reviews, routine status
-bookkeeping, publication or runtime scheduling.
+The private `Parm-1/wine-uwp` repository is the shared home for Wine
+compatibility source. Determine the current branch before writing:
+
+- `main` is the reproducible engineering baseline and clean distribution
+  integration surface.
+- `lab/wine-11.22-parity` is the isolated frontier source branch. Preserve its
+  uncommitted work and continue experiments in its existing worktree.
+
+Keep source development and application distribution separate. This repository
+owns Wine implementation, focused generic fixtures, builds, and source-level
+validation. Apple-specific setup, packaging, launcher, and release documentation
+belong in the private `Parm-1/apple-music-on-linux` repository. General MSIX
+deployment remains owned by the Wine MSIX Installer project.
+
+Follow [documentation/w4am-source-collaboration.md](documentation/w4am-source-collaboration.md)
+for branches, checkpoints, pull requests, and evidence boundaries. Do not use
+the frontier task for joint planning, routine status bookkeeping, publication,
+or runtime scheduling.
 
 The user authorized a one-way verified-fix handoff on 2026-10-24. Follow the
 canonical `documentation/w4am-verified-fixes.md` on local branch
