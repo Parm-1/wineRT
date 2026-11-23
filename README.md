@@ -8,7 +8,9 @@ Apple package deployment, application behavior and required review remain
 unfinished.
 
 Start with the [source policy and build instructions](documentation/w4am-distribution.md)
-and [packaging, installation and update notes](documentation/w4am-install.md).
+and [private source collaboration workflow](documentation/w4am-source-collaboration.md).
+Packaging, installation, launcher, and release documentation belongs in the
+separate private Apple Music application repository.
 The candidate includes Wine-built components; obtain Apple software separately
 through its legitimate distribution route. The retained Wine license and
 third-party notices are in [LICENSE](LICENSE), [COPYING.LIB](COPYING.LIB) and
