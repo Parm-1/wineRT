@@ -1817,10 +1817,10 @@ done:
     return hr;
 }
 
-static HRESULT inspect_package_manifest( IAppxPackageReader *reader, const WCHAR *path, HRESULT *extended_error )
+static HRESULT inspect_package_manifest( IAppxPackageReader *reader, const WCHAR *path, WCHAR **name,
+        struct wine_package_data **data, struct wine_package_applicability *applicability,
+        HRESULT *extended_error )
 {
-    struct wine_package_data *data = NULL;
-    WCHAR *name = NULL;
     IAppxFile *file;
     IStream *stream;
     HRESULT hr;
@@ -1829,12 +1829,10 @@ static HRESULT inspect_package_manifest( IAppxPackageReader *reader, const WCHAR
         return hr;
     if (SUCCEEDED(hr = IAppxFile_GetStream( file, &stream )))
     {
-        hr = package_manifest_read_stream( stream, path, &name, &data, extended_error );
+        hr = package_manifest_read_deployment_stream( stream, path, name, data, applicability, extended_error );
         IStream_Release( stream );
     }
     IAppxFile_Release( file );
-    free( data );
-    free( name );
     return hr;
 }
 
@@ -1854,12 +1852,14 @@ static HRESULT inspect_signature( HRESULT hr, IAppxFile *signature, HRESULT *ext
     return S_OK;
 }
 
-static HRESULT inspect_package( IAppxPackageReader *reader, const WCHAR *path, HRESULT *extended_error )
+static HRESULT inspect_package( IAppxPackageReader *reader, const WCHAR *path, WCHAR **name,
+        struct wine_package_data **data, struct wine_package_applicability *applicability,
+        HRESULT *extended_error )
 {
     IAppxFile *signature = NULL;
     HRESULT hr;
 
-    if (FAILED(hr = inspect_package_manifest( reader, path, extended_error ))) return hr;
+    if (FAILED(hr = inspect_package_manifest( reader, path, name, data, applicability, extended_error ))) return hr;
     hr = IAppxPackageReader_GetFootprintFile( reader, APPX_FOOTPRINT_FILE_TYPE_SIGNATURE, &signature );
     return inspect_signature( hr, signature, extended_error );
 }
@@ -1881,43 +1881,123 @@ struct deployment_preflight
     const WCHAR *path;
     HRESULT *extended_error;
     BOOL *is_bundle;
+    WCHAR *name;
+    struct wine_package_data *data;
+    struct wine_package_applicability applicability;
 };
 
 static HRESULT WINAPI preflight_archive( IAppxPackageReader *package, IAppxBundleReader *bundle, void *context )
 {
-    const struct deployment_preflight *preflight = context;
+    struct deployment_preflight *preflight = context;
 
     if (!!package == !!bundle) return E_UNEXPECTED;
     *preflight->is_bundle = !!bundle;
     if (bundle) return inspect_bundle( bundle, preflight->extended_error );
-    return inspect_package( package, preflight->path, preflight->extended_error );
+    return inspect_package( package, preflight->path, &preflight->name, &preflight->data,
+                            &preflight->applicability, preflight->extended_error );
+}
+
+static HRESULT check_package_architecture( const struct wine_package_data *data )
+{
+    USHORT machine;
+    MACHINE_ATTRIBUTES attributes;
+    HRESULT hr;
+
+    switch (data->architecture)
+    {
+    case PROCESSOR_ARCHITECTURE_NEUTRAL:
+        return S_OK;
+    case PROCESSOR_ARCHITECTURE_INTEL:
+        machine = IMAGE_FILE_MACHINE_I386;
+        break;
+    case PROCESSOR_ARCHITECTURE_AMD64:
+        machine = IMAGE_FILE_MACHINE_AMD64;
+        break;
+    case PROCESSOR_ARCHITECTURE_ARM:
+        machine = IMAGE_FILE_MACHINE_ARMNT;
+        break;
+    case PROCESSOR_ARCHITECTURE_ARM64:
+        machine = IMAGE_FILE_MACHINE_ARM64;
+        break;
+    default:
+        return HRESULT_FROM_WIN32( ERROR_INSTALL_WRONG_PROCESSOR_ARCHITECTURE );
+    }
+    if (FAILED(hr = GetMachineTypeAttributes( machine, &attributes ))) return hr;
+    TRACE( "package architecture %u machine %#x attributes %#x.\n", data->architecture, machine, attributes );
+    return attributes & UserEnabled ? S_OK : HRESULT_FROM_WIN32( ERROR_INSTALL_WRONG_PROCESSOR_ARCHITECTURE );
+}
+
+static HRESULT check_package_family( const struct wine_package_applicability *applicability )
+{
+    const struct wine_package_target_family *desktop = NULL, *universal = NULL, *family;
+    RTL_OSVERSIONINFOEXW version = {sizeof(version)};
+    ULONGLONG host;
+    UINT32 i;
+
+    for (i = 0; i < applicability->family_count; ++i)
+    {
+        family = applicability->families + i;
+        if (!wcsicmp( family->name, L"Windows.Desktop" )) desktop = family;
+        else if (!wcsicmp( family->name, L"Windows.Universal" )) universal = family;
+    }
+    /* A declared Desktop row is authoritative for this device; a lower
+     * Universal minimum must not bypass an incompatible Desktop minimum. */
+    if (!(family = desktop ? desktop : universal))
+        return HRESULT_FROM_WIN32( ERROR_INSTALL_PREREQUISITE_FAILED );
+    if (RtlGetVersion( &version )) return E_FAIL;
+    host = (ULONGLONG)version.dwMajorVersion << 48 | (ULONGLONG)version.dwMinorVersion << 32 |
+           (ULONGLONG)version.dwBuildNumber << 16;
+    TRACE( "package family %s minimum %s maximum tested %s, host %s.\n", debugstr_w(family->name),
+           wine_dbgstr_longlong(family->minimum_version), wine_dbgstr_longlong(family->maximum_tested),
+           wine_dbgstr_longlong(host) );
+    if (host < family->minimum_version)
+        return HRESULT_FROM_WIN32( ERROR_INSTALL_PREREQUISITE_FAILED );
+    return S_OK;
+}
+
+static HRESULT check_package_applicability( const struct wine_package_data *data,
+        const struct wine_package_applicability *applicability )
+{
+    HRESULT hr;
+
+    if (FAILED(hr = check_package_architecture( data ))) return hr;
+    return check_package_family( applicability );
 }
 
 static HRESULT inspect_archive( IStream *stream, const WCHAR *path, HRESULT *extended_error, BOOL *is_bundle )
 {
     struct deployment_preflight preflight = {path, extended_error, is_bundle};
-    wine_create_appx_deployment_reader_v3 *create_reader;
+    wine_create_appx_deployment_reader_v4 *create_reader;
+    wine_free_appx_authentication_evidence *free_evidence;
+    struct wine_appx_authentication_evidence *evidence = NULL;
     IAppxPackageReader *package = NULL;
     IAppxBundleReader *bundle = NULL;
-    PCCERT_CONTEXT signer = NULL;
     IStream *snapshot = NULL;
     HMODULE packaging;
     HRESULT hr = E_NOTIMPL;
 
     if (!(packaging = LoadLibraryExW( L"appxpackaging.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32 )))
         return HRESULT_FROM_WIN32( GetLastError() );
-    create_reader = (void *)GetProcAddress( packaging, "__wine_create_appx_deployment_reader_v3" );
-    if (!create_reader) TRACE( "deployment snapshot reader ABI unavailable.\n" );
+    create_reader = (void *)GetProcAddress( packaging, "__wine_create_appx_deployment_reader_v4" );
+    free_evidence = (void *)GetProcAddress( packaging, "__wine_free_appx_authentication_evidence" );
+    if (!create_reader || !free_evidence) TRACE( "deployment authentication evidence ABI unavailable.\n" );
     else if (SUCCEEDED(hr = create_reader( stream, preflight_archive, &preflight, &package, &bundle,
-                                           &signer, &snapshot )))
+                                           &evidence, &snapshot )))
     {
-        if (!signer || !snapshot || (!!package == !!bundle) || (!!bundle != *is_bundle)) hr = E_UNEXPECTED;
-        else hr = E_NOTIMPL; /* Trust policy and installation remain unimplemented. */
+        if (!evidence || !evidence->signer || !evidence->message_store || !snapshot ||
+            (!!package == !!bundle) || (!!bundle != *is_bundle)) hr = E_UNEXPECTED;
+        else if (package && (!preflight.name || !preflight.data || !preflight.applicability.family_count))
+            hr = E_UNEXPECTED;
+        else if (package) hr = check_package_applicability( preflight.data, &preflight.applicability );
+        if (SUCCEEDED(hr)) hr = E_NOTIMPL; /* Trust policy and installation remain unimplemented. */
     }
     if (snapshot) IStream_Release( snapshot );
     if (package) IAppxPackageReader_Release( package );
     if (bundle) IAppxBundleReader_Release( bundle );
-    CertFreeCertificateContext( signer );
+    if (free_evidence) free_evidence( evidence );
+    package_applicability_clear( &preflight.applicability );
+    free( preflight.data );
+    free( preflight.name );
     FreeLibrary( packaging );
 
     if (hr == OPC_E_ZIP_MISSING_END_OF_CENTRAL_DIRECTORY || hr == OPC_E_MISSING_CONTENT_TYPES)
