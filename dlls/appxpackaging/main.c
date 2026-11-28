@@ -95,6 +95,7 @@ HRESULT WINAPI __wine_create_appx_deployment_reader_v3(IStream *input, wine_appx
 {
     IAppxPackageReader *package_reader = NULL;
     IAppxBundleReader *bundle_reader = NULL;
+    IAppxBundleManifestReader *bundle_manifest = NULL;
     const struct appx_archive *held;
     PCCERT_CONTEXT cert = NULL;
     enum appx_archive_kind kind;
@@ -129,6 +130,14 @@ HRESULT WINAPI __wine_create_appx_deployment_reader_v3(IStream *input, wine_appx
     }
     if (FAILED(hr = preflight(package_reader, bundle_reader, context))) goto done;
     if (FAILED(hr = appx_archive_authenticate(held, kind, &cert))) goto done;
+    if (bundle_reader)
+    {
+        if (FAILED(hr = IAppxBundleReader_GetManifest(bundle_reader, &bundle_manifest))) goto done;
+        hr = appx_archive_bind_bundle_identities(held, bundle_manifest, MAX_BUNDLE_MANIFEST_SIZE);
+        IAppxBundleManifestReader_Release(bundle_manifest);
+        bundle_manifest = NULL;
+        if (FAILED(hr)) goto done;
+    }
     if (!cert)
     {
         hr = E_UNEXPECTED;
@@ -142,6 +151,7 @@ HRESULT WINAPI __wine_create_appx_deployment_reader_v3(IStream *input, wine_appx
     return S_OK;
 
 done:
+    if (bundle_manifest) IAppxBundleManifestReader_Release(bundle_manifest);
     CertFreeCertificateContext(cert);
     if (bundle_reader) IAppxBundleReader_Release(bundle_reader);
     if (package_reader) IAppxPackageReader_Release(package_reader);

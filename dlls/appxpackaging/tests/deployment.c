@@ -3,6 +3,7 @@
 #define COBJMACROS
 #include "wine/appxpackaging.h"
 #include "wine/test.h"
+#include "shlwapi.h"
 
 struct changing_stream
 {
@@ -88,6 +89,15 @@ static HRESULT WINAPI observe_preflight(IAppxPackageReader *package, IAppxBundle
     ++preflight->calls;
     preflight->reader = package;
     return preflight->result;
+}
+
+static HRESULT WINAPI observe_bundle_preflight(IAppxPackageReader *package, IAppxBundleReader *bundle, void *context)
+{
+    unsigned int *calls = context;
+
+    ok(!package && !!bundle, "Unexpected readers %p, %p.\n", package, bundle);
+    ++*calls;
+    return S_OK;
 }
 
 static void compare_stream(IStream *stream, const BYTE *bytes, ULONG size)
@@ -202,6 +212,69 @@ done:
     free(bytes);
 }
 
+static void test_bundle_child_identity(wine_create_appx_deployment_reader_v3 *create)
+{
+    static const struct
+    {
+        const WCHAR *path;
+        HRESULT expected;
+    }
+    cases[] =
+    {
+        {L"identity-match-application.signed.msixbundle", S_OK},
+        {L"identity-match-extension.signed.msixbundle", S_OK},
+        {L"identity-mismatch-name.signed.msixbundle", APPX_E_INVALID_PACKAGING_LAYOUT},
+        {L"identity-mismatch-publisher.signed.msixbundle", APPX_E_INVALID_PACKAGING_LAYOUT},
+        {L"identity-mismatch-version.signed.msixbundle", APPX_E_INVALID_PACKAGING_LAYOUT},
+        {L"identity-mismatch-architecture.signed.msixbundle", APPX_E_INVALID_PACKAGING_LAYOUT},
+        {L"identity-mismatch-resourceid.signed.msixbundle", APPX_E_INVALID_PACKAGING_LAYOUT},
+    };
+    IAppxPackageReader *package;
+    IAppxBundleReader *bundle;
+    PCCERT_CONTEXT signer;
+    IStream *stream, *snapshot;
+    unsigned int calls, i;
+    BYTE *bytes;
+    DWORD size;
+    HRESULT hr;
+
+    for (i = 0; i < ARRAY_SIZE(cases); ++i)
+    {
+        if (!(bytes = read_fixture(cases[i].path, &size)))
+        {
+            win_skip("Supply %s beside the test working directory.\n", wine_dbgstr_w(cases[i].path));
+            continue;
+        }
+        stream = SHCreateMemStream(bytes, size);
+        ok(!!stream, "Could not create a stream for %s.\n", wine_dbgstr_w(cases[i].path));
+        free(bytes);
+        if (!stream) continue;
+        calls = 0;
+        package = (void *)1;
+        bundle = (void *)1;
+        signer = (void *)1;
+        snapshot = (void *)1;
+        hr = create(stream, observe_bundle_preflight, &calls, &package, &bundle, &signer, &snapshot);
+        ok(hr == cases[i].expected, "%s returned %#lx, expected %#lx.\n",
+           wine_dbgstr_w(cases[i].path), hr, cases[i].expected);
+        ok(calls == 1, "%s called preflight %u times.\n", wine_dbgstr_w(cases[i].path), calls);
+        if (SUCCEEDED(hr))
+        {
+            ok(!package && !!bundle && !!signer && !!snapshot,
+               "%s returned outputs %p, %p, %p, %p.\n", wine_dbgstr_w(cases[i].path),
+               package, bundle, signer, snapshot);
+            IAppxBundleReader_Release(bundle);
+            CertFreeCertificateContext(signer);
+            IStream_Release(snapshot);
+        }
+        else
+            ok(!package && !bundle && !signer && !snapshot,
+               "%s retained outputs %p, %p, %p, %p.\n", wine_dbgstr_w(cases[i].path),
+               package, bundle, signer, snapshot);
+        IStream_Release(stream);
+    }
+}
+
 START_TEST(deployment)
 {
     wine_create_appx_deployment_reader_v3 *create;
@@ -215,7 +288,11 @@ START_TEST(deployment)
     }
     create = (void *)GetProcAddress(module, "__wine_create_appx_deployment_reader_v3");
     can_unload = (void *)GetProcAddress(module, "DllCanUnloadNow");
-    if (create && can_unload) test_snapshot(create, can_unload);
+    if (create && can_unload)
+    {
+        test_snapshot(create, can_unload);
+        test_bundle_child_identity(create);
+    }
     else win_skip("Private deployment reader v3 is unavailable.\n");
     FreeLibrary(module);
 }

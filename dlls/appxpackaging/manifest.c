@@ -11,6 +11,7 @@
 #include "wine/package_identity.h"
 
 static const WCHAR bundle_namespace[] = L"http://schemas.microsoft.com/appx/2013/bundle";
+static const WCHAR bundle_2018_namespace[] = L"http://schemas.microsoft.com/appx/2018/bundle";
 static const WCHAR xmlns_namespace[] = L"http://www.w3.org/2000/xmlns/";
 
 static HRESULT next_element(IXmlReader *reader, XmlNodeType *type)
@@ -251,13 +252,210 @@ static BOOL read_architecture(const WCHAR *text, APPX_PACKAGE_ARCHITECTURE *arch
     return TRUE;
 }
 
+static BOOL valid_ascii_identifier(const WCHAR *text)
+{
+    UINT length = 0;
+
+    if (!text || !*text) return FALSE;
+    for (; *text; ++text)
+    {
+        if (++length > 32767) return FALSE;
+        if (!(*text == '-' || *text == '.' || (*text >= '0' && *text <= '9') ||
+              (*text >= 'A' && *text <= 'Z') || (*text >= 'a' && *text <= 'z'))) return FALSE;
+    }
+    return TRUE;
+}
+
+static BOOL xml_space(WCHAR ch)
+{
+    return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n';
+}
+
+struct namespace_prefix
+{
+    const WCHAR *text;
+    UINT length;
+    BOOL resolved;
+};
+
+static int compare_prefix_text(const WCHAR *left, UINT left_length, const WCHAR *right, UINT right_length)
+{
+    UINT length = min(left_length, right_length);
+    int result = wcsncmp(left, right, length);
+
+    if (result) return result;
+    return left_length < right_length ? -1 : left_length > right_length;
+}
+
+static int compare_prefixes(const void *left, const void *right)
+{
+    const struct namespace_prefix *a = left, *b = right;
+
+    return compare_prefix_text(a->text, a->length, b->text, b->length);
+}
+
+static struct namespace_prefix *find_prefix(struct namespace_prefix *prefixes, UINT count,
+                                            const WCHAR *text, UINT length)
+{
+    UINT low = 0, high = count;
+
+    while (low < high)
+    {
+        UINT middle = low + (high - low) / 2;
+        int result = compare_prefix_text(text, length, prefixes[middle].text, prefixes[middle].length);
+
+        if (!result) return prefixes + middle;
+        if (result < 0) high = middle;
+        else low = middle + 1;
+    }
+    return NULL;
+}
+
+static HRESULT resolve_namespace_prefixes(IXmlReader *reader, struct namespace_prefix *prefixes, UINT count)
+{
+    const WCHAR *ns, *name, *value;
+    struct namespace_prefix *prefix;
+    HRESULT hr, move_hr;
+    UINT i;
+
+    for (hr = IXmlReader_MoveToFirstAttribute(reader); hr == S_OK; hr = IXmlReader_MoveToNextAttribute(reader))
+    {
+        if (FAILED(hr = IXmlReader_GetNamespaceUri(reader, &ns, NULL)) ||
+            FAILED(hr = IXmlReader_GetLocalName(reader, &name, NULL))) break;
+        if (wcscmp(ns, xmlns_namespace) ||
+            !(prefix = find_prefix(prefixes, count, name, wcslen(name)))) continue;
+        if (FAILED(hr = IXmlReader_GetValue(reader, &value, NULL))) break;
+        if (!*value)
+        {
+            hr = APPX_E_INVALID_MANIFEST;
+            break;
+        }
+        prefix->resolved = TRUE;
+    }
+    move_hr = IXmlReader_MoveToElement(reader);
+    if (FAILED(hr)) return hr;
+    if (FAILED(move_hr)) return move_hr;
+    for (i = 0; i < count; ++i)
+        if (!prefixes[i].resolved) return APPX_E_INVALID_MANIFEST;
+    return S_OK;
+}
+
+static HRESULT check_ignorable_namespaces(IXmlReader *reader, const WCHAR *value)
+{
+    const WCHAR *start, *end;
+    struct namespace_prefix *prefixes;
+    size_t length;
+    UINT capacity = 0, count = 0, i;
+    HRESULT hr;
+
+    if (!value) return S_OK;
+    length = wcslen(value);
+    if (!length || length > 32767 || xml_space(value[0]) || xml_space(value[length - 1]))
+        return APPX_E_INVALID_MANIFEST;
+    for (start = value; *start; start = end)
+    {
+        while (xml_space(*start)) ++start;
+        if (!*start) break;
+        for (end = start; *end && !xml_space(*end); ++end) {}
+        ++capacity;
+    }
+    if (!capacity) return APPX_E_INVALID_MANIFEST;
+    if (!(prefixes = calloc(capacity, sizeof(*prefixes)))) return E_OUTOFMEMORY;
+    for (start = value; *start; start = end)
+    {
+        while (xml_space(*start)) ++start;
+        if (!*start) break;
+        for (end = start; *end && !xml_space(*end); ++end) {}
+        prefixes[count++] = (struct namespace_prefix){start, end - start};
+    }
+    qsort(prefixes, count, sizeof(*prefixes), compare_prefixes);
+    for (i = 0, count = 0; i < capacity; ++i)
+    {
+        if (prefixes[i].length == 5 && !wcsncmp(prefixes[i].text, L"xmlns", 5))
+        {
+            hr = APPX_E_INVALID_MANIFEST;
+            goto done;
+        }
+        if (count && !compare_prefixes(prefixes + count - 1, prefixes + i)) continue;
+        prefixes[count++] = prefixes[i];
+    }
+    hr = resolve_namespace_prefixes(reader, prefixes, count);
+
+done:
+    free(prefixes);
+    return hr;
+}
+
+static BOOL read_version_quad(const WCHAR *text, PACKAGE_VERSION *version)
+{
+    UINT64 value, result = 0;
+    unsigned int i;
+
+    for (i = 0; i < 4; ++i)
+    {
+        if (!text || (*text == '0' && text[1] >= '0' && text[1] <= '9') ||
+            !read_decimal(&text, 0xffff, &value)) return FALSE;
+        result = (result << 16) | value;
+        if (i < 3 && *text++ != '.') return FALSE;
+    }
+    version->Version = result;
+    return !*text;
+}
+
+static HRESULT read_dependencies(IXmlReader *reader)
+{
+    static const WCHAR *const attributes[] = {L"Name", L"MinVersion", L"MaxVersionTested"};
+    unsigned int count = 0;
+    const WCHAR *ns, *name;
+    XmlNodeType type;
+    HRESULT hr;
+
+    if (FAILED(hr = read_attributes(reader, NULL, NULL, 0))) return hr;
+    if (IXmlReader_IsEmptyElement(reader)) return APPX_E_INVALID_MANIFEST;
+    while ((hr = next_element(reader, &type)) == S_OK)
+    {
+        WCHAR *values[ARRAY_SIZE(attributes)] = {0};
+        PACKAGE_VERSION min_version, max_version;
+
+        if (type == XmlNodeType_EndElement)
+        {
+            hr = count ? S_OK : APPX_E_INVALID_MANIFEST;
+            break;
+        }
+        if (count == 128)
+        {
+            hr = APPX_E_INVALID_MANIFEST;
+            break;
+        }
+        if (FAILED(hr = IXmlReader_GetNamespaceUri(reader, &ns, NULL)) ||
+            FAILED(hr = IXmlReader_GetLocalName(reader, &name, NULL))) break;
+        if (wcscmp(ns, bundle_2018_namespace) || wcscmp(name, L"TargetDeviceFamily"))
+        {
+            hr = E_NOTIMPL;
+            break;
+        }
+        if (SUCCEEDED(hr = read_attributes(reader, attributes, values, ARRAY_SIZE(attributes))))
+        {
+            if (!valid_ascii_identifier(values[0]) || !read_version_quad(values[1], &min_version) ||
+                !read_version_quad(values[2], &max_version)) hr = APPX_E_INVALID_MANIFEST;
+            if (SUCCEEDED(hr)) hr = require_leaf(reader);
+            if (SUCCEEDED(hr)) ++count;
+        }
+        free_attributes(values, ARRAY_SIZE(values));
+        if (FAILED(hr)) break;
+    }
+    if (hr == S_FALSE) hr = APPX_E_INVALID_MANIFEST;
+    return hr;
+}
+
 static HRESULT read_package(IXmlReader *reader, struct bundle_package *package)
 {
     enum { TYPE, VERSION, ARCHITECTURE, RESOURCE_ID, FILENAME, OFFSET, SIZE };
     static const WCHAR *const names[] = {L"Type", L"Version", L"Architecture", L"ResourceId", L"FileName",
                                          L"Offset", L"Size"};
     WCHAR *values[ARRAY_SIZE(names)] = {0};
-    const WCHAR *name;
+    const WCHAR *ns, *name;
+    BOOL dependencies = FALSE;
     XmlNodeType type;
     HRESULT hr;
 
@@ -295,8 +493,20 @@ static HRESULT read_package(IXmlReader *reader, struct bundle_package *package)
             hr = package->resource_count ? S_OK : APPX_E_INVALID_MANIFEST;
             goto done;
         }
-        if (FAILED(hr = element_name(reader, &name))) goto done;
-        if (!wcscmp(name, L"Dependencies"))
+        if (FAILED(hr = IXmlReader_GetNamespaceUri(reader, &ns, NULL)) ||
+            FAILED(hr = IXmlReader_GetLocalName(reader, &name, NULL))) goto done;
+        if (!wcscmp(ns, bundle_2018_namespace) && !wcscmp(name, L"Dependencies"))
+        {
+            if (dependencies)
+            {
+                hr = APPX_E_INVALID_MANIFEST;
+                goto done;
+            }
+            if (FAILED(hr = read_dependencies(reader))) goto done;
+            dependencies = TRUE;
+            continue;
+        }
+        if (wcscmp(ns, bundle_namespace))
         {
             hr = E_NOTIMPL;
             goto done;
@@ -342,7 +552,7 @@ static HRESULT read_packages(IXmlReader *reader, struct bundle_manifest *bundle)
 
 static HRESULT read_bundle(IXmlReader *reader, struct bundle_manifest *bundle)
 {
-    static const WCHAR *const names[] = {L"SchemaVersion"};
+    static const WCHAR *const names[] = {L"SchemaVersion", L"IgnorableNamespaces"};
     WCHAR *values[ARRAY_SIZE(names)] = {0};
     BOOL closed = FALSE;
     const WCHAR *name;
@@ -356,7 +566,9 @@ static HRESULT read_bundle(IXmlReader *reader, struct bundle_manifest *bundle)
     if (SUCCEEDED(hr = read_attributes(reader, names, values, ARRAY_SIZE(names))))
     {
         if (!values[0]) hr = APPX_E_INVALID_MANIFEST;
-        else if (wcscmp(values[0], L"1.0") && wcscmp(values[0], L"2.0")) hr = E_NOTIMPL;
+        else if (wcscmp(values[0], L"1.0") && wcscmp(values[0], L"2.0") &&
+                 wcscmp(values[0], L"5.0")) hr = E_NOTIMPL;
+        else hr = check_ignorable_namespaces(reader, values[1]);
     }
     free_attributes(values, ARRAY_SIZE(values));
     if (FAILED(hr)) return hr;
