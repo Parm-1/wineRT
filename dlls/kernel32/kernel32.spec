@@ -1519,6 +1519,7 @@
 @ stdcall SetThreadpoolTimer(ptr ptr long long) NTDLL.TpSetTimer
 @ stdcall SetThreadpoolTimerEx(ptr ptr long long) NTDLL.TpSetTimerEx
 @ stdcall SetThreadpoolWait(ptr long ptr) NTDLL.TpSetWait
+@ stdcall SetThreadpoolWaitEx(ptr ptr ptr ptr) NTDLL.TpSetWaitEx
 @ stdcall -import SetTimeZoneInformation(ptr)
 @ stub SetTimerQueueTimer
 @ stdcall -arch=win64 SetUmsThreadInformation(ptr long ptr long)
