@@ -23,6 +23,15 @@ INSTALLED = Path("/opt/wine-w4am")
 RELEASE = Path("/usr/share/wine-w4am/managed-release.json")
 FORMAT = 1
 SOURCE_ARCHIVE = "share/doc/wine-w4am/source.tar.gz"
+MAX_ROUTING_RECORD = 1024
+# The digest is over the canonical release record shipped in the exact archive.
+# Keep this list to audited preview predecessors with the v1 managed layout.
+PREDECESSOR_RELEASES = {
+    "54c4ac507d8f04066f73c4afb865b3e53c0f7c76d0813b46bf2ffff0223e3af7": (
+        "11.22.r1795261229.gfb24c4c19a72-1", "fb24c4c19a72437e8fb83c3bb9add874c95811b9"),
+    "c2ae731cf115620a33ae872c9a5366a16728081de33d02636a5adf1a54901641": (
+        "11.22.r1795872937.g626e3d9b4e76-1", "626e3d9b4e76d3e9339b3217d63fa054c72c5c14"),
+}
 DESKTOP_ENV = ("DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR",
                "DBUS_SESSION_BUS_ADDRESS", "PULSE_SERVER", "LANG", "LC_ALL", "LC_CTYPE")
 SYSTEM_ENV = {"PATH": "/usr/bin", "LC_ALL": "C"}
@@ -337,6 +346,59 @@ def pair_record(name, raw, release):
             "inventory_sha256": release["inventory_sha256"]}
 
 
+def read_routing_record(path):
+    raw = read_regular(path, os.getuid(), size=MAX_ROUTING_RECORD + 1)
+    if len(raw) > MAX_ROUTING_RECORD:
+        raise ManagedError("Oversized managed routing record. Preserve the profile for recovery.")
+    return raw
+
+
+def verify_generation_records(generation, pair, raw, *, canonical=False):
+    expected = {"format": FORMAT, "pair": pair}
+    ready = read_routing_record(generation / "ready.json")
+    if (ready != encode(expected) if canonical else json.loads(ready) != expected):
+        raise ManagedError("Active route lacks its matching ready record")
+    # The receipt is optional for v1 and never establishes trust.
+    try:
+        saved_release = read_regular(generation / "release.json", os.getuid(), size=len(raw) + 1)
+    except FileNotFoundError:
+        return
+    if saved_release != raw:
+        raise ManagedError("Active profile has a mismatched release receipt")
+
+
+def verify_predecessor(root, route_raw, active):
+    """Identify an archive-bound v1 predecessor without changing the profile."""
+    digest = active.get("release_sha256")
+    if not isinstance(digest, str) or digest not in PREDECESSOR_RELEASES:
+        return None
+    name = generation_name(active.get("generation"))
+    require_directory(root, os.getuid(), private=True)
+    if ({path.name for path in root.iterdir()} != {"route.json", name}
+            or route_raw != encode({"format": FORMAT, "active": active, "rollback": None})):
+        return None
+    generation = root / name
+    require_directory(generation, os.getuid(), private=True)
+    entries = {path.name for path in generation.iterdir()}
+    required = {"runtime", "home", "prefix", "ready.json"}
+    if entries not in (required, required | {"release.json"}):
+        raise ManagedError("Unrecognized predecessor profile layout. Preserve it for recovery.")
+    if any(Path(path).is_relative_to(root) for path in mount_points()):
+        raise ManagedError("Mount inside predecessor profile. Preserve it for recovery.")
+    runtime = generation / "runtime"
+    require_directory(runtime, os.getuid(), private=True)
+    version, revision = PREDECESSOR_RELEASES[digest]
+    release = release_record(version, revision, inventory(runtime, uid=os.getuid()))
+    raw = encode(release)
+    pair = pair_record(name, raw, release)
+    if pair["release_sha256"] != digest or active != pair:
+        raise ManagedError("Predecessor runtime or route does not match its archive pin")
+    verify_generation_records(generation, pair, raw, canonical=True)
+    verify_profile(generation)
+    require_directory(generation / "home", os.getuid(), private=True)
+    return generation, raw, release
+
+
 def forget_preparation(root, name):
     pending = root / "preparing-v1"
     if not os.path.lexists(root / "route.json") and os.readlink(pending) == name:
@@ -367,26 +429,21 @@ def active_generation(root, raw, release, *, failed_stage=None):
         return None
     stage_files = {pending.name, stage, f".{stage}.route"} if stage else set()
     if route.name in names:
-        record = json.loads(read_regular(route, os.getuid()))
-        name = generation_name(record["active"]["generation"])
+        route_raw = read_routing_record(route)
+        record = json.loads(route_raw)
+        active = record.get("active") if isinstance(record, dict) else None
+        if not isinstance(active, dict):
+            raise ManagedError("Unrecognized managed route. Preserve it for recovery.")
+        name = generation_name(active.get("generation"))
         pair = pair_record(name, raw, release)
+        if active != pair and verify_predecessor(root, route_raw, active) is not None:
+            raise ManagedError("Recognized predecessor profile. Automatic migration is unavailable.")
         if (record != {"format": FORMAT, "active": pair, "rollback": None}
                 or (stage and stage != name) or names - {route.name, name, pending.name}):
             raise ManagedError("Unknown route or different installed release; preserve the profile for recovery")
         generation = root / name
         require_directory(generation, os.getuid(), private=True)
-        ready = json.loads(read_regular(generation / "ready.json", os.getuid()))
-        if ready != {"format": FORMAT, "pair": pair}:
-            raise ManagedError("Active route lacks its matching ready record")
-        # Prefixes created before release receipts keep the same route format.
-        # A receipt is checked against installed bytes, never used as authority here.
-        try:
-            saved_release = read_regular(generation / "release.json", os.getuid(), size=len(raw) + 1)
-        except FileNotFoundError:
-            pass
-        else:
-            if saved_release != raw:
-                raise ManagedError("Active profile has a mismatched release receipt")
+        verify_generation_records(generation, pair, raw)
         verify_runtime(generation / "runtime", release, os.getuid())
         verify_profile(generation)
         require_directory(generation / "home", os.getuid(), private=True)
