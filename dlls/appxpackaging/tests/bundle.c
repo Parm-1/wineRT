@@ -143,6 +143,7 @@ static void test_child_identity_public_reader(IAppxBundleFactory *factory)
         {L"identity-mismatch-resourceid.msixbundle", S_OK},
         {L"identity-mismatch-type.msixbundle", APPX_E_INVALID_MANIFEST},
         {L"identity-mismatch-type.signed.msixbundle", APPX_E_INVALID_MANIFEST},
+        {L"identity-wrong-blockmap-uri.signed.msixbundle", S_OK},
         {L"legacy-application-packages.appxbundle", S_OK},
         {L"legacy-application-for-resource.appxbundle", APPX_E_INVALID_MANIFEST},
         {L"legacy-resource-for-application.appxbundle", APPX_E_INVALID_MANIFEST},
