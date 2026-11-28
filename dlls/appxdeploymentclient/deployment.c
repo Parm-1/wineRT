@@ -1930,51 +1930,62 @@ static HRESULT check_package_architecture( const struct wine_package_data *data 
 static HRESULT get_package_machine_build( HKEY key, DWORD *build )
 {
     WCHAR text[16];
-    DWORD size = sizeof(text), type, value = 0, i;
+    DWORD size = sizeof(text), type, value = 0, i, length;
     LSTATUS status;
 
-    if ((status = RegGetValueW( key, NULL, L"CurrentBuildNumber", RRF_RT_REG_SZ, &type, text, &size )))
+    status = RegGetValueW( key, NULL, L"CurrentBuildNumber", RRF_RT_REG_SZ | RRF_NOEXPAND,
+                           &type, text, &size );
+    if (status == ERROR_UNSUPPORTED_TYPE || status == ERROR_MORE_DATA)
+        return HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
+    if (status)
         return HRESULT_FROM_WIN32( status );
     if (type != REG_SZ || size < 2 * sizeof(WCHAR) || size % sizeof(WCHAR) ||
         text[size / sizeof(WCHAR) - 1]) return HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
-    for (i = 0; text[i]; ++i)
+    length = size / sizeof(WCHAR) - 1;
+    for (i = 0; i < length; ++i)
     {
         if (text[i] < '0' || text[i] > '9' || value > (65535 - (text[i] - '0')) / 10)
             return HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
         value = value * 10 + text[i] - '0';
     }
-    if (!i) return HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
     *build = value;
+    return S_OK;
+}
+
+static HRESULT get_package_machine_dword( HKEY key, const WCHAR *name, DWORD *value )
+{
+    DWORD size = sizeof(*value), type;
+    LSTATUS status;
+
+    *value = 0;
+    status = RegGetValueW( key, NULL, name, RRF_RT_REG_DWORD, &type, value, &size );
+    if (status == ERROR_UNSUPPORTED_TYPE || status == ERROR_MORE_DATA)
+        return HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
+    if (status) return HRESULT_FROM_WIN32( status );
+    if (type != REG_DWORD || size != sizeof(*value)) return HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
     return S_OK;
 }
 
 static HRESULT get_package_device_family_version( ULONGLONG *version )
 {
     static const WCHAR key_name[] = L"Software\\Microsoft\\Windows NT\\CurrentVersion";
-    DWORD major, minor, build, revision = 0, size;
+    DWORD major, minor, build, revision;
     HKEY key;
     LSTATUS status;
     HRESULT hr;
 
     if ((status = RegOpenKeyExW( HKEY_LOCAL_MACHINE, key_name, 0, KEY_QUERY_VALUE, &key )))
         return HRESULT_FROM_WIN32( status );
-    size = sizeof(major);
-    status = RegGetValueW( key, NULL, L"CurrentMajorVersionNumber", RRF_RT_REG_DWORD, NULL, &major, &size );
-    if (!status)
+    hr = get_package_machine_dword( key, L"CurrentMajorVersionNumber", &major );
+    if (SUCCEEDED(hr)) hr = get_package_machine_dword( key, L"CurrentMinorVersionNumber", &minor );
+    if (SUCCEEDED(hr) && (major > 65535 || minor > 65535))
+        hr = HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
+    if (SUCCEEDED(hr)) hr = get_package_machine_build( key, &build );
+    if (SUCCEEDED(hr))
     {
-        size = sizeof(minor);
-        status = RegGetValueW( key, NULL, L"CurrentMinorVersionNumber", RRF_RT_REG_DWORD, NULL, &minor, &size );
-    }
-    if (status) hr = HRESULT_FROM_WIN32( status );
-    else if (major > 65535 || minor > 65535) hr = HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
-    else if (SUCCEEDED(hr = get_package_machine_build( key, &build )))
-    {
-        size = sizeof(revision);
-        status = RegGetValueW( key, NULL, L"UBR", RRF_RT_REG_DWORD, NULL, &revision, &size );
-        if (status == ERROR_FILE_NOT_FOUND) revision = 0;
-        else if (status) hr = HRESULT_FROM_WIN32( status );
+        hr = get_package_machine_dword( key, L"UBR", &revision );
+        if (hr == HRESULT_FROM_WIN32( ERROR_FILE_NOT_FOUND )) revision = 0, hr = S_OK;
         else if (revision > 65535) hr = HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
-        else hr = S_OK;
         if (SUCCEEDED(hr))
             *version = (ULONGLONG)major << 48 | (ULONGLONG)minor << 32 |
                        (ULONGLONG)build << 16 | revision;
