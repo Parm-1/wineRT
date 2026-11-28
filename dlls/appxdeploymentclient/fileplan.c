@@ -667,6 +667,95 @@ cleanup:
     return hr;
 }
 
+struct package_install_plan
+{
+    struct package_plan files;
+    struct plan_buffer buffer;
+};
+
+void release_package_install_plan( struct package_install_plan *plan )
+{
+    if (!plan) return;
+    release_plan( &plan->files );
+    free( plan->buffer.data );
+    free( plan );
+}
+
+HRESULT create_package_install_plan( const struct wine_package_data *data, HANDLE directory,
+                                     struct package_install_plan **out )
+{
+    struct package_install_plan *plan;
+    unsigned int i;
+    NTSTATUS status;
+    HRESULT hr;
+
+    *out = NULL;
+    if (!(plan = calloc( 1, sizeof(*plan) ))) return E_OUTOFMEMORY;
+    plan->files.max_entries = APPX_FILE_PLAN_MAX_ENTRIES;
+    plan->files.max_retained_bytes = APPX_RECOVERY_MAX_BYTES;
+    if (FAILED(hr = collect_package_plan( data, directory, PACKAGE_FILE_ACL_ADD, &plan->files ))) goto failed;
+    if (plan->files.outside || !plan->files.count || !plan->files.entries[0].projected)
+    {
+        hr = HRESULT_FROM_WIN32( ERROR_INVALID_ACL );
+        goto failed;
+    }
+    for (i = 0; i < plan->files.count; ++i)
+    {
+        unsigned int flags = plan->files.entries[i].flags;
+
+        if ((flags & APPX_FILE_PLAN_DIRECTORY) && !(flags & APPX_FILE_PLAN_ENUMERATED))
+        {
+            hr = HRESULT_FROM_WIN32( ERROR_INVALID_ACL );
+            goto failed;
+        }
+    }
+    if ((status = write_package_plan( &plan->files, &plan->buffer )))
+    {
+        hr = HRESULT_FROM_WIN32( RtlNtStatusToDosError( status ) );
+        goto failed;
+    }
+    *out = plan;
+    return S_OK;
+
+failed:
+    release_package_install_plan( plan );
+    return hr;
+}
+
+HRESULT submit_package_install( HKEY user, unsigned int operation, HANDLE target, HANDLE staging,
+                                const struct package_install_plan *plan, const void *catalog,
+                                UINT32 catalog_size, struct wine_appx_registry_result *result )
+{
+    NTSTATUS status;
+
+    *result = (struct wine_appx_registry_result){APPX_REGISTRY_UNPUBLISHED};
+    if (plan && catalog_size > APPX_RECOVERY_MAX_BYTES - plan->buffer.size)
+        return HRESULT_FROM_WIN32( ERROR_BUFFER_OVERFLOW );
+    result->publication = WINE_APPX_PUBLICATION_UNKNOWN;
+    SERVER_START_REQ( execute_appx_install_transaction )
+    {
+        req->user = wine_server_obj_handle( user );
+        req->operation = operation;
+        req->target = wine_server_obj_handle( target );
+        req->stage = wine_server_obj_handle( staging );
+        req->plan_size = plan ? plan->buffer.size : 0;
+        if (plan) wine_server_add_data( req, plan->buffer.data, plan->buffer.size );
+        if (catalog_size) wine_server_add_data( req, catalog, catalog_size );
+        status = wine_server_call( req );
+        if (reply->cookie == APPX_REGISTRY_REPLY_COOKIE &&
+            reply->publication <= APPX_REGISTRY_PUBLISHED_SYNCED &&
+            !(reply->state & ~(APPX_REGISTRY_HAS_INTENT | APPX_REGISTRY_NEEDS_SYNC)))
+        {
+            result->publication = reply->publication;
+            result->state = reply->state;
+        }
+    }
+    SERVER_END_REQ;
+    if (result->publication == WINE_APPX_PUBLICATION_UNKNOWN)
+        return HRESULT_FROM_WIN32( ERROR_RECOVERY_FAILURE );
+    return HRESULT_FROM_WIN32( RtlNtStatusToDosError( status ) );
+}
+
 static NTSTATUS write_contained_plan_tree( struct plan_buffer *buffer, const struct package_plan *plan,
                                           unsigned int root_binding )
 {

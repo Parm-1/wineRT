@@ -87,8 +87,9 @@ struct deployment_operation
     UINT32 id;
     AsyncStatus status;
     HRESULT error;
-    BOOL closed, completed_assigned, completed_invoked, cancel_requested;
+    BOOL closed, completed_assigned, completed_invoked, cancel_requested, install_admitted;
     enum deployment_kind kind;
+    DeploymentOptions add_options;
     RemovalOptions removal_options;
     IAgileReference *completed, *progress;
     struct deployment_result *result;
@@ -478,7 +479,7 @@ static HRESULT WINAPI async_info_Cancel( IAsyncInfo *iface )
     HRESULT hr = S_OK;
     EnterCriticalSection( &impl->cs );
     if (impl->closed) hr = E_ILLEGAL_METHOD_CALL;
-    else if (impl->status == Started) impl->cancel_requested = TRUE;
+    else if (impl->status == Started && !impl->install_admitted) impl->cancel_requested = TRUE;
     LeaveCriticalSection( &impl->cs );
     return hr;
 }
@@ -1821,7 +1822,7 @@ done:
     return hr;
 }
 
-static HRESULT inspect_package_manifest( IAppxPackageReader *reader, const WCHAR *path, WCHAR **name,
+static HRESULT inspect_package_manifest( IAppxPackageReader *reader, WCHAR **name,
         struct wine_package_data **data, struct wine_package_applicability *applicability,
         HRESULT *extended_error )
 {
@@ -1833,7 +1834,7 @@ static HRESULT inspect_package_manifest( IAppxPackageReader *reader, const WCHAR
         return hr;
     if (SUCCEEDED(hr = IAppxFile_GetStream( file, &stream )))
     {
-        hr = package_manifest_read_deployment_stream( stream, path, name, data, applicability, extended_error );
+        hr = package_manifest_read_deployment_stream( stream, name, data, applicability, extended_error );
         IStream_Release( stream );
     }
     IAppxFile_Release( file );
@@ -1856,14 +1857,14 @@ static HRESULT inspect_signature( HRESULT hr, IAppxFile *signature, HRESULT *ext
     return S_OK;
 }
 
-static HRESULT inspect_package( IAppxPackageReader *reader, const WCHAR *path, WCHAR **name,
+static HRESULT inspect_package( IAppxPackageReader *reader, WCHAR **name,
         struct wine_package_data **data, struct wine_package_applicability *applicability,
         HRESULT *extended_error )
 {
     IAppxFile *signature = NULL;
     HRESULT hr;
 
-    if (FAILED(hr = inspect_package_manifest( reader, path, name, data, applicability, extended_error ))) return hr;
+    if (FAILED(hr = inspect_package_manifest( reader, name, data, applicability, extended_error ))) return hr;
     hr = IAppxPackageReader_GetFootprintFile( reader, APPX_FOOTPRINT_FILE_TYPE_SIGNATURE, &signature );
     return inspect_signature( hr, signature, extended_error );
 }
@@ -1882,7 +1883,6 @@ static HRESULT inspect_bundle( IAppxBundleReader *reader, HRESULT *extended_erro
 
 struct deployment_preflight
 {
-    const WCHAR *path;
     HRESULT *extended_error;
     BOOL *is_bundle;
     WCHAR *name;
@@ -1897,7 +1897,7 @@ static HRESULT WINAPI preflight_archive( IAppxPackageReader *package, IAppxBundl
     if (!!package == !!bundle) return E_UNEXPECTED;
     *preflight->is_bundle = !!bundle;
     if (bundle) return inspect_bundle( bundle, preflight->extended_error );
-    return inspect_package( package, preflight->path, &preflight->name, &preflight->data,
+    return inspect_package( package, &preflight->name, &preflight->data,
                             &preflight->applicability, preflight->extended_error );
 }
 
@@ -2477,7 +2477,7 @@ struct package_stage_entry
     WCHAR name[256];
     SIZE_T size;
     LONGLONG file_id;
-    unsigned int child, sibling;
+    unsigned int parent, child, sibling;
     BOOL directory, seen;
 };
 
@@ -2486,6 +2486,7 @@ struct package_stage
     struct package_stage_entry *entries;
     SIZE_T bytes;
     unsigned int count;
+    BOOL persistent;
 };
 
 static HRESULT stage_status( NTSTATUS status )
@@ -2493,7 +2494,8 @@ static HRESULT stage_status( NTSTATUS status )
     return HRESULT_FROM_WIN32( RtlNtStatusToDosError( status ) );
 }
 
-static NTSTATUS open_stage_parent( HANDLE parent, const WCHAR *component, const WCHAR *path, HANDLE *out )
+static NTSTATUS open_stage_parent( HANDLE parent, const WCHAR *component, const WCHAR *path,
+                                   ACCESS_MASK extra_access, HANDLE *out )
 {
     FILE_BASIC_INFORMATION basic;
     FILE_ATTRIBUTE_TAG_INFORMATION tag;
@@ -2513,7 +2515,7 @@ static NTSTATUS open_stage_parent( HANDLE parent, const WCHAR *component, const 
         InitializeObjectAttributes( &attr, &relative, OBJ_CASE_INSENSITIVE, parent, NULL );
     }
     if (!status)
-        status = NtOpenFile( out, FILE_READ_ATTRIBUTES | FILE_TRAVERSE | FILE_LIST_DIRECTORY | SYNCHRONIZE,
+        status = NtOpenFile( out, FILE_READ_ATTRIBUTES | FILE_TRAVERSE | FILE_LIST_DIRECTORY | SYNCHRONIZE | extra_access,
                              &attr, &io, FILE_SHARE_READ | FILE_SHARE_WRITE,
                              FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT );
     RtlFreeUnicodeString( &absolute );
@@ -2530,19 +2532,26 @@ static NTSTATUS open_stage_parent( HANDLE parent, const WCHAR *component, const 
     return status;
 }
 
-static NTSTATUS create_stage_entry( HANDLE parent, const WCHAR *path, BOOL directory, HANDLE *out )
+static NTSTATUS create_stage_entry( HANDLE parent, const WCHAR *path, BOOL directory, BOOL persistent, HANDLE *out )
 {
     ACCESS_MASK access = DELETE | SYNCHRONIZE | FILE_READ_ATTRIBUTES;
-    ULONG options = FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT | FILE_DELETE_ON_CLOSE;
+    ULONG options = FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT;
+    ULONG share = 0;
     OBJECT_ATTRIBUTES attr;
     UNICODE_STRING name;
     IO_STATUS_BLOCK io;
 
     access |= directory ? FILE_LIST_DIRECTORY | FILE_TRAVERSE : FILE_READ_DATA | FILE_WRITE_DATA;
     options |= directory ? FILE_DIRECTORY_FILE : FILE_NON_DIRECTORY_FILE;
+    if (persistent)
+    {
+        share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+        if (directory) access |= READ_CONTROL | WRITE_DAC;
+    }
+    else options |= FILE_DELETE_ON_CLOSE;
     RtlInitUnicodeString( &name, path );
     InitializeObjectAttributes( &attr, &name, OBJ_CASE_INSENSITIVE, parent, NULL );
-    return NtCreateFile( out, access, &attr, &io, NULL, 0, 0, FILE_CREATE, options, NULL, 0 );
+    return NtCreateFile( out, access, &attr, &io, NULL, 0, share, FILE_CREATE, options, NULL, 0 );
 }
 
 static unsigned int find_stage_entry( const struct package_stage *stage, unsigned int parent, const WCHAR *name )
@@ -2589,10 +2598,12 @@ static HRESULT resolve_stage_path( struct package_stage *stage, const WCHAR *pat
             if (stage->count == APPX_FILE_PLAN_MAX_ENTRIES) return HRESULT_FROM_WIN32( ERROR_BUFFER_OVERFLOW );
             index = stage->count;
             entry = &stage->entries[index];
-            status = create_stage_entry( stage->entries[parent].handle, name, directory, &entry->handle );
+            status = create_stage_entry( stage->entries[parent].handle, name, directory, stage->persistent,
+                                         &entry->handle );
             if (status) return stage_status( status );
             memcpy( entry->name, name, (length + 1) * sizeof(WCHAR) );
             entry->directory = directory;
+            entry->parent = parent;
             entry->sibling = stage->entries[parent].child;
             stage->entries[parent].child = index;
             ++stage->count;
@@ -2763,21 +2774,83 @@ static HRESULT verify_package_stage( struct package_stage *stage, const struct w
     return S_OK;
 }
 
+static HRESULT protect_package_stage( HANDLE root )
+{
+    PSECURITY_DESCRIPTOR descriptor;
+    DWORD error;
+    PACL acl;
+
+    error = GetSecurityInfo( root, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, &acl, NULL, &descriptor );
+    if (error) return HRESULT_FROM_WIN32( error );
+    if (acl) error = SetSecurityInfo( root, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                                      NULL, NULL, acl, NULL );
+    else error = ERROR_INVALID_ACL;
+    LocalFree( descriptor );
+    return HRESULT_FROM_WIN32( error );
+}
+
+static HRESULT populate_package_stage( IAppxPackageReader *reader, const struct wine_package_data *data,
+                                        wine_visit_appx_deployment_payloads *visit, HANDLE parent,
+                                        const WCHAR *name, struct package_stage *stage )
+{
+    union stage_directory_info buffer;
+    WCHAR found[256];
+    UNICODE_STRING filter;
+    NTSTATUS status;
+    HRESULT hr;
+
+    if (!(stage->entries = calloc( APPX_FILE_PLAN_MAX_ENTRIES, sizeof(*stage->entries) ))) return E_OUTOFMEMORY;
+    if ((status = create_stage_entry( parent, name, TRUE, stage->persistent, &stage->entries[0].handle )))
+        return stage_status( status );
+    stage->entries[0].directory = TRUE;
+    stage->count = 1;
+    RtlInitUnicodeString( &filter, name );
+    if ((status = query_stage_child( parent, &filter, &buffer, found, ARRAY_SIZE(found) ))) return stage_status( status );
+    /* Cross-device directory entries have no file ID in Wine enumeration. */
+    if (wcscmp( name, found ) || !buffer.info.FileId.QuadPart) return stage_status( STATUS_DATA_ERROR );
+    stage->entries[0].seen = TRUE;
+    stage->entries[0].file_id = buffer.info.FileId.QuadPart;
+    if (stage->persistent && FAILED(hr = protect_package_stage( stage->entries[0].handle ))) return hr;
+    if (FAILED(hr = stage_package_manifest( reader, stage )) ||
+        FAILED(hr = visit( reader, PACKAGE_STAGE_MAX_FILE, stage_package_payload, stage ))) return hr;
+    return verify_package_stage( stage, data );
+}
+
+static void close_package_stage( struct package_stage *stage )
+{
+    unsigned int i = stage->count;
+
+    while (i--)
+    {
+        if (stage->entries[i].handle) NtClose( stage->entries[i].handle );
+        stage->entries[i].handle = NULL;
+    }
+}
+
+static NTSTATUS check_package_stage_absent( HANDLE parent, const WCHAR *name )
+{
+    union stage_directory_info buffer;
+    UNICODE_STRING filter;
+    WCHAR found[256];
+    NTSTATUS status;
+
+    RtlInitUnicodeString( &filter, name );
+    status = query_stage_child( parent, &filter, &buffer, found, ARRAY_SIZE(found) );
+    if (status == STATUS_NO_MORE_FILES || status == STATUS_NO_SUCH_FILE) return STATUS_SUCCESS;
+    return status ? status : STATUS_OBJECT_NAME_COLLISION;
+}
+
 static HRESULT prove_package_staging( IAppxPackageReader *reader, const struct wine_package_data *data,
                                       wine_visit_appx_deployment_payloads *visit )
 {
     static const WCHAR prefix[] = L".wine-appx-proof-";
     struct package_stage stage = {0};
-    union stage_directory_info buffer;
-    HANDLE drive = NULL, programs = NULL, apps = NULL, parent = NULL;
-    WCHAR name[ARRAY_SIZE(prefix) + 38], found[256];
-    UNICODE_STRING filter;
+    HANDLE drive = NULL, programs = NULL, apps = NULL, parent;
+    WCHAR name[ARRAY_SIZE(prefix) + 38];
     GUID guid;
-    unsigned int i;
     NTSTATUS status;
     HRESULT hr;
 
-    if (!(stage.entries = calloc( APPX_FILE_PLAN_MAX_ENTRIES, sizeof(*stage.entries) ))) return E_OUTOFMEMORY;
     if (FAILED(hr = CoCreateGuid( &guid ))) goto done;
     wcscpy( name, prefix );
     if (!StringFromGUID2( &guid, name + ARRAY_SIZE(prefix) - 1, 39 ))
@@ -2785,57 +2858,236 @@ static HRESULT prove_package_staging( IAppxPackageReader *reader, const struct w
         hr = E_UNEXPECTED;
         goto done;
     }
-    if ((status = open_stage_parent( NULL, NULL, L"C:\\", &drive )) ||
-        (status = open_stage_parent( drive, L"Program Files", L"C:\\Program Files", &programs ))) goto failed;
-    status = open_stage_parent( programs, L"WindowsApps", L"C:\\Program Files\\WindowsApps", &apps );
+    if ((status = open_stage_parent( NULL, NULL, L"C:\\", 0, &drive )) ||
+        (status = open_stage_parent( drive, L"Program Files", L"C:\\Program Files", 0, &programs ))) goto failed;
+    status = open_stage_parent( programs, L"WindowsApps", PACKAGE_INSTALL_ROOT, 0, &apps );
     if (status && status != STATUS_OBJECT_NAME_NOT_FOUND && status != STATUS_NO_SUCH_FILE) goto failed;
     parent = apps ? apps : programs;
-    if ((status = create_stage_entry( parent, name, TRUE, &stage.entries[0].handle ))) goto failed;
-    stage.entries[0].directory = TRUE;
-    stage.count = 1;
-    RtlInitUnicodeString( &filter, name );
-    status = query_stage_child( parent, &filter, &buffer, found, ARRAY_SIZE(found) );
-    if (status) goto failed;
-    /* Cross-device directory entries have no file ID in Wine enumeration. */
-    if (wcscmp( name, found ) || !buffer.info.FileId.QuadPart)
+    hr = populate_package_stage( reader, data, visit, parent, name, &stage );
+    if (stage.count)
     {
-        status = STATUS_DATA_ERROR;
-        goto failed;
+        close_package_stage( &stage );
+        if ((status = check_package_stage_absent( parent, name )))
+        {
+            WARN( "could not confirm stage removal, status %#lx.\n", status );
+            if (SUCCEEDED(hr)) hr = stage_status( status );
+        }
     }
-    stage.entries[0].seen = TRUE;
-    stage.entries[0].file_id = buffer.info.FileId.QuadPart;
-    if (SUCCEEDED(hr = stage_package_manifest( reader, &stage )) &&
-        SUCCEEDED(hr = visit( reader, PACKAGE_STAGE_MAX_FILE, stage_package_payload, &stage )))
-        hr = verify_package_stage( &stage, data );
+    if (SUCCEEDED(hr))
+        TRACE( "verified and removed authenticated package stage, %u entries, %Iu bytes.\n", stage.count, stage.bytes );
     goto done;
 
 failed:
     hr = stage_status( status );
 done:
-    /* Every entry was created exclusively and has delete-on-close. Close
-     * descendants first so their parent directories are empty at close. */
-    if (stage.count)
-    {
-        for (i = stage.count; i; --i) NtClose( stage.entries[i - 1].handle );
-        status = query_stage_child( parent, &filter, &buffer, found, ARRAY_SIZE(found) );
-        if (status != STATUS_NO_MORE_FILES && status != STATUS_NO_SUCH_FILE)
-        {
-            WARN( "could not confirm stage removal, status %#lx.\n", status );
-            if (SUCCEEDED(hr)) hr = stage_status( status ? status : STATUS_CANNOT_DELETE );
-        }
-    }
     if (apps) NtClose( apps );
     if (programs) NtClose( programs );
     if (drive) NtClose( drive );
-    if (SUCCEEDED(hr))
-        TRACE( "verified and removed authenticated package stage, %u entries, %Iu bytes.\n", stage.count, stage.bytes );
     free( stage.entries );
     return hr;
 }
 
-static HRESULT inspect_archive( IStream *stream, const WCHAR *path, HRESULT *extended_error, BOOL *is_bundle )
+/* Reopen the verified names only after the server reports that no journal
+ * or catalog publication still owns the stage. Validate all identities before
+ * removing any entry. An interrupted worker leaves the stage for recovery. */
+static NTSTATUS reopen_package_stage( struct package_stage *stage, HANDLE parent, const WCHAR *name )
 {
-    struct deployment_preflight preflight = {path, extended_error, is_bundle};
+    const ULONG share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    FILE_INTERNAL_INFORMATION internal;
+    union stage_directory_info buffer;
+    OBJECT_ATTRIBUTES attr;
+    UNICODE_STRING filter;
+    IO_STATUS_BLOCK io;
+    WCHAR found[256];
+    unsigned int i;
+    NTSTATUS status;
+
+    for (i = 0; i < stage->count; ++i)
+    {
+        struct package_stage_entry *entry = &stage->entries[i];
+        HANDLE directory = i ? stage->entries[entry->parent].handle : parent;
+        const WCHAR *component = i ? entry->name : name;
+        ULONG options = FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT;
+        ACCESS_MASK access = DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+
+        RtlInitUnicodeString( &filter, component );
+        if ((status = query_stage_child( directory, &filter, &buffer, found, ARRAY_SIZE(found) ))) return status;
+        if (wcscmp( component, found ) || !entry->file_id || buffer.info.FileId.QuadPart != entry->file_id ||
+            (buffer.info.FileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE)) ||
+            !!(buffer.info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != entry->directory)
+            return STATUS_FILE_LOCK_CONFLICT;
+        options |= entry->directory ? FILE_DIRECTORY_FILE : FILE_NON_DIRECTORY_FILE;
+        if (entry->directory) access |= FILE_LIST_DIRECTORY | FILE_TRAVERSE;
+        InitializeObjectAttributes( &attr, &filter, OBJ_CASE_INSENSITIVE, directory, NULL );
+        if ((status = NtOpenFile( &entry->handle, access, &attr, &io, share, options ))) return status;
+        if ((status = NtQueryInformationFile( entry->handle, &io, &internal, sizeof(internal),
+                                              FileInternalInformation ))) return status;
+        if (internal.IndexNumber.QuadPart != entry->file_id) return STATUS_FILE_LOCK_CONFLICT;
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS remove_package_stage( struct package_stage *stage, HANDLE parent, const WCHAR *name )
+{
+    FILE_DISPOSITION_INFORMATION disposition = {TRUE};
+    NTSTATUS status, first = STATUS_SUCCESS;
+    unsigned int i = stage->count;
+    IO_STATUS_BLOCK io;
+
+    if (!stage->entries[0].handle && (status = reopen_package_stage( stage, parent, name ))) return status;
+    while (i--)
+    {
+        HANDLE handle = stage->entries[i].handle;
+
+        status = NtSetInformationFile( handle, &io, &disposition, sizeof(disposition), FileDispositionInformation );
+        if (status && !first) first = status;
+        NtClose( handle );
+        stage->entries[i].handle = NULL;
+    }
+    return first ? first : check_package_stage_absent( parent, name );
+}
+
+static BOOL allow_framework_transaction( struct deployment_operation *operation )
+{
+    BOOL allowed;
+
+    EnterCriticalSection( &operation->cs );
+    if ((allowed = !operation->cancel_requested)) operation->install_admitted = TRUE;
+    LeaveCriticalSection( &operation->cs );
+    return allowed;
+}
+
+static BOOL framework_install_supported( const struct deployment_operation *operation, const WCHAR *name,
+                                         const struct wine_package_data *data )
+{
+    UINT32 count;
+
+    wine_package_dependencies( data, &count );
+    return operation->add_options == DeploymentOptions_None && wine_package_is_framework( data ) &&
+           !wine_package_is_implicit( data ) && data->architecture == PROCESSOR_ARCHITECTURE_AMD64 && !count &&
+           !*wine_package_string( data, data->resource_id ) && wine_package_valid_manifest_filename( name );
+}
+
+static HRESULT check_framework_catalog( HKEY user, BOOL *key_exists )
+{
+    HKEY key;
+    DWORD count;
+    LONG error;
+
+    *key_exists = FALSE;
+    error = wine_appx_open_catalog_key( user, &key );
+    if (error == ERROR_FILE_NOT_FOUND) return S_OK;
+    if (error) return HRESULT_FROM_WIN32( error );
+    error = RegQueryInfoKeyW( key, NULL, NULL, NULL, NULL, NULL, NULL, &count, NULL, NULL, NULL, NULL );
+    RegCloseKey( key );
+    if (error) return HRESULT_FROM_WIN32( error );
+    *key_exists = TRUE;
+    return count ? E_NOTIMPL : S_OK;
+}
+
+static HRESULT install_authenticated_framework( struct deployment_operation *operation, IAppxPackageReader *reader,
+                                                wine_visit_appx_deployment_payloads *visit, const WCHAR *name,
+                                                const struct wine_package_data *data )
+{
+    static const WCHAR stage_leaf[] = L".wine-appx-stage";
+    const ACCESS_MASK parent_access = FILE_ADD_SUBDIRECTORY | FILE_DELETE_CHILD;
+    struct package_registry_value before = {0};
+    struct wine_appx_registry_result result;
+    struct package_install_plan *plan = NULL;
+    struct package_stage stage = {.persistent = TRUE};
+    HANDLE drive = NULL, programs = NULL, apps = NULL, staging = NULL, mutex = NULL;
+    const void *catalog = NULL;
+    BOOL key_exists, remove_stage = TRUE;
+    UINT32 catalog_size;
+    HKEY user = NULL;
+    HRESULT hr, abort_hr;
+    NTSTATUS status;
+
+    /* The private prefix operator provisions and owns these parents and
+     * keeps the prefix quiescent. Recovery revalidates them on the server. */
+    if ((status = open_stage_parent( NULL, NULL, L"C:\\", 0, &drive )) ||
+        (status = open_stage_parent( drive, L"Program Files", L"C:\\Program Files", 0, &programs )) ||
+        (status = open_stage_parent( programs, L"WindowsApps", PACKAGE_INSTALL_ROOT, parent_access, &apps )) ||
+        (status = open_stage_parent( apps, stage_leaf, PACKAGE_INSTALL_ROOT L"\\.wine-appx-stage", parent_access, &staging )))
+    {
+        hr = status == STATUS_OBJECT_NAME_NOT_FOUND || status == STATUS_NO_SUCH_FILE ? E_NOTIMPL : stage_status( status );
+        goto done;
+    }
+    if (FAILED(hr = HRESULT_FROM_WIN32( wine_appx_open_user( KEY_READ | KEY_WRITE, &user ) )) ||
+        FAILED(hr = HRESULT_FROM_WIN32( wine_appx_lock_catalog( &mutex ) )) ||
+        FAILED(hr = recover_package_files( user )) || FAILED(hr = check_framework_catalog( user, &key_exists )) ||
+        FAILED(hr = make_package_comparison( name, data, key_exists, &before, &catalog, &catalog_size ))) goto done;
+    if ((status = check_package_stage_absent( apps, name )))
+    {
+        hr = stage_status( status );
+        goto done;
+    }
+    if (FAILED(hr = populate_package_stage( reader, data, visit, staging, name, &stage )) ||
+        FAILED(hr = create_package_install_plan( data, stage.entries[0].handle, &plan ))) goto done;
+    if (!allow_framework_transaction( operation ))
+    {
+        hr = HRESULT_FROM_WIN32( ERROR_INSTALL_CANCEL );
+        goto done;
+    }
+
+    hr = submit_package_install( user, APPX_INSTALL_PREPARE, apps, staging, plan, catalog, catalog_size, &result );
+    release_package_install_plan( plan );
+    plan = NULL;
+    remove_stage = result.publication == APPX_REGISTRY_UNPUBLISHED && !(result.state & APPX_REGISTRY_HAS_INTENT);
+    if (result.publication != APPX_REGISTRY_UNPUBLISHED || !(result.state & APPX_REGISTRY_HAS_INTENT))
+    {
+        if (SUCCEEDED(hr)) hr = HRESULT_FROM_WIN32( ERROR_RECOVERY_FAILURE );
+        goto done;
+    }
+
+    close_package_stage( &stage );
+    if (SUCCEEDED(hr) && result.state == APPX_REGISTRY_HAS_INTENT)
+    {
+        hr = submit_package_install( user, APPX_INSTALL_COMMIT, NULL, NULL, NULL, NULL, 0, &result );
+        remove_stage = result.publication == APPX_REGISTRY_UNPUBLISHED && !(result.state & APPX_REGISTRY_HAS_INTENT);
+        if (SUCCEEDED(hr))
+        {
+            if (result.publication == APPX_REGISTRY_PUBLISHED_SYNCED && !result.state)
+                TRACE( "installed authenticated framework %s, %u entries, %Iu bytes.\n", debugstr_w(name),
+                       stage.count, stage.bytes );
+            else hr = HRESULT_FROM_WIN32( ERROR_RECOVERY_FAILURE );
+        }
+    }
+    else if (SUCCEEDED(hr)) hr = HRESULT_FROM_WIN32( ERROR_RECOVERY_FAILURE );
+
+    if (result.publication == APPX_REGISTRY_UNPUBLISHED && (result.state & APPX_REGISTRY_HAS_INTENT))
+    {
+        abort_hr = submit_package_install( user, APPX_INSTALL_ABORT, NULL, NULL, NULL, NULL, 0, &result );
+        remove_stage = SUCCEEDED(abort_hr) && result.publication == APPX_REGISTRY_UNPUBLISHED && !result.state;
+        if (!remove_stage) WARN( "could not settle framework install intent, hr %#lx, publication %u, state %#x.\n",
+                                 abort_hr, result.publication, result.state );
+    }
+
+done:
+    release_package_install_plan( plan );
+    if (remove_stage && stage.count && (status = remove_package_stage( &stage, staging, name )))
+    {
+        WARN( "could not remove owned framework stage, status %#lx.\n", status );
+        hr = HRESULT_FROM_WIN32( ERROR_RECOVERY_FAILURE );
+    }
+    if (!remove_stage && FAILED(hr))
+        WARN( "framework install ownership remains with the server, hr %#lx.\n", hr );
+    close_package_stage( &stage );
+    free( stage.entries );
+    free( (void *)catalog );
+    if (mutex) wine_appx_unlock_catalog( mutex );
+    if (user) RegCloseKey( user );
+    if (staging) NtClose( staging );
+    if (apps) NtClose( apps );
+    if (programs) NtClose( programs );
+    if (drive) NtClose( drive );
+    return hr;
+}
+
+static HRESULT inspect_archive( struct deployment_operation *operation, IStream *stream,
+                                HRESULT *extended_error, BOOL *is_bundle )
+{
+    struct deployment_preflight preflight = {extended_error, is_bundle};
     wine_create_appx_deployment_reader_v4 *create_reader;
     wine_free_appx_authentication_evidence *free_evidence;
     wine_visit_appx_deployment_payloads *visit;
@@ -2857,13 +3109,20 @@ static HRESULT inspect_archive( IStream *stream, const WCHAR *path, HRESULT *ext
     {
         if (!evidence || !evidence->signer || !evidence->message_store || !snapshot ||
             (!!package == !!bundle) || (!!bundle != *is_bundle)) hr = E_UNEXPECTED;
-        else if (package && (!preflight.name || !preflight.data || !preflight.applicability.family_count))
+        else if (package && (!preflight.name || !preflight.data || !preflight.applicability.family_count ||
+                 !wine_package_validate( preflight.data, preflight.data->size ) ||
+                 !wine_package_value_identity( preflight.name, preflight.data )))
             hr = E_UNEXPECTED;
         else if (package) hr = check_package_applicability( preflight.data, &preflight.applicability );
         if (SUCCEEDED(hr) && package) hr = check_package_publisher( preflight.data, evidence->signer );
         if (SUCCEEDED(hr) && package) hr = check_package_trust( evidence );
-        if (SUCCEEDED(hr) && package) hr = visit ? prove_package_staging( package, preflight.data, visit ) : E_NOTIMPL;
-        if (SUCCEEDED(hr)) hr = E_NOTIMPL; /* Installation remains unimplemented. */
+        if (SUCCEEDED(hr))
+        {
+            if (!package || !visit) hr = E_NOTIMPL;
+            else if (framework_install_supported( operation, preflight.name, preflight.data ))
+                hr = install_authenticated_framework( operation, package, visit, preflight.name, preflight.data );
+            else if (SUCCEEDED(hr = prove_package_staging( package, preflight.data, visit ))) hr = E_NOTIMPL;
+        }
     }
     if (snapshot) IStream_Release( snapshot );
     if (package) IAppxPackageReader_Release( package );
@@ -2882,12 +3141,12 @@ static HRESULT inspect_archive( IStream *stream, const WCHAR *path, HRESULT *ext
     return hr;
 }
 
-static HRESULT open_package_file( const WCHAR *path, HRESULT *extended_error, BOOL *is_bundle )
+static HRESULT open_package_file( struct deployment_operation *operation, HRESULT *extended_error, BOOL *is_bundle )
 {
     IStream *stream;
     HRESULT hr;
 
-    if (FAILED(hr = SHCreateStreamOnFileEx( path, STGM_READ | STGM_SHARE_DENY_WRITE, FILE_ATTRIBUTE_NORMAL,
+    if (FAILED(hr = SHCreateStreamOnFileEx( operation->path, STGM_READ | STGM_SHARE_DENY_WRITE, FILE_ATTRIBUTE_NORMAL,
                                            FALSE, NULL, &stream )))
     {
         if (hr == E_OUTOFMEMORY) return hr;
@@ -2895,7 +3154,7 @@ static HRESULT open_package_file( const WCHAR *path, HRESULT *extended_error, BO
         return HRESULT_FROM_WIN32( ERROR_INSTALL_OPEN_PACKAGE_FAILED );
     }
 
-    hr = inspect_archive( stream, path, extended_error, is_bundle );
+    hr = inspect_archive( operation, stream, extended_error, is_bundle );
     IStream_Release( stream );
     return hr;
 }
@@ -2944,7 +3203,7 @@ static void CALLBACK deployment_callback( TP_CALLBACK_INSTANCE *instance, void *
         EnterCriticalSection( &impl->cs );
         canceled = impl->cancel_requested;
         LeaveCriticalSection( &impl->cs );
-        if (!canceled && impl->kind == DEPLOYMENT_ADD) hr = open_package_file( impl->path, &extended_error, &is_bundle );
+        if (!canceled && impl->kind == DEPLOYMENT_ADD) hr = open_package_file( impl, &extended_error, &is_bundle );
         else if (!canceled && impl->kind == DEPLOYMENT_REGISTER)
         {
             hr = package_manifest_read( impl->path, &name, &data, &extended_error );
@@ -2954,7 +3213,7 @@ static void CALLBACK deployment_callback( TP_CALLBACK_INSTANCE *instance, void *
         }
     }
     EnterCriticalSection( &impl->cs );
-    if (impl->cancel_requested)
+    if (impl->cancel_requested && !impl->install_admitted && hr != HRESULT_FROM_WIN32( ERROR_RECOVERY_FAILURE ))
     {
         impl->error = S_OK;
         InterlockedExchange( &impl->result->error, HRESULT_FROM_WIN32( ERROR_INSTALL_CANCEL ) );
@@ -2994,7 +3253,7 @@ static void CALLBACK deployment_callback( TP_CALLBACK_INSTANCE *instance, void *
     operation_Release( &impl->IAsyncOperationWithProgress_DeploymentResult_DeploymentProgress_iface );
 }
 
-HRESULT deployment_operation_create( const WCHAR *path, enum deployment_kind kind, RemovalOptions options, deployment_async **out )
+HRESULT deployment_operation_create( const WCHAR *path, enum deployment_kind kind, unsigned int options, deployment_async **out )
 {
     static LONG next_id;
     struct deployment_operation *impl;
@@ -3027,7 +3286,8 @@ HRESULT deployment_operation_create( const WCHAR *path, enum deployment_kind kin
     do impl->id = InterlockedIncrement( &next_id ); while (!impl->id);
     impl->status = Started;
     impl->kind = kind;
-    impl->removal_options = options;
+    if (kind == DEPLOYMENT_ADD) impl->add_options = options;
+    else if (kind == DEPLOYMENT_REMOVE) impl->removal_options = options;
     InitializeCriticalSectionEx( &impl->cs, 0, 0 );
     hr = CoCreateGuid( &impl->result->activity_id );
     if (SUCCEEDED(hr) && kind != DEPLOYMENT_ADD &&

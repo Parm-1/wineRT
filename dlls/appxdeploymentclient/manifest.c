@@ -1152,6 +1152,7 @@ static HRESULT read_package_manifest_stream( IStream *stream, const WCHAR *path,
                                              HRESULT *extended_error )
 {
     WCHAR id[PACKAGE_PUBLISHERID_MAX_LENGTH + 1], fullname[PACKAGE_FULL_NAME_MAX_LENGTH + 1];
+    WCHAR install_path[ARRAY_SIZE(PACKAGE_INSTALL_ROOT) + PACKAGE_FULL_NAME_MAX_LENGTH + 1];
     struct manifest manifest = {0};
     struct wine_package_dependency *dependencies = NULL;
     struct manifest_dependency *dependency;
@@ -1177,9 +1178,18 @@ static HRESULT read_package_manifest_stream( IStream *stream, const WCHAR *path,
     if (FAILED(hr) || FAILED(hr = wine_package_publisher_id( manifest.publisher, id ))) goto done;
 
     if (manifest.framework || server->executable) filename = NULL;
-    swprintf( fullname, ARRAY_SIZE(fullname), L"%s_%u.%u.%u.%u_%s_%s_%s", manifest.name,
-              manifest.version.Major, manifest.version.Minor, manifest.version.Build, manifest.version.Revision,
-              manifest.architecture_name, manifest.resource_id, id );
+    if (swprintf( fullname, ARRAY_SIZE(fullname), L"%s_%u.%u.%u.%u_%s_%s_%s", manifest.name,
+                  manifest.version.Major, manifest.version.Minor, manifest.version.Build, manifest.version.Revision,
+                  manifest.architecture_name, manifest.resource_id, id ) < 0)
+    {
+        hr = HRESULT_FROM_WIN32( ERROR_INVALID_NAME );
+        goto done;
+    }
+    if (applicability)
+    {
+        swprintf( install_path, ARRAY_SIZE(install_path), PACKAGE_INSTALL_ROOT L"\\%s", fullname );
+        path = install_path;
+    }
     size = offsetof(struct wine_package_data, applications) +
            (manifest.framework ? sizeof(UINT32) : (UINT64)manifest.application_count * sizeof(data->applications[0]));
     if (manifest.dependency_count || server->executable)
@@ -1300,11 +1310,11 @@ HRESULT package_manifest_read_stream( IStream *stream, const WCHAR *path, WCHAR 
     return read_package_manifest_stream( stream, path, NULL, full_name, out, NULL, extended_error );
 }
 
-HRESULT package_manifest_read_deployment_stream( IStream *stream, const WCHAR *path, WCHAR **full_name,
+HRESULT package_manifest_read_deployment_stream( IStream *stream, WCHAR **full_name,
         struct wine_package_data **out, struct wine_package_applicability *applicability,
         HRESULT *extended_error )
 {
-    return read_package_manifest_stream( stream, path, NULL, full_name, out, applicability, extended_error );
+    return read_package_manifest_stream( stream, NULL, NULL, full_name, out, applicability, extended_error );
 }
 
 HRESULT package_manifest_read( const WCHAR *filename, WCHAR **full_name, struct wine_package_data **out,
