@@ -49,6 +49,7 @@ struct files_callback_info
     PCWSTR   src_root;
     UINT     copy_flags;
     HINF     layout;
+    BOOL     checked;
 };
 
 /* info passed to callback functions dealing with the registry */
@@ -155,6 +156,7 @@ static BOOL copy_files_callback( HINF hinf, PCWSTR field, void *arg )
     INFCONTEXT context;
     struct files_callback_info *info = arg;
     WCHAR src_root[MAX_PATH], *p;
+    BOOL ret;
 
     if (!info->src_root)
     {
@@ -180,12 +182,12 @@ static BOOL copy_files_callback( HINF hinf, PCWSTR field, void *arg )
     }
 
     if (field[0] == '@')  /* special case: copy single file */
-        SetupQueueDefaultCopyW( info->queue, info->layout ? info->layout : hinf,
+        ret = SetupQueueDefaultCopyW( info->queue, info->layout ? info->layout : hinf,
                 info->src_root ? info->src_root : src_root, field+1, field+1, info->copy_flags );
     else
-        SetupQueueCopySectionW( info->queue, info->src_root ? info->src_root : src_root,
+        ret = SetupQueueCopySectionW( info->queue, info->src_root ? info->src_root : src_root,
                 info->layout ? info->layout : hinf, hinf, field, info->copy_flags );
-    return TRUE;
+    return ret || !info->checked;
 }
 
 
@@ -197,8 +199,7 @@ static BOOL copy_files_callback( HINF hinf, PCWSTR field, void *arg )
 static BOOL delete_files_callback( HINF hinf, PCWSTR field, void *arg )
 {
     struct files_callback_info *info = arg;
-    SetupQueueDeleteSectionW( info->queue, hinf, 0, field );
-    return TRUE;
+    return SetupQueueDeleteSectionW( info->queue, hinf, 0, field ) || !info->checked;
 }
 
 
@@ -210,8 +211,7 @@ static BOOL delete_files_callback( HINF hinf, PCWSTR field, void *arg )
 static BOOL rename_files_callback( HINF hinf, PCWSTR field, void *arg )
 {
     struct files_callback_info *info = arg;
-    SetupQueueRenameSectionW( info->queue, hinf, 0, field );
-    return TRUE;
+    return SetupQueueRenameSectionW( info->queue, hinf, 0, field ) || !info->checked;
 }
 
 
@@ -1085,18 +1085,20 @@ BOOL WINAPI SetupInstallFilesFromInfSectionA( HINF hinf, HINF hlayout, HSPFILEQ 
 /***********************************************************************
  *            SetupInstallFilesFromInfSectionW   (SETUPAPI.@)
  */
-BOOL WINAPI SetupInstallFilesFromInfSectionW( HINF hinf, HINF hlayout, HSPFILEQ queue,
-                                              PCWSTR section, PCWSTR src_root, UINT flags )
+static BOOL queue_files_from_inf_section( HINF hinf, HINF hlayout, HSPFILEQ queue,
+                                          PCWSTR section, PCWSTR src_root, UINT flags, BOOL checked )
 {
-    struct files_callback_info info;
+    struct files_callback_info info = { queue, src_root, flags, hlayout, checked };
 
-    info.queue      = queue;
-    info.src_root   = src_root;
-    info.copy_flags = flags;
-    info.layout     = hlayout;
     return iterate_section_fields( hinf, section, L"CopyFiles", copy_files_callback, &info ) &&
            iterate_section_fields( hinf, section, L"DelFiles", delete_files_callback, &info ) &&
            iterate_section_fields( hinf, section, L"RenFiles", rename_files_callback, &info );
+}
+
+BOOL WINAPI SetupInstallFilesFromInfSectionW( HINF hinf, HINF hlayout, HSPFILEQ queue,
+                                              PCWSTR section, PCWSTR src_root, UINT flags )
+{
+    return queue_files_from_inf_section( hinf, hlayout, queue, section, src_root, flags, FALSE );
 }
 
 
@@ -1271,8 +1273,13 @@ static UINT CALLBACK refresh_file_callback( void *arg, UINT notification, UINT_P
     switch (notification)
     {
     case SPFILENOTIFY_NEEDMEDIA:
-        /* A second request before a successful copy means the same source
-         * resolution failed. This private path has no interactive media. */
+    {
+        const SOURCE_MEDIA_W *media = (const SOURCE_MEDIA_W *)param1;
+
+        TRACE( "Refresh media %s at %s, repeated %u\n", debugstr_w(media->SourceFile),
+               debugstr_w(media->SourcePath), info->resolving_media );
+        /* A repeated request means the queue did not resolve this media.
+         * This private path has no interactive media or retries. */
         if (info->resolving_media)
         {
             info->error = ERROR_FILE_NOT_FOUND;
@@ -1280,6 +1287,7 @@ static UINT CALLBACK refresh_file_callback( void *arg, UINT notification, UINT_P
         }
         info->resolving_media = TRUE;
         return FILEOP_DOIT;
+    }
     case SPFILENOTIFY_ENDCOPY:
         info->resolving_media = FALSE;
         break;
@@ -1301,20 +1309,37 @@ HRESULT WINAPI __wine_setupapi_refresh_base_files( HINF inf )
 {
     struct refresh_file_queue info = {0};
     INFCONTEXT context;
-    DWORD error;
-    BOOL result;
+    HSPFILEQ queue;
+    HRESULT hr;
 
     if (!SetupFindFirstLineW( inf, L"BaseInstall", L"CopyFiles", &context ) ||
         !SetupGetFieldCount( &context ))
         return HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
-    if (!(info.default_context = SetupInitDefaultQueueCallback( NULL ))) return E_OUTOFMEMORY;
+    if ((queue = SetupOpenFileQueue()) == INVALID_HANDLE_VALUE) return E_OUTOFMEMORY;
 
-    result = SetupInstallFromInfSectionW( NULL, inf, L"BaseInstall", SPINST_FILES, NULL,
-                                          NULL, SP_COPY_NEWER, refresh_file_callback, &info, NULL, NULL );
-    error = info.error ? info.error : GetLastError();
-    SetupTermDefaultQueueCallback( info.default_context );
-    if (!result || info.error) return HRESULT_FROM_WIN32( error ? error : ERROR_GEN_FAILURE );
-    return S_OK;
+    SetLastError( ERROR_SUCCESS );
+    if (!queue_files_from_inf_section( inf, NULL, queue, L"BaseInstall", NULL, SP_COPY_NEWER, TRUE ))
+    {
+        DWORD error = GetLastError();
+
+        hr = HRESULT_FROM_WIN32( error ? error : ERROR_GEN_FAILURE );
+    }
+    else if (!(info.default_context = SetupInitDefaultQueueCallback( NULL )))
+        hr = E_OUTOFMEMORY;
+    else
+    {
+        if (SetupCommitFileQueueW( NULL, queue, refresh_file_callback, &info ) && !info.error)
+            hr = S_OK;
+        else
+        {
+            DWORD error = info.error ? info.error : GetLastError();
+
+            hr = HRESULT_FROM_WIN32( error ? error : ERROR_GEN_FAILURE );
+        }
+        SetupTermDefaultQueueCallback( info.default_context );
+    }
+    SetupCloseFileQueue( queue );
+    return hr;
 }
 
 
