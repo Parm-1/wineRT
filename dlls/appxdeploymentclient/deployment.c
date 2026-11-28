@@ -2062,17 +2062,31 @@ static HRESULT check_package_publisher( const struct wine_package_data *data, PC
     return hr;
 }
 
+static HRESULT find_unique_certificate_extension( PCCERT_CONTEXT cert, const char *oid,
+                                                  PCERT_EXTENSION *extension )
+{
+    DWORD i;
+
+    *extension = NULL;
+    for (i = 0; i < cert->pCertInfo->cExtension; ++i)
+    {
+        if (strcmp( cert->pCertInfo->rgExtension[i].pszObjId, oid )) continue;
+        if (*extension) return CRYPT_E_ASN1_CORRUPT;
+        *extension = &cert->pCertInfo->rgExtension[i];
+    }
+    return S_OK;
+}
+
 static HRESULT check_certificate_eku( PCCERT_CONTEXT cert, BOOL leaf )
 {
     static const char any_enhanced_key_usage[] = "2.5.29.37.0";
-    PCERT_EXTENSION extension;
+    PCERT_EXTENSION extension = NULL;
     CERT_ENHKEY_USAGE *usage = NULL;
     DWORD size = 0, i;
     BOOL allowed = FALSE;
     HRESULT hr;
 
-    extension = CertFindExtension( szOID_ENHANCED_KEY_USAGE, cert->pCertInfo->cExtension,
-                                   cert->pCertInfo->rgExtension );
+    if (FAILED(hr = find_unique_certificate_extension( cert, szOID_ENHANCED_KEY_USAGE, &extension ))) return hr;
     if (!extension) return leaf ? CERT_E_WRONG_USAGE : S_OK;
     SetLastError( ERROR_SUCCESS );
     if (!CryptDecodeObjectEx( X509_ASN_ENCODING, X509_ENHANCED_KEY_USAGE, extension->Value.pbData,
@@ -2098,10 +2112,12 @@ static HRESULT check_certificate_eku( PCCERT_CONTEXT cert, BOOL leaf )
 
 static HRESULT check_package_leaf_constraints( PCCERT_CONTEXT signer )
 {
+    PCERT_EXTENSION extension;
     BYTE usage[2] = {0};
     HRESULT hr;
 
     if (FAILED(hr = check_certificate_eku( signer, TRUE ))) return hr;
+    if (FAILED(hr = find_unique_certificate_extension( signer, szOID_KEY_USAGE, &extension ))) return hr;
     SetLastError( ERROR_SUCCESS );
     if (!CertGetIntendedKeyUsage( X509_ASN_ENCODING, signer->pCertInfo, usage, sizeof(usage) ))
     {
