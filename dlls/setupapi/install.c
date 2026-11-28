@@ -1257,6 +1257,67 @@ BOOL WINAPI SetupInstallFromInfSectionW( HWND owner, HINF hinf, PCWSTR section, 
 }
 
 
+struct refresh_file_queue
+{
+    void *default_context;
+    DWORD error;
+    BOOL resolving_media;
+};
+
+static UINT CALLBACK refresh_file_callback( void *arg, UINT notification, UINT_PTR param1, UINT_PTR param2 )
+{
+    struct refresh_file_queue *info = arg;
+
+    switch (notification)
+    {
+    case SPFILENOTIFY_NEEDMEDIA:
+        /* A second request before a successful copy means the same source
+         * resolution failed. This private path has no interactive media. */
+        if (info->resolving_media)
+        {
+            info->error = ERROR_FILE_NOT_FOUND;
+            return FILEOP_ABORT;
+        }
+        info->resolving_media = TRUE;
+        return FILEOP_DOIT;
+    case SPFILENOTIFY_ENDCOPY:
+        info->resolving_media = FALSE;
+        break;
+    case SPFILENOTIFY_COPYERROR:
+    case SPFILENOTIFY_DELETEERROR:
+    case SPFILENOTIFY_RENAMEERROR:
+    {
+        const FILEPATHS_W *paths = (const FILEPATHS_W *)param1;
+
+        info->error = paths->Win32Error ? paths->Win32Error : ERROR_GEN_FAILURE;
+        return FILEOP_ABORT;
+    }
+    }
+    return SetupDefaultQueueCallbackW( info->default_context, notification, param1, param2 );
+}
+
+/* Internal amd64 refresh stage. Only BaseInstall file operations are covered. */
+HRESULT WINAPI __wine_setupapi_refresh_base_files( HINF inf )
+{
+    struct refresh_file_queue info = {0};
+    INFCONTEXT context;
+    DWORD error;
+    BOOL result;
+
+    if (!SetupFindFirstLineW( inf, L"BaseInstall", L"CopyFiles", &context ) ||
+        !SetupGetFieldCount( &context ))
+        return HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
+    if (!(info.default_context = SetupInitDefaultQueueCallback( NULL ))) return E_OUTOFMEMORY;
+
+    result = SetupInstallFromInfSectionW( NULL, inf, L"BaseInstall", SPINST_FILES, NULL,
+                                          NULL, SP_COPY_NEWER, refresh_file_callback, &info, NULL, NULL );
+    error = info.error ? info.error : GetLastError();
+    SetupTermDefaultQueueCallback( info.default_context );
+    if (!result || info.error) return HRESULT_FROM_WIN32( error ? error : ERROR_GEN_FAILURE );
+    return S_OK;
+}
+
+
 /***********************************************************************
  *		InstallHinfSectionW  (SETUPAPI.@)
  *
