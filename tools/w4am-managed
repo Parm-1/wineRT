@@ -205,11 +205,15 @@ def sync_generation(root):
         sync_directory(directory)
 
 
-def write_record(path, value):
+def write_bytes(path, data):
     with path.open("xb") as stream:
-        stream.write(encode(value))
+        stream.write(data)
         stream.flush()
         os.fsync(stream.fileno())
+
+
+def write_record(path, value):
+    write_bytes(path, encode(value))
 
 
 def verify_controller():
@@ -369,6 +373,15 @@ def active_generation(root, raw, release, *, failed_stage=None):
         ready = json.loads(read_regular(generation / "ready.json", os.getuid()))
         if ready != {"format": FORMAT, "pair": pair}:
             raise ManagedError("Active route lacks its matching ready record")
+        # Prefixes created before release receipts keep the same route format.
+        # A receipt is checked against installed bytes, never used as authority here.
+        try:
+            saved_release = read_regular(generation / "release.json", os.getuid(), size=len(raw) + 1)
+        except FileNotFoundError:
+            pass
+        else:
+            if saved_release != raw:
+                raise ManagedError("Active profile has a mismatched release receipt")
         verify_runtime(generation / "runtime", release, os.getuid())
         verify_profile(generation)
         require_directory(generation / "home", os.getuid(), private=True)
@@ -440,6 +453,7 @@ def prepare(root, raw, release, count):
         if installed_release()[0] != raw:
             raise ManagedError("Installed release changed during preparation; retry after packaging is complete")
         pair = pair_record(generation.name, raw, release)
+        write_bytes(generation / "release.json", raw)
         write_record(generation / "ready.json", {"format": FORMAT, "pair": pair})
         sync_generation(generation)
         sync_directory(root)
