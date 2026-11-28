@@ -82,7 +82,7 @@ struct manifest
     struct rb_tree ignored_namespaces;
     UINT32 application_count, dependency_count, family_count;
     size_t family_capacity;
-    BOOL framework, applications_present, capabilities_present, phone_identity_present;
+    BOOL framework, applications_present, capabilities_present, dependencies_present, phone_identity_present;
     BOOL equivalent_application_ids, deployment_applicability;
 };
 
@@ -907,7 +907,13 @@ static HRESULT read_element( IXmlReader *reader, struct manifest *manifest,
             *section = SECTION_APPLICATIONS;
         }
         else if (xml_string_equal( name, name_len, L"Capabilities" )) manifest->capabilities_present = TRUE;
-        else if (xml_string_equal( name, name_len, L"Dependencies" )) *section = SECTION_DEPENDENCIES;
+        else if (xml_string_equal( name, name_len, L"Dependencies" ))
+        {
+            if (manifest->deployment_applicability && manifest->dependencies_present)
+                return APPX_E_INVALID_MANIFEST;
+            manifest->dependencies_present = TRUE;
+            *section = SECTION_DEPENDENCIES;
+        }
         else if (xml_string_equal( name, name_len, L"Properties" )) *section = SECTION_PROPERTIES;
         else if (xml_string_equal( name, name_len, L"Extensions" ))
         {
