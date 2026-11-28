@@ -4140,6 +4140,59 @@ DECL_HANDLER(execute_appx_install_transaction)
     set_error( status );
 }
 
+DECL_HANDLER(move_appx_stage)
+{
+    struct wine_appx_recovery_view comparison;
+    struct registry_value_change catalog = {0};
+    struct save_branch_info *branch;
+    data_size_t size = get_req_data_size();
+    char leaf[APPX_INSTALL_LEAF_MAX + 1];
+    unsigned char nonce[16];
+    struct key *legacy, *parent;
+    unsigned int depth;
+    NTSTATUS status;
+    int index;
+
+    reply->cookie = APPX_STAGE_REPLY_COOKIE;
+    reply->movement = APPX_STAGE_NO_MOVE;
+    if (get_reply_max_size() || req->operation > APPX_STAGE_QUARANTINE || !req->target || !req->stage ||
+        !req->file_id || size > APPX_RECOVERY_MAX_BYTES ||
+        !wine_appx_recovery_decode( get_req_data(), size, &comparison ))
+    {
+        set_error( STATUS_INVALID_PARAMETER );
+        return;
+    }
+    if (!(branch = get_appx_file_branch( req->user ))) return;
+    if (!branch->checked_admitted || branch->load_incomplete ||
+        (branch->appx_record.state != APPX_HIVE_LEGACY && branch->appx_record.state != APPX_HIVE_ADOPTED))
+    {
+        set_error( STATUS_NOT_SUPPORTED );
+        return;
+    }
+    if ((status = find_appx_child( branch->key, appx_recovery_key_name, &legacy )))
+    {
+        set_error( status );
+        return;
+    }
+    if (branch->sync_pending || branch->appx_record.size || branch->appx_record.install_pending ||
+        (legacy && find_value( legacy, appx_prepared, &index )))
+    {
+        set_error( STATUS_RETRY );
+        return;
+    }
+    if ((status = get_appx_install_leaf( &comparison, leaf )) ||
+        (status = check_appx_install_catalog_empty( branch->key )) ||
+        (status = compare_appx_file_catalog( branch->key, &comparison, &catalog, &parent, &depth )))
+    {
+        set_error( status );
+        return;
+    }
+    memcpy( nonce, &req->nonce_lo, sizeof(req->nonce_lo) );
+    memcpy( nonce + sizeof(req->nonce_lo), &req->nonce_hi, sizeof(req->nonce_hi) );
+    reply->movement = move_package_stage( req->target, req->stage, leaf, req->file_id, nonce,
+                                          req->operation == APPX_STAGE_CLAIM );
+}
+
 struct appx_file_batch_edit
 {
     struct wine_appx_recovery_view comparison;

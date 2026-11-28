@@ -6476,6 +6476,34 @@ struct execute_appx_install_transaction_reply
 #define APPX_INSTALL_ABORT   2
 
 
+struct move_appx_stage_request
+{
+    struct request_header __header;
+    obj_handle_t        user;
+    file_pos_t          file_id;
+    file_pos_t          nonce_lo;
+    file_pos_t          nonce_hi;
+    obj_handle_t        target;
+    obj_handle_t        stage;
+    unsigned int        operation;
+    /* VARARG(data,appx_recovery); */
+    char __pad_52[4];
+};
+struct move_appx_stage_reply
+{
+    struct reply_header __header;
+    unsigned int        cookie;
+    unsigned int        movement;
+};
+
+#define APPX_STAGE_CLAIM          0
+#define APPX_STAGE_QUARANTINE     1
+#define APPX_STAGE_NO_MOVE        0
+#define APPX_STAGE_MOVED_UNSYNCED 1
+#define APPX_STAGE_MOVED_SYNCED   2
+#define APPX_STAGE_REPLY_COOKIE   0x316d7341u
+
+
 enum request
 {
     REQ_new_process,
@@ -6796,6 +6824,7 @@ enum request
     REQ_rollback_appx_file_transaction,
     REQ_describe_appx_file_transaction,
     REQ_execute_appx_install_transaction,
+    REQ_move_appx_stage,
     REQ_NB_REQUESTS
 };
 
@@ -7121,6 +7150,7 @@ union generic_request
     struct rollback_appx_file_transaction_request rollback_appx_file_transaction_request;
     struct describe_appx_file_transaction_request describe_appx_file_transaction_request;
     struct execute_appx_install_transaction_request execute_appx_install_transaction_request;
+    struct move_appx_stage_request move_appx_stage_request;
 };
 union generic_reply
 {
@@ -7444,8 +7474,9 @@ union generic_reply
     struct rollback_appx_file_transaction_reply rollback_appx_file_transaction_reply;
     struct describe_appx_file_transaction_reply describe_appx_file_transaction_reply;
     struct execute_appx_install_transaction_reply execute_appx_install_transaction_reply;
+    struct move_appx_stage_reply move_appx_stage_reply;
 };
 
-#define SERVER_PROTOCOL_VERSION 990
+#define SERVER_PROTOCOL_VERSION 991
 
 #endif /* __WINE_WINE_SERVER_PROTOCOL_H */

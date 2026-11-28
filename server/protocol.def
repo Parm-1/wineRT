@@ -4510,3 +4510,25 @@ struct appx_reopen_entry
 #define APPX_INSTALL_PREPARE 0
 #define APPX_INSTALL_COMMIT  1
 #define APPX_INSTALL_ABORT   2
+
+/* Publish a new empty staging directory or move an owned stage aside. */
+@REQ(move_appx_stage)
+    obj_handle_t        user;
+    file_pos_t          file_id;
+    file_pos_t          nonce_lo;        /* determines the reserved sibling name */
+    file_pos_t          nonce_hi;
+    obj_handle_t        target;         /* final WindowsApps parent */
+    obj_handle_t        stage;          /* private staging parent */
+    unsigned int        operation;      /* APPX_STAGE_CLAIM or APPX_STAGE_QUARANTINE */
+    VARARG(data,appx_recovery);         /* absent-to-present catalog comparison */
+@REPLY
+    unsigned int        cookie;
+    unsigned int        movement;
+@END
+
+#define APPX_STAGE_CLAIM          0
+#define APPX_STAGE_QUARANTINE     1
+#define APPX_STAGE_NO_MOVE        0
+#define APPX_STAGE_MOVED_UNSYNCED 1
+#define APPX_STAGE_MOVED_SYNCED   2
+#define APPX_STAGE_REPLY_COOKIE   0x316d7341u
