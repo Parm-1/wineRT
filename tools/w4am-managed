@@ -352,7 +352,7 @@ def read_routing_record(path):
     return raw
 
 
-def verify_generation_records(generation, pair, raw, *, canonical=False):
+def verify_generation_records(generation, pair, raw, *, canonical=False, require_receipt=False):
     expected = {"format": FORMAT, "pair": pair}
     ready = read_routing_record(generation / "ready.json")
     if (ready != encode(expected) if canonical else json.loads(ready) != expected):
@@ -361,6 +361,8 @@ def verify_generation_records(generation, pair, raw, *, canonical=False):
     try:
         saved_release = read_regular(generation / "release.json", os.getuid(), size=len(raw) + 1)
     except FileNotFoundError:
+        if require_receipt:
+            raise ManagedError("Migrated generation lacks its release receipt") from None
         return
     if saved_release != raw:
         raise ManagedError("Active profile has a mismatched release receipt")
@@ -376,6 +378,14 @@ def verify_predecessor(root, route_raw, active):
     if ({path.name for path in root.iterdir()} != {"route.json", name}
             or route_raw != encode({"format": FORMAT, "active": active, "rollback": None})):
         return None
+    return verify_predecessor_pair(root, active)
+
+
+def verify_predecessor_pair(root, active):
+    name = generation_name(active.get("generation"))
+    digest = active.get("release_sha256")
+    if not isinstance(digest, str) or digest not in PREDECESSOR_RELEASES:
+        raise ManagedError("Unknown managed predecessor release")
     generation = root / name
     require_directory(generation, os.getuid(), private=True)
     entries = {path.name for path in generation.iterdir()}
@@ -435,8 +445,6 @@ def active_generation(root, raw, release, *, failed_stage=None):
             raise ManagedError("Unrecognized managed route. Preserve it for recovery.")
         name = generation_name(active.get("generation"))
         pair = pair_record(name, raw, release)
-        if active != pair and verify_predecessor(root, route_raw, active) is not None:
-            raise ManagedError("Recognized predecessor profile. Automatic migration is unavailable.")
         if (record != {"format": FORMAT, "active": pair, "rollback": None}
                 or (stage and stage != name) or names - {route.name, name, pending.name}):
             raise ManagedError("Unknown route or different installed release; preserve the profile for recovery")
@@ -657,6 +665,189 @@ def prepare(root, raw, release, count):
         raise
 
 
+def migration_paths(root, name):
+    # The durable intent binds the old route. Its second link enrolls the stage's inode.
+    return root / "migrating-v1", root / "migration-owner-v1", root / f".{name}.route"
+
+
+def migration_link(path):
+    info = path.lstat()
+    if not stat.S_ISLNK(info.st_mode) or info.st_uid != os.getuid():
+        raise ManagedError("Unrecognized migration marker. Preserve the profiles for recovery.")
+    return os.readlink(path)
+
+
+def old_route(pair):
+    return encode({"format": FORMAT, "active": pair, "rollback": None})
+
+
+def verify_closed_predecessor(generation, count):
+    if count.read_text().strip() != "1":
+        raise ManagedError("Managed profile update requires a closed Wine session")
+    # Keep the normal post-activation wait open-ended. Only this check of a
+    # predecessor that should already be closed has a timeout.
+    try:
+        result = subprocess.run([generation / "runtime/bin/wineserver", "-w"],
+                                cwd=generation, env=wine_env(generation, {}),
+                                stderr=subprocess.PIPE, check=True, timeout=5)
+    except subprocess.TimeoutExpired as error:
+        raise ManagedError("The previous Wine session is still open") from error
+    if result.stderr or count.read_text().strip() != "1":
+        raise ManagedError("Could not confirm that the previous Wine session is closed")
+
+
+def open_migrated(root, raw, release, route_raw, record, *, markers=()):
+    active, rollback = record.get("active"), record.get("rollback")
+    if not isinstance(active, dict) or not isinstance(rollback, dict):
+        raise ManagedError("Unrecognized migrated route")
+    name = generation_name(active.get("generation"))
+    old_name = generation_name(rollback.get("generation"))
+    digest = rollback.get("release_sha256")
+    inventory_digest = rollback.get("inventory_sha256")
+    if (old_name == name or not isinstance(digest, str) or digest not in PREDECESSOR_RELEASES
+            or not isinstance(inventory_digest, str) or not re.fullmatch("[0-9a-f]{64}", inventory_digest)
+            or set(rollback) != {"generation", "release_sha256", "inventory_sha256"}
+            or ({path.name for path in root.iterdir()} - set(markers)) != {"route.json", name, old_name}
+            or active != pair_record(name, raw, release)
+            or route_raw != encode({"format": FORMAT, "active": active, "rollback": rollback})):
+        raise ManagedError("Migrated route needs its matching package and retained profile")
+    if any(Path(p).is_relative_to(root) for p in mount_points()):
+        raise ManagedError("Mount inside migrated profile. Preserve it for recovery.")
+    require_directory(root / old_name, os.getuid(), private=True)
+    generation = root / name
+    require_directory(generation, os.getuid(), private=True)
+    verify_generation_records(generation, active, raw, canonical=True, require_receipt=True)
+    verify_runtime(generation / "runtime", release, os.getuid())
+    verify_profile(generation)
+    require_directory(generation / "home", os.getuid(), private=True)
+    return generation
+
+
+def recover_migration(root, raw, release, count):
+    pending = root / "migrating-v1"
+    if not os.path.lexists(pending):
+        return
+    if count.read_text().strip() != "1" or any(Path(p).is_relative_to(root) for p in mount_points()):
+        raise ManagedError("Could not recover an in-use or mounted profile update")
+    digest, separator, stage_name = migration_link(pending).partition(":")
+    if not separator or not re.fullmatch("[0-9a-f]{64}", digest):
+        raise ManagedError("Unrecognized migration intent")
+    stage = root / generation_name(stage_name)
+    _, owner, replacement = migration_paths(root, stage.name)
+    route_raw = read_routing_record(root / "route.json")
+    record = json.loads(route_raw)
+    if not isinstance(record, dict) or not isinstance(record.get("active"), dict):
+        raise ManagedError("Unrecognized route during migration recovery")
+    if record.get("rollback") is not None:
+        generation = open_migrated(root, raw, release, route_raw, record,
+                                   markers={pending.name, owner.name})
+        rollback = record["rollback"]
+        if generation != stage or sha256(old_route(rollback)) != digest:
+            raise ManagedError("Published route does not match the migration intent")
+        verify_predecessor_pair(root, rollback)
+        if os.path.lexists(owner):
+            info = generation.lstat()
+            if migration_link(owner) != f"{info.st_dev}:{info.st_ino}":
+                raise ManagedError("Published generation does not match the migration intent")
+    else:
+        active = record["active"]
+        old_name = generation_name(active.get("generation"))
+        if (stage.name == old_name or sha256(route_raw) != digest or route_raw != old_route(active)
+                or {path.name for path in root.iterdir()} - {
+                    "route.json", old_name, pending.name, owner.name, stage.name, replacement.name}):
+            raise ManagedError("Retained route does not match the migration intent")
+        verify_predecessor_pair(root, active)
+        identity = migration_link(owner) if os.path.lexists(owner) else None
+        if identity is not None and not re.fullmatch("[0-9]+:[0-9]+", identity):
+            raise ManagedError("Unrecognized staged owner. Preserve it for recovery.")
+        if os.path.lexists(replacement):
+            if identity is None:
+                raise ManagedError("Unexpected replacement route without a staged owner")
+            read_routing_record(replacement)
+        if os.path.lexists(stage):
+            info = require_directory(stage, os.getuid(), private=True)
+            if identity is None:
+                # A crash between mkdir and enrolling the inode can leave
+                # only an empty directory. Never recursively remove it.
+                stage.rmdir()
+            elif identity == f"{info.st_dev}:{info.st_ino}" and shutil.rmtree.avoids_symlink_attacks:
+                shutil.rmtree(stage)
+            else:
+                raise ManagedError("Unrecognized staged generation. Preserve it for recovery.")
+        if os.path.lexists(replacement):
+            replacement.unlink()
+    # Persist resolution of the intent before clearing the markers. If a
+    # commit rename was visible but not yet durable, this sync seals it.
+    sync_directory(root)
+    if os.path.lexists(owner):
+        owner.unlink()
+    pending.unlink()
+    sync_directory(root)
+
+
+def migrate_generation(root, raw, release, count, route_raw, old_pair, predecessor):
+    verify_runtime(INSTALLED, release, 0, installed=True)
+    verify_closed_predecessor(predecessor, count)
+    stage = root / f"generation-{uuid.uuid4().hex}"
+    pending, owner, replacement = migration_paths(root, stage.name)
+    if os.path.lexists(stage):
+        raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), stage)
+    pending.symlink_to(f"{sha256(route_raw)}:{stage.name}")
+    try:
+        sync_directory(root)
+        stage.mkdir(mode=0o700)
+        identity = stage.lstat()
+        owner.symlink_to(f"{identity.st_dev}:{identity.st_ino}")
+        sync_directory(root)
+        clone_profile(predecessor, stage)
+        copy_runtime(release, stage / "runtime")
+        verify_runtime(stage / "runtime", release, os.getuid())
+        if installed_release()[0] != raw:
+            raise ManagedError("Installed release changed during migration staging")
+        refresh_migration_stage(predecessor, stage, count)
+        verify_closed_predecessor(predecessor, count)
+        verify_profile(stage)
+        verify_runtime(INSTALLED, release, 0, installed=True)
+        if installed_release()[0] != raw or read_routing_record(root / "route.json") != route_raw:
+            raise ManagedError("Release or retained route changed before migration publication")
+        pair = pair_record(stage.name, raw, release)
+        write_bytes(stage / "release.json", raw)
+        write_record(stage / "ready.json", {"format": FORMAT, "pair": pair})
+        sync_generation(stage)
+        write_record(replacement, {"format": FORMAT, "active": pair, "rollback": old_pair})
+        sync_directory(root)
+        os.replace(replacement, root / "route.json")
+        sync_directory(root)
+        owner.unlink()
+        pending.unlink()
+        sync_directory(root)
+    except Exception:
+        try:
+            recover_migration(root, raw, release, count)
+        except (OSError, ValueError) as error:
+            print(f"Deferred managed migration recovery: {error}", file=sys.stderr)
+        raise
+    print(f"Activated migrated pair {stage.name}. The previous generation is retained.", flush=True)
+    return stage
+
+
+def select_generation(root, raw, release, count):
+    recover_migration(root, raw, release, count)
+    route = root / "route.json"
+    if os.path.lexists(route):
+        route_raw = read_routing_record(route)
+        record = json.loads(route_raw)
+        if isinstance(record, dict):
+            if record.get("rollback") is not None:
+                return open_migrated(root, raw, release, route_raw, record)
+            active = record.get("active")
+            if isinstance(active, dict) and active.get("release_sha256") != sha256(raw):
+                predecessor = verify_predecessor(root, route_raw, active)
+                if predecessor is not None:
+                    return migrate_generation(root, raw, release, count, route_raw, active, predecessor[0])
+    return active_generation(root, raw, release)
+
+
 def service(data, desktop, args):
     count = verify_controller()
     if not data.is_absolute() or set(desktop) - set(DESKTOP_ENV):
@@ -672,7 +863,7 @@ def service(data, desktop, args):
         root.mkdir(mode=0o700)
     require_directory(root, os.getuid(), private=True)
     sync_directory(data)
-    generation = active_generation(root, raw, release)
+    generation = select_generation(root, raw, release, count)
     if generation is None:
         generation = prepare(root, raw, release, count)
     env = wine_env(generation, desktop)
