@@ -5,3 +5,4 @@
 @ stdcall -private __wine_create_appx_deployment_reader(ptr ptr ptr)
 @ stdcall -private __wine_create_appx_deployment_reader_v2(ptr ptr ptr ptr)
 @ stdcall -private __wine_create_appx_deployment_reader_v3(ptr ptr ptr ptr ptr ptr ptr)
+@ stdcall -private __wine_visit_appx_deployment_payloads(ptr long ptr ptr)

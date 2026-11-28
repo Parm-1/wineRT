@@ -1616,6 +1616,7 @@ void appx_package_view_clear(struct appx_package_view *view)
     free((void *)view->manifest.data);
     free(view->signature.media_type);
     free((void *)view->signature.data);
+    free_inventory(view->parts, view->part_count);
 }
 
 HRESULT appx_archive_get_package_footprints(const struct appx_archive *archive, UINT limit,
@@ -1646,9 +1647,17 @@ HRESULT appx_archive_get_package_footprints(const struct appx_archive *archive, 
             free(code_integrity);
         }
     }
-    free_inventory(parts, archive->count);
-    if (FAILED(hr)) appx_package_view_clear(&view);
-    else *out = view;
+    if (FAILED(hr))
+    {
+        free_inventory(parts, archive->count);
+        appx_package_view_clear(&view);
+    }
+    else
+    {
+        view.parts = parts;
+        view.part_count = archive->count;
+        *out = view;
+    }
     return hr;
 }
 

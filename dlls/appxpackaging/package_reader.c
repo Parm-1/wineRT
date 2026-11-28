@@ -150,6 +150,30 @@ void appx_package_reader_adopt_archive(IAppxPackageReader *iface, struct appx_ar
     *archive = (struct appx_archive){0};
 }
 
+HRESULT appx_package_reader_visit_payloads(IAppxPackageReader *iface, SIZE_T entry_limit,
+        wine_appx_deployment_payload_callback *callback, void *context)
+{
+    struct package_reader *reader;
+    SIZE_T i, size;
+    BYTE *data;
+    HRESULT hr;
+
+    if (!iface || iface->lpVtbl != &reader_vtbl || !callback || !entry_limit) return E_INVALIDARG;
+    reader = impl_from_IAppxPackageReader(iface);
+    if (!reader->archive.catalogue || reader->view.part_count != reader->archive.count) return E_UNEXPECTED;
+    for (i = 0; i < reader->view.part_count; ++i)
+    {
+        const struct appx_opc_member *part = reader->view.parts + i;
+
+        if (part->role != PART_PAYLOAD) continue;
+        if (FAILED(hr = appx_archive_read_member(&reader->archive, i, entry_limit, &data, &size))) return hr;
+        hr = callback(part->name, part->media_type, data, size, context);
+        free(data);
+        if (FAILED(hr)) return hr;
+    }
+    return S_OK;
+}
+
 HRESULT appx_package_reader_create(unixlib_handle_t unixlib, IStream *input, IAppxPackageReader **out)
 {
     struct appx_archive archive;
