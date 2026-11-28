@@ -4330,11 +4330,16 @@ static NTSTATUS open_confined_file( HANDLE *handle, ACCESS_MASK access, OBJECT_A
     static const WCHAR invalid_chars[] = { INVALID_NT_CHARS, '/', ':', 0 };
     const WCHAR *name = attr->ObjectName->Buffer;
     const WCHAR *end = name + attr->ObjectName->Length / sizeof(WCHAR);
+    const WCHAR *part;
     char resolved[PATH_MAX], match[MAX_DIR_ENTRY_LEN + 3] = ".";
     enum server_fd_type type;
+    unsigned int depth = 1;
     int root, dir, needs_close;
     size_t used = 0;
     NTSTATUS status;
+
+    for (part = name; part < end; ++part)
+        if (*part == '\\' && ++depth > WINE_CONFINED_PATH_MAX_COMPONENTS) return STATUS_NAME_TOO_LONG;
 
     if ((status = server_get_unix_fd( attr->RootDirectory, FILE_TRAVERSE, &root, &needs_close, &type, NULL )))
         return status;

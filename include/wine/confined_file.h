@@ -18,6 +18,8 @@
 /* Private NtOpenFile option. Only existing, read-only opens relative to a
  * held directory are supported. Keep the ordinary file lookup unchanged. */
 #define FILE_OPEN_WINE_CONFINED 0x80000000
+/* Match the deployment locator's component limit without coupling opens to it. */
+#define WINE_CONFINED_PATH_MAX_COMPONENTS 64
 
 static inline BOOL valid_confined_file_open( unsigned int access, unsigned int disposition, unsigned int options )
 {
