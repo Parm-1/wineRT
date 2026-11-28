@@ -340,6 +340,109 @@ static void test_deflated_payloads(wine_create_appx_deployment_reader_v3 *create
     IStream_Release(stream);
 }
 
+static void test_authentication_evidence(wine_create_appx_deployment_reader_v4 *create,
+                                         wine_free_appx_authentication_evidence *free_evidence)
+{
+    struct wine_appx_authentication_evidence *evidence = NULL;
+    struct preflight preflight = {0};
+    IAppxPackageReader *package = NULL;
+    IAppxBundleReader *bundle = NULL;
+    PCCERT_CONTEXT stored = NULL;
+    IStream *stream, *snapshot = NULL;
+    BYTE *bytes;
+    DWORD size;
+    HRESULT hr;
+
+    if (!create || !free_evidence)
+    {
+        win_skip("Private deployment reader v4 is unavailable.\n");
+        return;
+    }
+    if (!(bytes = read_fixture(L"deployment-deflate-fixture.appx", &size)))
+    {
+        win_skip("Supply deployment-deflate-fixture.appx beside the test working directory.\n");
+        return;
+    }
+    stream = SHCreateMemStream(bytes, size);
+    free(bytes);
+    ok(!!stream, "Could not create authentication evidence stream.\n");
+    if (!stream) return;
+    hr = create(stream, observe_preflight, &preflight, &package, &bundle, &evidence, &snapshot);
+    ok(hr == S_OK && package && !bundle && evidence && snapshot,
+       "Evidence reader returned %#lx, %p, %p, %p, %p.\n", hr, package, bundle, evidence, snapshot);
+    IStream_Release(stream);
+    if (FAILED(hr) || !package || !evidence || !snapshot)
+    {
+        if (snapshot) IStream_Release(snapshot);
+        if (package) IAppxPackageReader_Release(package);
+        if (evidence) free_evidence(evidence);
+        return;
+    }
+    ok(evidence->signer && evidence->message_store, "Evidence omitted primary certificate material.\n");
+    ok(!evidence->timestamp && !evidence->timestamp_signer && !evidence->timestamp_store,
+       "Non-timestamped fixture returned timestamp material %p, %p, %p.\n",
+       evidence->timestamp, evidence->timestamp_signer, evidence->timestamp_store);
+    IStream_Release(snapshot);
+    IAppxPackageReader_Release(package);
+    if (evidence->signer && evidence->message_store)
+    {
+        stored = CertFindCertificateInStore(evidence->message_store,
+                X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, 0, CERT_FIND_EXISTING, evidence->signer, NULL);
+        ok(!!stored, "Primary signer was not retained in the message store, error %lu.\n", GetLastError());
+        if (stored)
+        {
+            ok(stored->cbCertEncoded == evidence->signer->cbCertEncoded &&
+               !memcmp(stored->pbCertEncoded, evidence->signer->pbCertEncoded, stored->cbCertEncoded),
+               "Message store returned a different primary signer.\n");
+            CertFreeCertificateContext(stored);
+        }
+    }
+    free_evidence(evidence);
+}
+
+static void test_timestamp_evidence(wine_create_appx_deployment_reader_v4 *create,
+                                    wine_free_appx_authentication_evidence *free_evidence)
+{
+    struct wine_appx_authentication_evidence *evidence = NULL;
+    struct preflight preflight = {0};
+    IAppxPackageReader *package = NULL;
+    IAppxBundleReader *bundle = NULL;
+    IStream *stream, *snapshot = NULL;
+    BYTE *bytes;
+    DWORD size;
+    HRESULT hr;
+
+    if (!create || !free_evidence) return;
+    if (!(bytes = read_fixture(L"deployment-timestamp-fixture.appx", &size)))
+    {
+        win_skip("Supply deployment-timestamp-fixture.appx beside the test working directory.\n");
+        return;
+    }
+    stream = SHCreateMemStream(bytes, size);
+    free(bytes);
+    ok(!!stream, "Could not create timestamp evidence stream.\n");
+    if (!stream) return;
+    hr = create(stream, observe_preflight, &preflight, &package, &bundle, &evidence, &snapshot);
+    ok(hr == S_OK && package && !bundle && evidence && snapshot,
+       "Timestamp evidence returned %#lx, %p, %p, %p, %p.\n", hr, package, bundle, evidence, snapshot);
+    if (SUCCEEDED(hr) && evidence)
+    {
+        ok(evidence->signer && evidence->message_store, "Timestamp evidence omitted primary material.\n");
+        ok(evidence->timestamp && evidence->timestamp_signer && evidence->timestamp_store,
+           "Timestamp evidence omitted verified material %p, %p, %p.\n",
+           evidence->timestamp, evidence->timestamp_signer, evidence->timestamp_store);
+        if (evidence->timestamp)
+            ok(evidence->timestamp->pTimeStamp &&
+               (evidence->timestamp->pTimeStamp->ftTime.dwLowDateTime ||
+                evidence->timestamp->pTimeStamp->ftTime.dwHighDateTime),
+               "Timestamp evidence returned no authenticated time.\n");
+    }
+    if (snapshot) IStream_Release(snapshot);
+    if (package) IAppxPackageReader_Release(package);
+    if (evidence) free_evidence(evidence);
+    IStream_Release(stream);
+}
+
 static void test_bundle_child_identity(wine_create_appx_deployment_reader_v3 *create)
 {
     static const struct
@@ -411,6 +514,8 @@ static void test_bundle_child_identity(wine_create_appx_deployment_reader_v3 *cr
 START_TEST(deployment)
 {
     wine_create_appx_deployment_reader_v3 *create;
+    wine_create_appx_deployment_reader_v4 *create_v4;
+    wine_free_appx_authentication_evidence *free_evidence;
     wine_visit_appx_deployment_payloads *visit;
     HRESULT (WINAPI *can_unload)(void);
     HMODULE module;
@@ -421,12 +526,16 @@ START_TEST(deployment)
         return;
     }
     create = (void *)GetProcAddress(module, "__wine_create_appx_deployment_reader_v3");
+    create_v4 = (void *)GetProcAddress(module, "__wine_create_appx_deployment_reader_v4");
+    free_evidence = (void *)GetProcAddress(module, "__wine_free_appx_authentication_evidence");
     visit = (void *)GetProcAddress(module, "__wine_visit_appx_deployment_payloads");
     can_unload = (void *)GetProcAddress(module, "DllCanUnloadNow");
     if (create && can_unload)
     {
         test_snapshot(create, visit, can_unload);
         test_deflated_payloads(create, visit);
+        test_authentication_evidence(create_v4, free_evidence);
+        test_timestamp_evidence(create_v4, free_evidence);
         test_bundle_child_identity(create);
     }
     else win_skip("Private deployment reader v3 is unavailable.\n");

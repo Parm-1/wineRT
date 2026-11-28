@@ -482,20 +482,63 @@ done:
     return hr;
 }
 
-HRESULT appx_archive_authenticate(const struct appx_archive *archive, enum appx_archive_kind kind,
-                                  PCCERT_CONTEXT *signer)
+void appx_authentication_evidence_free(struct wine_appx_authentication_evidence *evidence)
+{
+    if (!evidence) return;
+    CertFreeCertificateContext(evidence->timestamp_signer);
+    if (evidence->timestamp_store) CertCloseStore(evidence->timestamp_store, 0);
+    if (evidence->timestamp) CryptMemFree(evidence->timestamp);
+    CertFreeCertificateContext(evidence->signer);
+    if (evidence->message_store) CertCloseStore(evidence->message_store, 0);
+    free(evidence);
+}
+
+static HRESULT check_timestamp(const CMSG_SIGNER_INFO *info,
+                               struct wine_appx_authentication_evidence *evidence)
+{
+    static const char timestamp_oid[] = "1.3.6.1.4.1.311.3.3.1";
+    const CRYPT_ATTRIBUTE *timestamp = NULL;
+    DWORD i;
+
+    for (i = 0; i < info->UnauthAttrs.cAttr; ++i)
+    {
+        const CRYPT_ATTRIBUTE *attr = info->UnauthAttrs.rgAttr + i;
+
+        if (!attr->pszObjId || !*attr->pszObjId) return TRUST_E_BAD_DIGEST;
+        if (strcmp(attr->pszObjId, timestamp_oid)) continue;
+        if (timestamp || attr->cValue != 1) return TRUST_E_TIME_STAMP;
+        timestamp = attr;
+    }
+    if (!timestamp) return S_OK;
+    SetLastError(ERROR_SUCCESS);
+    if (!CryptVerifyTimeStampSignature(timestamp->rgValue[0].pbData, timestamp->rgValue[0].cbData,
+                                       info->EncryptedHash.pbData, info->EncryptedHash.cbData,
+                                       evidence->message_store, &evidence->timestamp,
+                                       &evidence->timestamp_signer, &evidence->timestamp_store))
+        return crypt_error(TRUST_E_TIME_STAMP);
+    if (!evidence->timestamp || !evidence->timestamp_signer || !evidence->timestamp_store)
+        return E_UNEXPECTED;
+    TRACE("RFC 3161 timestamp verification passed.\n");
+    return S_OK;
+}
+
+static HRESULT authenticate_archive(const struct appx_archive *archive, enum appx_archive_kind kind,
+                                    PCCERT_CONTEXT *signer,
+                                    struct wine_appx_authentication_evidence **ret_evidence)
 {
     static const BYTE header[] = {'P','K','C','X'};
     CMSG_SIGNER_INFO *info = NULL;
     struct appx_digests digests;
     HCRYPTMSG message = NULL;
     PCCERT_CONTEXT cert = NULL;
+    struct wine_appx_authentication_evidence *evidence = NULL;
     BYTE *signature = NULL;
     SIZE_T signature_size;
     DWORD count, size;
     HRESULT hr;
 
-    *signer = NULL;
+    if (signer) *signer = NULL;
+    if (ret_evidence) *ret_evidence = NULL;
     hr = appx_archive_read_package_part(archive, PART_SIGNATURE, MAX_BUNDLE_MANIFEST_SIZE,
                                         &signature, &signature_size, NULL);
     if (hr == APPX_E_MISSING_REQUIRED_FILE) return TRUST_E_NOSIGNATURE;
@@ -561,12 +604,48 @@ HRESULT appx_archive_authenticate(const struct appx_archive *archive, enum appx_
         goto done;
     }
     TRACE("archive authentication passed.\n");
-    *signer = cert;
-    cert = NULL;
+    if (ret_evidence)
+    {
+        if (!(evidence = calloc(1, sizeof(*evidence))))
+        {
+            hr = E_OUTOFMEMORY;
+            goto done;
+        }
+        evidence->signer = cert;
+        cert = NULL;
+        SetLastError(ERROR_SUCCESS);
+        if (!(evidence->message_store = CertOpenStore(CERT_STORE_PROV_MSG,
+                X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, 0, 0, message)))
+        {
+            hr = crypt_error(E_FAIL);
+            goto done;
+        }
+        if (FAILED(hr = check_timestamp(info, evidence))) goto done;
+        *ret_evidence = evidence;
+        evidence = NULL;
+    }
+    else
+    {
+        *signer = cert;
+        cert = NULL;
+    }
 done:
+    appx_authentication_evidence_free(evidence);
     CertFreeCertificateContext(cert);
     free(info);
     if (message) CryptMsgClose(message);
     free(signature);
     return hr;
+}
+
+HRESULT appx_archive_authenticate(const struct appx_archive *archive, enum appx_archive_kind kind,
+                                  PCCERT_CONTEXT *signer)
+{
+    return authenticate_archive(archive, kind, signer, NULL);
+}
+
+HRESULT appx_archive_authenticate_evidence(const struct appx_archive *archive, enum appx_archive_kind kind,
+                                           struct wine_appx_authentication_evidence **evidence)
+{
+    return authenticate_archive(archive, kind, NULL, evidence);
 }

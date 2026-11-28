@@ -89,15 +89,16 @@ HRESULT WINAPI __wine_create_appx_deployment_reader_v2(IStream *stream, IAppxPac
     return hr;
 }
 
-HRESULT WINAPI __wine_create_appx_deployment_reader_v3(IStream *input, wine_appx_deployment_preflight *preflight,
+static HRESULT create_deployment_reader(IStream *input, wine_appx_deployment_preflight *preflight,
         void *context, IAppxPackageReader **package, IAppxBundleReader **bundle, PCCERT_CONTEXT *signer,
-        IStream **snapshot)
+        struct wine_appx_authentication_evidence **evidence, IStream **snapshot)
 {
     IAppxPackageReader *package_reader = NULL;
     IAppxBundleReader *bundle_reader = NULL;
     IAppxBundleManifestReader *bundle_manifest = NULL;
     const struct appx_archive *held;
     PCCERT_CONTEXT cert = NULL;
+    struct wine_appx_authentication_evidence *auth = NULL;
     enum appx_archive_kind kind;
     struct appx_archive archive;
     IUnknown *owner;
@@ -106,8 +107,9 @@ HRESULT WINAPI __wine_create_appx_deployment_reader_v3(IStream *input, wine_appx
     if (package) *package = NULL;
     if (bundle) *bundle = NULL;
     if (signer) *signer = NULL;
+    if (evidence) *evidence = NULL;
     if (snapshot) *snapshot = NULL;
-    if (!package || !bundle || !signer || !snapshot) return E_POINTER;
+    if (!package || !bundle || (!signer && !evidence) || (signer && evidence) || !snapshot) return E_POINTER;
     if (!input || !preflight) return E_INVALIDARG;
     if (!deployment_archive_supported || !authentication_archive_supported)
     {
@@ -129,7 +131,11 @@ HRESULT WINAPI __wine_create_appx_deployment_reader_v3(IStream *input, wine_appx
         owner = (IUnknown *)package_reader;
     }
     if (FAILED(hr = preflight(package_reader, bundle_reader, context))) goto done;
-    if (FAILED(hr = appx_archive_authenticate(held, kind, &cert))) goto done;
+    if (evidence)
+    {
+        if (FAILED(hr = appx_archive_authenticate_evidence(held, kind, &auth))) goto done;
+    }
+    else if (FAILED(hr = appx_archive_authenticate(held, kind, &cert))) goto done;
     if (bundle_reader)
     {
         if (FAILED(hr = IAppxBundleReader_GetManifest(bundle_reader, &bundle_manifest))) goto done;
@@ -138,7 +144,7 @@ HRESULT WINAPI __wine_create_appx_deployment_reader_v3(IStream *input, wine_appx
         bundle_manifest = NULL;
         if (FAILED(hr)) goto done;
     }
-    if (!cert)
+    if ((!evidence && !cert) || (evidence && (!auth || !auth->signer || !auth->message_store)))
     {
         hr = E_UNEXPECTED;
         goto done;
@@ -147,16 +153,45 @@ HRESULT WINAPI __wine_create_appx_deployment_reader_v3(IStream *input, wine_appx
     if (package_reader) appx_package_reader_adopt_archive(package_reader, &archive);
     *package = package_reader;
     *bundle = bundle_reader;
-    *signer = cert;
+    if (evidence)
+    {
+        *evidence = auth;
+        auth = NULL;
+    }
+    else
+    {
+        *signer = cert;
+        cert = NULL;
+    }
     return S_OK;
 
 done:
     if (bundle_manifest) IAppxBundleManifestReader_Release(bundle_manifest);
+    appx_authentication_evidence_free(auth);
     CertFreeCertificateContext(cert);
     if (bundle_reader) IAppxBundleReader_Release(bundle_reader);
     if (package_reader) IAppxPackageReader_Release(package_reader);
     appx_archive_close(&archive);
     return hr;
+}
+
+HRESULT WINAPI __wine_create_appx_deployment_reader_v3(IStream *input, wine_appx_deployment_preflight *preflight,
+        void *context, IAppxPackageReader **package, IAppxBundleReader **bundle, PCCERT_CONTEXT *signer,
+        IStream **snapshot)
+{
+    return create_deployment_reader(input, preflight, context, package, bundle, signer, NULL, snapshot);
+}
+
+HRESULT WINAPI __wine_create_appx_deployment_reader_v4(IStream *input, wine_appx_deployment_preflight *preflight,
+        void *context, IAppxPackageReader **package, IAppxBundleReader **bundle,
+        struct wine_appx_authentication_evidence **evidence, IStream **snapshot)
+{
+    return create_deployment_reader(input, preflight, context, package, bundle, NULL, evidence, snapshot);
+}
+
+void WINAPI __wine_free_appx_authentication_evidence(struct wine_appx_authentication_evidence *evidence)
+{
+    appx_authentication_evidence_free(evidence);
 }
 
 HRESULT WINAPI __wine_visit_appx_deployment_payloads(IAppxPackageReader *package, SIZE_T entry_limit,

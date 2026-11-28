@@ -173,6 +173,9 @@ HRESULT appx_archive_read_member(const struct appx_archive *archive, SIZE_T inde
 HRESULT appx_archive_get_signature_layout(const struct appx_archive *archive, struct appx_signature_layout *layout);
 HRESULT appx_archive_authenticate(const struct appx_archive *archive, enum appx_archive_kind kind,
                                   PCCERT_CONTEXT *signer);
+HRESULT appx_archive_authenticate_evidence(const struct appx_archive *archive, enum appx_archive_kind kind,
+                                           struct wine_appx_authentication_evidence **evidence);
+void appx_authentication_evidence_free(struct wine_appx_authentication_evidence *evidence);
 HRESULT appx_archive_match_child(const struct appx_archive *archive, const WCHAR *name,
                                  const struct appx_archive_range *declared);
 /* Keep the parent open until the child catalogue has been closed. */
