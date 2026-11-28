@@ -97,8 +97,8 @@ static ULONG WINAPI async_impl_Release( IAsyncInfoImpl *iface )
 
     if (!ref)
     {
-        if (impl->handler && impl->handler != HANDLER_NOT_SET) IAsyncOperationCompletedHandlerImpl_Release( impl->handler );
         IAsyncInfo_Close( &impl->IAsyncInfo_iface );
+        if (impl->handler && impl->handler != HANDLER_NOT_SET) IAsyncOperationCompletedHandlerImpl_Release( impl->handler );
         if (impl->param) IUnknown_Release( impl->param );
         if (impl->invoker) IUnknown_Release( impl->invoker );
         PropVariantClear( &impl->result );
@@ -179,36 +179,51 @@ static HRESULT WINAPI async_impl_get_Result( IAsyncInfoImpl *iface, PROPVARIANT 
 static BOOL async_info_complete( struct async_info *impl, BOOL called_async )
 {
     IInspectable *operation = impl->IInspectable_outer;
+    IAsyncOperationCompletedHandlerImpl *handler;
+    IUnknown *invoker = NULL;
     PROPVARIANT result = {0};
+    TP_WORK *work = NULL;
+    AsyncStatus status;
     HRESULT hr;
 
     hr = impl->callback( impl->invoker, impl->param, &result, called_async );
     if (!called_async && hr == STATUS_PENDING) return FALSE;
 
     EnterCriticalSection( &impl->cs );
+    if (impl->cancel_event)
+    {
+        /* FileIO's invoker owns the event and pool. They are only used by the worker. */
+        impl->cancel_event = NULL;
+        invoker = impl->invoker;
+        impl->invoker = NULL;
+        work = impl->async_run_work;
+        impl->async_run_work = NULL;
+    }
     if (impl->status == Started)
     {
         impl->status = FAILED(hr) ? Error : Completed;
-        PropVariantCopy( &impl->result, &result );
+        impl->result = result;
+        PropVariantInit( &result );
         impl->hr = hr;
     }
 
-    if (impl->handler != NULL && impl->handler != HANDLER_NOT_SET)
-    {
-        IAsyncOperationCompletedHandlerImpl *handler = impl->handler;
-        AsyncStatus status = impl->status;
-        impl->handler = NULL; /* Prevent concurrent invoke. */
-        LeaveCriticalSection( &impl->cs );
+    status = impl->status;
+    handler = impl->handler;
+    if (handler != HANDLER_NOT_SET) impl->handler = NULL;
+    LeaveCriticalSection( &impl->cs );
 
+    if (work) CloseThreadpoolWork( work );
+    if (invoker) IUnknown_Release( invoker );
+    PropVariantClear( &result );
+    if (handler && handler != HANDLER_NOT_SET)
+    {
         if (status != Closed) IAsyncOperationCompletedHandlerImpl_Invoke( handler, operation, status );
         IAsyncOperationCompletedHandlerImpl_Release( handler );
     }
-    else LeaveCriticalSection( &impl->cs );
 
     /* release refcount acquired in Start */
     IInspectable_Release( operation );
 
-    PropVariantClear( &result );
     return TRUE;
 }
 
@@ -307,6 +322,9 @@ static HRESULT WINAPI async_info_Cancel( IAsyncInfo *iface )
 static HRESULT WINAPI async_info_Close( IAsyncInfo *iface )
 {
     struct async_info *impl = impl_from_IAsyncInfo( iface );
+    IAsyncOperationCompletedHandlerImpl *handler = NULL;
+    PROPVARIANT result = {0};
+    TP_WORK *work = NULL;
     HRESULT hr = S_OK;
 
     TRACE( "iface %p.\n", iface );
@@ -316,11 +334,19 @@ static HRESULT WINAPI async_info_Close( IAsyncInfo *iface )
         hr = E_ILLEGAL_STATE_CHANGE;
     else if (impl->status != Closed)
     {
-        CloseThreadpoolWork( impl->async_run_work );
+        work = impl->async_run_work;
         impl->async_run_work = NULL;
+        if (impl->handler != HANDLER_NOT_SET) handler = impl->handler;
+        impl->handler = NULL;
+        result = impl->result;
+        PropVariantInit( &impl->result );
         impl->status = Closed;
     }
     LeaveCriticalSection( &impl->cs );
+
+    if (work) CloseThreadpoolWork( work );
+    if (handler) IAsyncOperationCompletedHandlerImpl_Release( handler );
+    PropVariantClear( &result );
 
     return hr;
 }
@@ -670,8 +696,12 @@ static HRESULT object_async_get_iids( REFIID iid, ULONG *count, IID **iids )
 static HRESULT object_async_put_completed( struct object_async *impl, IInspectable *outer, IUnknown *handler,
         const IID *iid, completed_invoke invoke )
 {
+    struct async_info *info = impl_from_IAsyncInfoImpl( impl->inner );
     struct object_async_handler *wrapper;
+    AsyncStatus status;
     HRESULT hr;
+
+    if (FAILED(hr = IAsyncInfo_get_Status( &info->IAsyncInfo_iface, &status ))) return hr;
 
     /* Delegate marshaling and immediate completion can call back into the caller. */
     IInspectable_AddRef( outer );
