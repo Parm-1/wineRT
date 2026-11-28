@@ -1690,31 +1690,47 @@ static HRESULT check_refresh_registry_target( HANDLE machine, const WCHAR *targe
     return hr;
 }
 
-static HRESULT refresh_registry_entry( HANDLE machine, const struct refresh_registry_row *row )
+/* A NULL expected value means that the named value must be absent. */
+static HRESULT check_refresh_registry_value( HANDLE key, const UNICODE_STRING *name, ULONG type,
+                                              const void *expected, ULONG bytes )
 {
-    const ACCESS_MASK access = KEY_QUERY_VALUE | KEY_WOW64_64KEY;
     struct
     {
         ULONG title_index, type, data_length;
         WCHAR data[MAX_PATH];
     } value;
+    ULONG size;
+    NTSTATUS status;
+
+    status = NtQueryValueKey( key, name, KeyValuePartialInformation, &value, sizeof(value), &size );
+    if (!expected && status == STATUS_OBJECT_NAME_NOT_FOUND) return S_OK;
+    if (status && status != STATUS_OBJECT_NAME_NOT_FOUND) return refresh_registry_status( status );
+    if (!expected || status || value.type != type || value.data_length != bytes ||
+        memcmp( value.data, expected, bytes ))
+        return HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
+    return S_OK;
+}
+
+static HRESULT refresh_registry_entry( HANDLE machine, const struct refresh_registry_row *row, BOOL create )
+{
+    const ACCESS_MASK access = KEY_QUERY_VALUE | KEY_WOW64_64KEY;
     OBJECT_ATTRIBUTES attr;
     UNICODE_STRING name;
     HANDLE parent, key = NULL, resolved;
     BOOL target_present = FALSE;
-    ULONG bytes, size;
+    ULONG bytes;
     NTSTATUS status;
     const WCHAR *leaf;
     HRESULT hr;
 
     if (row->target[0] && FAILED(hr = check_refresh_registry_target( machine, row->target, &target_present )))
         return hr;
-    if (FAILED(hr = open_refresh_registry_parent( machine, row->source, TRUE, &parent, &leaf ))) return hr;
+    if (FAILED(hr = open_refresh_registry_parent( machine, row->source, create, &parent, &leaf ))) return hr;
 
     refresh_registry_attributes( &attr, &name, parent ? parent : machine, leaf, wcslen(leaf), OBJ_OPENLINK );
     status = NtOpenKey( &key, access, &attr );
     bytes = wcslen( row->target ) * sizeof(WCHAR);
-    if (status == STATUS_OBJECT_NAME_NOT_FOUND)
+    if (status == STATUS_OBJECT_NAME_NOT_FOUND && create)
     {
         status = create_refresh_registry_key( &key, access | (bytes ? KEY_SET_VALUE : 0), &attr,
                                               bytes ? REG_OPTION_CREATE_LINK : REG_OPTION_NON_VOLATILE );
@@ -1734,13 +1750,8 @@ static HRESULT refresh_registry_entry( HANDLE machine, const struct refresh_regi
     }
 
     if (FAILED(hr = check_refresh_registry_name( key, row->source, wcslen(row->source) ))) goto done;
-    status = NtQueryValueKey( key, &refresh_link_value, KeyValuePartialInformation, &value, sizeof(value), &size );
-    if (status || value.type != REG_LINK || value.data_length != bytes || memcmp( value.data, row->target, bytes ))
-    {
-        hr = status && status != STATUS_OBJECT_NAME_NOT_FOUND ?
-            refresh_registry_status( status ) : HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
+    if (FAILED(hr = check_refresh_registry_value( key, &refresh_link_value, REG_LINK, row->target, bytes )))
         goto done;
-    }
 
     attr.Attributes &= ~OBJ_OPENLINK;
     status = NtOpenKey( &resolved, access, &attr );
@@ -1757,6 +1768,70 @@ static HRESULT refresh_registry_entry( HANDLE machine, const struct refresh_regi
 done:
     if (key) NtClose( key );
     if (parent) NtClose( parent );
+    return hr;
+}
+
+/* The pinned old and new packages install the same SCM configuration.
+ * Preserving that inherited configuration avoids starting SCM in the stage. */
+static HRESULT check_refresh_mountmgr( HANDLE machine )
+{
+    static const struct refresh_registry_row control_set =
+    {
+        L"\\Registry\\Machine\\System\\CurrentControlSet",
+        L"\\Registry\\Machine\\System\\ControlSet001",
+    };
+    static const WCHAR path[] = L"\\Registry\\Machine\\System\\ControlSet001\\Services\\MountMgr";
+    static const DWORD type = SERVICE_KERNEL_DRIVER, start = SERVICE_BOOT_START;
+    static const DWORD error_control = SERVICE_ERROR_NORMAL, preshutdown_timeout = 180000;
+    static const WCHAR image[] = L"C:\\windows\\system32\\drivers\\mountmgr.sys";
+    static const WCHAR group[] = L"System Bus Extender", account[] = L"LocalSystem";
+    static const struct
+    {
+        const WCHAR *name;
+        ULONG type;
+        const void *value;
+        ULONG size;
+    } values[] =
+    {
+        {L"Type",                REG_DWORD,     &type,                sizeof(type)},
+        {L"Start",               REG_DWORD,     &start,               sizeof(start)},
+        {L"ErrorControl",        REG_DWORD,     &error_control,       sizeof(error_control)},
+        {L"PreshutdownTimeout",  REG_DWORD,     &preshutdown_timeout, sizeof(preshutdown_timeout)},
+        {L"ImagePath",           REG_EXPAND_SZ, image,                sizeof(image)},
+        {L"Group",               REG_SZ,        group,                sizeof(group)},
+        {L"ObjectName",          REG_SZ,        account,              sizeof(account)},
+        {L"DependOnService"},
+        {L"DependOnGroup"},
+        {L"Tag"},
+        {L"WOW64"},
+        {L"DelayedAutoStart"},
+    };
+    OBJECT_ATTRIBUTES attr;
+    UNICODE_STRING name;
+    HANDLE parent, key;
+    const WCHAR *leaf;
+    unsigned int i;
+    NTSTATUS status;
+    HRESULT hr;
+
+    if (FAILED(hr = refresh_registry_entry( machine, &control_set, FALSE ))) return hr;
+    if (FAILED(hr = open_refresh_registry_parent( machine, path, FALSE, &parent, &leaf ))) return hr;
+
+    refresh_registry_attributes( &attr, &name, parent, leaf, wcslen(leaf), OBJ_OPENLINK );
+    status = NtOpenKey( &key, KEY_QUERY_VALUE | KEY_WOW64_64KEY, &attr );
+    if (!status)
+    {
+        hr = check_refresh_plain_key( key, &attr, path, ARRAY_SIZE(path) - 1 );
+        for (i = 0; SUCCEEDED(hr) && i < ARRAY_SIZE(values); ++i)
+        {
+            RtlInitUnicodeString( &name, values[i].name );
+            hr = check_refresh_registry_value( key, &name, values[i].type, values[i].value, values[i].size );
+            if (FAILED(hr)) WARN( "Unexpected MountMgr value %s, hr %#lx\n", debugstr_w(values[i].name), hr );
+        }
+        NtClose( key );
+    }
+    else hr = refresh_registry_status( status );
+    NtClose( parent );
     return hr;
 }
 
@@ -1787,9 +1862,11 @@ HRESULT WINAPI __wine_setupapi_refresh_preinstall_registry( HINF inf )
     if (!status)
     {
         hr = check_refresh_plain_key( machine, &attr, refresh_machine, ARRAY_SIZE(refresh_machine) - 1 );
+        if (SUCCEEDED(hr) && FAILED(hr = check_refresh_mountmgr( machine )))
+            WARN( "Cannot preserve MountMgr configuration, hr %#lx\n", hr );
         for (i = 0; SUCCEEDED(hr) && i < row_count; ++i)
         {
-            hr = refresh_registry_entry( machine, &rows[i] );
+            hr = refresh_registry_entry( machine, &rows[i], TRUE );
             if (FAILED(hr)) WARN( "Cannot refresh %s, hr %#lx\n", debugstr_w(rows[i].source), hr );
         }
         NtClose( machine );
