@@ -200,7 +200,7 @@ static HRESULT WINAPI package_manager_AddPackageAsync( IPackageManager *iface, I
     if (dependencies) return E_NOTIMPL;
     if (!uri) return E_INVALIDARG;
     if (FAILED(hr = package_path_from_uri( uri, &path ))) return hr;
-    hr = deployment_operation_create( path, DEPLOYMENT_ADD, RemovalOptions_None, operation );
+    hr = deployment_operation_create( path, DEPLOYMENT_ADD, options, operation );
     free( path );
     return hr;
 }
