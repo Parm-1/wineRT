@@ -359,6 +359,8 @@ HRESULT storage_file_get_from_application_uri( IUriRuntimeClass *uri, IAsyncOper
                 lookup->languages = NULL;
             }
         }
+        /* The URI getter may have changed the caller's impersonation state. */
+        if (SUCCEEDED(hr)) hr = storage_check_thread_token();
         if (SUCCEEDED(hr)) hr = async_operation_storage_file_create( NULL, &lookup->IUnknown_iface,
                                                                       package_lookup_callback, out );
     }
