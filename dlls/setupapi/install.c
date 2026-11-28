@@ -23,6 +23,7 @@
 
 #define COBJMACROS
 
+#include "ntstatus.h"
 #include "windef.h"
 #include "winbase.h"
 #include "winreg.h"
@@ -1399,6 +1400,401 @@ HRESULT WINAPI __wine_setupapi_refresh_preinstall_files( HINF inf )
         }
     }
     cleanup_fake_dlls();
+    return hr;
+}
+
+
+static const WCHAR refresh_machine[] = L"\\Registry\\Machine";
+static const UNICODE_STRING refresh_link_value = RTL_CONSTANT_STRING( L"SymbolicLinkValue" );
+
+struct refresh_registry_row
+{
+    WCHAR source[MAX_PATH];
+    WCHAR target[MAX_PATH];
+};
+
+static BOOL valid_refresh_registry_path( const WCHAR *path )
+{
+    const WCHAR *p;
+
+    if (!*path || *path == '\\') return FALSE;
+    for (p = path; *p; ++p)
+    {
+        WCHAR ch = *p;
+
+        if (ch == '\\')
+        {
+            if (!p[1] || p[1] == '\\') return FALSE;
+        }
+        else if ((ch < 'A' || ch > 'Z') && (ch < 'a' || ch > 'z') &&
+                 (ch < '0' || ch > '9') && ch != ' ' && ch != '-' && ch != '_') return FALSE;
+    }
+    return TRUE;
+}
+
+static BOOL get_refresh_registry_rows( HINF inf, struct refresh_registry_row *rows, unsigned int count )
+{
+    static const struct
+    {
+        const WCHAR *source, *target;
+    } special[] =
+    {
+        {L"Software\\Classes\\Wow6432Node\\AppId", L"\\Registry\\Machine\\Software\\Classes\\AppId"},
+        {L"Software\\Classes\\Wow6432Node\\Protocols", L"\\Registry\\Machine\\Software\\Classes\\Protocols"},
+        {L"Software\\Classes\\Wow6432Node\\TypeLib", L"\\Registry\\Machine\\Software\\Classes\\TypeLib"},
+        {L"Software\\Wow6432Node\\Classes", L"\\Registry\\Machine\\Software\\Classes\\Wow6432Node"},
+        {L"Software\\Wow6432Node\\Microsoft\\Software\\Microsoft\\Shared Tools\\MSInfo",
+         L"\\Registry\\Machine\\Software\\Microsoft\\Shared Tools\\MSInfo"},
+        {L"Software\\Wow6432Node\\Microsoft\\Windows\\CurrentVersion\\Time Zones",
+         L"\\Registry\\Machine\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Time Zones"},
+        {L"Software\\Classes\\Wow6432Node\\CLSID"},
+        {L"Software\\Classes\\Wow6432Node\\DirectShow"},
+        {L"Software\\Classes\\Wow6432Node\\Interface"},
+        {L"Software\\Classes\\Wow6432Node\\Media Type"},
+        {L"Software\\Classes\\Wow6432Node\\MediaFoundation"},
+    };
+    static const WCHAR shared[] = L"Software\\Wow6432Node\\";
+    WCHAR field[32], expected[MAX_PATH], *relative, *suffix;
+    unsigned int i, j, special_count = 0;
+    INFCONTEXT context;
+    INT flags;
+
+    if (!SetupFindFirstLineW( inf, L"PreInstall.ntamd64", L"AddReg", &context ) ||
+        SetupGetFieldCount( &context ) != 1 ||
+        !SetupGetStringFieldW( &context, 1, field, ARRAY_SIZE(field), NULL ) ||
+        wcsicmp( field, L"Wow64" ) ||
+        SetupFindNextMatchLineW( &context, L"AddReg", &context ) ||
+        SetupGetLineCountW( inf, L"Wow64" ) != count ||
+        !SetupFindFirstLineW( inf, L"Wow64", NULL, &context ))
+        return FALSE;
+
+    for (i = 0; i < count; ++i)
+    {
+        wcscpy( rows[i].source, refresh_machine );
+        relative = rows[i].source + ARRAY_SIZE(refresh_machine) - 1;
+        *relative++ = '\\';
+        if (!SetupGetStringFieldW( &context, 1, field, ARRAY_SIZE(field), NULL ) ||
+            wcsicmp( field, L"HKLM" ) ||
+            !SetupGetStringFieldW( &context, 2, relative, ARRAY_SIZE(rows[i].source) -
+                                   (relative - rows[i].source), NULL ) ||
+            !valid_refresh_registry_path( relative ) ||
+            !SetupGetStringFieldW( &context, 3, field, ARRAY_SIZE(field), NULL ) ||
+            !SetupGetIntField( &context, 4, &flags ))
+            return FALSE;
+
+        for (j = 0; j < i; ++j)
+            if (!wcsicmp( rows[j].source, rows[i].source )) return FALSE;
+        for (j = 0; j < ARRAY_SIZE(special); ++j)
+            if (!wcsicmp( relative, special[j].source )) break;
+
+        if (j < ARRAY_SIZE(special))
+        {
+            ++special_count;
+            if (!special[j].target)
+            {
+                if (flags != FLG_ADDREG_KEYONLY || *field || SetupGetFieldCount( &context ) != 4)
+                    return FALSE;
+                rows[i].target[0] = 0;
+                goto next;
+            }
+            wcscpy( expected, special[j].target );
+        }
+        else
+        {
+            if (wcsnicmp( relative, shared, ARRAY_SIZE(shared) - 1 )) return FALSE;
+            suffix = relative + ARRAY_SIZE(shared) - 1;
+            if (wcsnicmp( suffix, L"Microsoft\\", ARRAY_SIZE(L"Microsoft\\") - 1 ) &&
+                wcsicmp( suffix, L"Clients" ) && wcsicmp( suffix, L"Policies" ) &&
+                wcsicmp( suffix, L"Registered Applications" ))
+                return FALSE;
+            if (swprintf( expected, ARRAY_SIZE(expected), L"%s\\Software\\%s", refresh_machine, suffix ) < 0)
+                return FALSE;
+        }
+
+        if (flags != (REG_LINK << 16) || wcsicmp( field, refresh_link_value.Buffer ) ||
+            SetupGetFieldCount( &context ) != 5 ||
+            !SetupGetStringFieldW( &context, 5, rows[i].target, ARRAY_SIZE(rows[i].target), NULL ) ||
+            wcsicmp( rows[i].target, expected ))
+            return FALSE;
+
+    next:
+        if (i + 1 < count && !SetupFindNextLine( &context, &context )) return FALSE;
+    }
+
+    /* One link target is itself a parent of the three Classes links. No target
+     * may alias a source or pass through a source link. */
+    for (i = 0; i < count; ++i)
+    {
+        if (!rows[i].target[0]) continue;
+        for (j = 0; j < count; ++j)
+        {
+            size_t length = wcslen( rows[j].source );
+
+            if (rows[j].target[0] && !wcsnicmp( rows[i].target, rows[j].source, length ) &&
+                (!rows[i].target[length] || rows[i].target[length] == '\\')) return FALSE;
+        }
+    }
+    return special_count == ARRAY_SIZE(special);
+}
+
+static HRESULT refresh_registry_status( NTSTATUS status )
+{
+    return status ? HRESULT_FROM_WIN32( RtlNtStatusToDosError( status )) : S_OK;
+}
+
+static HRESULT check_refresh_registry_name( HANDLE key, const WCHAR *path, unsigned int length )
+{
+    struct
+    {
+        ULONG name_length;
+        WCHAR name[MAX_PATH];
+    } info;
+    DWORD size;
+    NTSTATUS status;
+
+    status = NtQueryKey( key, KeyNameInformation, &info, sizeof(info), &size );
+    if (status) return refresh_registry_status( status );
+    if (info.name_length != length * sizeof(WCHAR) || wcsnicmp( info.name, path, length ))
+        return HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
+    return S_OK;
+}
+
+static void refresh_registry_attributes( OBJECT_ATTRIBUTES *attr, UNICODE_STRING *name, HANDLE parent,
+                                         const WCHAR *component, unsigned int length, ULONG flags )
+{
+    name->Buffer = (WCHAR *)component;
+    name->Length = name->MaximumLength = length * sizeof(WCHAR);
+    InitializeObjectAttributes( attr, name, flags | OBJ_CASE_INSENSITIVE, parent, NULL );
+}
+
+static HRESULT check_refresh_plain_key( HANDLE key, const OBJECT_ATTRIBUTES *attr,
+                                        const WCHAR *path, unsigned int length )
+{
+    struct
+    {
+        ULONG title_index, type, name_length;
+        WCHAR name[ARRAY_SIZE(L"SymbolicLinkValue")];
+    } info;
+    OBJECT_ATTRIBUTES follow = *attr;
+    HANDLE resolved;
+    DWORD size;
+    NTSTATUS status;
+    HRESULT hr;
+
+    if (FAILED(hr = check_refresh_registry_name( key, path, length ))) return hr;
+
+    /* Do not traverse an existing parent or key-only leaf with a reserved
+     * link value. An empty link is also rejected by the following open. */
+    status = NtQueryValueKey( key, &refresh_link_value, KeyValueBasicInformation, &info, sizeof(info), &size );
+    if (status != STATUS_OBJECT_NAME_NOT_FOUND)
+        return status ? refresh_registry_status( status ) : HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
+
+    follow.Attributes &= ~OBJ_OPENLINK;
+    status = NtOpenKey( &resolved, KEY_QUERY_VALUE | KEY_WOW64_64KEY, &follow );
+    if (status == STATUS_OBJECT_NAME_NOT_FOUND) return HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
+    if (status) return refresh_registry_status( status );
+    hr = check_refresh_registry_name( resolved, path, length );
+    NtClose( resolved );
+    return hr;
+}
+
+static NTSTATUS create_refresh_registry_key( HANDLE *key, ACCESS_MASK access, const OBJECT_ATTRIBUTES *attr,
+                                             ULONG options )
+{
+    ULONG disposition;
+    NTSTATUS status;
+
+    status = NtCreateKey( key, access, attr, 0, NULL, options, &disposition );
+    if (!status && disposition != REG_CREATED_NEW_KEY)
+    {
+        NtClose( *key );
+        *key = NULL;
+        return STATUS_OBJECT_NAME_COLLISION;
+    }
+    return status;
+}
+
+static HRESULT open_refresh_registry_parent( HANDLE machine, const WCHAR *path, BOOL create,
+                                              HANDLE *parent, const WCHAR **leaf )
+{
+    ACCESS_MASK access = KEY_QUERY_VALUE | KEY_WOW64_64KEY;
+    const WCHAR *component, *end;
+    OBJECT_ATTRIBUTES attr;
+    UNICODE_STRING name;
+    HANDLE child;
+    NTSTATUS status;
+    HRESULT hr = S_OK;
+
+    *parent = NULL;
+    component = path + ARRAY_SIZE(refresh_machine);
+    if (create) access |= KEY_CREATE_SUB_KEY;
+
+    while ((end = wcschr( component, '\\' )))
+    {
+        refresh_registry_attributes( &attr, &name, *parent ? *parent : machine, component,
+                                     end - component, OBJ_OPENLINK );
+        status = NtOpenKey( &child, access, &attr );
+        if (status == STATUS_OBJECT_NAME_NOT_FOUND && create)
+            status = create_refresh_registry_key( &child, access, &attr, REG_OPTION_NON_VOLATILE );
+        if (status)
+        {
+            hr = refresh_registry_status( status );
+            break;
+        }
+
+        hr = check_refresh_plain_key( child, &attr, path, end - path );
+        if (*parent) NtClose( *parent );
+        *parent = child;
+        if (FAILED(hr)) break;
+        component = end + 1;
+    }
+
+    if (FAILED(hr))
+    {
+        if (*parent) NtClose( *parent );
+        *parent = NULL;
+    }
+    else *leaf = component;
+    return hr;
+}
+
+static HRESULT check_refresh_registry_target( HANDLE machine, const WCHAR *target, BOOL *present )
+{
+    const ACCESS_MASK access = KEY_QUERY_VALUE | KEY_WOW64_64KEY;
+    const WCHAR *leaf;
+    OBJECT_ATTRIBUTES attr;
+    UNICODE_STRING name;
+    HANDLE parent, key;
+    NTSTATUS status;
+    HRESULT hr;
+
+    hr = open_refresh_registry_parent( machine, target, FALSE, &parent, &leaf );
+    if (FAILED(hr) && hr != HRESULT_FROM_WIN32( ERROR_FILE_NOT_FOUND )) return hr;
+
+    /* In the missing-parent case, also get the direct open status for the
+     * complete target. The walk has established that no existing prefix redirects. */
+    if (FAILED(hr))
+        refresh_registry_attributes( &attr, &name, NULL, target, wcslen(target), OBJ_OPENLINK );
+    else
+        refresh_registry_attributes( &attr, &name, parent ? parent : machine, leaf, wcslen(leaf), OBJ_OPENLINK );
+
+    status = NtOpenKey( &key, access, &attr );
+    *present = !status;
+    if (!status)
+    {
+        hr = check_refresh_plain_key( key, &attr, target, wcslen(target) );
+        NtClose( key );
+    }
+    else hr = status == STATUS_OBJECT_NAME_NOT_FOUND ? S_OK : refresh_registry_status( status );
+    if (parent) NtClose( parent );
+    return hr;
+}
+
+static HRESULT refresh_registry_entry( HANDLE machine, const struct refresh_registry_row *row )
+{
+    const ACCESS_MASK access = KEY_QUERY_VALUE | KEY_WOW64_64KEY;
+    struct
+    {
+        ULONG title_index, type, data_length;
+        WCHAR data[MAX_PATH];
+    } value;
+    OBJECT_ATTRIBUTES attr;
+    UNICODE_STRING name;
+    HANDLE parent, key = NULL, resolved;
+    BOOL target_present = FALSE;
+    ULONG bytes, size;
+    NTSTATUS status;
+    const WCHAR *leaf;
+    HRESULT hr;
+
+    if (row->target[0] && FAILED(hr = check_refresh_registry_target( machine, row->target, &target_present )))
+        return hr;
+    if (FAILED(hr = open_refresh_registry_parent( machine, row->source, TRUE, &parent, &leaf ))) return hr;
+
+    refresh_registry_attributes( &attr, &name, parent ? parent : machine, leaf, wcslen(leaf), OBJ_OPENLINK );
+    status = NtOpenKey( &key, access, &attr );
+    bytes = wcslen( row->target ) * sizeof(WCHAR);
+    if (status == STATUS_OBJECT_NAME_NOT_FOUND)
+    {
+        status = create_refresh_registry_key( &key, access | (bytes ? KEY_SET_VALUE : 0), &attr,
+                                              bytes ? REG_OPTION_CREATE_LINK : REG_OPTION_NON_VOLATILE );
+        if (!status && bytes)
+        {
+            hr = check_refresh_registry_name( key, row->source, wcslen(row->source) );
+            if (FAILED(hr)) goto done;
+            status = NtSetValueKey( key, &refresh_link_value, 0, REG_LINK, row->target, bytes );
+        }
+    }
+    hr = refresh_registry_status( status );
+    if (FAILED(hr)) goto done;
+    if (!bytes)
+    {
+        hr = check_refresh_plain_key( key, &attr, row->source, wcslen(row->source) );
+        goto done;
+    }
+
+    if (FAILED(hr = check_refresh_registry_name( key, row->source, wcslen(row->source) ))) goto done;
+    status = NtQueryValueKey( key, &refresh_link_value, KeyValuePartialInformation, &value, sizeof(value), &size );
+    if (status || value.type != REG_LINK || value.data_length != bytes || memcmp( value.data, row->target, bytes ))
+    {
+        hr = status && status != STATUS_OBJECT_NAME_NOT_FOUND ?
+            refresh_registry_status( status ) : HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
+        goto done;
+    }
+
+    attr.Attributes &= ~OBJ_OPENLINK;
+    status = NtOpenKey( &resolved, access, &attr );
+    if (!status)
+    {
+        hr = target_present ? check_refresh_registry_name( resolved, row->target, wcslen(row->target) ) :
+                              HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
+        NtClose( resolved );
+    }
+    else if (status == STATUS_OBJECT_NAME_NOT_FOUND)
+        hr = target_present ? HRESULT_FROM_WIN32( ERROR_INVALID_DATA ) : S_OK;
+    else hr = refresh_registry_status( status );
+
+done:
+    if (key) NtClose( key );
+    if (parent) NtClose( parent );
+    return hr;
+}
+
+/* This writer runs only in a disposable, exclusively owned AMD64 stage.
+ * A failed row prevents use of the entire stage. */
+HRESULT WINAPI __wine_setupapi_refresh_preinstall_registry( HINF inf )
+{
+    enum { row_count = 57 };
+    struct refresh_registry_row *rows;
+    OBJECT_ATTRIBUTES attr;
+    UNICODE_STRING name;
+    unsigned int i;
+    HANDLE machine;
+    NTSTATUS status;
+    HRESULT hr;
+
+    if (!(rows = calloc( row_count, sizeof(*rows) ))) return E_OUTOFMEMORY;
+    if (!get_refresh_registry_rows( inf, rows, row_count ))
+    {
+        free( rows );
+        return HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
+    }
+
+    refresh_registry_attributes( &attr, &name, NULL, refresh_machine, ARRAY_SIZE(refresh_machine) - 1,
+                                 OBJ_OPENLINK );
+    status = NtOpenKey( &machine, KEY_QUERY_VALUE | KEY_CREATE_SUB_KEY | KEY_WOW64_64KEY, &attr );
+    hr = refresh_registry_status( status );
+    if (!status)
+    {
+        hr = check_refresh_plain_key( machine, &attr, refresh_machine, ARRAY_SIZE(refresh_machine) - 1 );
+        for (i = 0; SUCCEEDED(hr) && i < row_count; ++i)
+        {
+            hr = refresh_registry_entry( machine, &rows[i] );
+            if (FAILED(hr)) WARN( "Cannot refresh %s, hr %#lx\n", debugstr_w(rows[i].source), hr );
+        }
+        NtClose( machine );
+    }
+    free( rows );
     return hr;
 }
 

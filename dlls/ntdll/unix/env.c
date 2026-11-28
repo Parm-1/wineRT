@@ -1545,6 +1545,7 @@ enum managed_refresh_phase
     MANAGED_REFRESH_PREFLIGHT,
     MANAGED_REFRESH_FILES,
     MANAGED_REFRESH_PREFILES,
+    MANAGED_REFRESH_PREREG,
 };
 
 static int open_refresh_directory( int parent, const char *name )
@@ -1642,6 +1643,7 @@ static void run_wineboot( WCHAR *env, SIZE_T size, enum managed_refresh_phase ph
     static const WCHAR preflight_cmdlineW[] = u"\"C:\\windows\\system32\\wineboot.exe\" --w4am-refresh-preflight";
     static const WCHAR files_cmdlineW[] = u"\"C:\\windows\\system32\\wineboot.exe\" --w4am-refresh-files";
     static const WCHAR prefiles_cmdlineW[] = u"\"C:\\windows\\system32\\wineboot.exe\" --w4am-refresh-prefiles";
+    static const WCHAR prereg_cmdlineW[] = u"\"C:\\windows\\system32\\wineboot.exe\" --w4am-refresh-prereg";
     RTL_USER_PROCESS_PARAMETERS params = { sizeof(params), sizeof(params) };
     ULONG_PTR attr_buffer[offsetof(PS_ATTRIBUTE_LIST,Attributes[2]) / sizeof(ULONG_PTR)];
     PS_ATTRIBUTE_LIST *ps_attr = (PS_ATTRIBUTE_LIST *)attr_buffer;
@@ -1697,7 +1699,8 @@ static void run_wineboot( WCHAR *env, SIZE_T size, enum managed_refresh_phase ph
     init_unicode_string( &params.ImagePathName, appnameW + 4 );
     init_unicode_string( &params.CommandLine, phase == MANAGED_REFRESH_FILES ? files_cmdlineW :
                           phase == MANAGED_REFRESH_PREFLIGHT ? preflight_cmdlineW :
-                          phase == MANAGED_REFRESH_PREFILES ? prefiles_cmdlineW : cmdlineW );
+                          phase == MANAGED_REFRESH_PREFILES ? prefiles_cmdlineW :
+                          phase == MANAGED_REFRESH_PREREG ? prereg_cmdlineW : cmdlineW );
     init_unicode_string( &params.WindowTitle, appnameW + 4 );
     init_unicode_string( &nameW, appnameW );
 
@@ -2099,6 +2102,7 @@ static RTL_USER_PROCESS_PARAMETERS *build_initial_params(void)
             if (!strcmp( refresh, "preflight" )) phase = MANAGED_REFRESH_PREFLIGHT;
             else if (!strcmp( refresh, "files" )) phase = MANAGED_REFRESH_FILES;
             else if (!strcmp( refresh, "prefiles" )) phase = MANAGED_REFRESH_PREFILES;
+            else if (!strcmp( refresh, "prereg" )) phase = MANAGED_REFRESH_PREREG;
         }
         if (!phase)
         {
