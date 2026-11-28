@@ -665,7 +665,6 @@ static const WCHAR sha256_uri[] = L"http://www.w3.org/2001/04/xmlenc#sha256";
 
 static HRESULT check_file_hash_namespace(IXmlReader *reader, const WCHAR *prefix)
 {
-    static const HRESULT invalid = APPX_E_INVALID_BLOCKMAP;
     const WCHAR *ns, *name, *value;
     BOOL matches = FALSE;
     HRESULT hr;
@@ -680,7 +679,7 @@ static HRESULT check_file_hash_namespace(IXmlReader *reader, const WCHAR *prefix
     }
     if (FAILED(hr)) return hr;
     if (FAILED(hr = IXmlReader_MoveToElement(reader))) return hr;
-    return matches ? S_OK : invalid;
+    return matches ? S_OK : S_FALSE;
 }
 
 static HRESULT read_block_map_root(IXmlReader *reader, BOOL *file_hash)
@@ -696,8 +695,13 @@ static HRESULT read_block_map_root(IXmlReader *reader, BOOL *file_hash)
     if (SUCCEEDED(hr = read_attributes(reader, attrs, file_hash ? ARRAY_SIZE(attrs) : 1, invalid)))
     {
         if (wcscmp(attrs[0].value, sha256_uri)) hr = invalid;
-        else if (file_hash && (*file_hash = !!attrs[1].value))
-            hr = check_file_hash_namespace(reader, attrs[1].value);
+        else if (file_hash)
+        {
+            *file_hash = FALSE;
+            if (attrs[1].value && (hr = check_file_hash_namespace(reader, attrs[1].value)) == S_OK)
+                *file_hash = TRUE;
+            else if (hr == S_FALSE) hr = S_OK;
+        }
     }
     free_attributes(attrs, ARRAY_SIZE(attrs));
     return hr;
