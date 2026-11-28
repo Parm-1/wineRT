@@ -1927,12 +1927,68 @@ static HRESULT check_package_architecture( const struct wine_package_data *data 
     return attributes & UserEnabled ? S_OK : HRESULT_FROM_WIN32( ERROR_INSTALL_WRONG_PROCESSOR_ARCHITECTURE );
 }
 
+static HRESULT get_package_machine_build( HKEY key, DWORD *build )
+{
+    WCHAR text[16];
+    DWORD size = sizeof(text), type, value = 0, i;
+    LSTATUS status;
+
+    if ((status = RegGetValueW( key, NULL, L"CurrentBuildNumber", RRF_RT_REG_SZ, &type, text, &size )))
+        return HRESULT_FROM_WIN32( status );
+    if (type != REG_SZ || size < 2 * sizeof(WCHAR) || size % sizeof(WCHAR) ||
+        text[size / sizeof(WCHAR) - 1]) return HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
+    for (i = 0; text[i]; ++i)
+    {
+        if (text[i] < '0' || text[i] > '9' || value > (65535 - (text[i] - '0')) / 10)
+            return HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
+        value = value * 10 + text[i] - '0';
+    }
+    if (!i) return HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
+    *build = value;
+    return S_OK;
+}
+
+static HRESULT get_package_device_family_version( ULONGLONG *version )
+{
+    static const WCHAR key_name[] = L"Software\\Microsoft\\Windows NT\\CurrentVersion";
+    DWORD major, minor, build, revision = 0, size;
+    HKEY key;
+    LSTATUS status;
+    HRESULT hr;
+
+    if ((status = RegOpenKeyExW( HKEY_LOCAL_MACHINE, key_name, 0, KEY_QUERY_VALUE, &key )))
+        return HRESULT_FROM_WIN32( status );
+    size = sizeof(major);
+    status = RegGetValueW( key, NULL, L"CurrentMajorVersionNumber", RRF_RT_REG_DWORD, NULL, &major, &size );
+    if (!status)
+    {
+        size = sizeof(minor);
+        status = RegGetValueW( key, NULL, L"CurrentMinorVersionNumber", RRF_RT_REG_DWORD, NULL, &minor, &size );
+    }
+    if (status) hr = HRESULT_FROM_WIN32( status );
+    else if (major > 65535 || minor > 65535) hr = HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
+    else if (SUCCEEDED(hr = get_package_machine_build( key, &build )))
+    {
+        size = sizeof(revision);
+        status = RegGetValueW( key, NULL, L"UBR", RRF_RT_REG_DWORD, NULL, &revision, &size );
+        if (status == ERROR_FILE_NOT_FOUND) revision = 0;
+        else if (status) hr = HRESULT_FROM_WIN32( status );
+        else if (revision > 65535) hr = HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
+        else hr = S_OK;
+        if (SUCCEEDED(hr))
+            *version = (ULONGLONG)major << 48 | (ULONGLONG)minor << 32 |
+                       (ULONGLONG)build << 16 | revision;
+    }
+    RegCloseKey( key );
+    return hr;
+}
+
 static HRESULT check_package_family( const struct wine_package_applicability *applicability )
 {
     const struct wine_package_target_family *desktop = NULL, *universal = NULL, *family;
-    RTL_OSVERSIONINFOEXW version = {sizeof(version)};
     ULONGLONG host;
     UINT32 i;
+    HRESULT hr;
 
     for (i = 0; i < applicability->family_count; ++i)
     {
@@ -1944,9 +2000,7 @@ static HRESULT check_package_family( const struct wine_package_applicability *ap
      * Universal minimum must not bypass an incompatible Desktop minimum. */
     if (!(family = desktop ? desktop : universal))
         return HRESULT_FROM_WIN32( ERROR_INSTALL_PREREQUISITE_FAILED );
-    if (RtlGetVersion( &version )) return E_FAIL;
-    host = (ULONGLONG)version.dwMajorVersion << 48 | (ULONGLONG)version.dwMinorVersion << 32 |
-           (ULONGLONG)version.dwBuildNumber << 16;
+    if (FAILED(hr = get_package_device_family_version( &host ))) return hr;
     TRACE( "package family %s minimum %s maximum tested %s, host %s.\n", debugstr_w(family->name),
            wine_dbgstr_longlong(family->minimum_version), wine_dbgstr_longlong(family->maximum_tested),
            wine_dbgstr_longlong(host) );
