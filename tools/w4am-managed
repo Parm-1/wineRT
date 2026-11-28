@@ -536,6 +536,18 @@ def profile_copy_entries(generation, device):
     return entries
 
 
+def standard_port_link(relative, target):
+    # Match the Linux paths created by MountMgr's port detection. The clone
+    # preserves these links without opening their device targets.
+    if relative.parent != Path("prefix/dosdevices"):
+        return False
+    port = re.fullmatch(r"(com|lpt)([1-9][0-9]{0,2})", relative.name)
+    if not port or int(port.group(2)) > 256:
+        return False
+    kind = r"tty(?:S|USB|ACM)" if port.group(1) == "com" else "lp"
+    return bool(re.fullmatch(rf"/dev/{kind}(?:0|[1-9][0-9]*)", target))
+
+
 def profile_copy_links(entries, predecessor, stage):
     drive = Path("prefix/drive_c")
     c_mapping = Path("prefix/dosdevices/c:")
@@ -548,6 +560,8 @@ def profile_copy_links(entries, predecessor, stage):
     home = predecessor / "home"
     for relative, (_, target, attrs) in entries.items():
         if target is None or relative in (c_mapping, z_mapping):
+            continue
+        if not attrs and standard_port_link(relative, target):
             continue
         destination = Path(target)
         if (len(relative.parts) != 5 or relative.parts[:3] != ("prefix", "drive_c", "users")
