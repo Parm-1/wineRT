@@ -30,6 +30,24 @@ typedef HRESULT (WINAPI wine_create_appx_deployment_reader_v3)(IStream *input,
         IAppxBundleReader **bundle, PCCERT_CONTEXT *signer, IStream **snapshot);
 wine_create_appx_deployment_reader_v3 __wine_create_appx_deployment_reader_v3;
 
+/* Version 4 keeps the certificate material needed for deployment trust policy.
+ * A non-null timestamp context means the RFC 3161 token was cryptographically
+ * verified against the primary signer's exact encrypted hash. */
+struct wine_appx_authentication_evidence
+{
+    PCCERT_CONTEXT signer;
+    HCERTSTORE message_store;
+    PCRYPT_TIMESTAMP_CONTEXT timestamp;
+    PCCERT_CONTEXT timestamp_signer;
+    HCERTSTORE timestamp_store;
+};
+typedef HRESULT (WINAPI wine_create_appx_deployment_reader_v4)(IStream *input,
+        wine_appx_deployment_preflight *preflight, void *context, IAppxPackageReader **package,
+        IAppxBundleReader **bundle, struct wine_appx_authentication_evidence **evidence, IStream **snapshot);
+typedef void (WINAPI wine_free_appx_authentication_evidence)(struct wine_appx_authentication_evidence *evidence);
+wine_create_appx_deployment_reader_v4 __wine_create_appx_deployment_reader_v4;
+wine_free_appx_authentication_evidence __wine_free_appx_authentication_evidence;
+
 /* Visit decoded payload entries from the package reader's held, authenticated
  * catalogue. Names, media types, and bytes are borrowed for the synchronous
  * callback only. The visitor never reopens the package path or snapshot. */
