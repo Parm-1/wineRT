@@ -2486,7 +2486,7 @@ struct package_stage
     struct package_stage_entry *entries;
     SIZE_T bytes;
     unsigned int count;
-    BOOL persistent;
+    BOOL persistent, adopted;
 };
 
 static HRESULT stage_status( NTSTATUS status )
@@ -2554,6 +2554,33 @@ static NTSTATUS create_stage_entry( HANDLE parent, const WCHAR *path, BOOL direc
     return NtCreateFile( out, access, &attr, &io, NULL, 0, share, FILE_CREATE, options, NULL, 0 );
 }
 
+static NTSTATUS open_existing_stage_entry( HANDLE parent, const WCHAR *component, BOOL directory, HANDLE *out )
+{
+    FILE_ATTRIBUTE_TAG_INFORMATION tag;
+    ACCESS_MASK access = DELETE | SYNCHRONIZE | FILE_READ_ATTRIBUTES;
+    ULONG options = FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT;
+    OBJECT_ATTRIBUTES attr;
+    UNICODE_STRING name;
+    IO_STATUS_BLOCK io;
+    NTSTATUS status;
+
+    access |= directory ? FILE_LIST_DIRECTORY | FILE_TRAVERSE | READ_CONTROL | WRITE_DAC : FILE_READ_DATA;
+    options |= directory ? FILE_DIRECTORY_FILE : FILE_NON_DIRECTORY_FILE;
+    RtlInitUnicodeString( &name, component );
+    InitializeObjectAttributes( &attr, &name, OBJ_CASE_INSENSITIVE, parent, NULL );
+    if ((status = NtOpenFile( out, access, &attr, &io, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                              options ))) return status;
+    status = NtQueryInformationFile( *out, &io, &tag, sizeof(tag), FileAttributeTagInformation );
+    if (!status && (tag.FileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE)))
+        status = STATUS_REPARSE_POINT_ENCOUNTERED;
+    if (status)
+    {
+        NtClose( *out );
+        *out = NULL;
+    }
+    return status;
+}
+
 static unsigned int find_stage_entry( const struct package_stage *stage, unsigned int parent, const WCHAR *name )
 {
     unsigned int index;
@@ -2598,8 +2625,11 @@ static HRESULT resolve_stage_path( struct package_stage *stage, const WCHAR *pat
             if (stage->count == APPX_FILE_PLAN_MAX_ENTRIES) return HRESULT_FROM_WIN32( ERROR_BUFFER_OVERFLOW );
             index = stage->count;
             entry = &stage->entries[index];
-            status = create_stage_entry( stage->entries[parent].handle, name, directory, stage->persistent,
-                                         &entry->handle );
+            if (stage->adopted)
+                status = open_existing_stage_entry( stage->entries[parent].handle, name, directory, &entry->handle );
+            else
+                status = create_stage_entry( stage->entries[parent].handle, name, directory, stage->persistent,
+                                             &entry->handle );
             if (status) return stage_status( status );
             memcpy( entry->name, name, (length + 1) * sizeof(WCHAR) );
             entry->directory = directory;
@@ -2636,7 +2666,7 @@ static HRESULT WINAPI stage_package_payload( const WCHAR *name, const WCHAR *med
         return HRESULT_FROM_WIN32( ERROR_FILE_TOO_LARGE );
     if (FAILED(hr = resolve_stage_path( stage, name, TRUE, &index ))) return hr;
     handle = stage->entries[index].handle;
-    if (size)
+    if (size && !stage->adopted)
     {
         status = NtWriteFile( handle, NULL, NULL, NULL, &io, bytes, size, NULL, NULL );
         if (status) return stage_status( status );
@@ -2774,7 +2804,7 @@ static HRESULT verify_package_stage( struct package_stage *stage, const struct w
     return S_OK;
 }
 
-static HRESULT protect_package_stage( HANDLE root )
+static HRESULT protect_package_stage( HANDLE root, BOOL adopted )
 {
     PSECURITY_DESCRIPTOR descriptor;
     DWORD error;
@@ -2782,9 +2812,17 @@ static HRESULT protect_package_stage( HANDLE root )
 
     error = GetSecurityInfo( root, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, &acl, NULL, &descriptor );
     if (error) return HRESULT_FROM_WIN32( error );
-    if (acl) error = SetSecurityInfo( root, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                                      NULL, NULL, acl, NULL );
-    else error = ERROR_INVALID_ACL;
+    if (!acl) error = ERROR_INVALID_ACL;
+    else if (adopted)
+    {
+        SECURITY_DESCRIPTOR_CONTROL control;
+        DWORD revision;
+
+        if (!GetSecurityDescriptorControl( descriptor, &control, &revision )) error = GetLastError();
+        else if (!(control & SE_DACL_PROTECTED)) error = ERROR_INVALID_ACL;
+    }
+    else error = SetSecurityInfo( root, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                                  NULL, NULL, acl, NULL );
     LocalFree( descriptor );
     return HRESULT_FROM_WIN32( error );
 }
@@ -2800,8 +2838,16 @@ static HRESULT populate_package_stage( IAppxPackageReader *reader, const struct 
     HRESULT hr;
 
     if (!(stage->entries = calloc( APPX_FILE_PLAN_MAX_ENTRIES, sizeof(*stage->entries) ))) return E_OUTOFMEMORY;
-    if ((status = create_stage_entry( parent, name, TRUE, stage->persistent, &stage->entries[0].handle )))
-        return stage_status( status );
+    status = create_stage_entry( parent, name, TRUE, stage->persistent, &stage->entries[0].handle );
+    if (stage->persistent && status == STATUS_OBJECT_NAME_COLLISION)
+    {
+        /* Cold recovery can return a prepared tree to the canonical stage.
+         * Keep existing objects untouched while proving them against this
+         * newly authenticated reader and the full stage inventory. */
+        stage->adopted = TRUE;
+        status = open_existing_stage_entry( parent, name, TRUE, &stage->entries[0].handle );
+    }
+    if (status) return stage_status( status );
     stage->entries[0].directory = TRUE;
     stage->count = 1;
     RtlInitUnicodeString( &filter, name );
@@ -2810,10 +2856,13 @@ static HRESULT populate_package_stage( IAppxPackageReader *reader, const struct 
     if (wcscmp( name, found ) || !buffer.info.FileId.QuadPart) return stage_status( STATUS_DATA_ERROR );
     stage->entries[0].seen = TRUE;
     stage->entries[0].file_id = buffer.info.FileId.QuadPart;
-    if (stage->persistent && FAILED(hr = protect_package_stage( stage->entries[0].handle ))) return hr;
+    if (stage->persistent && FAILED(hr = protect_package_stage( stage->entries[0].handle, stage->adopted ))) return hr;
     if (FAILED(hr = stage_package_manifest( reader, stage )) ||
         FAILED(hr = visit( reader, PACKAGE_STAGE_MAX_FILE, stage_package_payload, stage ))) return hr;
-    return verify_package_stage( stage, data );
+    hr = verify_package_stage( stage, data );
+    if (SUCCEEDED(hr) && stage->adopted)
+        TRACE( "verified existing framework stage, %u entries, %Iu bytes.\n", stage->count, stage->bytes );
+    return hr;
 }
 
 static void close_package_stage( struct package_stage *stage )
@@ -3065,7 +3114,7 @@ static HRESULT install_authenticated_framework( struct deployment_operation *ope
 
 done:
     release_package_install_plan( plan );
-    if (remove_stage && stage.count && (status = remove_package_stage( &stage, staging, name )))
+    if (remove_stage && !stage.adopted && stage.count && (status = remove_package_stage( &stage, staging, name )))
     {
         WARN( "could not remove owned framework stage, status %#lx.\n", status );
         hr = HRESULT_FROM_WIN32( ERROR_RECOVERY_FAILURE );
