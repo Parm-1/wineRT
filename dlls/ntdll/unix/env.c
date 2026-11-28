@@ -1539,15 +1539,111 @@ static WCHAR *build_command_line( WCHAR **wargv )
 /***********************************************************************
  *           run_wineboot
  */
-static void run_wineboot( WCHAR *env, SIZE_T size )
+enum managed_refresh_phase
+{
+    MANAGED_REFRESH_NONE,
+    MANAGED_REFRESH_PREFLIGHT,
+    MANAGED_REFRESH_FILES,
+    MANAGED_REFRESH_PREFILES,
+    MANAGED_REFRESH_PREREG,
+};
+
+static int open_refresh_directory( int parent, const char *name )
+{
+    int fd = openat( parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC );
+    struct stat st;
+
+    if (fd >= 0 && (fstat( fd, &st ) || st.st_uid != geteuid() || (st.st_mode & 0022)))
+    {
+        close( fd );
+        return -1;
+    }
+    return fd;
+}
+
+static BOOL check_refresh_destination( int dir, const char *leaf, const WCHAR *path, const char *relative )
+{
+    UNICODE_STRING name, resolved;
+    char *unix_name = NULL, *expected = NULL;
+    OBJECT_ATTRIBUTES attrs;
+    struct stat st;
+    NTSTATUS status;
+    BOOL ret;
+
+    if (!fstatat( dir, leaf, &st, AT_SYMLINK_NOFOLLOW ))
+    {
+        if (!S_ISREG(st.st_mode) || st.st_nlink != 1 || st.st_uid != geteuid() || (st.st_mode & 0022))
+            return FALSE;
+    }
+    else if (errno != ENOENT) return FALSE;
+
+    if (asprintf( &expected, "%s/dosdevices/c:/%s", config_dir, relative ) == -1) return FALSE;
+    init_unicode_string( &name, path );
+    InitializeObjectAttributes( &attrs, &name, OBJ_CASE_INSENSITIVE, NULL, NULL );
+    status = get_nt_and_unix_names( &attrs, &resolved, &unix_name, FILE_OPEN_IF, TRUE );
+    ret = (status == STATUS_SUCCESS || status == STATUS_NO_SUCH_FILE) && !strcmp( unix_name, expected );
+    free( resolved.Buffer );
+    free( unix_name );
+    free( expected );
+    return ret;
+}
+
+/* A private refresh assumes an exclusive, quiescent staged prefix. Wine
+ * accepts POSIX links during name lookup, so the Win32 open flags alone
+ * cannot establish that these writes will stay on the owned C: drive. */
+static BOOL check_preinstall_file_paths(void)
+{
+    int prefix = -1, dosdevices = -1, drive = -1, windows = -1, system = -1, drivers = -1;
+    char mapping[sizeof("../drive_c")];
+    char *canonical = realpath( config_dir, NULL );
+    BOOL ret = FALSE;
+
+    if (!canonical || strcmp( canonical, config_dir )) goto done;
+    if ((prefix = open_refresh_directory( AT_FDCWD, config_dir )) < 0 ||
+        (dosdevices = open_refresh_directory( prefix, "dosdevices" )) < 0 ||
+        readlinkat( dosdevices, "c:", mapping, sizeof(mapping) ) != sizeof(mapping) - 1 ||
+        memcmp( mapping, "../drive_c", sizeof(mapping) - 1 ) ||
+        (drive = open_refresh_directory( prefix, "drive_c" )) < 0 ||
+        (windows = open_refresh_directory( drive, "windows" )) < 0 ||
+        (system = open_refresh_directory( windows, "system32" )) < 0 ||
+        (drivers = open_refresh_directory( system, "drivers" )) < 0)
+        goto done;
+    ret = check_refresh_destination( system, "winedevice.exe", u"\\??\\C:\\windows\\system32\\winedevice.exe",
+                                     "windows/system32/winedevice.exe" ) &&
+          check_refresh_destination( drivers, "mountmgr.sys", u"\\??\\C:\\windows\\system32\\drivers\\mountmgr.sys",
+                                     "windows/system32/drivers/mountmgr.sys" ) &&
+          check_refresh_destination( system, "winedevice.exe.w4am-refresh",
+                                     u"\\??\\C:\\windows\\system32\\winedevice.exe.w4am-refresh",
+                                     "windows/system32/winedevice.exe.w4am-refresh" ) &&
+          check_refresh_destination( drivers, "mountmgr.sys.w4am-refresh",
+                                     u"\\??\\C:\\windows\\system32\\drivers\\mountmgr.sys.w4am-refresh",
+                                     "windows/system32/drivers/mountmgr.sys.w4am-refresh" );
+
+done:
+    if (drivers >= 0) close( drivers );
+    if (system >= 0) close( system );
+    if (windows >= 0) close( windows );
+    if (drive >= 0) close( drive );
+    if (dosdevices >= 0) close( dosdevices );
+    if (prefix >= 0) close( prefix );
+    free( canonical );
+    return ret;
+}
+
+static void run_wineboot( WCHAR *env, SIZE_T size, enum managed_refresh_phase phase )
 {
     static const WCHAR eventW[] = {'\\','K','e','r','n','e','l','O','b','j','e','c','t','s',
         '\\','_','_','w','i','n','e','b','o','o','t','_','e','v','e','n','t',0};
+    static const WCHAR preflight_eventW[] = u"\\KernelObjects\\__w4am_refresh_preflight_event";
     static const WCHAR appnameW[] = {'\\','?','?','\\','C',':','\\','w','i','n','d','o','w','s',
         '\\','s','y','s','t','e','m','3','2','\\','w','i','n','e','b','o','o','t','.','e','x','e',0};
     static const WCHAR cmdlineW[] = {'"','C',':','\\','w','i','n','d','o','w','s','\\',
         's','y','s','t','e','m','3','2','\\','w','i','n','e','b','o','o','t','.','e','x','e','"',
         ' ','-','-','i','n','i','t',0};
+    static const WCHAR preflight_cmdlineW[] = u"\"C:\\windows\\system32\\wineboot.exe\" --w4am-refresh-preflight";
+    static const WCHAR files_cmdlineW[] = u"\"C:\\windows\\system32\\wineboot.exe\" --w4am-refresh-files";
+    static const WCHAR prefiles_cmdlineW[] = u"\"C:\\windows\\system32\\wineboot.exe\" --w4am-refresh-prefiles";
+    static const WCHAR prereg_cmdlineW[] = u"\"C:\\windows\\system32\\wineboot.exe\" --w4am-refresh-prereg";
     RTL_USER_PROCESS_PARAMETERS params = { sizeof(params), sizeof(params) };
     ULONG_PTR attr_buffer[offsetof(PS_ATTRIBUTE_LIST,Attributes[2]) / sizeof(ULONG_PTR)];
     PS_ATTRIBUTE_LIST *ps_attr = (PS_ATTRIBUTE_LIST *)attr_buffer;
@@ -1561,11 +1657,36 @@ static void run_wineboot( WCHAR *env, SIZE_T size )
 
     init_unicode_string( &nameW, eventW );
     InitializeObjectAttributes( &attr, &nameW, OBJ_OPENIF, 0, NULL );
+    if (phase)
+    {
+        HANDLE event;
+
+        /* The controller must exclusively own the staged prefix. Opening the
+         * normal event detects a warm boot without joining its wait protocol. */
+        status = NtOpenEvent( &event, SYNCHRONIZE, &attr );
+        if (status != STATUS_OBJECT_NAME_NOT_FOUND)
+        {
+            if (!status) NtClose( event );
+            ERR( "managed refresh requires an unused boot event, open status %x\n", status );
+            NtTerminateProcess( GetCurrentProcess(), 1 );
+        }
+        init_unicode_string( &nameW, preflight_eventW );
+    }
     status = NtCreateEvent( &handles[0], EVENT_ALL_ACCESS, &attr, NotificationEvent, 0 );
-    if (status == STATUS_OBJECT_NAME_EXISTS) goto wait;
+    if (status == STATUS_OBJECT_NAME_EXISTS)
+    {
+        if (phase)
+        {
+            ERR( "another managed refresh phase is already running\n" );
+            NtClose( handles[0] );
+            NtTerminateProcess( GetCurrentProcess(), 1 );
+        }
+        goto wait;
+    }
     if (status)
     {
         ERR( "failed to create wineboot event, expect trouble\n" );
+        if (phase) NtTerminateProcess( GetCurrentProcess(), 1 );
         return;
     }
 
@@ -1576,7 +1697,10 @@ static void run_wineboot( WCHAR *env, SIZE_T size )
     params.EnvironmentSize = size;
     init_unicode_string( &params.CurrentDirectory.DosPath, system_dir + 4 );
     init_unicode_string( &params.ImagePathName, appnameW + 4 );
-    init_unicode_string( &params.CommandLine, cmdlineW );
+    init_unicode_string( &params.CommandLine, phase == MANAGED_REFRESH_FILES ? files_cmdlineW :
+                          phase == MANAGED_REFRESH_PREFLIGHT ? preflight_cmdlineW :
+                          phase == MANAGED_REFRESH_PREFILES ? prefiles_cmdlineW :
+                          phase == MANAGED_REFRESH_PREREG ? prereg_cmdlineW : cmdlineW );
     init_unicode_string( &params.WindowTitle, appnameW + 4 );
     init_unicode_string( &nameW, appnameW );
 
@@ -1599,10 +1723,29 @@ static void run_wineboot( WCHAR *env, SIZE_T size )
     {
         ERR( "failed to start wineboot %x\n", status );
         NtClose( handles[0] );
+        if (phase) NtTerminateProcess( GetCurrentProcess(), 1 );
         return;
     }
-    NtResumeThread( thread, NULL );
+    status = NtResumeThread( thread, NULL );
     NtClose( thread );
+    if (phase)
+    {
+        PROCESS_BASIC_INFORMATION info;
+        DWORD result = 1;
+
+        timeout.QuadPart = (ULONGLONG)30 * 1000 * -10000;
+        if (!status && !NtWaitForSingleObject( process, FALSE, &timeout ) &&
+            !NtQueryInformationProcess( process, ProcessBasicInformation, &info, sizeof(info), NULL ) &&
+            !info.ExitStatus)
+            result = 0;
+        else
+            NtTerminateProcess( process, 1 );
+
+        NtClose( process );
+        NtClose( handles[0] );
+        /* The preflight invocation must never continue to the requested executable. */
+        NtTerminateProcess( GetCurrentProcess(), result );
+    }
     handles[count++] = process;
 
 wait:
@@ -1930,6 +2073,8 @@ static RTL_USER_PROCESS_PARAMETERS *build_initial_params(void)
 {
     static const WCHAR valueW[] = {'1',0};
     static const WCHAR pathW[] = {'P','A','T','H'};
+    enum managed_refresh_phase phase = MANAGED_REFRESH_NONE;
+    const char *refresh = getenv( "W4AM_MANAGED_REFRESH_PHASE" );
     RTL_USER_PROCESS_PARAMETERS *params = NULL;
     SIZE_T size, env_pos, env_size;
     WCHAR *dst, *cmdline, *path, *bootstrap;
@@ -1950,7 +2095,27 @@ static RTL_USER_PROCESS_PARAMETERS *build_initial_params(void)
     set_env_var( &env, &env_pos, &env_size, bootstrapW, ARRAY_SIZE(bootstrapW), valueW );
     is_prefix_bootstrap = TRUE;
     env[env_pos] = 0;
-    run_wineboot( env, env_pos );
+    if (refresh)
+    {
+        if (native_machine == IMAGE_FILE_MACHINE_AMD64)
+        {
+            if (!strcmp( refresh, "preflight" )) phase = MANAGED_REFRESH_PREFLIGHT;
+            else if (!strcmp( refresh, "files" )) phase = MANAGED_REFRESH_FILES;
+            else if (!strcmp( refresh, "prefiles" )) phase = MANAGED_REFRESH_PREFILES;
+            else if (!strcmp( refresh, "prereg" )) phase = MANAGED_REFRESH_PREREG;
+        }
+        if (!phase)
+        {
+            ERR( "invalid managed refresh phase request\n" );
+            NtTerminateProcess( GetCurrentProcess(), 1 );
+        }
+    }
+    if (phase == MANAGED_REFRESH_PREFILES && !check_preinstall_file_paths())
+    {
+        ERR( "Managed PreInstall refresh requires an owned staged drive and canonical file paths\n" );
+        NtTerminateProcess( GetCurrentProcess(), 1 );
+    }
+    run_wineboot( env, env_pos, phase );
 
     /* reload environment now that wineboot has run */
     set_env_var( &env, &env_pos, &env_size, pathW, 4, path );  /* reset PATH */
