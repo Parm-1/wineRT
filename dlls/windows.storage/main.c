@@ -43,6 +43,9 @@ HRESULT WINAPI DllGetActivationFactory( HSTRING classid, IActivationFactory **fa
     if (!wcscmp( buffer, RuntimeClass_Windows_Storage_Streams_DataReader ))
         IActivationFactory_QueryInterface( data_reader_activation_factory, &IID_IActivationFactory, (void **)factory );
 
+    if (!wcscmp( buffer, RuntimeClass_Windows_Storage_StorageFile ))
+        IActivationFactory_QueryInterface( storage_file_activation_factory, &IID_IActivationFactory, (void **)factory );
+
     if (!wcscmp( buffer, RuntimeClass_Windows_Storage_StorageFolder ))
         IActivationFactory_QueryInterface( storage_folder_activation_factory, &IID_IActivationFactory, (void **)factory );
 
