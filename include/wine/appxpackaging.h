@@ -32,7 +32,8 @@ wine_create_appx_deployment_reader_v3 __wine_create_appx_deployment_reader_v3;
 
 /* Version 4 keeps the certificate material needed for deployment trust policy.
  * A non-null timestamp context means the RFC 3161 token was cryptographically
- * verified against the primary signer's exact encrypted hash. */
+ * verified against the primary signer's exact encrypted hash. The evidence
+ * pins the DLL until __wine_free_appx_authentication_evidence releases it. */
 struct wine_appx_authentication_evidence
 {
     PCCERT_CONTEXT signer;

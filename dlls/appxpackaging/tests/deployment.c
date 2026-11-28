@@ -341,7 +341,7 @@ static void test_deflated_payloads(wine_create_appx_deployment_reader_v3 *create
 }
 
 static void test_authentication_evidence(wine_create_appx_deployment_reader_v4 *create,
-                                         wine_free_appx_authentication_evidence *free_evidence)
+        wine_free_appx_authentication_evidence *free_evidence, HRESULT (WINAPI *can_unload)(void))
 {
     struct wine_appx_authentication_evidence *evidence = NULL;
     struct preflight preflight = {0};
@@ -384,6 +384,7 @@ static void test_authentication_evidence(wine_create_appx_deployment_reader_v4 *
        evidence->timestamp, evidence->timestamp_signer, evidence->timestamp_store);
     IStream_Release(snapshot);
     IAppxPackageReader_Release(package);
+    ok(can_unload() == S_FALSE, "Authentication evidence failed to retain the module.\n");
     if (evidence->signer && evidence->message_store)
     {
         stored = CertFindCertificateInStore(evidence->message_store,
@@ -398,6 +399,7 @@ static void test_authentication_evidence(wine_create_appx_deployment_reader_v4 *
         }
     }
     free_evidence(evidence);
+    ok(can_unload() == S_OK, "Authentication evidence leaked a module reference.\n");
 }
 
 static void test_timestamp_evidence(wine_create_appx_deployment_reader_v4 *create,
@@ -534,7 +536,7 @@ START_TEST(deployment)
     {
         test_snapshot(create, visit, can_unload);
         test_deflated_payloads(create, visit);
-        test_authentication_evidence(create_v4, free_evidence);
+        test_authentication_evidence(create_v4, free_evidence, can_unload);
         test_timestamp_evidence(create_v4, free_evidence);
         test_bundle_child_identity(create);
     }
