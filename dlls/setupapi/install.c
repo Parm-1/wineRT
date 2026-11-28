@@ -1771,6 +1771,25 @@ done:
     return hr;
 }
 
+static HRESULT check_refresh_optional_registry_string( HANDLE key, const WCHAR *value_name )
+{
+    union
+    {
+        KEY_VALUE_BASIC_INFORMATION info;
+        BYTE buffer[FIELD_OFFSET(KEY_VALUE_BASIC_INFORMATION, Name) + sizeof(L"Description")];
+    } value;
+    UNICODE_STRING name;
+    ULONG size;
+    NTSTATUS status;
+
+    RtlInitUnicodeString( &name, value_name );
+    status = NtQueryValueKey( key, &name, KeyValueBasicInformation, &value, sizeof(value), &size );
+    if (status == STATUS_OBJECT_NAME_NOT_FOUND) return S_OK;
+    if (status) return refresh_registry_status( status );
+    if (value.info.Type != REG_SZ) return HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
+    return S_OK;
+}
+
 /* The pinned old and new packages install the same SCM configuration.
  * Preserving that inherited configuration avoids starting SCM in the stage. */
 static HRESULT check_refresh_mountmgr( HANDLE machine )
@@ -1785,6 +1804,7 @@ static HRESULT check_refresh_mountmgr( HANDLE machine )
     static const DWORD error_control = SERVICE_ERROR_NORMAL, preshutdown_timeout = 180000;
     static const WCHAR image[] = L"C:\\windows\\system32\\drivers\\mountmgr.sys";
     static const WCHAR group[] = L"System Bus Extender", account[] = L"LocalSystem";
+    static const WCHAR *const optional_strings[] = {L"DisplayName", L"Description"};
     static const struct
     {
         const WCHAR *name;
@@ -1827,6 +1847,13 @@ static HRESULT check_refresh_mountmgr( HANDLE machine )
             RtlInitUnicodeString( &name, values[i].name );
             hr = check_refresh_registry_value( key, &name, values[i].type, values[i].value, values[i].size );
             if (FAILED(hr)) WARN( "Unexpected MountMgr value %s, hr %#lx\n", debugstr_w(values[i].name), hr );
+        }
+        /* SCM accepts missing display metadata, but fails to load the
+         * service if a present display value has a type other than REG_SZ. */
+        for (i = 0; SUCCEEDED(hr) && i < ARRAY_SIZE(optional_strings); ++i)
+        {
+            hr = check_refresh_optional_registry_string( key, optional_strings[i] );
+            if (FAILED(hr)) WARN( "Unexpected MountMgr value %s, hr %#lx\n", debugstr_w(optional_strings[i]), hr );
         }
         NtClose( key );
     }
