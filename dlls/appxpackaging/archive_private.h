@@ -155,14 +155,11 @@ struct appx_bundle_view
 {
     IAppxBundleManifestReader *manifest;
     IAppxBlockMapReader *block_map;
-    struct appx_file_data manifest_file, block_map_file, *payloads;
+    struct appx_file_data manifest_file, block_map_file, signature_file, *payloads;
     ULONG payload_count;
 };
 
 int appx_archive_compare_name(const WCHAR *a, const WCHAR *b);
-/* Check the names in native catalogue order and assign their outer roles. */
-HRESULT appx_bundle_classify_members(struct appx_opc_member *parts, SIZE_T count);
-HRESULT appx_bundle_classify_unsigned_members(struct appx_opc_member *parts, SIZE_T count);
 HRESULT appx_archive_read_bundle_part(const struct appx_archive *archive, enum appx_bundle_part part,
                                      SIZE_T limit, BYTE **data, SIZE_T *length);
 HRESULT appx_archive_get_member_name(const struct appx_archive *archive, SIZE_T index, WCHAR **name);
@@ -192,7 +189,7 @@ HRESULT appx_archive_validate_bundle(const struct appx_archive *archive, UINT li
 HRESULT appx_archive_validate_bundle_with_map(const struct appx_archive *archive, UINT limit,
                                               IAppxBundleManifestReader **manifest,
                                               IAppxBlockMapReader **block_map);
-/* Publish a view only after the full unsigned bundle admission succeeds.
+/* Publish a view only after structural bundle admission succeeds.
  * Its payload spans borrow the held archive. */
 HRESULT appx_archive_validate_public_bundle(const struct appx_archive *archive, UINT limit,
                                             struct appx_bundle_view *view);

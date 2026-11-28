@@ -560,7 +560,7 @@ HRESULT appx_archive_authenticate(const struct appx_archive *archive, enum appx_
         TRACE("package authentication failed %#lx.\n", hr);
         goto done;
     }
-    TRACE("package authentication passed.\n");
+    TRACE("archive authentication passed.\n");
     *signer = cert;
     cert = NULL;
 done:
