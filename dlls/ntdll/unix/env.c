@@ -1543,6 +1543,7 @@ static void run_wineboot( WCHAR *env, SIZE_T size, BOOL preflight )
 {
     static const WCHAR eventW[] = {'\\','K','e','r','n','e','l','O','b','j','e','c','t','s',
         '\\','_','_','w','i','n','e','b','o','o','t','_','e','v','e','n','t',0};
+    static const WCHAR preflight_eventW[] = u"\\KernelObjects\\__w4am_refresh_preflight_event";
     static const WCHAR appnameW[] = {'\\','?','?','\\','C',':','\\','w','i','n','d','o','w','s',
         '\\','s','y','s','t','e','m','3','2','\\','w','i','n','e','b','o','o','t','.','e','x','e',0};
     static const WCHAR cmdlineW[] = {'"','C',':','\\','w','i','n','d','o','w','s','\\',
@@ -1562,12 +1563,27 @@ static void run_wineboot( WCHAR *env, SIZE_T size, BOOL preflight )
 
     init_unicode_string( &nameW, eventW );
     InitializeObjectAttributes( &attr, &nameW, OBJ_OPENIF, 0, NULL );
+    if (preflight)
+    {
+        HANDLE event;
+
+        /* The controller must exclusively own the staged prefix. Opening the
+         * normal event detects a warm boot without joining its wait protocol. */
+        status = NtOpenEvent( &event, SYNCHRONIZE, &attr );
+        if (status != STATUS_OBJECT_NAME_NOT_FOUND)
+        {
+            if (!status) NtClose( event );
+            ERR( "managed refresh preflight requires an unused boot event, open status %x\n", status );
+            NtTerminateProcess( GetCurrentProcess(), 1 );
+        }
+        init_unicode_string( &nameW, preflight_eventW );
+    }
     status = NtCreateEvent( &handles[0], EVENT_ALL_ACCESS, &attr, NotificationEvent, 0 );
     if (status == STATUS_OBJECT_NAME_EXISTS)
     {
         if (preflight)
         {
-            ERR( "managed refresh preflight requires a new Wine session\n" );
+            ERR( "another managed refresh preflight is already running\n" );
             NtClose( handles[0] );
             NtTerminateProcess( GetCurrentProcess(), 1 );
         }
