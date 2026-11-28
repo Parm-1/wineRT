@@ -3696,6 +3696,27 @@ static void dump_move_appx_stage_reply( const struct move_appx_stage_reply *req 
     fprintf( stderr, ", movement=%08x", req->movement );
 }
 
+static void dump_execute_appx_remove_transaction_request( const struct execute_appx_remove_transaction_request *req )
+{
+    fprintf( stderr, " user=%04x", req->user );
+    fprintf( stderr, ", operation=%08x", req->operation );
+    fprintf( stderr, ", target=%04x", req->target );
+    fprintf( stderr, ", stage=%04x", req->stage );
+    dump_uint64( ", nonce_lo=", &req->nonce_lo );
+    dump_uint64( ", nonce_hi=", &req->nonce_hi );
+    dump_varargs_appx_recovery( ", data=", cur_size );
+}
+
+static void dump_execute_appx_remove_transaction_reply( const struct execute_appx_remove_transaction_reply *req )
+{
+    fprintf( stderr, " cookie=%08x", req->cookie );
+    fprintf( stderr, ", publication=%08x", req->publication );
+    fprintf( stderr, ", state=%08x", req->state );
+    fprintf( stderr, ", phase=%08x", req->phase );
+    fprintf( stderr, ", movement=%08x", req->movement );
+    fprintf( stderr, ", witnessed=%08x", req->witnessed );
+}
+
 typedef void (*dump_func)( const void *req );
 
 static const dump_func req_dumpers[REQ_NB_REQUESTS] =
@@ -4019,6 +4040,7 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_describe_appx_file_transaction_request,
     (dump_func)dump_execute_appx_install_transaction_request,
     (dump_func)dump_move_appx_stage_request,
+    (dump_func)dump_execute_appx_remove_transaction_request,
 };
 
 static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
@@ -4342,6 +4364,7 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_describe_appx_file_transaction_reply,
     (dump_func)dump_execute_appx_install_transaction_reply,
     (dump_func)dump_move_appx_stage_reply,
+    (dump_func)dump_execute_appx_remove_transaction_reply,
 };
 
 static const char * const req_names[REQ_NB_REQUESTS] =
@@ -4665,6 +4688,7 @@ static const char * const req_names[REQ_NB_REQUESTS] =
     "describe_appx_file_transaction",
     "execute_appx_install_transaction",
     "move_appx_stage",
+    "execute_appx_remove_transaction",
 };
 
 static const struct

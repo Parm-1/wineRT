@@ -98,6 +98,9 @@ extern HRESULT submit_package_install( HKEY user, unsigned int operation, HANDLE
 extern HRESULT submit_package_stage_move( HKEY user, unsigned int operation, HANDLE target, HANDLE staging,
                                           LONGLONG file_id, const BYTE *nonce, const void *catalog,
                                           UINT32 catalog_size, unsigned int *movement );
+extern HRESULT submit_package_remove( HKEY user, unsigned int operation, HANDLE target, HANDLE staging,
+                                      const BYTE *nonce, const void *catalog, UINT32 catalog_size,
+                                      unsigned int *ownership );
 /* The caller retains the stream. The path is the intended package directory. */
 extern HRESULT package_manifest_read_stream( IStream *stream, const WCHAR *path, WCHAR **full_name,
                                              struct wine_package_data **data, HRESULT *extended_error );

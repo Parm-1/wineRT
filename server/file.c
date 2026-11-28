@@ -2792,6 +2792,44 @@ static bool read_package_file_record( const void *data, data_size_t size, struct
     return true;
 }
 
+/* The install commit keeps names and persistent identities without the
+ * ACL rollback images. */
+unsigned char *make_package_install_inventory( const void *record, data_size_t size, data_size_t *out_size )
+{
+    struct package_file_record_view view;
+    struct package_file_record_entry_view entry;
+    unsigned char *data, *cursor;
+    unsigned int i;
+
+    if (!read_package_file_record( record, size, &view ) || view.header.has_outside)
+    {
+        set_error( STATUS_DATA_ERROR );
+        return NULL;
+    }
+    if (!(data = calloc( 1, size )))
+    {
+        set_error( STATUS_NO_MEMORY );
+        return NULL;
+    }
+    cursor = data;
+    write_package_record_bytes( &cursor, &view.header, sizeof(view.header) );
+    write_package_record_bytes( &cursor, view.path, view.header.path_size );
+    for (i = 0; i < view.header.count; ++i)
+    {
+        if (!read_package_record_entry( &view.entries, &entry ))
+        {
+            free( data );
+            set_error( STATUS_DATA_ERROR );
+            return NULL;
+        }
+        entry.entry.before_present = entry.entry.before_size = entry.entry.after_size = 0;
+        write_package_record_bytes( &cursor, &entry.entry, sizeof(entry.entry) );
+        write_package_record_bytes( &cursor, entry.path, entry.entry.path_size );
+    }
+    *out_size = cursor - data;
+    return data;
+}
+
 static bool match_package_file_record_path( const struct package_file_record_view *record,
                                             const WCHAR *path, size_t length,
                                             struct package_drive_binding *drive )
@@ -3470,6 +3508,21 @@ struct appx_stage_marker
     char leaf[APPX_INSTALL_LEAF_MAX + 1];
 };
 
+static void make_appx_sibling( char *name, const char *prefix, const unsigned char *nonce )
+{
+    static const char hex[] = "0123456789abcdef";
+    unsigned int i;
+
+    strcpy( name, prefix );
+    name += strlen( prefix );
+    for (i = 0; i < 16; ++i)
+    {
+        *name++ = hex[nonce[i] >> 4];
+        *name++ = hex[nonce[i] & 15];
+    }
+    *name = 0;
+}
+
 static bool check_stage_tree_idle( int fd, const struct package_file_image *image,
                                   const struct package_file_image *anchor, unsigned int depth,
                                   unsigned int *remaining, bool empty )
@@ -3560,7 +3613,6 @@ static bool validate_stage_marker( int fd, const struct appx_stage_marker *expec
 unsigned int move_package_stage( obj_handle_t final_parent, obj_handle_t stage_parent, const char *leaf,
                                  file_pos_t file_id, const unsigned char *nonce, bool claim )
 {
-    static const char hex[] = "0123456789abcdef";
     struct appx_stage_marker marker = {.version = APPX_STAGE_MARKER_VERSION};
     char sibling[sizeof(".wine-appx-quarantine-") + 32];
     unsigned int remaining = APPX_FILE_PLAN_MAX_ENTRIES - 1, movement = APPX_STAGE_NO_MOVE;
@@ -3569,18 +3621,9 @@ unsigned int move_package_stage( obj_handle_t final_parent, obj_handle_t stage_p
     struct package_file_image original, moved;
     const char *source, *target;
     int fd = -1, dest_fd = -1;
-    unsigned int i;
     bool exists;
-    char *suffix;
 
-    strcpy( sibling, claim ? ".wine-appx-build-" : ".wine-appx-quarantine-" );
-    suffix = sibling + strlen( sibling );
-    for (i = 0; i < 16; ++i)
-    {
-        *suffix++ = hex[nonce[i] >> 4];
-        *suffix++ = hex[nonce[i] & 15];
-    }
-    *suffix = 0;
+    make_appx_sibling( sibling, claim ? ".wine-appx-build-" : ".wine-appx-quarantine-", nonce );
     source = claim ? sibling : leaf;
     target = claim ? leaf : sibling;
 
@@ -3964,6 +4007,269 @@ done:
     release_package_install_files( files );
     return ok;
 }
+
+struct package_retirement
+{
+    struct package_install_files *files;
+    struct package_file_tree *tree;
+    void *inventory;
+    char leaf[APPX_INSTALL_LEAF_MAX + 1], reserved[sizeof(".wine-appx-retire-") + 32];
+    bool retired, busy;
+};
+
+bool package_retirement_is_idle( const struct package_retirement *retirement )
+{
+    return !retirement->busy;
+}
+
+void close_package_retirement( struct package_retirement *retirement )
+{
+    if (retirement->tree) release_package_file_tree( retirement->tree );
+    if (retirement->files) release_package_install_files( retirement->files );
+    free( retirement->inventory );
+    free( retirement );
+}
+
+/* Check the entire recorded tree before any mutation. In the committed
+ * cleanup phase, missing recorded entries are legal, but an unrecorded
+ * entry or a replacement of any recorded inode is still a conflict. */
+static bool open_retirement_tree( struct package_retirement *retirement, const void *inventory, data_size_t size,
+                                  bool exists, enum package_retirement_mode mode )
+{
+    const struct package_install_files *files = retirement->files;
+    struct package_file_record_view view;
+    struct package_file_record_entry_view entry;
+    struct package_file_tree *tree;
+    struct package_file_image image = {0};
+    WCHAR path[MAX_PATH];
+    size_t length = make_install_path( path, retirement->leaf, true );
+    const char *root = retirement->retired ? retirement->reserved : retirement->leaf;
+    enum package_inode_busy busy;
+    unsigned int i;
+    int fd;
+
+    if (!read_package_file_record( inventory, size, &view ) || view.header.has_outside)
+    {
+        set_error( STATUS_DATA_ERROR );
+        return false;
+    }
+    if (!(retirement->tree = tree = alloc_package_file_tree( view.header.count ))) return false;
+    if (!match_package_file_record_path( &view, path, length, &tree->drive )) return false;
+    if (!package_file_identity_matches( &tree->drive.identity, &files->anchor.identity ))
+    {
+        set_error( STATUS_FILE_LOCK_CONFLICT );
+        return false;
+    }
+    for (i = 0; i < tree->count; ++i)
+    {
+        struct package_file_tree_entry *node = &tree->entries[i];
+        const struct package_file_record_entry *expected = &entry.entry;
+
+        if (!read_package_record_entry( &view.entries, &entry ) ||
+            !valid_package_file_drive_anchor( &expected->identity ) ||
+            expected->before_present || expected->before_size || expected->after_size)
+        {
+            set_error( STATUS_DATA_ERROR );
+            return false;
+        }
+        if (!set_package_tree_entry( tree, i, expected->parent, expected->flags, entry.path, expected->path_size ) ||
+            !complete_install_tree_entry( node )) return false;
+        if (node->name_size && (node->name[node->name_size - 1] == '.' || node->name[node->name_size - 1] == ' ' ||
+                                package_dos_device_component( node->name, node->name_size )))
+        {
+            set_error( STATUS_DATA_ERROR );
+            return false;
+        }
+        node->file.before.identity = expected->identity;
+        if (!exists || (i && !tree->entries[node->parent].file.owns_unix_fd)) continue;
+        if ((fd = open_install_tree_entry( files, root, tree, i, retirement->retired, &image )) < 0)
+        {
+            if (i && mode == PACKAGE_RETIRE_CLEANUP && get_error() == STATUS_NO_SUCH_FILE) continue;
+            return false;
+        }
+        node->file.unix_fd = fd;
+        node->file.owns_unix_fd = true;
+        node->file.before = image;
+        if (!package_file_identity_matches( &image.identity, &expected->identity ))
+        {
+            set_error( STATUS_FILE_LOCK_CONFLICT );
+            return false;
+        }
+        if ((busy = package_inode_busy( image.stat.st_dev, image.stat.st_ino )) != PACKAGE_INODE_IDLE)
+        {
+            if (mode != PACKAGE_RETIRE_ADMIT || busy != PACKAGE_INODE_PASSIVE_READ || !S_ISREG(image.stat.st_mode))
+            {
+                set_error( STATUS_SHARING_VIOLATION );
+                return false;
+            }
+            retirement->busy = true;
+        }
+        if (S_ISDIR(image.stat.st_mode) && (image.stat.st_mode & S_IRWXU) != S_IRWXU)
+        {
+            set_error( STATUS_ACCESS_DENIED );
+            return false;
+        }
+    }
+    if (!index_package_tree( tree )) return false;
+    for (i = 0; i < tree->count; ++i)
+    {
+        struct package_file_tree_entry *node = &tree->entries[i];
+
+        if ((node->flags & APPX_FILE_PLAN_DIRECTORY) && node->file.owns_unix_fd &&
+            !verify_package_tree_inventory( node, i, tree->links, tree->count - 1 )) return false;
+    }
+    for (i = 1; i < tree->count; ++i)
+        if (tree->entries[i].seen != tree->entries[i].file.owns_unix_fd)
+        {
+            set_error( STATUS_FILE_LOCK_CONFLICT );
+            return false;
+        }
+    return true;
+}
+
+struct package_retirement *open_package_retirement( const struct package_install_location *location,
+                                                    const char *leaf, const unsigned char *nonce,
+                                                    const void *inventory, data_size_t size,
+                                                    enum package_retirement_mode mode,
+                                                    obj_handle_t target, obj_handle_t stage )
+{
+    struct package_install_location bound = *location;
+    struct package_retirement *retirement;
+    struct package_install_files *files;
+    unsigned int target_free, stage_free;
+    bool installed, retired;
+
+    if (!(retirement = mem_alloc( sizeof(*retirement) ))) return NULL;
+    *retirement = (struct package_retirement){0};
+    if (!(retirement->files = files = open_install_locations( &bound, true ))) goto failed;
+    if (mode == PACKAGE_RETIRE_ADMIT &&
+        (!check_install_parent_handle( target, &files->anchor, &location->final_parent ) ||
+         !check_install_parent_handle( stage, &files->anchor, &location->stage_parent ))) goto failed;
+    strcpy( retirement->leaf, leaf );
+    make_appx_sibling( retirement->reserved, ".wine-appx-retire-", nonce );
+    if (!lookup_install_name( files->target, retirement->leaf, &installed, &target_free ) ||
+        !lookup_install_name( files->stage, retirement->reserved, &retired, &stage_free )) goto failed;
+    if (mode == PACKAGE_RETIRE_ADMIT && retired)
+    {
+        set_error( STATUS_OBJECT_NAME_COLLISION );
+        goto failed;
+    }
+    if (mode == PACKAGE_RETIRE_CLEANUP ? installed : (installed == retired))
+    {
+        set_error( STATUS_FILE_LOCK_CONFLICT );
+        goto failed;
+    }
+    if ((mode == PACKAGE_RETIRE_ADMIT && !stage_free) ||
+        (mode == PACKAGE_RETIRE_ROLLBACK && retired && !target_free))
+    {
+        set_error( STATUS_BUFFER_OVERFLOW );
+        goto failed;
+    }
+    retirement->retired = retired;
+    /* Row withdrawal frees the hive's witness before cleanup uses these names. */
+    if (!(retirement->inventory = memdup( inventory, size )) ||
+        !open_retirement_tree( retirement, retirement->inventory, size, installed || retired, mode ))
+        goto failed;
+    set_error( STATUS_SUCCESS );
+    return retirement;
+
+failed:
+    close_package_retirement( retirement );
+    return NULL;
+}
+
+bool move_package_retirement( struct package_retirement *retirement, bool rollback, unsigned int *movement )
+{
+    const struct package_install_files *files = retirement->files;
+    const struct package_file_preparation *root = &retirement->tree->entries[0].file;
+    const char *from = rollback ? retirement->reserved : retirement->leaf;
+    const char *to = rollback ? retirement->leaf : retirement->reserved;
+    int source = rollback ? files->stage : files->target, target = rollback ? files->target : files->stage;
+    struct package_file_image moved;
+    bool exists;
+    int fd;
+
+    *movement = APPX_STAGE_NO_MOVE;
+    if (retirement->busy)
+    {
+        set_error( STATUS_SHARING_VIOLATION );
+        return false;
+    }
+    /* The admitted state and both names were checked in this dispatch.
+     * Recovery can also encounter an already-restored canonical tree. */
+    if (!rollback || retirement->retired)
+    {
+        if (!rename_install_noreplace( source, from, target, to )) return false;
+        *movement = APPX_STAGE_MOVED_UNSYNCED;
+        retirement->retired = !rollback;
+        if (!lookup_install_name( source, from, &exists, NULL )) return false;
+        if (exists)
+        {
+            set_error( STATUS_FILE_LOCK_CONFLICT );
+            return false;
+        }
+    }
+    if (!lookup_install_name( target, to, &exists, NULL )) return false;
+    if (!exists)
+    {
+        set_error( STATUS_FILE_LOCK_CONFLICT );
+        return false;
+    }
+    if ((fd = open_install_directory( target, to, &files->anchor, &moved )) < 0) return false;
+    close( fd );
+    if (!package_file_identity_matches( &moved.identity, &root->before.identity ))
+    {
+        set_error( STATUS_FILE_LOCK_CONFLICT );
+        return false;
+    }
+    if (!sync_package_directory( source ) || !sync_package_directory( target )) return false;
+    if (*movement == APPX_STAGE_MOVED_UNSYNCED) *movement = APPX_STAGE_MOVED_SYNCED;
+    return true;
+}
+
+bool delete_package_retirement( struct package_retirement *retirement )
+{
+    const struct package_install_files *files = retirement->files;
+    struct package_file_tree *tree = retirement->tree;
+    char component[PACKAGE_LOCATOR_COMPONENT_MAX + 1];
+    const char *name;
+    unsigned int i;
+    bool directory, exists;
+    int parent;
+
+    for (i = tree->count; i-- > 0;)
+    {
+        const struct package_file_tree_entry *node = &tree->entries[i];
+
+        if (!node->file.owns_unix_fd) continue;
+        directory = node->flags & APPX_FILE_PLAN_DIRECTORY;
+        if (directory && !sync_package_directory( node->file.unix_fd )) return false;
+        if (i)
+        {
+            memcpy( component, node->name, node->name_size );
+            component[node->name_size] = 0;
+            name = component;
+            parent = tree->entries[node->parent].file.unix_fd;
+        }
+        else
+        {
+            name = retirement->reserved;
+            parent = files->stage;
+        }
+        if (unlinkat( parent, name, directory ? AT_REMOVEDIR : 0 ) < 0)
+        {
+            file_set_error();
+            return false;
+        }
+    }
+    if (!lookup_install_name( files->stage, retirement->reserved, &exists, NULL )) return false;
+    if (exists)
+    {
+        set_error( STATUS_FILE_LOCK_CONFLICT );
+        return false;
+    }
+    return sync_package_directory( files->stage );
+}
 #else
 unsigned int move_package_stage( obj_handle_t final_parent, obj_handle_t stage_parent, const char *leaf,
                                  file_pos_t file_id, const unsigned char *nonce, bool claim )
@@ -3985,6 +4291,38 @@ bool move_package_install( const char *leaf, const struct package_install_locati
                            const void *record, data_size_t record_size, bool rollback, bool *moved )
 {
     *moved = false;
+    set_error( STATUS_NOT_SUPPORTED );
+    return false;
+}
+
+struct package_retirement *open_package_retirement( const struct package_install_location *location,
+                                                    const char *leaf, const unsigned char *nonce,
+                                                    const void *inventory, data_size_t size,
+                                                    enum package_retirement_mode mode,
+                                                    obj_handle_t target, obj_handle_t stage )
+{
+    set_error( STATUS_NOT_SUPPORTED );
+    return NULL;
+}
+
+void close_package_retirement( struct package_retirement *retirement )
+{
+}
+
+bool package_retirement_is_idle( const struct package_retirement *retirement )
+{
+    return false;
+}
+
+bool move_package_retirement( struct package_retirement *retirement, bool rollback, unsigned int *movement )
+{
+    *movement = APPX_STAGE_NO_MOVE;
+    set_error( STATUS_NOT_SUPPORTED );
+    return false;
+}
+
+bool delete_package_retirement( struct package_retirement *retirement )
+{
     set_error( STATUS_NOT_SUPPORTED );
     return false;
 }
