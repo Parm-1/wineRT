@@ -2116,27 +2116,39 @@ static HRESULT certificate_in_system_store( PCCERT_CONTEXT cert, const WCHAR *na
     PCCERT_CONTEXT candidate = NULL;
     HCERTSTORE store;
     DWORD error;
+    HRESULT hr = S_OK;
 
     *found = FALSE;
     SetLastError( ERROR_SUCCESS );
     store = CertOpenStore( CERT_STORE_PROV_SYSTEM_W, 0, 0,
-                           location | CERT_STORE_READONLY_FLAG, name );
+                           location | CERT_STORE_READONLY_FLAG | CERT_STORE_OPEN_EXISTING_FLAG, name );
     if (!store)
     {
         error = GetLastError();
-        if (error == ERROR_FILE_NOT_FOUND || error == CRYPT_E_NOT_FOUND) return S_OK;
-        return HRESULT_FROM_WIN32( error );
+        if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND || error == CRYPT_E_NOT_FOUND)
+            return S_OK;
+        return error ? HRESULT_FROM_WIN32( error ) : E_FAIL;
     }
-    while ((candidate = CertEnumCertificatesInStore( store, candidate )))
+    for (;;)
+    {
+        SetLastError( ERROR_SUCCESS );
+        candidate = CertEnumCertificatesInStore( store, candidate );
+        if (!candidate)
+        {
+            error = GetLastError();
+            if (error != CRYPT_E_NOT_FOUND) hr = error ? HRESULT_FROM_WIN32( error ) : E_FAIL;
+            break;
+        }
         if (candidate->cbCertEncoded == cert->cbCertEncoded &&
             !memcmp( candidate->pbCertEncoded, cert->pbCertEncoded, candidate->cbCertEncoded ))
         {
             *found = TRUE;
             break;
         }
+    }
     CertFreeCertificateContext( candidate );
     CertCloseStore( store, 0 );
-    return S_OK;
+    return hr;
 }
 
 static HRESULT certificate_is_disallowed( PCCERT_CONTEXT cert )
