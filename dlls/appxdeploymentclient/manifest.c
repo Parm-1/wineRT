@@ -35,6 +35,7 @@ static const WCHAR com_namespace[] = L"http://schemas.microsoft.com/appx/manifes
 static const WCHAR phone_namespace[] = L"http://schemas.microsoft.com/appx/2014/phone/manifest";
 
 #define MAX_TARGET_DEVICE_FAMILIES 128
+#define MAX_TARGET_DEVICE_FAMILY_NAME 32767
 
 struct manifest_application
 {
@@ -466,6 +467,24 @@ static BOOL parse_version( const WCHAR *str, PACKAGE_VERSION *version )
     return TRUE;
 }
 
+static BOOL parse_target_family_version( const WCHAR *str, PACKAGE_VERSION *version )
+{
+    const WCHAR *p = str;
+    UINT i;
+
+    for (i = 0; i < 4; ++i)
+    {
+        if (*p == '0' && p[1] >= '0' && p[1] <= '9') return FALSE;
+        while (*p >= '0' && *p <= '9') ++p;
+        if (i < 3)
+        {
+            if (*p++ != '.') return FALSE;
+        }
+        else if (*p) return FALSE;
+    }
+    return parse_version( str, version );
+}
+
 static HRESULT read_identity( IXmlReader *reader, struct manifest *manifest )
 {
     static const struct { const WCHAR *name; UINT32 code; } architectures[] =
@@ -665,8 +684,10 @@ static HRESULT read_target_family( IXmlReader *reader, struct manifest *manifest
         FAILED(hr = read_attribute( reader, L"Name", TRUE, &family.name )) ||
         FAILED(hr = read_attribute( reader, L"MinVersion", TRUE, &minimum )) ||
         FAILED(hr = read_attribute( reader, L"MaxVersionTested", TRUE, &maximum ))) goto done;
-    if (!*family.name || !parse_version( minimum, &minimum_version ) ||
-        !parse_version( maximum, &maximum_tested ))
+    if (!wine_package_valid_name( family.name, 1, MAX_TARGET_DEVICE_FAMILY_NAME ) ||
+        !parse_target_family_version( minimum, &minimum_version ) ||
+        !parse_target_family_version( maximum, &maximum_tested ) ||
+        minimum_version.Version > maximum_tested.Version)
     {
         hr = APPX_E_INVALID_MANIFEST;
         goto done;
