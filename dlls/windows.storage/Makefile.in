@@ -1,5 +1,5 @@
 MODULE  = windows.storage.dll
-IMPORTS = shell32 combase advapi32
+IMPORTS = shell32 combase advapi32 ntdll
 
 SOURCES = \
 	async.c \
@@ -9,6 +9,7 @@ SOURCES = \
 	file.c \
 	file_io.c \
 	file_stream.c \
+	file_uri.c \
 	folder.c \
 	main.c \
 	streams.c \
