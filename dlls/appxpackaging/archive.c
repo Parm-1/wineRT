@@ -246,8 +246,9 @@ HRESULT appx_archive_read_member(const struct appx_archive *archive, SIZE_T inde
                 }
                 result = inflate(&stream, Z_NO_FLUSH);
             } while (result == Z_OK && (stream.avail_in || input < span.compressed));
-            hr = result == Z_STREAM_END && stream.total_in == span.compressed &&
-                 stream.total_out == span.size ? S_OK : APPX_E_INVALID_PACKAGING_LAYOUT;
+            if (result == Z_MEM_ERROR) hr = E_OUTOFMEMORY;
+            else hr = result == Z_STREAM_END && stream.total_in == span.compressed &&
+                      stream.total_out == span.size ? S_OK : APPX_E_INVALID_PACKAGING_LAYOUT;
             inflateEnd(&stream);
         }
     }
