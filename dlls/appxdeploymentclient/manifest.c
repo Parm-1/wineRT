@@ -81,7 +81,7 @@ struct manifest
     UINT32 application_count, dependency_count, family_count;
     size_t family_capacity;
     BOOL framework, applications_present, capabilities_present, phone_identity_present;
-    BOOL equivalent_application_ids;
+    BOOL equivalent_application_ids, deployment_applicability;
 };
 
 static void free_application( struct manifest_application *app )
@@ -933,6 +933,9 @@ static HRESULT read_element( IXmlReader *reader, struct manifest *manifest,
         if (xml_string_equal( ns, ns_len, manifest_namespace ) &&
             xml_string_equal( name, name_len, L"TargetDeviceFamily" ))
         {
+            /* Loose registration retains its established permissive handling;
+             * deployment must retain and validate applicability before staging. */
+            if (!manifest->deployment_applicability) return S_OK;
             *dependency_open = !IXmlReader_IsEmptyElement( reader );
             return read_target_family( reader, manifest );
         }
@@ -1078,7 +1081,8 @@ static HRESULT read_manifest( IXmlReader *reader, struct manifest *manifest, HRE
         return hr == E_OUTOFMEMORY ? hr : APPX_E_INVALID_MANIFEST;
     }
     if (FAILED(validation)) return validation;
-    if (!root || !manifest->name || !manifest->family_count) return APPX_E_INVALID_MANIFEST;
+    if (!root || !manifest->name || (manifest->deployment_applicability && !manifest->family_count))
+        return APPX_E_INVALID_MANIFEST;
     if (manifest->framework)
     {
         if (manifest->applications_present || manifest->capabilities_present) return APPX_E_INVALID_MANIFEST;
@@ -1128,6 +1132,7 @@ static HRESULT read_package_manifest_stream( IStream *stream, const WCHAR *path,
 
     *full_name = NULL;
     *out = NULL;
+    manifest.deployment_applicability = !!applicability;
     if (applicability) *applicability = (struct wine_package_applicability){0};
     *extended_error = S_OK;
     if (SUCCEEDED(hr = CreateXmlReader( &IID_IXmlReader, (void **)&reader, NULL )) &&
