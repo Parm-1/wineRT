@@ -3206,21 +3206,17 @@ BOOL WINAPI TpSetTimerEx( TP_TIMER *timer, LARGE_INTEGER *timeout, LONG period, 
     return tp_set_timer( timer, timeout, period, window_length );
 }
 
-/***********************************************************************
- *           TpSetWait    (NTDLL.@)
- */
-VOID WINAPI TpSetWait( TP_WAIT *wait, HANDLE handle, LARGE_INTEGER *timeout )
+static BOOL tp_set_wait( TP_WAIT *wait, HANDLE handle, LARGE_INTEGER *timeout )
 {
     struct threadpool_object *this = impl_from_TP_WAIT( wait );
     ULONGLONG timestamp = MAXLONGLONG;
-    BOOL same_handle;
-
-    TRACE( "%p %p %p\n", wait, handle, timeout );
+    BOOL same_handle, was_pending;
 
     RtlEnterCriticalSection( &waitqueue.cs );
 
     assert( this->u.wait.bucket );
 
+    was_pending = this->u.wait.wait_pending;
     same_handle = this->u.wait.handle == handle;
     tp_wait_close_duped_handle( this );
     if (handle && NtDuplicateObject( NtCurrentProcess(), handle, NtCurrentProcess(),
@@ -3230,7 +3226,7 @@ VOID WINAPI TpSetWait( TP_WAIT *wait, HANDLE handle, LARGE_INTEGER *timeout )
     }
     this->u.wait.handle = handle;
 
-    if (handle || this->u.wait.wait_pending)
+    if (handle || was_pending)
     {
         struct waitqueue_bucket *bucket = this->u.wait.bucket;
         list_remove( &this->u.wait.wait_entry );
@@ -3267,6 +3263,33 @@ VOID WINAPI TpSetWait( TP_WAIT *wait, HANDLE handle, LARGE_INTEGER *timeout )
     }
 
     RtlLeaveCriticalSection( &waitqueue.cs );
+    return was_pending;
+}
+
+/***********************************************************************
+ *           TpSetWait    (NTDLL.@)
+ */
+VOID WINAPI TpSetWait( TP_WAIT *wait, HANDLE handle, LARGE_INTEGER *timeout )
+{
+    TRACE( "%p %p %p\n", wait, handle, timeout );
+
+    tp_set_wait( wait, handle, timeout );
+}
+
+/***********************************************************************
+ *           TpSetWaitEx    (NTDLL.@)
+ */
+BOOL WINAPI TpSetWaitEx( TP_WAIT *wait, HANDLE handle, LARGE_INTEGER *timeout, void *reserved )
+{
+    TRACE( "%p %p %p %p\n", wait, handle, timeout, reserved );
+
+    if (reserved)
+    {
+        WARN( "Reserved argument must be NULL.\n" );
+        return FALSE;
+    }
+
+    return tp_set_wait( wait, handle, timeout );
 }
 
 /***********************************************************************
