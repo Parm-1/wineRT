@@ -788,6 +788,57 @@ HRESULT submit_package_stage_move( HKEY user, unsigned int operation, HANDLE tar
     return HRESULT_FROM_WIN32( ERROR_RECOVERY_FAILURE );
 }
 
+HRESULT submit_package_remove( HKEY user, unsigned int operation, HANDLE target, HANDLE staging,
+                               const BYTE *nonce, const void *catalog, UINT32 catalog_size,
+                               unsigned int *ownership )
+{
+    unsigned int cookie, publication, state, phase, movement, owned;
+    NTSTATUS status;
+
+    SERVER_START_REQ( execute_appx_remove_transaction )
+    {
+        req->user = wine_server_obj_handle( user );
+        req->operation = operation;
+        req->target = wine_server_obj_handle( target );
+        req->stage = wine_server_obj_handle( staging );
+        if (operation != APPX_REMOVE_QUERY)
+        {
+            memcpy( &req->nonce_lo, nonce, sizeof(req->nonce_lo) );
+            memcpy( &req->nonce_hi, nonce + sizeof(req->nonce_lo), sizeof(req->nonce_hi) );
+            wine_server_add_data( req, catalog, catalog_size );
+        }
+        status = wine_server_call( req );
+        cookie = reply->cookie;
+        publication = reply->publication;
+        state = reply->state;
+        phase = reply->phase;
+        movement = reply->movement;
+        owned = reply->witnessed;
+    }
+    SERVER_END_REQ;
+
+    TRACE( "remove %s, status %#lx, publication %u, state %#x, phase %u, movement %u, witnessed %u.\n",
+           operation == APPX_REMOVE_QUERY ? "query" : operation == APPX_REMOVE_RECLAIM ? "reclaim" : "execute",
+           status, publication, state, phase, movement, owned );
+    if (cookie != APPX_REMOVE_REPLY_COOKIE || publication > APPX_REGISTRY_PUBLISHED_SYNCED ||
+        (state & ~(APPX_REGISTRY_HAS_INTENT | APPX_REGISTRY_NEEDS_SYNC)) || phase > APPX_REMOVE_RECLAIM_PREPARED ||
+        movement > APPX_STAGE_MOVED_SYNCED || owned > APPX_OWNERSHIP_RETAINED)
+        return HRESULT_FROM_WIN32( ERROR_RECOVERY_FAILURE );
+    if (status) return HRESULT_FROM_WIN32( RtlNtStatusToDosError( status ) );
+    if (phase || state) return HRESULT_FROM_WIN32( ERROR_RECOVERY_FAILURE );
+    if (operation == APPX_REMOVE_QUERY)
+    {
+        if (publication != APPX_REGISTRY_UNPUBLISHED || movement != APPX_STAGE_NO_MOVE)
+            return HRESULT_FROM_WIN32( ERROR_RECOVERY_FAILURE );
+    }
+    else if (publication != APPX_REGISTRY_PUBLISHED_SYNCED ||
+             !((owned == APPX_OWNERSHIP_NONE && movement == APPX_STAGE_MOVED_SYNCED) ||
+               (operation == APPX_REMOVE_EXECUTE && owned == APPX_OWNERSHIP_RETAINED && movement == APPX_STAGE_NO_MOVE)))
+        return HRESULT_FROM_WIN32( ERROR_RECOVERY_FAILURE );
+    if (ownership) *ownership = owned;
+    return S_OK;
+}
+
 static NTSTATUS write_contained_plan_tree( struct plan_buffer *buffer, const struct package_plan *plan,
                                           unsigned int root_binding )
 {
@@ -1502,7 +1553,9 @@ static NTSTATUS describe_package_recovery( HKEY user, unsigned int tree_index, H
     SERVER_END_REQ;
 
     if (status) return status;
-    if (cookie != APPX_REGISTRY_REPLY_COOKIE || (value.state & ~(APPX_REGISTRY_HAS_INTENT | APPX_REGISTRY_NEEDS_SYNC)) ||
+    if (cookie != APPX_REGISTRY_REPLY_COOKIE ||
+        (value.state & ~(APPX_REGISTRY_HAS_INTENT | APPX_REGISTRY_NEEDS_SYNC | APPX_REGISTRY_SERVER_RECOVERY)) ||
+        ((value.state & APPX_REGISTRY_SERVER_RECOVERY) && (root || tree_index || value.state & APPX_REGISTRY_HAS_INTENT)) ||
         value.count > APPX_FILE_PLAN_MAX_ENTRIES || value.has_outside > 1 || value.path_size > PACKAGE_RECOVERY_PATH_BYTES ||
         value.path_size % sizeof(WCHAR)) return STATUS_DATA_ERROR;
     if (value.state & APPX_REGISTRY_HAS_INTENT)
@@ -1764,6 +1817,11 @@ HRESULT recover_package_files( HKEY user )
 
     status = describe_package_recovery( user, 0, NULL, path, PACKAGE_RECOVERY_PATH_BYTES, &initial );
     if (status) goto done;
+    if (initial.state & APPX_REGISTRY_SERVER_RECOVERY)
+    {
+        status = restore_package_recovery( user, NULL, 0, 0 );
+        goto done;
+    }
     if (!(initial.state & APPX_REGISTRY_HAS_INTENT))
     {
         if (initial.state & APPX_REGISTRY_NEEDS_SYNC) status = restore_package_recovery( user, NULL, 0, 0 );

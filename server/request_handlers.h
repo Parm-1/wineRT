@@ -326,6 +326,7 @@ DECL_HANDLER(rollback_appx_file_transaction);
 DECL_HANDLER(describe_appx_file_transaction);
 DECL_HANDLER(execute_appx_install_transaction);
 DECL_HANDLER(move_appx_stage);
+DECL_HANDLER(execute_appx_remove_transaction);
 
 typedef void (*req_handler)( const void *req, void *reply );
 static const req_handler req_handlers[REQ_NB_REQUESTS] =
@@ -649,6 +650,7 @@ static const req_handler req_handlers[REQ_NB_REQUESTS] =
     (req_handler)req_describe_appx_file_transaction,
     (req_handler)req_execute_appx_install_transaction,
     (req_handler)req_move_appx_stage,
+    (req_handler)req_execute_appx_remove_transaction,
 };
 
 C_ASSERT( sizeof(abstime_t) == 8 );
@@ -2500,3 +2502,17 @@ C_ASSERT( sizeof(struct move_appx_stage_request) == 56 );
 C_ASSERT( offsetof(struct move_appx_stage_reply, cookie) == 8 );
 C_ASSERT( offsetof(struct move_appx_stage_reply, movement) == 12 );
 C_ASSERT( sizeof(struct move_appx_stage_reply) == 16 );
+C_ASSERT( offsetof(struct execute_appx_remove_transaction_request, user) == 12 );
+C_ASSERT( offsetof(struct execute_appx_remove_transaction_request, operation) == 16 );
+C_ASSERT( offsetof(struct execute_appx_remove_transaction_request, target) == 20 );
+C_ASSERT( offsetof(struct execute_appx_remove_transaction_request, stage) == 24 );
+C_ASSERT( offsetof(struct execute_appx_remove_transaction_request, nonce_lo) == 32 );
+C_ASSERT( offsetof(struct execute_appx_remove_transaction_request, nonce_hi) == 40 );
+C_ASSERT( sizeof(struct execute_appx_remove_transaction_request) == 48 );
+C_ASSERT( offsetof(struct execute_appx_remove_transaction_reply, cookie) == 8 );
+C_ASSERT( offsetof(struct execute_appx_remove_transaction_reply, publication) == 12 );
+C_ASSERT( offsetof(struct execute_appx_remove_transaction_reply, state) == 16 );
+C_ASSERT( offsetof(struct execute_appx_remove_transaction_reply, phase) == 20 );
+C_ASSERT( offsetof(struct execute_appx_remove_transaction_reply, movement) == 24 );
+C_ASSERT( offsetof(struct execute_appx_remove_transaction_reply, witnessed) == 28 );
+C_ASSERT( sizeof(struct execute_appx_remove_transaction_reply) == 32 );

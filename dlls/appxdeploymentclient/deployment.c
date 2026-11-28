@@ -1719,6 +1719,8 @@ done:
     return hr;
 }
 
+static HRESULT remove_owned_framework( HKEY user, const WCHAR *name, const struct package_registry_value *before );
+
 static HRESULT remove_package( HKEY user, const WCHAR *name, RemovalOptions options )
 {
     struct package_registry_value before = {0};
@@ -1728,6 +1730,7 @@ static HRESULT remove_package( HKEY user, const WCHAR *name, RemovalOptions opti
     struct package_removal *removals = NULL, *removal;
     const UINT32 flags = WINE_PACKAGE_FLAG_FRAMEWORK | WINE_PACKAGE_FLAG_IMPLICIT;
     UINT32 count = 1, dependency_count = 0, name_length, i, next;
+    unsigned int ownership;
     PACKAGE_ID id;
     LONG status;
     HKEY key;
@@ -1752,6 +1755,12 @@ static HRESULT remove_package( HKEY user, const WCHAR *name, RemovalOptions opti
         (options == RemovalOptions_PreserveApplicationData && wine_package_is_framework( data )))
     {
         hr = E_NOTIMPL;
+        goto done;
+    }
+    if (FAILED(hr = submit_package_remove( user, APPX_REMOVE_QUERY, NULL, NULL, NULL, NULL, 0, &ownership ))) goto done;
+    if (ownership != APPX_OWNERSHIP_NONE)
+    {
+        hr = wine_package_is_framework( data ) ? remove_owned_framework( user, name, &before ) : E_NOTIMPL;
         goto done;
     }
 
@@ -3138,7 +3147,7 @@ static BOOL framework_cancel_requested( struct deployment_operation *operation )
     BOOL requested;
 
     EnterCriticalSection( &operation->cs );
-    requested = operation->cancel_requested;
+    requested = operation->cancel_requested && !operation->install_admitted;
     LeaveCriticalSection( &operation->cs );
     return requested;
 }
@@ -3181,7 +3190,7 @@ static BOOL allow_framework_transaction( struct deployment_operation *operation 
     BOOL allowed;
 
     EnterCriticalSection( &operation->cs );
-    if ((allowed = !operation->cancel_requested)) operation->install_admitted = TRUE;
+    if ((allowed = operation->install_admitted || !operation->cancel_requested)) operation->install_admitted = TRUE;
     LeaveCriticalSection( &operation->cs );
     return allowed;
 }
@@ -3214,20 +3223,62 @@ static HRESULT check_framework_catalog( HKEY user, BOOL *key_exists )
     return count ? E_NOTIMPL : S_OK;
 }
 
+static NTSTATUS open_framework_parents( HANDLE *apps, HANDLE *staging )
+{
+    const ACCESS_MASK access = FILE_ADD_SUBDIRECTORY | FILE_DELETE_CHILD;
+    HANDLE drive = NULL, programs = NULL;
+    NTSTATUS status;
+
+    if (!(status = open_stage_parent( NULL, NULL, L"C:\\", 0, &drive )) &&
+        !(status = open_stage_parent( drive, L"Program Files", L"C:\\Program Files", 0, &programs )) &&
+        !(status = open_stage_parent( programs, L"WindowsApps", PACKAGE_INSTALL_ROOT, access, apps )))
+        status = open_stage_parent( *apps, L".wine-appx-stage", PACKAGE_INSTALL_ROOT L"\\.wine-appx-stage", access,
+                                    staging );
+    if (programs) NtClose( programs );
+    if (drive) NtClose( drive );
+    return status;
+}
+
+static HRESULT retire_framework( HKEY user, unsigned int operation, HANDLE apps, HANDLE staging,
+                                 const void *catalog, UINT32 catalog_size )
+{
+    GUID nonce;
+    HRESULT hr;
+
+    if (FAILED(hr = CoCreateGuid( &nonce ))) return hr;
+    return submit_package_remove( user, operation, apps, staging, (const BYTE *)&nonce, catalog, catalog_size, NULL );
+}
+
+static HRESULT remove_owned_framework( HKEY user, const WCHAR *name, const struct package_registry_value *before )
+{
+    HANDLE apps = NULL, staging = NULL;
+    const void *catalog = NULL;
+    UINT32 catalog_size;
+    NTSTATUS status;
+    HRESULT hr;
+
+    if ((status = open_framework_parents( &apps, &staging ))) hr = stage_status( status );
+    else if (SUCCEEDED(hr = make_package_comparison( name, NULL, TRUE, before, &catalog, &catalog_size )))
+        hr = retire_framework( user, APPX_REMOVE_EXECUTE, apps, staging, catalog, catalog_size );
+    free( (void *)catalog );
+    if (staging) NtClose( staging );
+    if (apps) NtClose( apps );
+    return hr;
+}
+
 static HRESULT install_authenticated_framework( struct deployment_operation *operation, IAppxPackageReader *reader,
                                                 wine_visit_appx_deployment_payloads *visit, const WCHAR *name,
                                                 const struct wine_package_data *data )
 {
-    static const WCHAR stage_leaf[] = L".wine-appx-stage";
-    const ACCESS_MASK parent_access = FILE_ADD_SUBDIRECTORY | FILE_DELETE_CHILD;
     struct package_registry_value before = {0};
     struct wine_appx_registry_result result;
     struct package_install_plan *plan = NULL;
     struct package_stage stage = {.persistent = TRUE};
     struct framework_stage_location location = {0};
-    HANDLE drive = NULL, programs = NULL, apps = NULL, staging = NULL, mutex = NULL;
+    HANDLE apps = NULL, staging = NULL, mutex = NULL;
     const void *catalog = NULL;
     BOOL key_exists, remove_stage = TRUE;
+    unsigned int ownership;
     UINT32 catalog_size;
     HKEY user = NULL;
     HRESULT hr, abort_hr, cleanup_hr;
@@ -3235,10 +3286,7 @@ static HRESULT install_authenticated_framework( struct deployment_operation *ope
 
     /* The private prefix operator provisions and owns these parents and
      * keeps the prefix quiescent. Recovery revalidates them on the server. */
-    if ((status = open_stage_parent( NULL, NULL, L"C:\\", 0, &drive )) ||
-        (status = open_stage_parent( drive, L"Program Files", L"C:\\Program Files", 0, &programs )) ||
-        (status = open_stage_parent( programs, L"WindowsApps", PACKAGE_INSTALL_ROOT, parent_access, &apps )) ||
-        (status = open_stage_parent( apps, stage_leaf, PACKAGE_INSTALL_ROOT L"\\.wine-appx-stage", parent_access, &staging )))
+    if ((status = open_framework_parents( &apps, &staging )))
     {
         hr = status == STATUS_OBJECT_NAME_NOT_FOUND || status == STATUS_NO_SUCH_FILE ? E_NOTIMPL : stage_status( status );
         goto done;
@@ -3246,7 +3294,17 @@ static HRESULT install_authenticated_framework( struct deployment_operation *ope
     if (FAILED(hr = HRESULT_FROM_WIN32( wine_appx_open_user( KEY_READ | KEY_WRITE, &user ) )) ||
         FAILED(hr = HRESULT_FROM_WIN32( wine_appx_lock_catalog( &mutex ) )) ||
         FAILED(hr = recover_package_files( user )) || FAILED(hr = check_framework_catalog( user, &key_exists )) ||
-        FAILED(hr = make_package_comparison( name, data, key_exists, &before, &catalog, &catalog_size ))) goto done;
+        FAILED(hr = make_package_comparison( name, data, key_exists, &before, &catalog, &catalog_size )) ||
+        FAILED(hr = submit_package_remove( user, APPX_REMOVE_QUERY, NULL, NULL, NULL, NULL, 0, &ownership ))) goto done;
+    if (ownership == APPX_OWNERSHIP_RETAINED)
+    {
+        if (!allow_framework_transaction( operation ))
+        {
+            hr = HRESULT_FROM_WIN32( ERROR_INSTALL_CANCEL );
+            goto done;
+        }
+        if (FAILED(hr = retire_framework( user, APPX_REMOVE_RECLAIM, apps, staging, catalog, catalog_size ))) goto done;
+    }
     if ((status = check_package_stage_absent( apps, name )))
     {
         hr = stage_status( status );
@@ -3310,8 +3368,6 @@ done:
     if (user) RegCloseKey( user );
     if (staging) NtClose( staging );
     if (apps) NtClose( apps );
-    if (programs) NtClose( programs );
-    if (drive) NtClose( drive );
     return hr;
 }
 
@@ -3442,6 +3498,11 @@ static void CALLBACK deployment_callback( TP_CALLBACK_INSTANCE *instance, void *
              * and executable admission can honor its package ownership. */
             if (SUCCEEDED(hr) && data->format == WINE_PACKAGE_DATA_VERSION_4) hr = E_NOTIMPL;
         }
+        else if (!canceled && impl->kind == DEPLOYMENT_REMOVE)
+        {
+            /* Keep Cancel responsive while waiting for deployment admission. */
+            hr = HRESULT_FROM_WIN32( wine_appx_lock_catalog( &deployment_mutex ) );
+        }
     }
     EnterCriticalSection( &impl->cs );
     if (impl->cancel_requested && !impl->install_admitted && hr != HRESULT_FROM_WIN32( ERROR_RECOVERY_FAILURE ))
@@ -3458,7 +3519,8 @@ static void CALLBACK deployment_callback( TP_CALLBACK_INSTANCE *instance, void *
         }
         else if (SUCCEEDED(hr))
         {
-            hr = HRESULT_FROM_WIN32( wine_appx_lock_catalog( &deployment_mutex ) );
+            if (impl->kind != DEPLOYMENT_REMOVE)
+                hr = HRESULT_FROM_WIN32( wine_appx_lock_catalog( &deployment_mutex ) );
             if (SUCCEEDED(hr))
             {
                 hr = recover_package_files( impl->user );
@@ -3467,7 +3529,6 @@ static void CALLBACK deployment_callback( TP_CALLBACK_INSTANCE *instance, void *
                     if (impl->kind == DEPLOYMENT_REMOVE) hr = remove_package( impl->user, impl->path, impl->removal_options );
                     else hr = register_package( impl->user, name, data );
                 }
-                wine_appx_unlock_catalog( deployment_mutex );
             }
         }
         impl->error = hr;
@@ -3476,6 +3537,7 @@ static void CALLBACK deployment_callback( TP_CALLBACK_INSTANCE *instance, void *
     }
     completed = impl->status == Completed;
     LeaveCriticalSection( &impl->cs );
+    if (deployment_mutex) wine_appx_unlock_catalog( deployment_mutex );
     free( data );
     free( name );
     if (completed) report_progress( impl, 100 );
