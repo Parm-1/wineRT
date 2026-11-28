@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import pwd
 import re
 import shutil
 import stat
@@ -562,6 +563,169 @@ def profile_copy_links(entries, predecessor, stage):
 
 def profile_copy_metadata(info):
     return info.st_mode, info.st_uid, info.st_gid, info.st_mtime_ns
+
+
+def replace_migration_bootstrap(predecessor, stage):
+    uid = os.getuid()
+    module_dir = Path("runtime/lib/wine/x86_64-windows")
+    system_dir = stage / "prefix/drive_c/windows/system32"
+    for generation in (predecessor, stage):
+        path = generation
+        for part in module_dir.parts:
+            path /= part
+            require_directory(path, uid)
+    path = stage
+    for part in system_dir.relative_to(stage).parts:
+        path /= part
+        require_directory(path, uid)
+
+    with contextlib.ExitStack() as stack:
+        changes = []
+        for name in ("wineboot.exe", "setupapi.dll"):
+            former = read_regular(predecessor / module_dir / name, uid)
+            replacement = read_regular(stage / module_dir / name, uid)
+            fd = os.open(system_dir / name, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
+            stream = stack.enter_context(os.fdopen(fd, "r+b"))
+            info = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                    or info.st_uid != uid or info.st_mode & 0o7022
+                    or stream.read(len(former) + 1) != former):
+                raise ManagedError(f"Staged bootstrap file differs from the retained runtime: {name}")
+            changes.append((stream, replacement))
+        for stream, replacement in changes:
+            stream.seek(0)
+            stream.write(replacement)
+            stream.truncate()
+            stream.flush()
+            os.fsync(stream.fileno())
+
+
+# All Wine refresh work runs in one private namespace with no desktop or network.
+MIGRATION_STAGE_SCRIPT = r"""
+set -euo pipefail
+former=$1
+replacement=$2
+wine=$3
+stamp=$4
+retained=$5
+former_stamp=$6
+key='HKCU\Software\WineW4AM\ManagedActivation'
+test ! -e "$retained"
+test ! -L "$retained"
+test ! -e /dev/snd
+test ! -e /dev/dri
+test -z "$(awk 'NR > 2 && $1 != "lo:" {print}' /proc/net/dev)"
+mkdir -m700 "$XDG_RUNTIME_DIR"
+
+run() { timeout -k 2s 30s "$wine" "$@" 2>/dev/null; }
+close_wine() {
+    timeout -k 2s 15s "$WINESERVER" -w >/dev/null 2>&1
+    for process in /proc/[0-9]*; do
+        case "$process" in /proc/1|/proc/"$$") ;; *) return 1 ;; esac
+    done
+}
+witness() {
+    local content
+    run reg.exe query "$key" /v Generation |
+        tr -d '\r' | awk -v expected="$1" '
+            $1 == "Generation" && $2 == "REG_SZ" && $3 == expected && NF == 3 { found++ }
+            END { exit found != 1 }
+        '
+    content=$(run cmd.exe /d /c 'type C:\.wine-w4am-ready' | tr -d '\r')
+    test "$content" = "$1"
+}
+for phase in preflight prefiles prereg files; do
+    printf 'Checking managed Wine refresh phase %s.\n' "$phase"
+    W4AM_MANAGED_REFRESH_PHASE="$phase" run cmd.exe /d /c 'exit 79' >/dev/null
+    close_wine
+done
+runtime="$PWD/runtime"
+system="$WINEPREFIX/drive_c/windows/system32"
+cmp "$runtime/lib/wine/x86_64-windows/winedevice.exe" "$system/winedevice.exe"
+cmp "$runtime/lib/wine/x86_64-windows/mountmgr.sys" "$system/drivers/mountmgr.sys"
+cmp "$runtime/share/wine/winmd/windows.graphics.winmd" "$system/winmetadata/windows.graphics.winmd"
+
+test "$(tr -d '\r' < "$WINEPREFIX/.update-timestamp")" = "$former_stamp"
+witness "$former"
+close_wine
+test "$(tr -d '\r' < "$WINEPREFIX/.update-timestamp")" = "$stamp"
+
+run reg.exe add "$key" /v Generation /t REG_SZ /d "$replacement" /f >/dev/null
+run cmd.exe /d /c "echo $replacement>C:\\.wine-w4am-ready" >/dev/null
+close_wine
+witness "$replacement"
+close_wine
+test "$(tr -d '\r' < "$WINEPREFIX/.update-timestamp")" = "$stamp"
+"""
+
+
+def refresh_migration_stage(predecessor, stage, count):
+    """Refresh a closed private clone. The caller owns status and stage cleanup."""
+    uid, gid = os.getuid(), os.getgid()
+    if (stage == predecessor or not stage.is_absolute() or stage.parent != predecessor.parent
+            or stage.parent.resolve(strict=True) != stage.parent
+            or any(stage.is_relative_to(path) for path in (Path("/usr"), Path("/lib"), Path("/lib64"),
+                                                            Path("/bin"), Path("/etc"), Path("/dev"),
+                                                            Path("/proc"), Path("/sys")))):
+        raise ManagedError("Unsupported managed refresh sandbox location")
+    for path in (predecessor, stage):
+        require_directory(path, uid, private=True)
+    if count.read_text().strip() != "1":
+        raise ManagedError("Managed migration requires an exclusive controller")
+    if not os.access("/usr/bin/bwrap", os.X_OK):
+        raise ManagedError("Managed profile migration requires bubblewrap")
+    if any(Path(path).is_relative_to(stage) for path in mount_points()):
+        raise ManagedError("Mounted entries are unsupported in a managed refresh")
+
+    former, replacement = generation_name(predecessor.name), generation_name(stage.name)
+    inf = Path("runtime/share/wine/wine.inf")
+    marker = stage / "prefix/.update-timestamp"
+    former_stamp, stamp = ((root / inf).stat().st_mtime_ns // 10**9 for root in (predecessor, stage))
+    if (former_stamp == stamp or read_regular(marker, uid, size=64)
+            not in (f"{former_stamp}\n".encode(), f"{former_stamp}\r\n".encode())):
+        raise ManagedError("Managed refresh requires an inherited, distinct Wine INF stamp")
+
+    username = pwd.getpwuid(uid).pw_name
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", username):
+        raise ManagedError("Unsupported account name for managed refresh")
+
+    env = {**wine_env(stage, {}), "XDG_RUNTIME_DIR": "/tmp/wine-runtime", "WINEDEBUG": "-all"}
+    replace_migration_bootstrap(predecessor, stage)
+    with (os.fdopen(os.memfd_create("wine-refresh-passwd"), "w+b") as passwd,
+          os.fdopen(os.memfd_create("wine-refresh-group"), "w+b") as group):
+        passwd.write(f"{username}:x:{uid}:{gid}::/nonexistent:/usr/bin/false\n".encode())
+        group.write(f"{username}:x:{gid}:\n".encode())
+        passwd.seek(0)
+        group.seek(0)
+        command = ["/usr/bin/bwrap", "--unshare-all", "--unshare-user", "--disable-userns",
+                   "--cap-drop", "ALL", "--new-session", "--die-with-parent", "--clearenv",
+                   "--ro-bind", "/usr", "/usr", "--symlink", "usr/lib", "/lib",
+                   "--symlink", "usr/lib", "/lib64", "--symlink", "usr/bin", "/bin",
+                   "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
+                   "--tmpfs", "/run", "--tmpfs", "/sys",
+                   "--ro-bind-data", str(passwd.fileno()), "/etc/passwd",
+                   "--ro-bind-data", str(group.fileno()), "/etc/group",
+                   "--bind", str(stage), str(stage), "--ro-bind", str(stage / "runtime"), str(stage / "runtime"),
+                   "--chdir", str(stage)]
+        for name, value in env.items():
+            command.extend(("--setenv", name, value))
+        command.extend(("--", "/usr/bin/bash", "-c", MIGRATION_STAGE_SCRIPT, "w4am-refresh",
+                        former, replacement, stage / "runtime/bin/wine", str(stamp), predecessor, str(former_stamp)))
+        try:
+            subprocess.run(command, env=SYSTEM_ENV, stdin=subprocess.DEVNULL,
+                           pass_fds=(passwd.fileno(), group.fileno()), timeout=240, check=True)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+            raise ManagedError("Isolated managed Wine refresh failed") from error
+        finally:
+            limit = time.monotonic() + 15
+            while count.read_text().strip() != "1":
+                if time.monotonic() >= limit:
+                    raise ManagedError("Managed refresh still owns live tasks; preserve the staged profile")
+                time.sleep(0.05)
+
+    if read_regular(marker, uid, size=64) not in (f"{stamp}\n".encode(), f"{stamp}\r\n".encode()):
+        raise ManagedError("Managed refresh did not retain the new Wine INF stamp")
+    verify_profile(stage)
 
 
 def clone_profile(predecessor, stage):
