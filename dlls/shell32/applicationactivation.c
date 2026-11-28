@@ -220,6 +220,42 @@ static HRESULT create_package_token( const WCHAR *full_name, const WCHAR *app_id
     return HRESULT_FROM_WIN32( RtlNtStatusToDosError( status ) );
 }
 
+/* The caller retains the token and owns the returned process handle on success. */
+static HRESULT launch_application_process( HANDLE token, const WCHAR *executable, WCHAR *command_line,
+                                           const WCHAR *directory, DWORD policy, DWORD *pid, HANDLE *process )
+{
+    STARTUPINFOEXW startup = {{sizeof(startup)}};
+    SIZE_T attribute_size = 0;
+    PROCESS_INFORMATION info;
+    HRESULT hr;
+
+    *process = NULL;
+    InitializeProcThreadAttributeList( NULL, 1, 0, &attribute_size );
+    if (!attribute_size || !(startup.lpAttributeList = malloc( attribute_size ))) return E_OUTOFMEMORY;
+    if (!InitializeProcThreadAttributeList( startup.lpAttributeList, 1, 0, &attribute_size ))
+    {
+        hr = HRESULT_FROM_WIN32( GetLastError() );
+        free( startup.lpAttributeList );
+        return hr;
+    }
+    if (!UpdateProcThreadAttribute( startup.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_DESKTOP_APP_POLICY,
+                                    &policy, sizeof(policy), NULL, NULL ))
+        hr = HRESULT_FROM_WIN32( GetLastError() );
+    else if (CreateProcessAsUserW( token, executable, command_line, NULL, NULL, FALSE,
+                                  EXTENDED_STARTUPINFO_PRESENT, NULL, directory, &startup.StartupInfo, &info ))
+    {
+        *pid = info.dwProcessId;
+        *process = info.hProcess;
+        CloseHandle( info.hThread );
+        hr = S_OK;
+    }
+    else hr = HRESULT_FROM_WIN32( GetLastError() );
+
+    DeleteProcThreadAttributeList( startup.lpAttributeList );
+    free( startup.lpAttributeList );
+    return hr;
+}
+
 static HRESULT WINAPI manager_ActivateApplication( IApplicationActivationManager *iface, const WCHAR *app_id,
                                                   const WCHAR *arguments, ACTIVATEOPTIONS options, DWORD *pid )
 {
@@ -228,13 +264,9 @@ static HRESULT WINAPI manager_ActivateApplication( IApplicationActivationManager
     const WCHAR *relative_id, *path, *relative_exe;
     struct wine_package_data *data;
     struct wine_package_graph *graph;
-    STARTUPINFOEXW startup = {{sizeof(startup)}};
-    PROCESS_INFORMATION info;
     SIZE_T path_len, exe_len, args_len, length;
-    SIZE_T attribute_size = 0;
-    DWORD graph_size, policy = PROCESS_CREATION_DESKTOP_APP_BREAKAWAY_OVERRIDE;
-    BOOL attributes_initialized = FALSE;
-    HANDLE token = NULL;
+    DWORD graph_size;
+    HANDLE process, token = NULL;
     unsigned int i, directory_len;
     HRESULT hr;
 
@@ -302,36 +334,10 @@ static HRESULT WINAPI manager_ActivateApplication( IApplicationActivationManager
         goto done;
     }
     if (FAILED(hr = create_package_token( full_name, relative_id, path, graph, graph_size, &token ))) goto done;
-    InitializeProcThreadAttributeList( NULL, 1, 0, &attribute_size );
-    if (!attribute_size || !(startup.lpAttributeList = malloc( attribute_size )))
-    {
-        hr = E_OUTOFMEMORY;
-        goto done;
-    }
-    if (!InitializeProcThreadAttributeList( startup.lpAttributeList, 1, 0, &attribute_size ))
-    {
-        hr = HRESULT_FROM_WIN32( GetLastError() );
-        goto done;
-    }
-    attributes_initialized = TRUE;
-    if (!UpdateProcThreadAttribute( startup.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_DESKTOP_APP_POLICY,
-                                    &policy, sizeof(policy), NULL, NULL ))
-    {
-        hr = HRESULT_FROM_WIN32( GetLastError() );
-        goto done;
-    }
-    if (CreateProcessAsUserW( token, executable, command_line, NULL, NULL, FALSE,
-                             EXTENDED_STARTUPINFO_PRESENT, NULL, directory, &startup.StartupInfo, &info ))
-    {
-        *pid = info.dwProcessId;
-        CloseHandle( info.hThread );
-        CloseHandle( info.hProcess );
-        hr = S_OK;
-    }
-    else hr = HRESULT_FROM_WIN32( GetLastError() );
+    hr = launch_application_process( token, executable, command_line, directory,
+                                     PROCESS_CREATION_DESKTOP_APP_BREAKAWAY_OVERRIDE, pid, &process );
+    if (process) CloseHandle( process );
 done:
-    if (attributes_initialized) DeleteProcThreadAttributeList( startup.lpAttributeList );
-    free( startup.lpAttributeList );
     if (token) CloseHandle( token );
     free( command_line );
     free( executable );
