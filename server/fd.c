@@ -1194,6 +1194,25 @@ static int inode_has_pending_close( struct inode *inode, const char *path )
     return 0;
 }
 
+/* A directory move must not strand a cached Wine name or pending unlink.
+ * Observe existing objects without creating one for the inode. */
+bool package_inode_is_idle( dev_t dev, ino_t ino )
+{
+    struct device *device;
+    struct inode *inode;
+    bool idle = true;
+
+    if (!(device = get_device( dev, -1 ))) return true;
+    LIST_FOR_EACH_ENTRY( inode, &device->inode_hash[ino % INODE_HASH_SIZE], struct inode, entry )
+    {
+        if (inode->ino != ino) continue;
+        idle = list_empty( &inode->open ) && list_empty( &inode->locks ) && list_empty( &inode->closed );
+        break;
+    }
+    release_object( device );
+    return idle;
+}
+
 /* add fd to the inode list of file descriptors to close */
 static void inode_add_closed_fd( struct inode *inode, struct closed_fd *fd )
 {

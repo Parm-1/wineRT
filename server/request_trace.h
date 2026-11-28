@@ -3661,6 +3661,23 @@ static void dump_describe_appx_file_transaction_reply( const struct describe_app
     dump_varargs_appx_recovery( ", data=", cur_size );
 }
 
+static void dump_execute_appx_install_transaction_request( const struct execute_appx_install_transaction_request *req )
+{
+    fprintf( stderr, " user=%04x", req->user );
+    fprintf( stderr, ", operation=%08x", req->operation );
+    fprintf( stderr, ", target=%04x", req->target );
+    fprintf( stderr, ", stage=%04x", req->stage );
+    fprintf( stderr, ", plan_size=%u", req->plan_size );
+    dump_varargs_appx_recovery( ", data=", cur_size );
+}
+
+static void dump_execute_appx_install_transaction_reply( const struct execute_appx_install_transaction_reply *req )
+{
+    fprintf( stderr, " cookie=%08x", req->cookie );
+    fprintf( stderr, ", publication=%08x", req->publication );
+    fprintf( stderr, ", state=%08x", req->state );
+}
+
 typedef void (*dump_func)( const void *req );
 
 static const dump_func req_dumpers[REQ_NB_REQUESTS] =
@@ -3982,6 +3999,7 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_execute_appx_file_transaction_request,
     (dump_func)dump_rollback_appx_file_transaction_request,
     (dump_func)dump_describe_appx_file_transaction_request,
+    (dump_func)dump_execute_appx_install_transaction_request,
 };
 
 static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
@@ -4303,6 +4321,7 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_execute_appx_file_transaction_reply,
     (dump_func)dump_rollback_appx_file_transaction_reply,
     (dump_func)dump_describe_appx_file_transaction_reply,
+    (dump_func)dump_execute_appx_install_transaction_reply,
 };
 
 static const char * const req_names[REQ_NB_REQUESTS] =
@@ -4624,6 +4643,7 @@ static const char * const req_names[REQ_NB_REQUESTS] =
     "execute_appx_file_transaction",
     "rollback_appx_file_transaction",
     "describe_appx_file_transaction",
+    "execute_appx_install_transaction",
 };
 
 static const struct
@@ -4777,6 +4797,7 @@ static const struct
     { "TIMEOUT",                     STATUS_TIMEOUT },
     { "TOO_MANY_OPENED_FILES",       STATUS_TOO_MANY_OPENED_FILES },
     { "TRANSACTIONAL_CONFLICT",      STATUS_TRANSACTIONAL_CONFLICT },
+    { "TRANSACTION_NOT_ACTIVE",      STATUS_TRANSACTION_NOT_ACTIVE },
     { "UNSUCCESSFUL",                STATUS_UNSUCCESSFUL },
     { "USER_APC",                    STATUS_USER_APC },
     { "USER_MAPPED_FILE",            STATUS_USER_MAPPED_FILE },

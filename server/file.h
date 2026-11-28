@@ -225,6 +225,21 @@ struct package_file_identity
     unsigned char fsid[8], handle[PACKAGE_FILE_HANDLE_MAX];
 };
 
+#define APPX_INSTALL_LEAF_MAX 127
+
+struct package_install_location
+{
+    struct package_file_identity drive, final_parent, stage_parent;
+};
+
+extern bool package_inode_is_idle( dev_t dev, ino_t ino );
+extern bool prepare_package_install( obj_handle_t final_parent, obj_handle_t stage_parent,
+                                     const char *leaf, const void *plan, data_size_t plan_size,
+                                     struct package_install_location *location, data_size_t limit,
+                                     unsigned char **record, data_size_t *record_size );
+extern bool move_package_install( const char *leaf, const struct package_install_location *location,
+                                  const void *record, data_size_t record_size, bool rollback, bool *moved );
+
 /* Check the canonical shape accepted for a persisted V3 drive anchor. */
 extern bool valid_package_file_drive_anchor( const struct package_file_identity *anchor );
 

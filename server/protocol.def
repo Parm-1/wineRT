@@ -4490,3 +4490,23 @@ struct appx_reopen_entry
     unsigned int        root_access;    /* exact Windows access for root */
     VARARG(data,appx_recovery);         /* path, then with root: DWORD padding and nameless entries */
 @END
+
+/* Private first-install request. Prepare borrows a staged tree plan and
+ * an absent-to-present catalog comparison for exactly one framework.
+ * Close all tree handles before committing or aborting the prepared intent. */
+@REQ(execute_appx_install_transaction)
+    obj_handle_t        user;
+    unsigned int        operation;      /* APPX_INSTALL_* */
+    obj_handle_t        target;         /* prepare: final WindowsApps parent */
+    obj_handle_t        stage;          /* prepare: private staging parent */
+    data_size_t         plan_size;      /* prepare: aligned file plan length */
+    VARARG(data,appx_recovery);         /* prepare: file plan then catalog comparison */
+@REPLY
+    unsigned int        cookie;
+    unsigned int        publication;    /* final catalog publication only */
+    unsigned int        state;
+@END
+
+#define APPX_INSTALL_PREPARE 0
+#define APPX_INSTALL_COMMIT  1
+#define APPX_INSTALL_ABORT   2

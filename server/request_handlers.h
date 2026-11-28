@@ -324,6 +324,7 @@ DECL_HANDLER(package_registry_transaction);
 DECL_HANDLER(execute_appx_file_transaction);
 DECL_HANDLER(rollback_appx_file_transaction);
 DECL_HANDLER(describe_appx_file_transaction);
+DECL_HANDLER(execute_appx_install_transaction);
 
 typedef void (*req_handler)( const void *req, void *reply );
 static const req_handler req_handlers[REQ_NB_REQUESTS] =
@@ -645,6 +646,7 @@ static const req_handler req_handlers[REQ_NB_REQUESTS] =
     (req_handler)req_execute_appx_file_transaction,
     (req_handler)req_rollback_appx_file_transaction,
     (req_handler)req_describe_appx_file_transaction,
+    (req_handler)req_execute_appx_install_transaction,
 };
 
 C_ASSERT( sizeof(abstime_t) == 8 );
@@ -2475,3 +2477,13 @@ C_ASSERT( offsetof(struct describe_appx_file_transaction_reply, has_outside) == 
 C_ASSERT( offsetof(struct describe_appx_file_transaction_reply, path_size) == 28 );
 C_ASSERT( offsetof(struct describe_appx_file_transaction_reply, root_access) == 32 );
 C_ASSERT( sizeof(struct describe_appx_file_transaction_reply) == 40 );
+C_ASSERT( offsetof(struct execute_appx_install_transaction_request, user) == 12 );
+C_ASSERT( offsetof(struct execute_appx_install_transaction_request, operation) == 16 );
+C_ASSERT( offsetof(struct execute_appx_install_transaction_request, target) == 20 );
+C_ASSERT( offsetof(struct execute_appx_install_transaction_request, stage) == 24 );
+C_ASSERT( offsetof(struct execute_appx_install_transaction_request, plan_size) == 28 );
+C_ASSERT( sizeof(struct execute_appx_install_transaction_request) == 32 );
+C_ASSERT( offsetof(struct execute_appx_install_transaction_reply, cookie) == 8 );
+C_ASSERT( offsetof(struct execute_appx_install_transaction_reply, publication) == 12 );
+C_ASSERT( offsetof(struct execute_appx_install_transaction_reply, state) == 16 );
+C_ASSERT( sizeof(struct execute_appx_install_transaction_reply) == 24 );
