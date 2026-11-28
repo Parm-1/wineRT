@@ -4356,7 +4356,7 @@ static NTSTATUS open_confined_file( HANDLE *handle, ACCESS_MASK access, OBJECT_A
     {
         const WCHAR *next = name;
         WCHAR alternate[MAX_DIR_ENTRY_LEN];
-        size_t length, bytes;
+        size_t length, bytes, offset = used + !!used;
 
         while (next < end && *next != '\\')
         {
@@ -4382,17 +4382,16 @@ static NTSTATUS open_confined_file( HANDLE *handle, ACCESS_MASK access, OBJECT_A
             if (!find_file_in_dir( dir, match, 1, alternate, length + 1, FALSE, TRUE ))
                 status = STATUS_REPARSE_POINT_ENCOUNTERED;
         }
-        if (status) goto done;
+        if (status) goto lookup_failed;
 
         bytes = strlen( match + 2 );
-        if (used + !!used + bytes >= sizeof(resolved))
+        if (offset + bytes >= sizeof(resolved))
         {
             status = STATUS_NAME_TOO_LONG;
             goto done;
         }
-        if (used) resolved[used++] = '/';
-        memcpy( resolved + used, match + 2, bytes + 1 );
-        used += bytes;
+        if (used) resolved[used] = '/';
+        memcpy( resolved + offset, match + 2, bytes + 1 );
 
         if (next == end)
         {
@@ -4412,11 +4411,45 @@ static NTSTATUS open_confined_file( HANDLE *handle, ACCESS_MASK access, OBJECT_A
             if (errno == ENOSYS) status = STATUS_NOT_SUPPORTED;
             else if (errno == ELOOP || errno == EXDEV) status = STATUS_REPARSE_POINT_ENCOUNTERED;
             else status = errno_to_status( errno );
-            goto done;
+            goto lookup_failed;
         }
+        used = offset + bytes;
         name = next + 1;
     }
     status = STATUS_OBJECT_NAME_INVALID;
+    goto done;
+
+lookup_failed:
+    switch (status)
+    {
+    case STATUS_NO_SUCH_FILE:
+    case STATUS_OBJECT_NAME_NOT_FOUND:
+    case STATUS_OBJECT_PATH_NOT_FOUND:
+    case STATUS_NOT_A_DIRECTORY:
+    case STATUS_ACCESS_DENIED:
+    case STATUS_REPARSE_POINT_ENCOUNTERED:
+    case STATUS_REPARSE_POINT_NOT_RESOLVED:
+        if (used)
+        {
+            OBJECT_ATTRIBUTES parent_attr = *attr;
+            UNICODE_STRING parent_name = *attr->ObjectName;
+            HANDLE parent;
+            NTSTATUS ret;
+
+            /* Discovery has only checked Unix name lookup. Authorize its
+             * deepest opened directory before reporting a descendant error. */
+            resolved[used] = 0;
+            parent_name.Length = parent_name.MaximumLength = (name - parent_name.Buffer - 1) * sizeof(WCHAR);
+            parent_attr.ObjectName = &parent_name;
+            ret = open_unix_file_info( &parent, resolved, FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                                       &parent_attr, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                       FILE_OPEN, FILE_OPEN_WINE_CONFINED | FILE_SYNCHRONOUS_IO_NONALERT |
+                                       FILE_DIRECTORY_FILE, NULL, 0, NULL );
+            if (ret) status = ret;
+            else NtClose( parent );
+        }
+        break;
+    }
 
 done:
     if (dir != -1 && dir != root) close( dir );
