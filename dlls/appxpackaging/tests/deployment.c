@@ -218,16 +218,20 @@ static void test_bundle_child_identity(wine_create_appx_deployment_reader_v3 *cr
     {
         const WCHAR *path;
         HRESULT expected;
+        unsigned int expected_calls;
     }
     cases[] =
     {
-        {L"identity-match-application.signed.msixbundle", S_OK},
-        {L"identity-match-extension.signed.msixbundle", S_OK},
-        {L"identity-mismatch-name.signed.msixbundle", APPX_E_INVALID_PACKAGING_LAYOUT},
-        {L"identity-mismatch-publisher.signed.msixbundle", APPX_E_INVALID_PACKAGING_LAYOUT},
-        {L"identity-mismatch-version.signed.msixbundle", APPX_E_INVALID_PACKAGING_LAYOUT},
-        {L"identity-mismatch-architecture.signed.msixbundle", APPX_E_INVALID_PACKAGING_LAYOUT},
-        {L"identity-mismatch-resourceid.signed.msixbundle", APPX_E_INVALID_PACKAGING_LAYOUT},
+        {L"identity-match-application.signed.msixbundle", S_OK, 1},
+        {L"identity-match-resource.signed.msixbundle", S_OK, 1},
+        {L"identity-match-extension.signed.msixbundle", S_OK, 1},
+        {L"identity-mismatch-name.signed.msixbundle", APPX_E_INVALID_PACKAGING_LAYOUT, 1},
+        {L"identity-mismatch-publisher.signed.msixbundle", APPX_E_INVALID_PACKAGING_LAYOUT, 1},
+        {L"identity-mismatch-version.signed.msixbundle", APPX_E_INVALID_PACKAGING_LAYOUT, 1},
+        {L"identity-mismatch-architecture.signed.msixbundle", APPX_E_INVALID_PACKAGING_LAYOUT, 1},
+        {L"identity-mismatch-resourceid.signed.msixbundle", APPX_E_INVALID_PACKAGING_LAYOUT, 1},
+        {L"identity-mismatch-type.signed.msixbundle", APPX_E_INVALID_PACKAGING_LAYOUT, 1},
+        {L"identity-wrong-blockmap-uri.signed.msixbundle", APPX_E_INVALID_BLOCKMAP, 0},
     };
     IAppxPackageReader *package;
     IAppxBundleReader *bundle;
@@ -257,7 +261,8 @@ static void test_bundle_child_identity(wine_create_appx_deployment_reader_v3 *cr
         hr = create(stream, observe_bundle_preflight, &calls, &package, &bundle, &signer, &snapshot);
         ok(hr == cases[i].expected, "%s returned %#lx, expected %#lx.\n",
            wine_dbgstr_w(cases[i].path), hr, cases[i].expected);
-        ok(calls == 1, "%s called preflight %u times.\n", wine_dbgstr_w(cases[i].path), calls);
+        ok(calls == cases[i].expected_calls, "%s called preflight %u times, expected %u.\n",
+           wine_dbgstr_w(cases[i].path), calls, cases[i].expected_calls);
         if (SUCCEEDED(hr))
         {
             ok(!package && !!bundle && !!signer && !!snapshot,
