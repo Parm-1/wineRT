@@ -1539,7 +1539,14 @@ static WCHAR *build_command_line( WCHAR **wargv )
 /***********************************************************************
  *           run_wineboot
  */
-static void run_wineboot( WCHAR *env, SIZE_T size, BOOL preflight )
+enum managed_refresh_phase
+{
+    MANAGED_REFRESH_NONE,
+    MANAGED_REFRESH_PREFLIGHT,
+    MANAGED_REFRESH_FILES,
+};
+
+static void run_wineboot( WCHAR *env, SIZE_T size, enum managed_refresh_phase phase )
 {
     static const WCHAR eventW[] = {'\\','K','e','r','n','e','l','O','b','j','e','c','t','s',
         '\\','_','_','w','i','n','e','b','o','o','t','_','e','v','e','n','t',0};
@@ -1550,6 +1557,7 @@ static void run_wineboot( WCHAR *env, SIZE_T size, BOOL preflight )
         's','y','s','t','e','m','3','2','\\','w','i','n','e','b','o','o','t','.','e','x','e','"',
         ' ','-','-','i','n','i','t',0};
     static const WCHAR preflight_cmdlineW[] = u"\"C:\\windows\\system32\\wineboot.exe\" --w4am-refresh-preflight";
+    static const WCHAR files_cmdlineW[] = u"\"C:\\windows\\system32\\wineboot.exe\" --w4am-refresh-files";
     RTL_USER_PROCESS_PARAMETERS params = { sizeof(params), sizeof(params) };
     ULONG_PTR attr_buffer[offsetof(PS_ATTRIBUTE_LIST,Attributes[2]) / sizeof(ULONG_PTR)];
     PS_ATTRIBUTE_LIST *ps_attr = (PS_ATTRIBUTE_LIST *)attr_buffer;
@@ -1563,7 +1571,7 @@ static void run_wineboot( WCHAR *env, SIZE_T size, BOOL preflight )
 
     init_unicode_string( &nameW, eventW );
     InitializeObjectAttributes( &attr, &nameW, OBJ_OPENIF, 0, NULL );
-    if (preflight)
+    if (phase)
     {
         HANDLE event;
 
@@ -1573,7 +1581,7 @@ static void run_wineboot( WCHAR *env, SIZE_T size, BOOL preflight )
         if (status != STATUS_OBJECT_NAME_NOT_FOUND)
         {
             if (!status) NtClose( event );
-            ERR( "managed refresh preflight requires an unused boot event, open status %x\n", status );
+            ERR( "managed refresh requires an unused boot event, open status %x\n", status );
             NtTerminateProcess( GetCurrentProcess(), 1 );
         }
         init_unicode_string( &nameW, preflight_eventW );
@@ -1581,9 +1589,9 @@ static void run_wineboot( WCHAR *env, SIZE_T size, BOOL preflight )
     status = NtCreateEvent( &handles[0], EVENT_ALL_ACCESS, &attr, NotificationEvent, 0 );
     if (status == STATUS_OBJECT_NAME_EXISTS)
     {
-        if (preflight)
+        if (phase)
         {
-            ERR( "another managed refresh preflight is already running\n" );
+            ERR( "another managed refresh phase is already running\n" );
             NtClose( handles[0] );
             NtTerminateProcess( GetCurrentProcess(), 1 );
         }
@@ -1592,7 +1600,7 @@ static void run_wineboot( WCHAR *env, SIZE_T size, BOOL preflight )
     if (status)
     {
         ERR( "failed to create wineboot event, expect trouble\n" );
-        if (preflight) NtTerminateProcess( GetCurrentProcess(), 1 );
+        if (phase) NtTerminateProcess( GetCurrentProcess(), 1 );
         return;
     }
 
@@ -1603,7 +1611,8 @@ static void run_wineboot( WCHAR *env, SIZE_T size, BOOL preflight )
     params.EnvironmentSize = size;
     init_unicode_string( &params.CurrentDirectory.DosPath, system_dir + 4 );
     init_unicode_string( &params.ImagePathName, appnameW + 4 );
-    init_unicode_string( &params.CommandLine, preflight ? preflight_cmdlineW : cmdlineW );
+    init_unicode_string( &params.CommandLine, phase == MANAGED_REFRESH_FILES ? files_cmdlineW :
+                          phase == MANAGED_REFRESH_PREFLIGHT ? preflight_cmdlineW : cmdlineW );
     init_unicode_string( &params.WindowTitle, appnameW + 4 );
     init_unicode_string( &nameW, appnameW );
 
@@ -1626,12 +1635,12 @@ static void run_wineboot( WCHAR *env, SIZE_T size, BOOL preflight )
     {
         ERR( "failed to start wineboot %x\n", status );
         NtClose( handles[0] );
-        if (preflight) NtTerminateProcess( GetCurrentProcess(), 1 );
+        if (phase) NtTerminateProcess( GetCurrentProcess(), 1 );
         return;
     }
     status = NtResumeThread( thread, NULL );
     NtClose( thread );
-    if (preflight)
+    if (phase)
     {
         PROCESS_BASIC_INFORMATION info;
         DWORD result = 1;
@@ -1976,7 +1985,8 @@ static RTL_USER_PROCESS_PARAMETERS *build_initial_params(void)
 {
     static const WCHAR valueW[] = {'1',0};
     static const WCHAR pathW[] = {'P','A','T','H'};
-    const char *preflight = getenv( "W4AM_MANAGED_REFRESH_PREFLIGHT" );
+    enum managed_refresh_phase phase = MANAGED_REFRESH_NONE;
+    const char *refresh = getenv( "W4AM_MANAGED_REFRESH_PHASE" );
     RTL_USER_PROCESS_PARAMETERS *params = NULL;
     SIZE_T size, env_pos, env_size;
     WCHAR *dst, *cmdline, *path, *bootstrap;
@@ -1997,12 +2007,20 @@ static RTL_USER_PROCESS_PARAMETERS *build_initial_params(void)
     set_env_var( &env, &env_pos, &env_size, bootstrapW, ARRAY_SIZE(bootstrapW), valueW );
     is_prefix_bootstrap = TRUE;
     env[env_pos] = 0;
-    if (preflight && (strcmp( preflight, "1" ) || native_machine != IMAGE_FILE_MACHINE_AMD64))
+    if (refresh)
     {
-        ERR( "invalid managed refresh preflight request\n" );
-        NtTerminateProcess( GetCurrentProcess(), 1 );
+        if (native_machine == IMAGE_FILE_MACHINE_AMD64)
+        {
+            if (!strcmp( refresh, "preflight" )) phase = MANAGED_REFRESH_PREFLIGHT;
+            else if (!strcmp( refresh, "files" )) phase = MANAGED_REFRESH_FILES;
+        }
+        if (!phase)
+        {
+            ERR( "invalid managed refresh phase request\n" );
+            NtTerminateProcess( GetCurrentProcess(), 1 );
+        }
     }
-    run_wineboot( env, env_pos, !!preflight );
+    run_wineboot( env, env_pos, phase );
 
     /* reload environment now that wineboot has run */
     set_env_var( &env, &env_pos, &env_size, pathW, 4, path );  /* reset PATH */
