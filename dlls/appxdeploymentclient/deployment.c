@@ -2065,21 +2065,18 @@ static HRESULT check_package_publisher( const struct wine_package_data *data, PC
 static HRESULT check_certificate_eku( PCCERT_CONTEXT cert, BOOL leaf )
 {
     static const char any_enhanced_key_usage[] = "2.5.29.37.0";
-    CERT_ENHKEY_USAGE *usage;
-    DWORD size = 0, i, error;
+    PCERT_EXTENSION extension;
+    CERT_ENHKEY_USAGE *usage = NULL;
+    DWORD size = 0, i;
     BOOL allowed = FALSE;
     HRESULT hr;
 
+    extension = CertFindExtension( szOID_ENHANCED_KEY_USAGE, cert->pCertInfo->cExtension,
+                                   cert->pCertInfo->rgExtension );
+    if (!extension) return leaf ? CERT_E_WRONG_USAGE : S_OK;
     SetLastError( ERROR_SUCCESS );
-    if (!CertGetEnhancedKeyUsage( cert, CERT_FIND_EXT_ONLY_ENHKEY_USAGE_FLAG, NULL, &size ))
-    {
-        error = GetLastError();
-        if (error == CRYPT_E_NOT_FOUND) return leaf ? CERT_E_WRONG_USAGE : S_OK;
-        hr = HRESULT_FROM_WIN32( error );
-        return FAILED(hr) ? hr : E_FAIL;
-    }
-    if (!(usage = malloc( size ))) return E_OUTOFMEMORY;
-    if (!CertGetEnhancedKeyUsage( cert, CERT_FIND_EXT_ONLY_ENHKEY_USAGE_FLAG, usage, &size ))
+    if (!CryptDecodeObjectEx( X509_ASN_ENCODING, X509_ENHANCED_KEY_USAGE, extension->Value.pbData,
+                              extension->Value.cbData, CRYPT_DECODE_ALLOC_FLAG, NULL, &usage, &size ))
     {
         hr = HRESULT_FROM_WIN32( GetLastError() );
         if (SUCCEEDED(hr)) hr = E_FAIL;
@@ -2095,7 +2092,7 @@ static HRESULT check_certificate_eku( PCCERT_CONTEXT cert, BOOL leaf )
             }
         hr = allowed ? S_OK : CERT_E_WRONG_USAGE;
     }
-    free( usage );
+    LocalFree( usage );
     return hr;
 }
 
@@ -2114,31 +2111,43 @@ static HRESULT check_package_leaf_constraints( PCCERT_CONTEXT signer )
     return usage[0] & CERT_DIGITAL_SIGNATURE_KEY_USAGE ? S_OK : CERT_E_WRONG_USAGE;
 }
 
-static HRESULT certificate_is_trusted_person( PCCERT_CONTEXT signer, BOOL *trusted )
+static HRESULT certificate_in_system_store( PCCERT_CONTEXT cert, const WCHAR *name, DWORD location, BOOL *found )
 {
-    PCCERT_CONTEXT cert = NULL;
+    PCCERT_CONTEXT candidate = NULL;
     HCERTSTORE store;
     DWORD error;
 
-    *trusted = FALSE;
+    *found = FALSE;
     SetLastError( ERROR_SUCCESS );
     store = CertOpenStore( CERT_STORE_PROV_SYSTEM_W, 0, 0,
-                           CERT_SYSTEM_STORE_LOCAL_MACHINE | CERT_STORE_READONLY_FLAG, L"TrustedPeople" );
+                           location | CERT_STORE_READONLY_FLAG, name );
     if (!store)
     {
         error = GetLastError();
         if (error == ERROR_FILE_NOT_FOUND || error == CRYPT_E_NOT_FOUND) return S_OK;
         return HRESULT_FROM_WIN32( error );
     }
-    while ((cert = CertEnumCertificatesInStore( store, cert )))
-        if (cert->cbCertEncoded == signer->cbCertEncoded &&
-            !memcmp( cert->pbCertEncoded, signer->pbCertEncoded, cert->cbCertEncoded ))
+    while ((candidate = CertEnumCertificatesInStore( store, candidate )))
+        if (candidate->cbCertEncoded == cert->cbCertEncoded &&
+            !memcmp( candidate->pbCertEncoded, cert->pbCertEncoded, candidate->cbCertEncoded ))
         {
-            *trusted = TRUE;
+            *found = TRUE;
             break;
         }
-    CertFreeCertificateContext( cert );
+    CertFreeCertificateContext( candidate );
     CertCloseStore( store, 0 );
+    return S_OK;
+}
+
+static HRESULT certificate_is_disallowed( PCCERT_CONTEXT cert )
+{
+    BOOL found;
+    HRESULT hr;
+
+    if (FAILED(hr = certificate_in_system_store( cert, L"Disallowed", CERT_SYSTEM_STORE_LOCAL_MACHINE, &found )) ||
+        found) return found ? TRUST_E_EXPLICIT_DISTRUST : hr;
+    if (FAILED(hr = certificate_in_system_store( cert, L"Disallowed", CERT_SYSTEM_STORE_CURRENT_USER, &found )) ||
+        found) return found ? TRUST_E_EXPLICIT_DISTRUST : hr;
     return S_OK;
 }
 
@@ -2154,11 +2163,12 @@ static HRESULT check_package_chain_usage( PCCERT_CHAIN_CONTEXT chain, PCCERT_CON
     cert = simple->rgpElement[0]->pCertContext;
     if (!cert || cert->cbCertEncoded != signer->cbCertEncoded ||
         memcmp( cert->pbCertEncoded, signer->pbCertEncoded, cert->cbCertEncoded )) return E_UNEXPECTED;
-    for (i = 1; i < simple->cElement; ++i)
+    for (i = 0; i < simple->cElement; ++i)
     {
         if (!simple->rgpElement[i]) return E_UNEXPECTED;
         cert = simple->rgpElement[i]->pCertContext;
-        if (!cert || FAILED(hr = check_certificate_eku( cert, FALSE ))) return cert ? hr : E_UNEXPECTED;
+        if (!cert || FAILED(hr = certificate_is_disallowed( cert ))) return cert ? hr : E_UNEXPECTED;
+        if (i && FAILED(hr = check_certificate_eku( cert, FALSE ))) return hr;
     }
     return S_OK;
 }
@@ -2175,7 +2185,9 @@ static HRESULT check_package_trust( const struct wine_appx_authentication_eviden
     HRESULT hr;
 
     if (FAILED(hr = check_package_leaf_constraints( evidence->signer )) ||
-        FAILED(hr = certificate_is_trusted_person( evidence->signer, &peer ))) return hr;
+        FAILED(hr = certificate_is_disallowed( evidence->signer )) ||
+        FAILED(hr = certificate_in_system_store( evidence->signer, L"TrustedPeople",
+                                                  CERT_SYSTEM_STORE_LOCAL_MACHINE, &peer ))) return hr;
     if (peer)
     {
         TRACE( "authenticated signer is an exact Local Machine TrustedPeople certificate.\n" );
@@ -2234,7 +2246,7 @@ static HRESULT inspect_archive( IStream *stream, const WCHAR *path, HRESULT *ext
             hr = E_UNEXPECTED;
         else if (package) hr = check_package_applicability( preflight.data, &preflight.applicability );
         if (SUCCEEDED(hr) && package) hr = check_package_publisher( preflight.data, evidence->signer );
-        if (SUCCEEDED(hr)) hr = check_package_trust( evidence );
+        if (SUCCEEDED(hr) && package) hr = check_package_trust( evidence );
         if (SUCCEEDED(hr)) hr = E_NOTIMPL; /* Installation remains unimplemented. */
     }
     if (snapshot) IStream_Release( snapshot );
