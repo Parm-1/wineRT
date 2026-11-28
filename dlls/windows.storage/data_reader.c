@@ -395,7 +395,7 @@ DEFINE_DATA_READER_STUB(ReadUInt64, UINT64)
 DEFINE_DATA_READER_STUB(ReadSingle, FLOAT)
 DEFINE_DATA_READER_STUB(ReadDouble, DOUBLE)
 
-static HRESULT data_reader_utf8_to_hstring( const BYTE *data, UINT32 count, HSTRING *value )
+HRESULT storage_utf8_to_hstring( const BYTE *data, UINT32 count, HSTRING *value )
 {
     WCHAR *buffer;
     int length;
@@ -419,7 +419,7 @@ static HRESULT data_reader_utf8_to_hstring( const BYTE *data, UINT32 count, HSTR
     return hr;
 }
 
-static HRESULT data_reader_utf16_to_hstring( const BYTE *data, UINT32 count,
+HRESULT storage_utf16_to_hstring( const BYTE *data, UINT32 count,
         UnicodeEncoding encoding, HSTRING *value )
 {
     WCHAR *buffer;
@@ -472,9 +472,9 @@ static HRESULT WINAPI data_reader_ReadString( IDataReader *iface, UINT32 count, 
     }
 
     if (impl->unicode_encoding == UnicodeEncoding_Utf8)
-        hr = data_reader_utf8_to_hstring( impl->data + impl->offset, count, value );
+        hr = storage_utf8_to_hstring( impl->data + impl->offset, count, value );
     else
-        hr = data_reader_utf16_to_hstring( impl->data + impl->offset, count,
+        hr = storage_utf16_to_hstring( impl->data + impl->offset, count,
                 impl->unicode_encoding, value );
     if (SUCCEEDED(hr)) impl->offset += byte_count;
 
