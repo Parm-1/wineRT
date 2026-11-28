@@ -8,6 +8,7 @@
 #include "archive_private.h"
 #include "msopc.h"
 #include <stdint.h>
+#include <zlib.h>
 
 static HRESULT archive_error(NTSTATUS status);
 
@@ -174,6 +175,103 @@ HRESULT appx_archive_get_member_span(const struct appx_archive *archive, SIZE_T 
     span->crc = args.crc;
     span->method = args.method;
     return S_OK;
+}
+
+static void *archive_inflate_alloc(void *opaque, unsigned int items, unsigned int size)
+{
+    return calloc(items, size);
+}
+
+static void archive_inflate_free(void *opaque, void *address)
+{
+    free(address);
+}
+
+HRESULT appx_archive_read_member(const struct appx_archive *archive, SIZE_T index, SIZE_T limit,
+                                 BYTE **data, SIZE_T *size)
+{
+    struct appx_member_span span;
+    BYTE *buffer;
+    HRESULT hr;
+
+    *data = NULL;
+    *size = 0;
+    if (FAILED(hr = appx_archive_get_member_span(archive, index, &span))) return hr;
+    /* The current zlib ABI reports total output in a 32-bit uLong. Keep this
+     * whole-entry interface fail-closed until staging owns a streaming path. */
+    if (span.size > limit || span.size > UINT_MAX) return HRESULT_FROM_WIN32(ERROR_FILE_TOO_LARGE);
+    if (!(buffer = malloc(span.size ? span.size : 1))) return E_OUTOFMEMORY;
+
+    if (span.method == APPX_COMPRESSION_STORE)
+    {
+        if (span.compressed != span.size) hr = APPX_E_INVALID_PACKAGING_LAYOUT;
+        else
+        {
+            memcpy(buffer, span.data, span.size);
+            hr = S_OK;
+        }
+    }
+    else
+    {
+        z_stream stream = {0};
+        SIZE_T input = 0, output = 0;
+        int result;
+
+        stream.zalloc = archive_inflate_alloc;
+        stream.zfree = archive_inflate_free;
+        if ((result = inflateInit2(&stream, -MAX_WBITS)) != Z_OK)
+            hr = result == Z_MEM_ERROR ? E_OUTOFMEMORY : E_FAIL;
+        else
+        {
+            do
+            {
+                if (!stream.avail_in && input < span.compressed)
+                {
+                    stream.next_in = (Bytef *)span.data + input;
+                    stream.avail_in = min(span.compressed - input, UINT_MAX);
+                    input += stream.avail_in;
+                }
+                if (!stream.avail_out && output < span.size)
+                {
+                    stream.next_out = buffer + output;
+                    stream.avail_out = min(span.size - output, UINT_MAX);
+                    output += stream.avail_out;
+                }
+                /* An empty file still needs one byte of output capacity so
+                 * zlib can consume the raw stream terminator. */
+                if (!stream.avail_out && !span.size)
+                {
+                    stream.next_out = buffer;
+                    stream.avail_out = 1;
+                }
+                result = inflate(&stream, Z_NO_FLUSH);
+            } while (result == Z_OK && (stream.avail_in || input < span.compressed));
+            hr = result == Z_STREAM_END && stream.total_in == span.compressed &&
+                 stream.total_out == span.size ? S_OK : APPX_E_INVALID_PACKAGING_LAYOUT;
+            inflateEnd(&stream);
+        }
+    }
+    if (SUCCEEDED(hr))
+    {
+        SIZE_T offset = 0;
+        UINT crc = crc32(0, NULL, 0);
+
+        do
+        {
+            UINT chunk = min(span.size - offset, UINT_MAX);
+
+            crc = crc32(crc, buffer + offset, chunk);
+            offset += chunk;
+        } while (offset < span.size);
+        if (crc != span.crc) hr = APPX_E_INVALID_PACKAGING_LAYOUT;
+    }
+    if (FAILED(hr)) free(buffer);
+    else
+    {
+        *data = buffer;
+        *size = span.size;
+    }
+    return hr;
 }
 
 HRESULT appx_archive_get_signature_layout(const struct appx_archive *archive, struct appx_signature_layout *layout)

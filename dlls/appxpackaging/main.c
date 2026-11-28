@@ -159,6 +159,13 @@ done:
     return hr;
 }
 
+HRESULT WINAPI __wine_visit_appx_deployment_payloads(IAppxPackageReader *package, SIZE_T entry_limit,
+        wine_appx_deployment_payload_callback *callback, void *context)
+{
+    if (!package) return E_INVALIDARG;
+    return appx_package_reader_visit_payloads(package, entry_limit, callback, context);
+}
+
 void appx_object_addref(void)
 {
     InterlockedIncrement(&module_refs);

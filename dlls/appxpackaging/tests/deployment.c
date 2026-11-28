@@ -3,6 +3,7 @@
 #define COBJMACROS
 #include "wine/appxpackaging.h"
 #include "wine/test.h"
+#include "bcrypt.h"
 #include "shlwapi.h"
 
 struct changing_stream
@@ -120,7 +121,71 @@ static void compare_stream(IStream *stream, const BYTE *bytes, ULONG size)
     ok(SUCCEEDED(hr) && !count, "End of stream returned %#lx, %lu bytes.\n", hr, count);
 }
 
-static void test_snapshot(wine_create_appx_deployment_reader_v3 *create, HRESULT (WINAPI *can_unload)(void))
+struct payload_expected
+{
+    const WCHAR *name;
+    SIZE_T size;
+    BYTE digest[32];
+};
+
+static const struct payload_expected stored_payloads[] =
+{
+    {L"icon.png", 5568, {0x33,0xfe,0x2a,0x35,0x75,0x3a,0xe4,0x35,0x0d,0xc8,0x01,0x00,0x4a,0x9d,0x5a,0xf8,
+                         0x88,0x7c,0x70,0x02,0x8c,0x2b,0x03,0x49,0xe7,0x57,0x3a,0x64,0xdb,0x3c,0xea,0x88}},
+    {L"unsigned.exe", 131073, {0x15,0xae,0x09,0xfb,0x23,0x92,0x23,0x6e,0x63,0xa5,0x7c,0xb5,0x02,0x74,0x10,0xd6,
+                               0xc0,0x4e,0xab,0x86,0x57,0x65,0xad,0xd4,0x02,0xa9,0xb4,0xe5,0x4e,0xc6,0xe0,0x04}},
+};
+
+static const struct payload_expected deflated_payloads[] =
+{
+    {L"app.exe", 149605, {0x34,0x40,0x69,0x0e,0x5f,0x55,0x12,0x53,0x39,0xa8,0x96,0x25,0xe6,0x16,0xcc,0xfb,
+                           0xd9,0x2f,0xce,0x85,0xf6,0xe8,0xf2,0x88,0x9f,0x51,0xb3,0xc2,0x50,0xfe,0xd6,0xe9}},
+    {L"Assets/Square150x150Logo.png", 468,
+     {0x69,0x87,0x3e,0x18,0x7c,0xa1,0xe2,0x89,0x3b,0x91,0xcb,0x3d,0x89,0xb5,0xda,0x61,
+      0x0a,0x24,0x9a,0x54,0xba,0xe5,0x52,0x81,0xa6,0x8b,0xef,0x8a,0x95,0x1a,0x63,0xfc}},
+    {L"Assets/Square44x44Logo.png", 136,
+     {0x95,0x17,0x79,0xfc,0xf6,0x4c,0x26,0xad,0xc4,0xd5,0xf0,0x63,0x66,0xf9,0x35,0xc3,
+      0x80,0x33,0x4e,0x39,0xf1,0xed,0xed,0x47,0xeb,0x64,0xf0,0x14,0x36,0xd0,0xfa,0x16}},
+    {L"Assets/StoreLogo.png", 147,
+     {0xa0,0x99,0x3f,0x53,0x34,0xdd,0x49,0x43,0x39,0x09,0xbb,0xc8,0x65,0x13,0x70,0xda,
+      0xae,0x4e,0x4d,0x34,0xc6,0x53,0x1e,0xd1,0xeb,0x5d,0xdf,0x67,0xc1,0xc4,0x0e,0xf0}},
+};
+
+struct payload_observer
+{
+    const struct payload_expected *expected;
+    unsigned int count, calls;
+    HRESULT result;
+};
+
+static HRESULT WINAPI observe_payload(const WCHAR *name, const WCHAR *media_type, const BYTE *data,
+                                      SIZE_T size, void *context)
+{
+    struct payload_observer *observer = context;
+    const struct payload_expected *expected;
+    BYTE digest[32];
+    DWORD digest_size = sizeof(digest);
+    BOOL hashed;
+
+    ok(observer->calls < observer->count, "Unexpected payload %s.\n", wine_dbgstr_w(name));
+    if (observer->calls >= observer->count) return E_FAIL;
+    expected = observer->expected + observer->calls;
+    ok(!wcscmp(name, expected->name), "Payload %u name %s.\n",
+       observer->calls, wine_dbgstr_w(name));
+    ok(!!media_type, "Payload %s has no media type.\n", wine_dbgstr_w(name));
+    ok(size == expected->size, "Payload %s size %Iu, expected %Iu.\n",
+       wine_dbgstr_w(name), size, expected->size);
+    hashed = CryptHashCertificate2(BCRYPT_SHA256_ALGORITHM, 0, NULL, data, size, digest, &digest_size);
+    ok(hashed && digest_size == sizeof(digest), "Could not hash payload %s, error %lu.\n",
+       wine_dbgstr_w(name), GetLastError());
+    if (hashed) ok(!memcmp(digest, expected->digest, sizeof(digest)),
+                   "Payload %s bytes differ from the authenticated fixture.\n", wine_dbgstr_w(name));
+    ++observer->calls;
+    return observer->result;
+}
+
+static void test_snapshot(wine_create_appx_deployment_reader_v3 *create,
+                          wine_visit_appx_deployment_payloads *visit, HRESULT (WINAPI *can_unload)(void))
 {
     struct changing_stream input = {{&input_vtbl}};
     struct preflight preflight = {0};
@@ -189,6 +254,27 @@ static void test_snapshot(wine_create_appx_deployment_reader_v3 *create, HRESULT
         }
         IAppxFile_Release(file);
     }
+    if (visit)
+    {
+        struct payload_observer observer = {stored_payloads, ARRAY_SIZE(stored_payloads)};
+
+        hr = visit(NULL, 1024 * 1024, observe_payload, &observer);
+        ok(hr == E_INVALIDARG && !observer.calls, "Null payload reader returned %#lx.\n", hr);
+        hr = visit(package, 1024 * 1024, NULL, &observer);
+        ok(hr == E_INVALIDARG && !observer.calls, "Null payload callback returned %#lx.\n", hr);
+        hr = visit(package, 5567, observe_payload, &observer);
+        ok(hr == HRESULT_FROM_WIN32(ERROR_FILE_TOO_LARGE) && !observer.calls,
+           "Bounded payload visit returned %#lx after %u callbacks.\n", hr, observer.calls);
+        observer.result = E_ABORT;
+        hr = visit(package, 1024 * 1024, observe_payload, &observer);
+        ok(hr == E_ABORT && observer.calls == 1, "Aborted payload visit returned %#lx after %u callbacks.\n",
+           hr, observer.calls);
+        observer = (struct payload_observer){stored_payloads, ARRAY_SIZE(stored_payloads)};
+        hr = visit(package, 1024 * 1024, observe_payload, &observer);
+        ok(hr == S_OK && observer.calls == 2, "Payload visit returned %#lx after %u callbacks.\n",
+           hr, observer.calls);
+    }
+    else win_skip("Private authenticated payload visitor is unavailable.\n");
     IAppxPackageReader_Release(package);
     CertFreeCertificateContext(signer);
 
@@ -210,6 +296,48 @@ static void test_snapshot(wine_create_appx_deployment_reader_v3 *create, HRESULT
 done:
     free(xml);
     free(bytes);
+}
+
+static void test_deflated_payloads(wine_create_appx_deployment_reader_v3 *create,
+                                   wine_visit_appx_deployment_payloads *visit)
+{
+    struct payload_observer observer = {deflated_payloads, ARRAY_SIZE(deflated_payloads)};
+    struct preflight preflight = {0};
+    IAppxPackageReader *package = NULL;
+    IAppxBundleReader *bundle = NULL;
+    PCCERT_CONTEXT signer = NULL;
+    IStream *stream, *snapshot = NULL;
+    BYTE *bytes;
+    DWORD size;
+    HRESULT hr;
+
+    if (!visit)
+    {
+        win_skip("Private authenticated payload visitor is unavailable.\n");
+        return;
+    }
+    if (!(bytes = read_fixture(L"deployment-deflate-fixture.appx", &size)))
+    {
+        win_skip("Supply deployment-deflate-fixture.appx beside the test working directory.\n");
+        return;
+    }
+    stream = SHCreateMemStream(bytes, size);
+    free(bytes);
+    ok(!!stream, "Could not create deflated fixture stream.\n");
+    if (!stream) return;
+    hr = create(stream, observe_preflight, &preflight, &package, &bundle, &signer, &snapshot);
+    ok(hr == S_OK && package && !bundle && signer && snapshot,
+       "Deflated fixture returned %#lx, %p, %p, %p, %p.\n", hr, package, bundle, signer, snapshot);
+    if (SUCCEEDED(hr))
+    {
+        hr = visit(package, 1024 * 1024, observe_payload, &observer);
+        ok(hr == S_OK && observer.calls == observer.count,
+           "Deflated payload visit returned %#lx after %u callbacks.\n", hr, observer.calls);
+    }
+    if (snapshot) IStream_Release(snapshot);
+    if (package) IAppxPackageReader_Release(package);
+    CertFreeCertificateContext(signer);
+    IStream_Release(stream);
 }
 
 static void test_bundle_child_identity(wine_create_appx_deployment_reader_v3 *create)
@@ -283,6 +411,7 @@ static void test_bundle_child_identity(wine_create_appx_deployment_reader_v3 *cr
 START_TEST(deployment)
 {
     wine_create_appx_deployment_reader_v3 *create;
+    wine_visit_appx_deployment_payloads *visit;
     HRESULT (WINAPI *can_unload)(void);
     HMODULE module;
 
@@ -292,10 +421,12 @@ START_TEST(deployment)
         return;
     }
     create = (void *)GetProcAddress(module, "__wine_create_appx_deployment_reader_v3");
+    visit = (void *)GetProcAddress(module, "__wine_visit_appx_deployment_payloads");
     can_unload = (void *)GetProcAddress(module, "DllCanUnloadNow");
     if (create && can_unload)
     {
-        test_snapshot(create, can_unload);
+        test_snapshot(create, visit, can_unload);
+        test_deflated_payloads(create, visit);
         test_bundle_child_identity(create);
     }
     else win_skip("Private deployment reader v3 is unavailable.\n");

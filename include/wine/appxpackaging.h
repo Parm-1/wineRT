@@ -30,4 +30,13 @@ typedef HRESULT (WINAPI wine_create_appx_deployment_reader_v3)(IStream *input,
         IAppxBundleReader **bundle, PCCERT_CONTEXT *signer, IStream **snapshot);
 wine_create_appx_deployment_reader_v3 __wine_create_appx_deployment_reader_v3;
 
+/* Visit decoded payload entries from the package reader's held, authenticated
+ * catalogue. Names, media types, and bytes are borrowed for the synchronous
+ * callback only. The visitor never reopens the package path or snapshot. */
+typedef HRESULT (WINAPI wine_appx_deployment_payload_callback)(const WCHAR *name, const WCHAR *media_type,
+                                                               const BYTE *data, SIZE_T size, void *context);
+typedef HRESULT (WINAPI wine_visit_appx_deployment_payloads)(IAppxPackageReader *package, SIZE_T entry_limit,
+        wine_appx_deployment_payload_callback *callback, void *context);
+wine_visit_appx_deployment_payloads __wine_visit_appx_deployment_payloads;
+
 #endif

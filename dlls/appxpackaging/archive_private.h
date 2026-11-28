@@ -4,6 +4,7 @@
 #define __WINE_APPXPACKAGING_ARCHIVE_PRIVATE_H
 
 #include "wine/unixlib.h"
+#include "wine/appxpackaging.h"
 
 /* Requests from the PE wrapper borrow only addresses in this process. All
  * fields, including the widened addresses, have the same native/WoW64 layout. */
@@ -148,6 +149,8 @@ struct appx_file_data
 struct appx_package_view
 {
     struct appx_file_data manifest, signature;
+    struct appx_opc_member *parts;
+    SIZE_T part_count;
     BOOL has_code_integrity;
 };
 
@@ -165,6 +168,8 @@ HRESULT appx_archive_read_bundle_part(const struct appx_archive *archive, enum a
 HRESULT appx_archive_get_member_name(const struct appx_archive *archive, SIZE_T index, WCHAR **name);
 /* The span borrows bytes for the lifetime of the held outer or child catalogue. */
 HRESULT appx_archive_get_member_span(const struct appx_archive *archive, SIZE_T index, struct appx_member_span *span);
+HRESULT appx_archive_read_member(const struct appx_archive *archive, SIZE_T index, SIZE_T limit,
+                                 BYTE **data, SIZE_T *size);
 HRESULT appx_archive_get_signature_layout(const struct appx_archive *archive, struct appx_signature_layout *layout);
 HRESULT appx_archive_authenticate(const struct appx_archive *archive, enum appx_archive_kind kind,
                                   PCCERT_CONTEXT *signer);
@@ -204,6 +209,8 @@ HRESULT appx_file_create(IUnknown *owner, const struct appx_file_data *desc, BOO
 HRESULT appx_package_reader_create(unixlib_handle_t unixlib, IStream *input, IAppxPackageReader **out);
 HRESULT appx_package_reader_create_from_archive(const struct appx_archive *archive, IAppxPackageReader **out);
 void appx_package_reader_adopt_archive(IAppxPackageReader *reader, struct appx_archive *archive);
+HRESULT appx_package_reader_visit_payloads(IAppxPackageReader *reader, SIZE_T entry_limit,
+        wine_appx_deployment_payload_callback *callback, void *context);
 void appx_bundle_view_clear(struct appx_bundle_view *view);
 HRESULT appx_bundle_reader_create(unixlib_handle_t unixlib, IStream *input, IAppxBundleReader **out);
 /* Transfer the held archive into the reader on success. */
