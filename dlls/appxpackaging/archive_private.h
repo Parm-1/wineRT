@@ -202,10 +202,12 @@ void appx_package_view_clear(struct appx_package_view *view);
 HRESULT appx_file_create(IUnknown *owner, const struct appx_file_data *desc, BOOL eof_success, IAppxFile **out);
 HRESULT appx_package_reader_create(unixlib_handle_t unixlib, IStream *input, IAppxPackageReader **out);
 HRESULT appx_package_reader_create_from_archive(const struct appx_archive *archive, IAppxPackageReader **out);
+void appx_package_reader_adopt_archive(IAppxPackageReader *reader, struct appx_archive *archive);
 void appx_bundle_view_clear(struct appx_bundle_view *view);
 HRESULT appx_bundle_reader_create(unixlib_handle_t unixlib, IStream *input, IAppxBundleReader **out);
 /* Transfer the held archive into the reader on success. */
 HRESULT appx_bundle_reader_create_from_archive(struct appx_archive *archive, IAppxBundleReader **out);
+const struct appx_archive *appx_bundle_reader_archive(IAppxBundleReader *reader);
 struct bundle_manifest;
 HRESULT appx_archive_check_bundle_parts(const struct appx_archive *archive, const struct bundle_manifest *manifest,
                                         const BYTE *types, UINT types_length);

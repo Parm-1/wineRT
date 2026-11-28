@@ -89,6 +89,66 @@ HRESULT WINAPI __wine_create_appx_deployment_reader_v2(IStream *stream, IAppxPac
     return hr;
 }
 
+HRESULT WINAPI __wine_create_appx_deployment_reader_v3(IStream *input, wine_appx_deployment_preflight *preflight,
+        void *context, IAppxPackageReader **package, IAppxBundleReader **bundle, PCCERT_CONTEXT *signer,
+        IStream **snapshot)
+{
+    IAppxPackageReader *package_reader = NULL;
+    IAppxBundleReader *bundle_reader = NULL;
+    const struct appx_archive *held;
+    PCCERT_CONTEXT cert = NULL;
+    enum appx_archive_kind kind;
+    struct appx_archive archive;
+    IUnknown *owner;
+    HRESULT hr;
+
+    if (package) *package = NULL;
+    if (bundle) *bundle = NULL;
+    if (signer) *signer = NULL;
+    if (snapshot) *snapshot = NULL;
+    if (!package || !bundle || !signer || !snapshot) return E_POINTER;
+    if (!input || !preflight) return E_INVALIDARG;
+    if (!deployment_archive_supported || !authentication_archive_supported)
+    {
+        TRACE("authenticated deployment archive ABI unavailable.\n");
+        return E_NOTIMPL;
+    }
+    if (FAILED(hr = appx_archive_open_deployment(archive_unixlib, input, INT_MAX, &archive, &kind))) return hr;
+    TRACE("deployment snapshot archive kind %s.\n", kind == APPX_ARCHIVE_BUNDLE ? "bundle" : "package");
+    if (kind == APPX_ARCHIVE_BUNDLE)
+    {
+        if (FAILED(hr = appx_bundle_reader_create_from_archive(&archive, &bundle_reader))) goto done;
+        held = appx_bundle_reader_archive(bundle_reader);
+        owner = (IUnknown *)bundle_reader;
+    }
+    else
+    {
+        if (FAILED(hr = appx_package_reader_create_from_archive(&archive, &package_reader))) goto done;
+        held = &archive;
+        owner = (IUnknown *)package_reader;
+    }
+    if (FAILED(hr = preflight(package_reader, bundle_reader, context))) goto done;
+    if (FAILED(hr = appx_archive_authenticate(held, kind, &cert))) goto done;
+    if (!cert)
+    {
+        hr = E_UNEXPECTED;
+        goto done;
+    }
+    if (FAILED(hr = appx_readonly_stream_create(owner, held->data, held->size, snapshot))) goto done;
+    if (package_reader) appx_package_reader_adopt_archive(package_reader, &archive);
+    *package = package_reader;
+    *bundle = bundle_reader;
+    *signer = cert;
+    return S_OK;
+
+done:
+    CertFreeCertificateContext(cert);
+    if (bundle_reader) IAppxBundleReader_Release(bundle_reader);
+    if (package_reader) IAppxPackageReader_Release(package_reader);
+    appx_archive_close(&archive);
+    return hr;
+}
+
 void appx_object_addref(void)
 {
     InterlockedIncrement(&module_refs);

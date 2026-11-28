@@ -1876,48 +1876,47 @@ static HRESULT inspect_bundle( IAppxBundleReader *reader, HRESULT *extended_erro
     return inspect_signature( hr, signature, extended_error );
 }
 
+struct deployment_preflight
+{
+    const WCHAR *path;
+    HRESULT *extended_error;
+    BOOL *is_bundle;
+};
+
+static HRESULT WINAPI preflight_archive( IAppxPackageReader *package, IAppxBundleReader *bundle, void *context )
+{
+    const struct deployment_preflight *preflight = context;
+
+    if (!!package == !!bundle) return E_UNEXPECTED;
+    *preflight->is_bundle = !!bundle;
+    if (bundle) return inspect_bundle( bundle, preflight->extended_error );
+    return inspect_package( package, preflight->path, preflight->extended_error );
+}
+
 static HRESULT inspect_archive( IStream *stream, const WCHAR *path, HRESULT *extended_error, BOOL *is_bundle )
 {
-    wine_create_appx_deployment_reader *create_reader;
-    wine_create_appx_deployment_reader_v2 *create_authenticated_reader;
+    struct deployment_preflight preflight = {path, extended_error, is_bundle};
+    wine_create_appx_deployment_reader_v3 *create_reader;
     IAppxPackageReader *package = NULL;
     IAppxBundleReader *bundle = NULL;
     PCCERT_CONTEXT signer = NULL;
+    IStream *snapshot = NULL;
     HMODULE packaging;
     HRESULT hr = E_NOTIMPL;
 
     if (!(packaging = LoadLibraryExW( L"appxpackaging.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32 )))
         return HRESULT_FROM_WIN32( GetLastError() );
-    create_reader = (void *)GetProcAddress( packaging, "__wine_create_appx_deployment_reader" );
-    create_authenticated_reader = (void *)GetProcAddress( packaging, "__wine_create_appx_deployment_reader_v2" );
-    if (!create_reader || !create_authenticated_reader)
-        TRACE( "deployment reader ABI unavailable, structural %p authenticated %p.\n",
-               create_reader, create_authenticated_reader );
-    if (create_reader && create_authenticated_reader && SUCCEEDED(hr = create_reader( stream, &package, &bundle )))
+    create_reader = (void *)GetProcAddress( packaging, "__wine_create_appx_deployment_reader_v3" );
+    if (!create_reader) TRACE( "deployment snapshot reader ABI unavailable.\n" );
+    else if (SUCCEEDED(hr = create_reader( stream, preflight_archive, &preflight, &package, &bundle,
+                                           &signer, &snapshot )))
     {
-        if (!!package == !!bundle) hr = E_UNEXPECTED;
-        else if (bundle)
-        {
-            *is_bundle = TRUE;
-            hr = inspect_bundle( bundle, extended_error );
-        }
-        else
-        {
-            hr = inspect_package( package, path, extended_error );
-        }
-        if (package) IAppxPackageReader_Release( package );
-        if (bundle) IAppxBundleReader_Release( bundle );
-        package = NULL;
-        bundle = NULL;
-        if (SUCCEEDED(hr))
-        {
-            hr = create_authenticated_reader( stream, &package, &bundle, &signer );
-            if (SUCCEEDED(hr) && (!signer || (!!package == !!bundle) || (!!bundle != *is_bundle))) hr = E_UNEXPECTED;
-            if (SUCCEEDED(hr)) hr = E_NOTIMPL; /* Trust policy and installation remain unimplemented. */
-            if (package) IAppxPackageReader_Release( package );
-            if (bundle) IAppxBundleReader_Release( bundle );
-        }
+        if (!signer || !snapshot || (!!package == !!bundle) || (!!bundle != *is_bundle)) hr = E_UNEXPECTED;
+        else hr = E_NOTIMPL; /* Trust policy and installation remain unimplemented. */
     }
+    if (snapshot) IStream_Release( snapshot );
+    if (package) IAppxPackageReader_Release( package );
+    if (bundle) IAppxBundleReader_Release( bundle );
     CertFreeCertificateContext( signer );
     FreeLibrary( packaging );
 

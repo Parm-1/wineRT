@@ -12,6 +12,7 @@ struct package_reader
     IAppxPackageReader IAppxPackageReader_iface;
     LONG ref;
     struct appx_package_view view;
+    struct appx_archive archive;
 };
 
 static struct package_reader *impl_from_IAppxPackageReader(IAppxPackageReader *iface)
@@ -39,6 +40,7 @@ static ULONG WINAPI reader_Release(IAppxPackageReader *iface)
     if (!ref)
     {
         appx_package_view_clear(&reader->view);
+        appx_archive_close(&reader->archive);
         free(reader);
         appx_object_release();
     }
@@ -138,6 +140,14 @@ HRESULT appx_package_reader_create_from_archive(const struct appx_archive *archi
     appx_object_addref();
     *out = &reader->IAppxPackageReader_iface;
     return S_OK;
+}
+
+void appx_package_reader_adopt_archive(IAppxPackageReader *iface, struct appx_archive *archive)
+{
+    struct package_reader *reader = impl_from_IAppxPackageReader(iface);
+
+    reader->archive = *archive;
+    *archive = (struct appx_archive){0};
 }
 
 HRESULT appx_package_reader_create(unixlib_handle_t unixlib, IStream *input, IAppxPackageReader **out)

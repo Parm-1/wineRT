@@ -18,4 +18,16 @@ typedef HRESULT (WINAPI wine_create_appx_deployment_reader_v2)(IStream *stream, 
                                                                IAppxBundleReader **bundle, PCCERT_CONTEXT *signer);
 wine_create_appx_deployment_reader_v2 __wine_create_appx_deployment_reader_v2;
 
+/* Preflight borrows the structural reader synchronously. Exactly one reader
+ * is passed for an opened archive. On success the caller receives that reader,
+ * an owned signer context and a read-only stream of the authenticated bytes.
+ * Hold the DLL until all readers, streams and their derivatives are released.
+ * Every supplied output slot is cleared on failure. */
+typedef HRESULT (WINAPI wine_appx_deployment_preflight)(IAppxPackageReader *package,
+                                                        IAppxBundleReader *bundle, void *context);
+typedef HRESULT (WINAPI wine_create_appx_deployment_reader_v3)(IStream *input,
+        wine_appx_deployment_preflight *preflight, void *context, IAppxPackageReader **package,
+        IAppxBundleReader **bundle, PCCERT_CONTEXT *signer, IStream **snapshot);
+wine_create_appx_deployment_reader_v3 __wine_create_appx_deployment_reader_v3;
+
 #endif
