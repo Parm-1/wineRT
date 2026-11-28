@@ -1857,6 +1857,17 @@ static int managed_refresh_preflight(void)
         return 1;
     }
 
+    /* The private profile API can read legacy rename work from the registry. */
+    status = RegOpenKeyExW( HKEY_LOCAL_MACHINE,
+            L"Software\\Microsoft\\Windows NT\\CurrentVersion\\IniFileMapping\\wininit.ini",
+            0, KEY_READ | KEY_WOW64_64KEY, &key );
+    if (!status) RegCloseKey( key );
+    if (status != ERROR_FILE_NOT_FOUND && status != ERROR_PATH_NOT_FOUND)
+    {
+        WINE_ERR( "Managed refresh requires no wininit.ini registry mapping, open result %ld\n", status );
+        return 1;
+    }
+
     len = GetWindowsDirectoryW( path, ARRAY_SIZE(path) );
     if (!len || len > ARRAY_SIZE(path) - ARRAY_SIZE(L"\\wininit.ini")) return 1;
     memcpy( path + len, L"\\wininit.ini", sizeof(L"\\wininit.ini") );
