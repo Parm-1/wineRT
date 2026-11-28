@@ -2068,9 +2068,13 @@ static HRESULT find_unique_certificate_extension( PCCERT_CONTEXT cert, const cha
     DWORD i;
 
     *extension = NULL;
+    if (cert->pCertInfo->cExtension && !cert->pCertInfo->rgExtension) return CRYPT_E_ASN1_CORRUPT;
     for (i = 0; i < cert->pCertInfo->cExtension; ++i)
     {
-        if (strcmp( cert->pCertInfo->rgExtension[i].pszObjId, oid )) continue;
+        const char *candidate = cert->pCertInfo->rgExtension[i].pszObjId;
+
+        if (!candidate || !*candidate) return CRYPT_E_ASN1_CORRUPT;
+        if (strcmp( candidate, oid )) continue;
         if (*extension) return CRYPT_E_ASN1_CORRUPT;
         *extension = &cert->pCertInfo->rgExtension[i];
     }
@@ -2097,15 +2101,26 @@ static HRESULT check_certificate_eku( PCCERT_CONTEXT cert, BOOL leaf )
     }
     else
     {
+        if (!usage || (usage->cUsageIdentifier && !usage->rgpszUsageIdentifier))
+        {
+            hr = CRYPT_E_ASN1_CORRUPT;
+            goto done;
+        }
         for (i = 0; i < usage->cUsageIdentifier; ++i)
-            if (!strcmp( usage->rgpszUsageIdentifier[i], szOID_PKIX_KP_CODE_SIGNING ) ||
-                (!leaf && !strcmp( usage->rgpszUsageIdentifier[i], any_enhanced_key_usage )))
+        {
+            const char *identifier = usage->rgpszUsageIdentifier[i];
+
+            if (!identifier || !*identifier)
             {
-                allowed = TRUE;
-                break;
+                hr = CRYPT_E_ASN1_CORRUPT;
+                goto done;
             }
+            if (!strcmp( identifier, szOID_PKIX_KP_CODE_SIGNING ) ||
+                (!leaf && !strcmp( identifier, any_enhanced_key_usage ))) allowed = TRUE;
+        }
         hr = allowed ? S_OK : CERT_E_WRONG_USAGE;
     }
+done:
     LocalFree( usage );
     return hr;
 }
