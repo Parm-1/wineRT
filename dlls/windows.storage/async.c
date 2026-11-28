@@ -185,9 +185,12 @@ static BOOL async_info_complete( struct async_info *impl, BOOL called_async )
     if (!called_async && hr == STATUS_PENDING) return FALSE;
 
     EnterCriticalSection( &impl->cs );
-    if (impl->status != Closed) impl->status = FAILED(hr) ? Error : Completed;
-    PropVariantCopy( &impl->result, &result );
-    impl->hr = hr;
+    if (impl->status == Started)
+    {
+        impl->status = FAILED(hr) ? Error : Completed;
+        PropVariantCopy( &impl->result, &result );
+        impl->hr = hr;
+    }
 
     if (impl->handler != NULL && impl->handler != HANDLER_NOT_SET)
     {
@@ -196,7 +199,7 @@ static BOOL async_info_complete( struct async_info *impl, BOOL called_async )
         impl->handler = NULL; /* Prevent concurrent invoke. */
         LeaveCriticalSection( &impl->cs );
 
-        IAsyncOperationCompletedHandlerImpl_Invoke( handler, operation, status );
+        if (status != Closed) IAsyncOperationCompletedHandlerImpl_Invoke( handler, operation, status );
         IAsyncOperationCompletedHandlerImpl_Release( handler );
     }
     else LeaveCriticalSection( &impl->cs );
