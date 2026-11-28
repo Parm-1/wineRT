@@ -39,6 +39,7 @@ struct async_info
 
     async_operation_callback callback;
     TP_WORK *async_run_work;
+    HANDLE cancel_event;
     IUnknown *invoker;
     IUnknown *param;
 
@@ -293,7 +294,11 @@ static HRESULT WINAPI async_info_Cancel( IAsyncInfo *iface )
 
     EnterCriticalSection( &impl->cs );
     if (impl->status == Closed) hr = E_ILLEGAL_METHOD_CALL;
-    else if (impl->status == Started) impl->status = Canceled;
+    else if (impl->status == Started)
+    {
+        impl->status = Canceled;
+        if (impl->cancel_event) SetEvent( impl->cancel_event );
+    }
     LeaveCriticalSection( &impl->cs );
 
     return hr;
@@ -346,7 +351,8 @@ static void CALLBACK async_info_callback( TP_CALLBACK_INSTANCE *instance, void *
 }
 
 static HRESULT async_info_create( IUnknown *invoker, IUnknown *param, async_operation_callback callback,
-                                  IInspectable *outer, IAsyncInfoImpl **out )
+                                  IInspectable *outer, TP_CALLBACK_ENVIRON *environment,
+                                  HANDLE cancel_event, IAsyncInfoImpl **out )
 {
     struct async_info *impl;
     HRESULT hr;
@@ -358,9 +364,11 @@ static HRESULT async_info_create( IUnknown *invoker, IUnknown *param, async_oper
     impl->ref = 1;
 
     impl->callback = callback;
+    /* The retained invoker owns this optional cancellation event. */
+    impl->cancel_event = cancel_event;
     impl->handler = HANDLER_NOT_SET;
     impl->status = Started;
-    if (!(impl->async_run_work = CreateThreadpoolWork( async_info_callback, &impl->IAsyncInfoImpl_iface, NULL )))
+    if (!(impl->async_run_work = CreateThreadpoolWork( async_info_callback, &impl->IAsyncInfoImpl_iface, environment )))
     {
         hr = HRESULT_FROM_WIN32( GetLastError() );
         free( impl );
@@ -507,7 +515,7 @@ HRESULT creation_fn( IUnknown *invoker, IUnknown *param,                        
     impl->ref = 1;                                                                                                  \
                                                                                                                     \
     if (FAILED(hr = async_info_create( invoker, param, callback,                                                    \
-            (IInspectable *)&impl->iface_type##_iface, &impl->IAsyncInfoImpl_inner ))                               \
+            (IInspectable *)&impl->iface_type##_iface, NULL, NULL, &impl->IAsyncInfoImpl_inner ))                               \
             || FAILED(hr = IAsyncInfoImpl_Start( impl->IAsyncInfoImpl_inner )))                                     \
     {                                                                                                               \
         if (impl->IAsyncInfoImpl_inner) IAsyncInfoImpl_Release( impl->IAsyncInfoImpl_inner );                       \
@@ -717,6 +725,129 @@ static HRESULT object_async_get_results( struct object_async *impl, REFIID iid, 
     return hr;
 }
 
+struct string_async
+{
+    IAsyncOperation_HSTRING iface;
+    struct object_async async;
+};
+
+static struct object_async *string_async_impl( IAsyncOperation_HSTRING *iface )
+{
+    return &CONTAINING_RECORD( iface, struct string_async, iface )->async;
+}
+
+static HRESULT WINAPI string_async_QueryInterface( IAsyncOperation_HSTRING *iface, REFIID iid, void **out )
+{
+    return object_async_query( string_async_impl( iface ), (IInspectable *)iface, &IID_IAsyncOperation_HSTRING,
+                               iid, out );
+}
+
+static ULONG WINAPI string_async_AddRef( IAsyncOperation_HSTRING *iface )
+{
+    return InterlockedIncrement( &string_async_impl( iface )->ref );
+}
+
+static ULONG WINAPI string_async_Release( IAsyncOperation_HSTRING *iface )
+{
+    struct string_async *impl = CONTAINING_RECORD( iface, struct string_async, iface );
+    ULONG ref = InterlockedDecrement( &impl->async.ref );
+
+    if (!ref)
+    {
+        IAsyncInfoImpl_Release( impl->async.inner );
+        free( impl );
+    }
+    return ref;
+}
+
+static HRESULT WINAPI string_async_GetIids( IAsyncOperation_HSTRING *iface, ULONG *count, IID **iids )
+{
+    return object_async_get_iids( &IID_IAsyncOperation_HSTRING, count, iids );
+}
+
+static HRESULT WINAPI string_async_GetRuntimeClassName( IAsyncOperation_HSTRING *iface, HSTRING *out )
+{
+    static const WCHAR name[] = L"Windows.Foundation.IAsyncOperation`1<String>";
+
+    return WindowsCreateString( name, ARRAY_SIZE(name) - 1, out );
+}
+
+static HRESULT WINAPI string_async_GetTrustLevel( IAsyncOperation_HSTRING *iface, TrustLevel *level )
+{
+    if (!level) return E_POINTER;
+    *level = BaseTrust;
+    return S_OK;
+}
+
+static HRESULT string_async_invoke( IUnknown *handler, IInspectable *operation, AsyncStatus status )
+{
+    return IAsyncOperationCompletedHandler_HSTRING_Invoke( (IAsyncOperationCompletedHandler_HSTRING *)handler,
+                                                           (IAsyncOperation_HSTRING *)operation, status );
+}
+
+static HRESULT WINAPI string_async_put_Completed( IAsyncOperation_HSTRING *iface,
+                                                  IAsyncOperationCompletedHandler_HSTRING *handler )
+{
+    return object_async_put_completed( string_async_impl( iface ), (IInspectable *)iface, (IUnknown *)handler,
+                                       &IID_IAsyncOperationCompletedHandler_HSTRING, string_async_invoke );
+}
+
+static HRESULT WINAPI string_async_get_Completed( IAsyncOperation_HSTRING *iface,
+                                                  IAsyncOperationCompletedHandler_HSTRING **out )
+{
+    return object_async_get_completed( string_async_impl( iface ), (void **)out );
+}
+
+static HRESULT WINAPI string_async_GetResults( IAsyncOperation_HSTRING *iface, HSTRING *out )
+{
+    IPropertyValue *value;
+    HRESULT hr;
+
+    if (!out) return E_POINTER;
+    *out = NULL;
+    if (SUCCEEDED(hr = object_async_get_results( string_async_impl( iface ), &IID_IPropertyValue, (void **)&value )))
+    {
+        hr = IPropertyValue_GetString( value, out );
+        IPropertyValue_Release( value );
+    }
+    return hr;
+}
+
+static const IAsyncOperation_HSTRINGVtbl string_async_vtbl =
+{
+    string_async_QueryInterface,
+    string_async_AddRef,
+    string_async_Release,
+    string_async_GetIids,
+    string_async_GetRuntimeClassName,
+    string_async_GetTrustLevel,
+    string_async_put_Completed,
+    string_async_get_Completed,
+    string_async_GetResults,
+};
+
+HRESULT async_operation_hstring_create( IUnknown *invoker, async_operation_callback callback,
+        TP_CALLBACK_ENVIRON *environment, HANDLE cancel_event, IAsyncOperation_HSTRING **out )
+{
+    struct string_async *impl;
+    HRESULT hr;
+
+    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
+    impl->iface.lpVtbl = &string_async_vtbl;
+    impl->async.ref = 1;
+
+    if (FAILED(hr = async_info_create( invoker, NULL, callback, (IInspectable *)&impl->iface, environment,
+                                      cancel_event, &impl->async.inner )))
+    {
+        free( impl );
+        return hr;
+    }
+
+    if (FAILED(hr = IAsyncInfoImpl_Start( impl->async.inner ))) string_async_Release( &impl->iface );
+    else *out = &impl->iface;
+    return hr;
+}
+
 #define DEFINE_OBJECT_ASYNC( prefix, operation_type, completed_type, result_type, class_name, progress_methods )  \
 struct prefix                                                                                                     \
 {                                                                                                                 \
@@ -793,7 +924,7 @@ HRESULT prefix##_create( IUnknown *invoker, IUnknown *param, async_operation_cal
     if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;                                               \
     impl->iface.lpVtbl = &prefix##_vtbl;                                                                          \
     impl->async.ref = 1;                                                                                          \
-    if (FAILED(hr = async_info_create( invoker, param, callback, (IInspectable *)&impl->iface, &impl->async.inner )))\
+    if (FAILED(hr = async_info_create( invoker, param, callback, (IInspectable *)&impl->iface, NULL, NULL, &impl->async.inner )))\
     {                                                                                                             \
         free( impl );                                                                                             \
         return hr;                                                                                                \

@@ -56,11 +56,18 @@ HRESULT async_operation_input_stream_create( IUnknown *invoker, IUnknown *param,
 HRESULT async_operation_file_read_create( IUnknown *invoker, IUnknown *param, async_operation_callback callback,
         IAsyncOperationWithProgress_IBuffer_UINT32 **out );
 
+HRESULT async_operation_hstring_create( IUnknown *invoker, async_operation_callback callback,
+        TP_CALLBACK_ENVIRON *environment, HANDLE cancel_event, IAsyncOperation_HSTRING **out );
+HRESULT storage_utf8_to_hstring( const BYTE *data, UINT32 count, HSTRING *value );
+HRESULT storage_utf16_to_hstring( const BYTE *data, UINT32 count, UnicodeEncoding encoding, HSTRING *value );
+
 HRESULT storage_check_thread_token(void);
 HRESULT storage_file_create( HSTRING path, IStorageFile **out );
 HRESULT file_input_stream_create( HANDLE file, IInputStream **out );
+HRESULT storage_buffer_create( UINT32 capacity, IBuffer **out );
 
 extern IActivationFactory *storage_folder_activation_factory;
+extern IActivationFactory *file_io_activation_factory;
 extern IActivationFactory *random_access_stream_reference_factory;
 extern IActivationFactory *memory_stream_activation_factory;
 extern IActivationFactory *data_reader_activation_factory;

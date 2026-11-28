@@ -7,6 +7,7 @@ SOURCES = \
 	classes.idl \
 	data_reader.c \
 	file.c \
+	file_io.c \
 	file_stream.c \
 	folder.c \
 	main.c \

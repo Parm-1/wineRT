@@ -197,6 +197,15 @@ static HRESULT file_read_buffer_create( UINT32 capacity, struct file_read_buffer
     return S_OK;
 }
 
+HRESULT storage_buffer_create( UINT32 capacity, IBuffer **out )
+{
+    struct file_read_buffer *buffer;
+    HRESULT hr;
+
+    if (SUCCEEDED(hr = file_read_buffer_create( capacity, &buffer ))) *out = &buffer->IBuffer_iface;
+    return hr;
+}
+
 static inline struct file_input_stream *impl_from_IInputStream( IInputStream *iface )
 {
     return CONTAINING_RECORD( iface, struct file_input_stream, IInputStream_iface );
