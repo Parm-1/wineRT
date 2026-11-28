@@ -665,8 +665,9 @@ static const WCHAR sha256_uri[] = L"http://www.w3.org/2001/04/xmlenc#sha256";
 
 static HRESULT check_file_hash_namespace(IXmlReader *reader, const WCHAR *prefix)
 {
+    static const HRESULT invalid = APPX_E_INVALID_BLOCKMAP;
     const WCHAR *ns, *name, *value;
-    BOOL matches = FALSE;
+    BOOL declared = FALSE, matches = FALSE;
     HRESULT hr;
 
     for (hr = IXmlReader_MoveToFirstAttribute(reader); hr == S_OK; hr = IXmlReader_MoveToNextAttribute(reader))
@@ -674,15 +675,19 @@ static HRESULT check_file_hash_namespace(IXmlReader *reader, const WCHAR *prefix
         if (FAILED(hr = IXmlReader_GetNamespaceUri(reader, &ns, NULL)) ||
             FAILED(hr = IXmlReader_GetLocalName(reader, &name, NULL))) break;
         if (wcscmp(ns, L"http://www.w3.org/2000/xmlns/") || wcscmp(name, prefix)) continue;
-        if (SUCCEEDED(hr = IXmlReader_GetValue(reader, &value, NULL))) matches = !wcscmp(value, file_hash_ns);
+        if (SUCCEEDED(hr = IXmlReader_GetValue(reader, &value, NULL)))
+        {
+            declared = !!*value;
+            matches = declared && !wcscmp(value, file_hash_ns);
+        }
         break;
     }
     if (FAILED(hr)) return hr;
     if (FAILED(hr = IXmlReader_MoveToElement(reader))) return hr;
-    return matches ? S_OK : S_FALSE;
+    return matches ? S_OK : declared ? S_FALSE : invalid;
 }
 
-static HRESULT read_block_map_root(IXmlReader *reader, BOOL *file_hash)
+static HRESULT read_block_map_root(IXmlReader *reader, BOOL *file_hash, BOOL allow_foreign_ignorable)
 {
     static const HRESULT invalid = APPX_E_INVALID_BLOCKMAP;
     struct xml_attribute attrs[] = {{L"HashMethod"}, {.name = L"IgnorableNamespaces", .optional = TRUE}};
@@ -700,7 +705,8 @@ static HRESULT read_block_map_root(IXmlReader *reader, BOOL *file_hash)
             *file_hash = FALSE;
             if (attrs[1].value && (hr = check_file_hash_namespace(reader, attrs[1].value)) == S_OK)
                 *file_hash = TRUE;
-            else if (hr == S_FALSE) hr = S_OK;
+            /* Windows admits an unused foreign ignorable namespace on outer bundle maps. */
+            else if (hr == S_FALSE) hr = allow_foreign_ignorable ? S_OK : invalid;
         }
     }
     free_attributes(attrs, ARRAY_SIZE(attrs));
@@ -960,7 +966,7 @@ static HRESULT check_block_map(IXmlReader *reader, struct block_stream *stream)
     NTSTATUS status;
     HRESULT hr;
 
-    if (FAILED(hr = read_block_map_root(reader, &file_hash))) return hr;
+    if (FAILED(hr = read_block_map_root(reader, &file_hash, TRUE))) return hr;
     if (map) map->hash_method = sha256_uri;
     if ((hr = next_node(reader, &node, invalid)) != S_OK) return FAILED(hr) ? hr : invalid;
     if (node != XmlNodeType_Element || !element_is(reader, block_map_ns, L"File")) return invalid;
@@ -1030,7 +1036,7 @@ static HRESULT check_child_block_map(IXmlReader *reader, const struct appx_archi
     HRESULT hr;
     NTSTATUS status;
 
-    if (FAILED(hr = read_block_map_root(reader, allow_file_hash ? &file_hash : NULL))) return hr;
+    if (FAILED(hr = read_block_map_root(reader, allow_file_hash ? &file_hash : NULL, FALSE))) return hr;
     if ((status = BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, NULL, 0)))
         return appx_block_crypto_failure(status);
     if (!(seen = calloc(child->count, sizeof(*seen))) || !(buffer = malloc(APPX_BLOCK_SIZE + 1)))
