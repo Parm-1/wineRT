@@ -2314,6 +2314,10 @@ static HRESULT check_timestamp_leaf_constraints( PCCERT_CONTEXT signer )
     }
     if (!key_usage.cbData || !key_usage.pbData || key_usage.cbData > 2)
         return CRYPT_E_ASN1_CORRUPT;
+    if (key_usage.cUnusedBits > 7 ||
+        (key_usage.pbData[key_usage.cbData - 1] & ((1u << key_usage.cUnusedBits) - 1)) ||
+        (key_usage.cbData == 2 && (key_usage.pbData[1] & ~CERT_DECIPHER_ONLY_KEY_USAGE)))
+        return CRYPT_E_ASN1_CORRUPT;
     return key_usage.pbData[0] & (CERT_DIGITAL_SIGNATURE_KEY_USAGE |
                                   CERT_NON_REPUDIATION_KEY_USAGE) ? S_OK : CERT_E_WRONG_USAGE;
 }
