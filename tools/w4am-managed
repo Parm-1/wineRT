@@ -166,6 +166,11 @@ def copy_runtime(release, target):
                 if not cloning:
                     shutil.copyfileobj(src, dst, length=1024 * 1024)
                 os.fchmod(dst.fileno(), mode)
+                if name == "share/wine/wine.inf":
+                    # Wineboot uses the INF mtime to decide when a prefix needs updating.
+                    dst.flush()
+                    os.utime(dst.fileno(), ns=(os.fstat(dst.fileno()).st_atime_ns,
+                                               os.fstat(src.fileno()).st_mtime_ns))
     print(f"Runtime staged (last file used {'reflink' if cloning else 'byte copy'}).", flush=True)
 
 
