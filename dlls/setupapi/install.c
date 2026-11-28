@@ -1343,6 +1343,66 @@ HRESULT WINAPI __wine_setupapi_refresh_base_files( HINF inf )
 }
 
 
+/* Only the pinned amd64 companion-file declarations are covered here. */
+HRESULT WINAPI __wine_setupapi_refresh_preinstall_files( HINF inf )
+{
+    static const struct
+    {
+        INT dirid;
+        const WCHAR *name;
+    } files[] = {{DIRID_SYSTEM, L"winedevice.exe"}, {DIRID_DRIVERS, L"mountmgr.sys"}};
+    WCHAR paths[ARRAY_SIZE(files)][MAX_PATH], field[MAX_INF_STRING_LENGTH], *dir;
+    INFCONTEXT context;
+    HRESULT hr;
+    unsigned int i;
+    INT dirid;
+    DWORD attrs;
+
+    if (!SetupFindFirstLineW( inf, L"PreInstall.ntamd64", L"WineFakeDlls", &context ) ||
+        SetupGetFieldCount( &context ) != 1 ||
+        !SetupGetStringFieldW( &context, 1, field, ARRAY_SIZE(field), NULL ) ||
+        wcsicmp( field, L"FakeDllsPreInstall" ) ||
+        SetupFindNextMatchLineW( &context, L"WineFakeDlls", &context ) ||
+        SetupGetLineCountW( inf, L"FakeDllsPreInstall" ) != ARRAY_SIZE(files) ||
+        !SetupFindFirstLineW( inf, L"FakeDllsPreInstall", NULL, &context ))
+        return HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
+
+    /* Resolve and validate both destinations before writing either file. */
+    for (i = 0; i < ARRAY_SIZE(files); ++i)
+    {
+        if (SetupGetFieldCount( &context ) != 3 ||
+            !SetupGetIntField( &context, 1, &dirid ) || dirid != files[i].dirid ||
+            !SetupGetStringFieldW( &context, 2, field, ARRAY_SIZE(field), NULL ) || field[0] ||
+            !SetupGetStringFieldW( &context, 3, field, ARRAY_SIZE(field), NULL ) ||
+            wcsicmp( field, files[i].name ))
+            return HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
+        if (!(dir = PARSER_get_dest_dir( &context ))) return HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
+        attrs = GetFileAttributesW( dir );
+        if (attrs == INVALID_FILE_ATTRIBUTES) hr = HRESULT_FROM_WIN32( GetLastError() );
+        else if (!(attrs & FILE_ATTRIBUTE_DIRECTORY) || (attrs & FILE_ATTRIBUTE_REPARSE_POINT))
+            hr = HRESULT_FROM_WIN32( ERROR_ACCESS_DENIED );
+        else if (swprintf( paths[i], ARRAY_SIZE(paths[i]), L"%s%s%s", dir,
+                           dir[wcslen(dir) - 1] == '\\' ? L"" : L"\\", files[i].name ) < 0)
+            hr = HRESULT_FROM_WIN32( ERROR_FILENAME_EXCED_RANGE );
+        else hr = S_OK;
+        free( dir );
+        if (FAILED(hr)) return hr;
+        if (i + 1 < ARRAY_SIZE(files) && !SetupFindNextLine( &context, &context ))
+            return HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
+    }
+    for (i = 0; i < ARRAY_SIZE(files); ++i)
+    {
+        if (FAILED(hr = refresh_fake_dll( paths[i], files[i].name )))
+        {
+            WARN( "Could not refresh %s, hr %#lx\n", debugstr_w(paths[i]), hr );
+            break;
+        }
+    }
+    cleanup_fake_dlls();
+    return hr;
+}
+
+
 /***********************************************************************
  *		InstallHinfSectionW  (SETUPAPI.@)
  *

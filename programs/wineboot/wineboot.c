@@ -1873,9 +1873,9 @@ static int managed_refresh_preflight(void)
     return 0;
 }
 
-static int managed_refresh( BOOL files )
+static int managed_refresh( const WCHAR *expected_phase, const char *file_stage, const char *section )
 {
-    HRESULT (WINAPI *copy_base_files)(HINF);
+    HRESULT (WINAPI *copy_files)(HINF);
     WCHAR phase[16] = {0}, bootstrap[2], *path;
     HMODULE setupapi;
     HINF inf;
@@ -1883,16 +1883,16 @@ static int managed_refresh( BOOL files )
 
     if (GetEnvironmentVariableW( L"WINEBOOTSTRAPMODE", bootstrap, ARRAY_SIZE(bootstrap) ) != 1 || bootstrap[0] != '1' ||
         GetEnvironmentVariableW( L"W4AM_MANAGED_REFRESH_PHASE", phase, ARRAY_SIZE(phase) ) >= ARRAY_SIZE(phase) ||
-        wcscmp( phase, files ? L"files" : L"preflight" ))
+        wcscmp( phase, expected_phase ))
     {
         WINE_ERR( "Managed refresh requires a matching implicit bootstrap phase\n" );
         return 1;
     }
     if (managed_refresh_preflight()) return 1;
-    if (!files) return 0;
+    if (!file_stage) return 0;
 
     setupapi = LoadLibraryExW( L"setupapi.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32 );
-    if (!setupapi || !(copy_base_files = (void *)GetProcAddress( setupapi, "__wine_setupapi_refresh_base_files" )))
+    if (!setupapi || !(copy_files = (void *)GetProcAddress( setupapi, file_stage )))
     {
         WINE_ERR( "Managed refresh requires the matching checked SetupAPI file stage\n" );
         if (setupapi) FreeLibrary( setupapi );
@@ -1914,10 +1914,10 @@ static int managed_refresh( BOOL files )
     }
     free( path );
 
-    hr = copy_base_files( inf );
+    hr = copy_files( inf );
     SetupCloseInfFile( inf );
     FreeLibrary( setupapi );
-    WINE_MESSAGE( "Managed refresh checked BaseInstall file result %08lx\n", hr );
+    WINE_MESSAGE( "Managed refresh checked %s file result %08lx\n", section, hr );
     return hr == S_OK ? 0 : 1;
 }
 
@@ -1932,8 +1932,11 @@ int __cdecl main( int argc, char *argv[] )
     HANDLE process = 0;
     BOOL is_wow64;
 
-    if (argc == 2 && !strcmp( argv[1], "--w4am-refresh-preflight" )) return managed_refresh( FALSE );
-    if (argc == 2 && !strcmp( argv[1], "--w4am-refresh-files" )) return managed_refresh( TRUE );
+    if (argc == 2 && !strcmp( argv[1], "--w4am-refresh-preflight" )) return managed_refresh( L"preflight", NULL, NULL );
+    if (argc == 2 && !strcmp( argv[1], "--w4am-refresh-files" ))
+        return managed_refresh( L"files", "__wine_setupapi_refresh_base_files", "BaseInstall" );
+    if (argc == 2 && !strcmp( argv[1], "--w4am-refresh-prefiles" ))
+        return managed_refresh( L"prefiles", "__wine_setupapi_refresh_preinstall_files", "PreInstall" );
 
     end_session = force = init = kill = restart = shutdown = update = FALSE;
     GetWindowsDirectoryW( windowsdir, MAX_PATH );
