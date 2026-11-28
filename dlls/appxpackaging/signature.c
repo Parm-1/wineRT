@@ -491,6 +491,7 @@ void appx_authentication_evidence_free(struct wine_appx_authentication_evidence 
     CertFreeCertificateContext(evidence->signer);
     if (evidence->message_store) CertCloseStore(evidence->message_store, 0);
     free(evidence);
+    appx_object_release();
 }
 
 static HRESULT check_timestamp(const CMSG_SIGNER_INFO *info,
@@ -506,10 +507,12 @@ static HRESULT check_timestamp(const CMSG_SIGNER_INFO *info,
 
         if (!attr->pszObjId || !*attr->pszObjId) return TRUST_E_BAD_DIGEST;
         if (strcmp(attr->pszObjId, timestamp_oid)) continue;
-        if (timestamp || attr->cValue != 1) return TRUST_E_TIME_STAMP;
+        if (timestamp || attr->cValue != 1 || !attr->rgValue || !attr->rgValue[0].pbData ||
+            !attr->rgValue[0].cbData) return TRUST_E_TIME_STAMP;
         timestamp = attr;
     }
     if (!timestamp) return S_OK;
+    if (!info->EncryptedHash.pbData || !info->EncryptedHash.cbData) return TRUST_E_BAD_DIGEST;
     SetLastError(ERROR_SUCCESS);
     if (!CryptVerifyTimeStampSignature(timestamp->rgValue[0].pbData, timestamp->rgValue[0].cbData,
                                        info->EncryptedHash.pbData, info->EncryptedHash.cbData,
@@ -574,7 +577,7 @@ static HRESULT authenticate_archive(const struct appx_archive *archive, enum app
         hr = crypt_error(TRUST_E_BAD_DIGEST);
         goto done;
     }
-    if (!(info = malloc(size)))
+    if (!(info = calloc(1, size)))
     {
         hr = E_OUTOFMEMORY;
         goto done;
@@ -611,6 +614,7 @@ static HRESULT authenticate_archive(const struct appx_archive *archive, enum app
             hr = E_OUTOFMEMORY;
             goto done;
         }
+        appx_object_addref();
         evidence->signer = cert;
         cert = NULL;
         SetLastError(ERROR_SUCCESS);
