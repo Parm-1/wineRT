@@ -34,6 +34,8 @@ static const WCHAR manifest_namespace[] = L"http://schemas.microsoft.com/appx/ma
 static const WCHAR com_namespace[] = L"http://schemas.microsoft.com/appx/manifest/com/windows10";
 static const WCHAR phone_namespace[] = L"http://schemas.microsoft.com/appx/2014/phone/manifest";
 
+#define MAX_TARGET_DEVICE_FAMILIES 128
+
 struct manifest_application
 {
     struct manifest_application *next;
@@ -671,6 +673,11 @@ static HRESULT read_target_family( IXmlReader *reader, struct manifest *manifest
     }
     family.minimum_version = minimum_version.Version;
     family.maximum_tested = maximum_tested.Version;
+    if (manifest->family_count == MAX_TARGET_DEVICE_FAMILIES)
+    {
+        hr = APPX_E_INVALID_MANIFEST;
+        goto done;
+    }
     for (i = 0; i < manifest->family_count; ++i)
         if (!wcsicmp( manifest->families[i].name, family.name ))
         {
