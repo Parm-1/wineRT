@@ -887,6 +887,38 @@ def open_migrated(root, raw, release, route_raw, record, *, markers=()):
     return generation
 
 
+def discard_migration_stage(stage, info):
+    if not shutil.rmtree.avoids_symlink_attacks or any(
+            Path(path).is_relative_to(stage) for path in mount_points()):
+        raise ManagedError("Cannot safely remove the staged profile")
+    # The clone and Wine may leave owned directories read-only. Restore
+    # access in this enrolled stage only, before descending into each one.
+    mode = stat.S_IMODE(info.st_mode)
+    if mode & 0o700 != 0o700:
+        os.chmod(stage, mode | 0o700, follow_symlinks=False)
+    for _, dirs, _, fd in os.fwalk(stage, follow_symlinks=False, onerror=raise_walk_error):
+        for name in dirs:
+            child = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            if not stat.S_ISDIR(child.st_mode):
+                continue
+            if child.st_uid != os.getuid() or child.st_dev != info.st_dev:
+                raise ManagedError("Unexpected directory ownership in the staged profile")
+            mode = stat.S_IMODE(child.st_mode)
+            if mode & 0o700 != 0o700:
+                os.chmod(name, mode | 0o700, dir_fd=fd, follow_symlinks=False)
+    shutil.rmtree(stage)
+
+
+def finish_migration_intent(root, pending, owner):
+    # Settle the route or stage removal before retiring either marker.
+    sync_directory(root)
+    if os.path.lexists(owner):
+        owner.unlink()
+        sync_directory(root)
+    pending.unlink()
+    sync_directory(root)
+
+
 def recover_migration(root, raw, release, count):
     pending = root / "migrating-v1"
     if not os.path.lexists(pending):
@@ -934,19 +966,13 @@ def recover_migration(root, raw, release, count):
                 # A crash between mkdir and enrolling the inode can leave
                 # only an empty directory. Never recursively remove it.
                 stage.rmdir()
-            elif identity == f"{info.st_dev}:{info.st_ino}" and shutil.rmtree.avoids_symlink_attacks:
-                shutil.rmtree(stage)
+            elif identity == f"{info.st_dev}:{info.st_ino}":
+                discard_migration_stage(stage, info)
             else:
                 raise ManagedError("Unrecognized staged generation. Preserve it for recovery.")
         if os.path.lexists(replacement):
             replacement.unlink()
-    # Persist resolution of the intent before clearing the markers. If a
-    # commit rename was visible but not yet durable, this sync seals it.
-    sync_directory(root)
-    if os.path.lexists(owner):
-        owner.unlink()
-    pending.unlink()
-    sync_directory(root)
+    finish_migration_intent(root, pending, owner)
 
 
 def migrate_generation(root, raw, release, count, route_raw, old_pair, predecessor):
@@ -981,10 +1007,7 @@ def migrate_generation(root, raw, release, count, route_raw, old_pair, predecess
         write_record(replacement, {"format": FORMAT, "active": pair, "rollback": old_pair})
         sync_directory(root)
         os.replace(replacement, root / "route.json")
-        sync_directory(root)
-        owner.unlink()
-        pending.unlink()
-        sync_directory(root)
+        finish_migration_intent(root, pending, owner)
     except Exception:
         try:
             recover_migration(root, raw, release, count)
