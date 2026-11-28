@@ -2062,6 +2062,152 @@ static HRESULT check_package_publisher( const struct wine_package_data *data, PC
     return hr;
 }
 
+static HRESULT check_certificate_eku( PCCERT_CONTEXT cert, BOOL leaf )
+{
+    static const char any_enhanced_key_usage[] = "2.5.29.37.0";
+    CERT_ENHKEY_USAGE *usage;
+    DWORD size = 0, i, error;
+    BOOL allowed = FALSE;
+    HRESULT hr;
+
+    SetLastError( ERROR_SUCCESS );
+    if (!CertGetEnhancedKeyUsage( cert, CERT_FIND_EXT_ONLY_ENHKEY_USAGE_FLAG, NULL, &size ))
+    {
+        error = GetLastError();
+        if (error == CRYPT_E_NOT_FOUND) return leaf ? CERT_E_WRONG_USAGE : S_OK;
+        hr = HRESULT_FROM_WIN32( error );
+        return FAILED(hr) ? hr : E_FAIL;
+    }
+    if (!(usage = malloc( size ))) return E_OUTOFMEMORY;
+    if (!CertGetEnhancedKeyUsage( cert, CERT_FIND_EXT_ONLY_ENHKEY_USAGE_FLAG, usage, &size ))
+    {
+        hr = HRESULT_FROM_WIN32( GetLastError() );
+        if (SUCCEEDED(hr)) hr = E_FAIL;
+    }
+    else
+    {
+        for (i = 0; i < usage->cUsageIdentifier; ++i)
+            if (!strcmp( usage->rgpszUsageIdentifier[i], szOID_PKIX_KP_CODE_SIGNING ) ||
+                (!leaf && !strcmp( usage->rgpszUsageIdentifier[i], any_enhanced_key_usage )))
+            {
+                allowed = TRUE;
+                break;
+            }
+        hr = allowed ? S_OK : CERT_E_WRONG_USAGE;
+    }
+    free( usage );
+    return hr;
+}
+
+static HRESULT check_package_leaf_constraints( PCCERT_CONTEXT signer )
+{
+    BYTE usage[2] = {0};
+    HRESULT hr;
+
+    if (FAILED(hr = check_certificate_eku( signer, TRUE ))) return hr;
+    SetLastError( ERROR_SUCCESS );
+    if (!CertGetIntendedKeyUsage( X509_ASN_ENCODING, signer->pCertInfo, usage, sizeof(usage) ))
+    {
+        hr = HRESULT_FROM_WIN32( GetLastError() );
+        return FAILED(hr) ? hr : CERT_E_WRONG_USAGE;
+    }
+    return usage[0] & CERT_DIGITAL_SIGNATURE_KEY_USAGE ? S_OK : CERT_E_WRONG_USAGE;
+}
+
+static HRESULT certificate_is_trusted_person( PCCERT_CONTEXT signer, BOOL *trusted )
+{
+    PCCERT_CONTEXT cert = NULL;
+    HCERTSTORE store;
+    DWORD error;
+
+    *trusted = FALSE;
+    SetLastError( ERROR_SUCCESS );
+    store = CertOpenStore( CERT_STORE_PROV_SYSTEM_W, 0, 0,
+                           CERT_SYSTEM_STORE_LOCAL_MACHINE | CERT_STORE_READONLY_FLAG, L"TrustedPeople" );
+    if (!store)
+    {
+        error = GetLastError();
+        if (error == ERROR_FILE_NOT_FOUND || error == CRYPT_E_NOT_FOUND) return S_OK;
+        return HRESULT_FROM_WIN32( error );
+    }
+    while ((cert = CertEnumCertificatesInStore( store, cert )))
+        if (cert->cbCertEncoded == signer->cbCertEncoded &&
+            !memcmp( cert->pbCertEncoded, signer->pbCertEncoded, cert->cbCertEncoded ))
+        {
+            *trusted = TRUE;
+            break;
+        }
+    CertFreeCertificateContext( cert );
+    CertCloseStore( store, 0 );
+    return S_OK;
+}
+
+static HRESULT check_package_chain_usage( PCCERT_CHAIN_CONTEXT chain, PCCERT_CONTEXT signer )
+{
+    PCERT_SIMPLE_CHAIN simple;
+    PCCERT_CONTEXT cert;
+    DWORD i;
+    HRESULT hr;
+
+    if (!chain->cChain || !chain->rgpChain || !(simple = chain->rgpChain[0]) ||
+        !simple->cElement || !simple->rgpElement || !simple->rgpElement[0]) return E_UNEXPECTED;
+    cert = simple->rgpElement[0]->pCertContext;
+    if (!cert || cert->cbCertEncoded != signer->cbCertEncoded ||
+        memcmp( cert->pbCertEncoded, signer->pbCertEncoded, cert->cbCertEncoded )) return E_UNEXPECTED;
+    for (i = 1; i < simple->cElement; ++i)
+    {
+        if (!simple->rgpElement[i]) return E_UNEXPECTED;
+        cert = simple->rgpElement[i]->pCertContext;
+        if (!cert || FAILED(hr = check_certificate_eku( cert, FALSE ))) return cert ? hr : E_UNEXPECTED;
+    }
+    return S_OK;
+}
+
+static HRESULT check_package_trust( const struct wine_appx_authentication_evidence *evidence )
+{
+    CERT_CHAIN_POLICY_STATUS policy_status = {sizeof(policy_status)};
+    CERT_CHAIN_POLICY_PARA policy = {sizeof(policy)};
+    CERT_CHAIN_PARA parameters = {sizeof(parameters)};
+    PCCERT_CHAIN_CONTEXT chain = NULL;
+    LPSTR usage = (char *)szOID_PKIX_KP_CODE_SIGNING;
+    BOOL peer;
+    DWORD error;
+    HRESULT hr;
+
+    if (FAILED(hr = check_package_leaf_constraints( evidence->signer )) ||
+        FAILED(hr = certificate_is_trusted_person( evidence->signer, &peer ))) return hr;
+    if (peer)
+    {
+        TRACE( "authenticated signer is an exact Local Machine TrustedPeople certificate.\n" );
+        return CertVerifyTimeValidity( NULL, evidence->signer->pCertInfo ) ? CERT_E_EXPIRED : S_OK;
+    }
+
+    parameters.RequestedUsage.dwType = USAGE_MATCH_TYPE_AND;
+    parameters.RequestedUsage.Usage.cUsageIdentifier = 1;
+    parameters.RequestedUsage.Usage.rgpszUsageIdentifier = &usage;
+    SetLastError( ERROR_SUCCESS );
+    if (!CertGetCertificateChain( HCCE_LOCAL_MACHINE, evidence->signer, NULL, evidence->message_store,
+                                  &parameters, CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL |
+                                  CERT_CHAIN_DISABLE_AUTH_ROOT_AUTO_UPDATE, NULL, &chain ))
+    {
+        error = GetLastError();
+        hr = HRESULT_FROM_WIN32( error );
+        return FAILED(hr) ? hr : E_FAIL;
+    }
+    if (chain->TrustStatus.dwErrorStatus) hr = TRUST_E_SUBJECT_NOT_TRUSTED;
+    else hr = check_package_chain_usage( chain, evidence->signer );
+    if (SUCCEEDED(hr) &&
+        !CertVerifyCertificateChainPolicy( CERT_CHAIN_POLICY_AUTHENTICODE, chain, &policy, &policy_status ))
+    {
+        hr = HRESULT_FROM_WIN32( GetLastError() );
+        if (SUCCEEDED(hr)) hr = E_FAIL;
+    }
+    else if (SUCCEEDED(hr)) hr = policy_status.dwError;
+    if (SUCCEEDED(hr)) TRACE( "authenticated signer passed the Local Machine Authenticode chain policy.\n" );
+    CertFreeCertificateChain( chain );
+    return hr;
+}
+
 static HRESULT inspect_archive( IStream *stream, const WCHAR *path, HRESULT *extended_error, BOOL *is_bundle )
 {
     struct deployment_preflight preflight = {path, extended_error, is_bundle};
@@ -2088,7 +2234,8 @@ static HRESULT inspect_archive( IStream *stream, const WCHAR *path, HRESULT *ext
             hr = E_UNEXPECTED;
         else if (package) hr = check_package_applicability( preflight.data, &preflight.applicability );
         if (SUCCEEDED(hr) && package) hr = check_package_publisher( preflight.data, evidence->signer );
-        if (SUCCEEDED(hr)) hr = E_NOTIMPL; /* Trust policy and installation remain unimplemented. */
+        if (SUCCEEDED(hr)) hr = check_package_trust( evidence );
+        if (SUCCEEDED(hr)) hr = E_NOTIMPL; /* Installation remains unimplemented. */
     }
     if (snapshot) IStream_Release( snapshot );
     if (package) IAppxPackageReader_Release( package );
