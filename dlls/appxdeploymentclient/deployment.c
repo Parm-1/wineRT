@@ -2033,7 +2033,7 @@ static HRESULT check_package_publisher( const struct wine_package_data *data, PC
 {
     const WCHAR *publisher = wine_package_string( data, data->publisher );
     WCHAR *subject;
-    DWORD length;
+    DWORD length, publisher_length = wcslen( publisher ) + 1;
     HRESULT hr;
 
     SetLastError( ERROR_SUCCESS );
@@ -2053,9 +2053,10 @@ static HRESULT check_package_publisher( const struct wine_package_data *data, PC
     }
     else
     {
-        TRACE( "manifest publisher %s, authenticated signer subject %s.\n",
-               debugstr_w(publisher), debugstr_w(subject) );
-        hr = wcscmp( publisher, subject ) ? TRUST_E_SUBJECT_NOT_TRUSTED : S_OK;
+        hr = length != publisher_length || memcmp( publisher, subject, length * sizeof(WCHAR) ) ?
+             TRUST_E_SUBJECT_NOT_TRUSTED : S_OK;
+        if (SUCCEEDED(hr))
+            TRACE( "manifest publisher %s matches authenticated signer subject.\n", debugstr_w(publisher) );
     }
     free( subject );
     return hr;
