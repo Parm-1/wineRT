@@ -23,6 +23,7 @@
 
 #define COBJMACROS
 
+#include "ntstatus.h"
 #include "windef.h"
 #include "winbase.h"
 #include "winreg.h"
@@ -49,6 +50,7 @@ struct files_callback_info
     PCWSTR   src_root;
     UINT     copy_flags;
     HINF     layout;
+    BOOL     checked;
 };
 
 /* info passed to callback functions dealing with the registry */
@@ -155,6 +157,7 @@ static BOOL copy_files_callback( HINF hinf, PCWSTR field, void *arg )
     INFCONTEXT context;
     struct files_callback_info *info = arg;
     WCHAR src_root[MAX_PATH], *p;
+    BOOL ret;
 
     if (!info->src_root)
     {
@@ -180,12 +183,12 @@ static BOOL copy_files_callback( HINF hinf, PCWSTR field, void *arg )
     }
 
     if (field[0] == '@')  /* special case: copy single file */
-        SetupQueueDefaultCopyW( info->queue, info->layout ? info->layout : hinf,
+        ret = SetupQueueDefaultCopyW( info->queue, info->layout ? info->layout : hinf,
                 info->src_root ? info->src_root : src_root, field+1, field+1, info->copy_flags );
     else
-        SetupQueueCopySectionW( info->queue, info->src_root ? info->src_root : src_root,
+        ret = SetupQueueCopySectionW( info->queue, info->src_root ? info->src_root : src_root,
                 info->layout ? info->layout : hinf, hinf, field, info->copy_flags );
-    return TRUE;
+    return ret || !info->checked;
 }
 
 
@@ -197,8 +200,7 @@ static BOOL copy_files_callback( HINF hinf, PCWSTR field, void *arg )
 static BOOL delete_files_callback( HINF hinf, PCWSTR field, void *arg )
 {
     struct files_callback_info *info = arg;
-    SetupQueueDeleteSectionW( info->queue, hinf, 0, field );
-    return TRUE;
+    return SetupQueueDeleteSectionW( info->queue, hinf, 0, field ) || !info->checked;
 }
 
 
@@ -210,8 +212,7 @@ static BOOL delete_files_callback( HINF hinf, PCWSTR field, void *arg )
 static BOOL rename_files_callback( HINF hinf, PCWSTR field, void *arg )
 {
     struct files_callback_info *info = arg;
-    SetupQueueRenameSectionW( info->queue, hinf, 0, field );
-    return TRUE;
+    return SetupQueueRenameSectionW( info->queue, hinf, 0, field ) || !info->checked;
 }
 
 
@@ -1085,18 +1086,20 @@ BOOL WINAPI SetupInstallFilesFromInfSectionA( HINF hinf, HINF hlayout, HSPFILEQ 
 /***********************************************************************
  *            SetupInstallFilesFromInfSectionW   (SETUPAPI.@)
  */
-BOOL WINAPI SetupInstallFilesFromInfSectionW( HINF hinf, HINF hlayout, HSPFILEQ queue,
-                                              PCWSTR section, PCWSTR src_root, UINT flags )
+static BOOL queue_files_from_inf_section( HINF hinf, HINF hlayout, HSPFILEQ queue,
+                                          PCWSTR section, PCWSTR src_root, UINT flags, BOOL checked )
 {
-    struct files_callback_info info;
+    struct files_callback_info info = { queue, src_root, flags, hlayout, checked };
 
-    info.queue      = queue;
-    info.src_root   = src_root;
-    info.copy_flags = flags;
-    info.layout     = hlayout;
     return iterate_section_fields( hinf, section, L"CopyFiles", copy_files_callback, &info ) &&
            iterate_section_fields( hinf, section, L"DelFiles", delete_files_callback, &info ) &&
            iterate_section_fields( hinf, section, L"RenFiles", rename_files_callback, &info );
+}
+
+BOOL WINAPI SetupInstallFilesFromInfSectionW( HINF hinf, HINF hlayout, HSPFILEQ queue,
+                                              PCWSTR section, PCWSTR src_root, UINT flags )
+{
+    return queue_files_from_inf_section( hinf, hlayout, queue, section, src_root, flags, FALSE );
 }
 
 
@@ -1254,6 +1257,649 @@ BOOL WINAPI SetupInstallFromInfSectionW( HWND owner, HINF hinf, PCWSTR section, 
 
     SetLastError(ERROR_SUCCESS);
     return TRUE;
+}
+
+
+struct refresh_file_queue
+{
+    void *default_context;
+    DWORD error;
+    BOOL resolving_media;
+};
+
+static UINT CALLBACK refresh_file_callback( void *arg, UINT notification, UINT_PTR param1, UINT_PTR param2 )
+{
+    struct refresh_file_queue *info = arg;
+
+    switch (notification)
+    {
+    case SPFILENOTIFY_NEEDMEDIA:
+    {
+        const SOURCE_MEDIA_W *media = (const SOURCE_MEDIA_W *)param1;
+
+        TRACE( "Refresh media %s at %s, repeated %u\n", debugstr_w(media->SourceFile),
+               debugstr_w(media->SourcePath), info->resolving_media );
+        /* A repeated request means the queue did not resolve this media.
+         * This private path has no interactive media or retries. */
+        if (info->resolving_media)
+        {
+            info->error = ERROR_FILE_NOT_FOUND;
+            return FILEOP_ABORT;
+        }
+        info->resolving_media = TRUE;
+        return FILEOP_DOIT;
+    }
+    case SPFILENOTIFY_ENDCOPY:
+        info->resolving_media = FALSE;
+        break;
+    case SPFILENOTIFY_COPYERROR:
+    case SPFILENOTIFY_DELETEERROR:
+    case SPFILENOTIFY_RENAMEERROR:
+    {
+        const FILEPATHS_W *paths = (const FILEPATHS_W *)param1;
+
+        info->error = paths->Win32Error ? paths->Win32Error : ERROR_GEN_FAILURE;
+        return FILEOP_ABORT;
+    }
+    }
+    return SetupDefaultQueueCallbackW( info->default_context, notification, param1, param2 );
+}
+
+/* Internal amd64 refresh stage. Only BaseInstall file operations are covered. */
+HRESULT WINAPI __wine_setupapi_refresh_base_files( HINF inf )
+{
+    struct refresh_file_queue info = {0};
+    INFCONTEXT context;
+    HSPFILEQ queue;
+    HRESULT hr;
+
+    if (!SetupFindFirstLineW( inf, L"BaseInstall", L"CopyFiles", &context ) ||
+        !SetupGetFieldCount( &context ))
+        return HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
+    if ((queue = SetupOpenFileQueue()) == INVALID_HANDLE_VALUE) return E_OUTOFMEMORY;
+
+    SetLastError( ERROR_SUCCESS );
+    if (!queue_files_from_inf_section( inf, NULL, queue, L"BaseInstall", NULL, SP_COPY_NEWER, TRUE ))
+    {
+        DWORD error = GetLastError();
+
+        hr = HRESULT_FROM_WIN32( error ? error : ERROR_GEN_FAILURE );
+    }
+    else if (!(info.default_context = SetupInitDefaultQueueCallback( NULL )))
+        hr = E_OUTOFMEMORY;
+    else
+    {
+        if (SetupCommitFileQueueW( NULL, queue, refresh_file_callback, &info ) && !info.error)
+            hr = S_OK;
+        else
+        {
+            DWORD error = info.error ? info.error : GetLastError();
+
+            hr = HRESULT_FROM_WIN32( error ? error : ERROR_GEN_FAILURE );
+        }
+        SetupTermDefaultQueueCallback( info.default_context );
+    }
+    SetupCloseFileQueue( queue );
+    return hr;
+}
+
+
+/* Only the pinned amd64 companion-file declarations are covered here. */
+HRESULT WINAPI __wine_setupapi_refresh_preinstall_files( HINF inf )
+{
+    static const struct
+    {
+        INT dirid;
+        const WCHAR *name;
+    } files[] = {{DIRID_SYSTEM, L"winedevice.exe"}, {DIRID_DRIVERS, L"mountmgr.sys"}};
+    WCHAR paths[ARRAY_SIZE(files)][MAX_PATH], field[MAX_INF_STRING_LENGTH], *dir;
+    INFCONTEXT context;
+    HRESULT hr;
+    unsigned int i;
+    INT dirid;
+    DWORD attrs;
+
+    if (!SetupFindFirstLineW( inf, L"PreInstall.ntamd64", L"WineFakeDlls", &context ) ||
+        SetupGetFieldCount( &context ) != 1 ||
+        !SetupGetStringFieldW( &context, 1, field, ARRAY_SIZE(field), NULL ) ||
+        wcsicmp( field, L"FakeDllsPreInstall" ) ||
+        SetupFindNextMatchLineW( &context, L"WineFakeDlls", &context ) ||
+        SetupGetLineCountW( inf, L"FakeDllsPreInstall" ) != ARRAY_SIZE(files) ||
+        !SetupFindFirstLineW( inf, L"FakeDllsPreInstall", NULL, &context ))
+        return HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
+
+    /* Resolve and validate both destinations before writing either file. */
+    for (i = 0; i < ARRAY_SIZE(files); ++i)
+    {
+        if (SetupGetFieldCount( &context ) != 3 ||
+            !SetupGetIntField( &context, 1, &dirid ) || dirid != files[i].dirid ||
+            !SetupGetStringFieldW( &context, 2, field, ARRAY_SIZE(field), NULL ) || field[0] ||
+            !SetupGetStringFieldW( &context, 3, field, ARRAY_SIZE(field), NULL ) ||
+            wcsicmp( field, files[i].name ))
+            return HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
+        if (!(dir = PARSER_get_dest_dir( &context ))) return HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
+        attrs = GetFileAttributesW( dir );
+        if (attrs == INVALID_FILE_ATTRIBUTES) hr = HRESULT_FROM_WIN32( GetLastError() );
+        else if (!(attrs & FILE_ATTRIBUTE_DIRECTORY) || (attrs & FILE_ATTRIBUTE_REPARSE_POINT))
+            hr = HRESULT_FROM_WIN32( ERROR_ACCESS_DENIED );
+        else if (swprintf( paths[i], ARRAY_SIZE(paths[i]), L"%s%s%s", dir,
+                           dir[wcslen(dir) - 1] == '\\' ? L"" : L"\\", files[i].name ) < 0)
+            hr = HRESULT_FROM_WIN32( ERROR_FILENAME_EXCED_RANGE );
+        else hr = S_OK;
+        free( dir );
+        if (FAILED(hr)) return hr;
+        if (i + 1 < ARRAY_SIZE(files) && !SetupFindNextLine( &context, &context ))
+            return HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
+    }
+    for (i = 0; i < ARRAY_SIZE(files); ++i)
+    {
+        if (FAILED(hr = refresh_fake_dll( paths[i], files[i].name )))
+        {
+            WARN( "Could not refresh %s, hr %#lx\n", debugstr_w(paths[i]), hr );
+            break;
+        }
+    }
+    cleanup_fake_dlls();
+    return hr;
+}
+
+
+static const WCHAR refresh_machine[] = L"\\Registry\\Machine";
+static const UNICODE_STRING refresh_link_value = RTL_CONSTANT_STRING( L"SymbolicLinkValue" );
+
+struct refresh_registry_row
+{
+    WCHAR source[MAX_PATH];
+    WCHAR target[MAX_PATH];
+};
+
+static BOOL valid_refresh_registry_path( const WCHAR *path )
+{
+    const WCHAR *p;
+
+    if (!*path || *path == '\\') return FALSE;
+    for (p = path; *p; ++p)
+    {
+        WCHAR ch = *p;
+
+        if (ch == '\\')
+        {
+            if (!p[1] || p[1] == '\\') return FALSE;
+        }
+        else if ((ch < 'A' || ch > 'Z') && (ch < 'a' || ch > 'z') &&
+                 (ch < '0' || ch > '9') && ch != ' ' && ch != '-' && ch != '_') return FALSE;
+    }
+    return TRUE;
+}
+
+static BOOL get_refresh_registry_rows( HINF inf, struct refresh_registry_row *rows, unsigned int count )
+{
+    static const struct
+    {
+        const WCHAR *source, *target;
+    } special[] =
+    {
+        {L"Software\\Classes\\Wow6432Node\\AppId", L"\\Registry\\Machine\\Software\\Classes\\AppId"},
+        {L"Software\\Classes\\Wow6432Node\\Protocols", L"\\Registry\\Machine\\Software\\Classes\\Protocols"},
+        {L"Software\\Classes\\Wow6432Node\\TypeLib", L"\\Registry\\Machine\\Software\\Classes\\TypeLib"},
+        {L"Software\\Wow6432Node\\Classes", L"\\Registry\\Machine\\Software\\Classes\\Wow6432Node"},
+        {L"Software\\Wow6432Node\\Microsoft\\Software\\Microsoft\\Shared Tools\\MSInfo",
+         L"\\Registry\\Machine\\Software\\Microsoft\\Shared Tools\\MSInfo"},
+        {L"Software\\Wow6432Node\\Microsoft\\Windows\\CurrentVersion\\Time Zones",
+         L"\\Registry\\Machine\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Time Zones"},
+        {L"Software\\Classes\\Wow6432Node\\CLSID"},
+        {L"Software\\Classes\\Wow6432Node\\DirectShow"},
+        {L"Software\\Classes\\Wow6432Node\\Interface"},
+        {L"Software\\Classes\\Wow6432Node\\Media Type"},
+        {L"Software\\Classes\\Wow6432Node\\MediaFoundation"},
+    };
+    static const WCHAR shared[] = L"Software\\Wow6432Node\\";
+    WCHAR field[32], expected[MAX_PATH], *relative, *suffix;
+    unsigned int i, j, special_count = 0;
+    INFCONTEXT context;
+    INT flags;
+
+    if (!SetupFindFirstLineW( inf, L"PreInstall.ntamd64", L"AddReg", &context ) ||
+        SetupGetFieldCount( &context ) != 1 ||
+        !SetupGetStringFieldW( &context, 1, field, ARRAY_SIZE(field), NULL ) ||
+        wcsicmp( field, L"Wow64" ) ||
+        SetupFindNextMatchLineW( &context, L"AddReg", &context ) ||
+        SetupGetLineCountW( inf, L"Wow64" ) != count ||
+        !SetupFindFirstLineW( inf, L"Wow64", NULL, &context ))
+        return FALSE;
+
+    for (i = 0; i < count; ++i)
+    {
+        wcscpy( rows[i].source, refresh_machine );
+        relative = rows[i].source + ARRAY_SIZE(refresh_machine) - 1;
+        *relative++ = '\\';
+        if (!SetupGetStringFieldW( &context, 1, field, ARRAY_SIZE(field), NULL ) ||
+            wcsicmp( field, L"HKLM" ) ||
+            !SetupGetStringFieldW( &context, 2, relative, ARRAY_SIZE(rows[i].source) -
+                                   (relative - rows[i].source), NULL ) ||
+            !valid_refresh_registry_path( relative ) ||
+            !SetupGetStringFieldW( &context, 3, field, ARRAY_SIZE(field), NULL ) ||
+            !SetupGetIntField( &context, 4, &flags ))
+            return FALSE;
+
+        for (j = 0; j < i; ++j)
+            if (!wcsicmp( rows[j].source, rows[i].source )) return FALSE;
+        for (j = 0; j < ARRAY_SIZE(special); ++j)
+            if (!wcsicmp( relative, special[j].source )) break;
+
+        if (j < ARRAY_SIZE(special))
+        {
+            ++special_count;
+            if (!special[j].target)
+            {
+                if (flags != FLG_ADDREG_KEYONLY || *field || SetupGetFieldCount( &context ) != 4)
+                    return FALSE;
+                rows[i].target[0] = 0;
+                goto next;
+            }
+            wcscpy( expected, special[j].target );
+        }
+        else
+        {
+            if (wcsnicmp( relative, shared, ARRAY_SIZE(shared) - 1 )) return FALSE;
+            suffix = relative + ARRAY_SIZE(shared) - 1;
+            if (wcsnicmp( suffix, L"Microsoft\\", ARRAY_SIZE(L"Microsoft\\") - 1 ) &&
+                wcsicmp( suffix, L"Clients" ) && wcsicmp( suffix, L"Policies" ) &&
+                wcsicmp( suffix, L"Registered Applications" ))
+                return FALSE;
+            if (swprintf( expected, ARRAY_SIZE(expected), L"%s\\Software\\%s", refresh_machine, suffix ) < 0)
+                return FALSE;
+        }
+
+        if (flags != (REG_LINK << 16) || wcsicmp( field, refresh_link_value.Buffer ) ||
+            SetupGetFieldCount( &context ) != 5 ||
+            !SetupGetStringFieldW( &context, 5, rows[i].target, ARRAY_SIZE(rows[i].target), NULL ) ||
+            wcsicmp( rows[i].target, expected ))
+            return FALSE;
+
+    next:
+        if (i + 1 < count && !SetupFindNextLine( &context, &context )) return FALSE;
+    }
+
+    /* One link target is itself a parent of the three Classes links. No target
+     * may alias a source or pass through a source link. */
+    for (i = 0; i < count; ++i)
+    {
+        if (!rows[i].target[0]) continue;
+        for (j = 0; j < count; ++j)
+        {
+            size_t length = wcslen( rows[j].source );
+
+            if (rows[j].target[0] && !wcsnicmp( rows[i].target, rows[j].source, length ) &&
+                (!rows[i].target[length] || rows[i].target[length] == '\\')) return FALSE;
+        }
+    }
+    return special_count == ARRAY_SIZE(special);
+}
+
+static HRESULT refresh_registry_status( NTSTATUS status )
+{
+    return status ? HRESULT_FROM_WIN32( RtlNtStatusToDosError( status )) : S_OK;
+}
+
+static HRESULT check_refresh_registry_name( HANDLE key, const WCHAR *path, unsigned int length )
+{
+    struct
+    {
+        ULONG name_length;
+        WCHAR name[MAX_PATH];
+    } info;
+    DWORD size;
+    NTSTATUS status;
+
+    status = NtQueryKey( key, KeyNameInformation, &info, sizeof(info), &size );
+    if (status) return refresh_registry_status( status );
+    if (info.name_length != length * sizeof(WCHAR) || wcsnicmp( info.name, path, length ))
+        return HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
+    return S_OK;
+}
+
+static void refresh_registry_attributes( OBJECT_ATTRIBUTES *attr, UNICODE_STRING *name, HANDLE parent,
+                                         const WCHAR *component, unsigned int length, ULONG flags )
+{
+    name->Buffer = (WCHAR *)component;
+    name->Length = name->MaximumLength = length * sizeof(WCHAR);
+    InitializeObjectAttributes( attr, name, flags | OBJ_CASE_INSENSITIVE, parent, NULL );
+}
+
+static HRESULT check_refresh_plain_key( HANDLE key, const OBJECT_ATTRIBUTES *attr,
+                                        const WCHAR *path, unsigned int length )
+{
+    struct
+    {
+        ULONG title_index, type, name_length;
+        WCHAR name[ARRAY_SIZE(L"SymbolicLinkValue")];
+    } info;
+    OBJECT_ATTRIBUTES follow = *attr;
+    HANDLE resolved;
+    DWORD size;
+    NTSTATUS status;
+    HRESULT hr;
+
+    if (FAILED(hr = check_refresh_registry_name( key, path, length ))) return hr;
+
+    /* Do not traverse an existing parent or key-only leaf with a reserved
+     * link value. An empty link is also rejected by the following open. */
+    status = NtQueryValueKey( key, &refresh_link_value, KeyValueBasicInformation, &info, sizeof(info), &size );
+    if (status != STATUS_OBJECT_NAME_NOT_FOUND)
+        return status ? refresh_registry_status( status ) : HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
+
+    follow.Attributes &= ~OBJ_OPENLINK;
+    status = NtOpenKey( &resolved, KEY_QUERY_VALUE | KEY_WOW64_64KEY, &follow );
+    if (status == STATUS_OBJECT_NAME_NOT_FOUND) return HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
+    if (status) return refresh_registry_status( status );
+    hr = check_refresh_registry_name( resolved, path, length );
+    NtClose( resolved );
+    return hr;
+}
+
+static NTSTATUS create_refresh_registry_key( HANDLE *key, ACCESS_MASK access, const OBJECT_ATTRIBUTES *attr,
+                                             ULONG options )
+{
+    ULONG disposition;
+    NTSTATUS status;
+
+    status = NtCreateKey( key, access, attr, 0, NULL, options, &disposition );
+    if (!status && disposition != REG_CREATED_NEW_KEY)
+    {
+        NtClose( *key );
+        *key = NULL;
+        return STATUS_OBJECT_NAME_COLLISION;
+    }
+    return status;
+}
+
+static HRESULT open_refresh_registry_parent( HANDLE machine, const WCHAR *path, BOOL create,
+                                              HANDLE *parent, const WCHAR **leaf )
+{
+    ACCESS_MASK access = KEY_QUERY_VALUE | KEY_WOW64_64KEY;
+    const WCHAR *component, *end;
+    OBJECT_ATTRIBUTES attr;
+    UNICODE_STRING name;
+    HANDLE child;
+    NTSTATUS status;
+    HRESULT hr = S_OK;
+
+    *parent = NULL;
+    component = path + ARRAY_SIZE(refresh_machine);
+    if (create) access |= KEY_CREATE_SUB_KEY;
+
+    while ((end = wcschr( component, '\\' )))
+    {
+        refresh_registry_attributes( &attr, &name, *parent ? *parent : machine, component,
+                                     end - component, OBJ_OPENLINK );
+        status = NtOpenKey( &child, access, &attr );
+        if (status == STATUS_OBJECT_NAME_NOT_FOUND && create)
+            status = create_refresh_registry_key( &child, access, &attr, REG_OPTION_NON_VOLATILE );
+        if (status)
+        {
+            hr = refresh_registry_status( status );
+            break;
+        }
+
+        hr = check_refresh_plain_key( child, &attr, path, end - path );
+        if (*parent) NtClose( *parent );
+        *parent = child;
+        if (FAILED(hr)) break;
+        component = end + 1;
+    }
+
+    if (FAILED(hr))
+    {
+        if (*parent) NtClose( *parent );
+        *parent = NULL;
+    }
+    else *leaf = component;
+    return hr;
+}
+
+static HRESULT check_refresh_registry_target( HANDLE machine, const WCHAR *target, BOOL *present )
+{
+    const ACCESS_MASK access = KEY_QUERY_VALUE | KEY_WOW64_64KEY;
+    const WCHAR *leaf;
+    OBJECT_ATTRIBUTES attr;
+    UNICODE_STRING name;
+    HANDLE parent, key;
+    NTSTATUS status;
+    HRESULT hr;
+
+    hr = open_refresh_registry_parent( machine, target, FALSE, &parent, &leaf );
+    if (FAILED(hr) && hr != HRESULT_FROM_WIN32( ERROR_FILE_NOT_FOUND )) return hr;
+
+    /* In the missing-parent case, also get the direct open status for the
+     * complete target. The walk has established that no existing prefix redirects. */
+    if (FAILED(hr))
+        refresh_registry_attributes( &attr, &name, NULL, target, wcslen(target), OBJ_OPENLINK );
+    else
+        refresh_registry_attributes( &attr, &name, parent ? parent : machine, leaf, wcslen(leaf), OBJ_OPENLINK );
+
+    status = NtOpenKey( &key, access, &attr );
+    *present = !status;
+    if (!status)
+    {
+        hr = check_refresh_plain_key( key, &attr, target, wcslen(target) );
+        NtClose( key );
+    }
+    else hr = status == STATUS_OBJECT_NAME_NOT_FOUND ? S_OK : refresh_registry_status( status );
+    if (parent) NtClose( parent );
+    return hr;
+}
+
+/* A NULL expected value means that the named value must be absent. */
+static HRESULT check_refresh_registry_value( HANDLE key, const UNICODE_STRING *name, ULONG type,
+                                              const void *expected, ULONG bytes )
+{
+    struct
+    {
+        ULONG title_index, type, data_length;
+        WCHAR data[MAX_PATH];
+    } value;
+    ULONG size;
+    NTSTATUS status;
+
+    status = NtQueryValueKey( key, name, KeyValuePartialInformation, &value, sizeof(value), &size );
+    if (!expected && status == STATUS_OBJECT_NAME_NOT_FOUND) return S_OK;
+    if (status && status != STATUS_OBJECT_NAME_NOT_FOUND) return refresh_registry_status( status );
+    if (!expected || status || value.type != type || value.data_length != bytes ||
+        memcmp( value.data, expected, bytes ))
+        return HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
+    return S_OK;
+}
+
+static HRESULT refresh_registry_entry( HANDLE machine, const struct refresh_registry_row *row, BOOL create )
+{
+    const ACCESS_MASK access = KEY_QUERY_VALUE | KEY_WOW64_64KEY;
+    OBJECT_ATTRIBUTES attr;
+    UNICODE_STRING name;
+    HANDLE parent, key = NULL, resolved;
+    BOOL target_present = FALSE;
+    ULONG bytes;
+    NTSTATUS status;
+    const WCHAR *leaf;
+    HRESULT hr;
+
+    if (row->target[0] && FAILED(hr = check_refresh_registry_target( machine, row->target, &target_present )))
+        return hr;
+    if (FAILED(hr = open_refresh_registry_parent( machine, row->source, create, &parent, &leaf ))) return hr;
+
+    refresh_registry_attributes( &attr, &name, parent ? parent : machine, leaf, wcslen(leaf), OBJ_OPENLINK );
+    status = NtOpenKey( &key, access, &attr );
+    bytes = wcslen( row->target ) * sizeof(WCHAR);
+    if (status == STATUS_OBJECT_NAME_NOT_FOUND && create)
+    {
+        status = create_refresh_registry_key( &key, access | (bytes ? KEY_SET_VALUE : 0), &attr,
+                                              bytes ? REG_OPTION_CREATE_LINK : REG_OPTION_NON_VOLATILE );
+        if (!status && bytes)
+        {
+            hr = check_refresh_registry_name( key, row->source, wcslen(row->source) );
+            if (FAILED(hr)) goto done;
+            status = NtSetValueKey( key, &refresh_link_value, 0, REG_LINK, row->target, bytes );
+        }
+    }
+    hr = refresh_registry_status( status );
+    if (FAILED(hr)) goto done;
+    if (!bytes)
+    {
+        hr = check_refresh_plain_key( key, &attr, row->source, wcslen(row->source) );
+        goto done;
+    }
+
+    if (FAILED(hr = check_refresh_registry_name( key, row->source, wcslen(row->source) ))) goto done;
+    if (FAILED(hr = check_refresh_registry_value( key, &refresh_link_value, REG_LINK, row->target, bytes )))
+        goto done;
+
+    attr.Attributes &= ~OBJ_OPENLINK;
+    status = NtOpenKey( &resolved, access, &attr );
+    if (!status)
+    {
+        hr = target_present ? check_refresh_registry_name( resolved, row->target, wcslen(row->target) ) :
+                              HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
+        NtClose( resolved );
+    }
+    else if (status == STATUS_OBJECT_NAME_NOT_FOUND)
+        hr = target_present ? HRESULT_FROM_WIN32( ERROR_INVALID_DATA ) : S_OK;
+    else hr = refresh_registry_status( status );
+
+done:
+    if (key) NtClose( key );
+    if (parent) NtClose( parent );
+    return hr;
+}
+
+static HRESULT check_refresh_optional_registry_string( HANDLE key, const WCHAR *value_name )
+{
+    union
+    {
+        KEY_VALUE_BASIC_INFORMATION info;
+        BYTE buffer[FIELD_OFFSET(KEY_VALUE_BASIC_INFORMATION, Name) + sizeof(L"Description")];
+    } value;
+    UNICODE_STRING name;
+    ULONG size;
+    NTSTATUS status;
+
+    RtlInitUnicodeString( &name, value_name );
+    status = NtQueryValueKey( key, &name, KeyValueBasicInformation, &value, sizeof(value), &size );
+    if (status == STATUS_OBJECT_NAME_NOT_FOUND) return S_OK;
+    if (status) return refresh_registry_status( status );
+    if (value.info.Type != REG_SZ) return HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
+    return S_OK;
+}
+
+/* The pinned old and new packages install the same SCM configuration.
+ * Preserving that inherited configuration avoids starting SCM in the stage. */
+static HRESULT check_refresh_mountmgr( HANDLE machine )
+{
+    static const struct refresh_registry_row control_set =
+    {
+        L"\\Registry\\Machine\\System\\CurrentControlSet",
+        L"\\Registry\\Machine\\System\\ControlSet001",
+    };
+    static const WCHAR path[] = L"\\Registry\\Machine\\System\\ControlSet001\\Services\\MountMgr";
+    static const DWORD type = SERVICE_KERNEL_DRIVER, start = SERVICE_BOOT_START;
+    static const DWORD error_control = SERVICE_ERROR_NORMAL, preshutdown_timeout = 180000;
+    static const WCHAR image[] = L"C:\\windows\\system32\\drivers\\mountmgr.sys";
+    static const WCHAR group[] = L"System Bus Extender", account[] = L"LocalSystem";
+    static const WCHAR *const optional_strings[] = {L"DisplayName", L"Description"};
+    static const struct
+    {
+        const WCHAR *name;
+        ULONG type;
+        const void *value;
+        ULONG size;
+    } values[] =
+    {
+        {L"Type",                REG_DWORD,     &type,                sizeof(type)},
+        {L"Start",               REG_DWORD,     &start,               sizeof(start)},
+        {L"ErrorControl",        REG_DWORD,     &error_control,       sizeof(error_control)},
+        {L"PreshutdownTimeout",  REG_DWORD,     &preshutdown_timeout, sizeof(preshutdown_timeout)},
+        {L"ImagePath",           REG_EXPAND_SZ, image,                sizeof(image)},
+        {L"Group",               REG_SZ,        group,                sizeof(group)},
+        {L"ObjectName",          REG_SZ,        account,              sizeof(account)},
+        {L"DependOnService"},
+        {L"DependOnGroup"},
+        {L"Tag"},
+        {L"WOW64"},
+        {L"DelayedAutoStart"},
+    };
+    OBJECT_ATTRIBUTES attr;
+    UNICODE_STRING name;
+    HANDLE parent, key;
+    const WCHAR *leaf;
+    unsigned int i;
+    NTSTATUS status;
+    HRESULT hr;
+
+    if (FAILED(hr = refresh_registry_entry( machine, &control_set, FALSE ))) return hr;
+    if (FAILED(hr = open_refresh_registry_parent( machine, path, FALSE, &parent, &leaf ))) return hr;
+
+    refresh_registry_attributes( &attr, &name, parent, leaf, wcslen(leaf), OBJ_OPENLINK );
+    status = NtOpenKey( &key, KEY_QUERY_VALUE | KEY_WOW64_64KEY, &attr );
+    if (!status)
+    {
+        hr = check_refresh_plain_key( key, &attr, path, ARRAY_SIZE(path) - 1 );
+        for (i = 0; SUCCEEDED(hr) && i < ARRAY_SIZE(values); ++i)
+        {
+            RtlInitUnicodeString( &name, values[i].name );
+            hr = check_refresh_registry_value( key, &name, values[i].type, values[i].value, values[i].size );
+            if (FAILED(hr)) WARN( "Unexpected MountMgr value %s, hr %#lx\n", debugstr_w(values[i].name), hr );
+        }
+        /* SCM accepts missing display metadata, but fails to load the
+         * service if a present display value has a type other than REG_SZ. */
+        for (i = 0; SUCCEEDED(hr) && i < ARRAY_SIZE(optional_strings); ++i)
+        {
+            hr = check_refresh_optional_registry_string( key, optional_strings[i] );
+            if (FAILED(hr)) WARN( "Unexpected MountMgr value %s, hr %#lx\n", debugstr_w(optional_strings[i]), hr );
+        }
+        NtClose( key );
+    }
+    else hr = refresh_registry_status( status );
+    NtClose( parent );
+    return hr;
+}
+
+/* This writer runs only in a disposable, exclusively owned AMD64 stage.
+ * A failed row prevents use of the entire stage. */
+HRESULT WINAPI __wine_setupapi_refresh_preinstall_registry( HINF inf )
+{
+    enum { row_count = 57 };
+    struct refresh_registry_row *rows;
+    OBJECT_ATTRIBUTES attr;
+    UNICODE_STRING name;
+    unsigned int i;
+    HANDLE machine;
+    NTSTATUS status;
+    HRESULT hr;
+
+    if (!(rows = calloc( row_count, sizeof(*rows) ))) return E_OUTOFMEMORY;
+    if (!get_refresh_registry_rows( inf, rows, row_count ))
+    {
+        free( rows );
+        return HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
+    }
+
+    refresh_registry_attributes( &attr, &name, NULL, refresh_machine, ARRAY_SIZE(refresh_machine) - 1,
+                                 OBJ_OPENLINK );
+    status = NtOpenKey( &machine, KEY_QUERY_VALUE | KEY_CREATE_SUB_KEY | KEY_WOW64_64KEY, &attr );
+    hr = refresh_registry_status( status );
+    if (!status)
+    {
+        hr = check_refresh_plain_key( machine, &attr, refresh_machine, ARRAY_SIZE(refresh_machine) - 1 );
+        if (SUCCEEDED(hr) && FAILED(hr = check_refresh_mountmgr( machine )))
+            WARN( "Cannot preserve MountMgr configuration, hr %#lx\n", hr );
+        for (i = 0; SUCCEEDED(hr) && i < row_count; ++i)
+        {
+            hr = refresh_registry_entry( machine, &rows[i], TRUE );
+            if (FAILED(hr)) WARN( "Cannot refresh %s, hr %#lx\n", debugstr_w(rows[i].source), hr );
+        }
+        NtClose( machine );
+    }
+    free( rows );
+    return hr;
 }
 
 
