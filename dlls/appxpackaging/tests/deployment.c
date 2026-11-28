@@ -230,7 +230,7 @@ static void test_bundle_child_identity(wine_create_appx_deployment_reader_v3 *cr
         {L"identity-mismatch-version.signed.msixbundle", APPX_E_INVALID_PACKAGING_LAYOUT, 1},
         {L"identity-mismatch-architecture.signed.msixbundle", APPX_E_INVALID_PACKAGING_LAYOUT, 1},
         {L"identity-mismatch-resourceid.signed.msixbundle", APPX_E_INVALID_PACKAGING_LAYOUT, 1},
-        {L"identity-mismatch-type.signed.msixbundle", APPX_E_INVALID_PACKAGING_LAYOUT, 1},
+        {L"identity-mismatch-type.signed.msixbundle", APPX_E_INVALID_MANIFEST, 0},
         {L"identity-wrong-blockmap-uri.signed.msixbundle", APPX_E_INVALID_BLOCKMAP, 0},
     };
     IAppxPackageReader *package;

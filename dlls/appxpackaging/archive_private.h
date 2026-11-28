@@ -193,8 +193,8 @@ HRESULT appx_archive_validate_bundle_with_map(const struct appx_archive *archive
  * Its payload spans borrow the held archive. */
 HRESULT appx_archive_validate_public_bundle(const struct appx_archive *archive, UINT limit,
                                             struct appx_bundle_view *view);
-/* The public bundle reader is format-only. Deployment binds each child to its
- * outer row only after authenticating the retained outer archive. */
+/* The public bundle reader checks the child package role. Deployment binds the
+ * remaining child identity fields after authenticating the retained archive. */
 HRESULT appx_archive_bind_bundle_identities(const struct appx_archive *archive,
                                             IAppxBundleManifestReader *manifest, UINT limit);
 HRESULT appx_archive_get_package_footprints(const struct appx_archive *archive, UINT limit,
