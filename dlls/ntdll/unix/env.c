@@ -1539,7 +1539,7 @@ static WCHAR *build_command_line( WCHAR **wargv )
 /***********************************************************************
  *           run_wineboot
  */
-static void run_wineboot( WCHAR *env, SIZE_T size )
+static void run_wineboot( WCHAR *env, SIZE_T size, BOOL preflight )
 {
     static const WCHAR eventW[] = {'\\','K','e','r','n','e','l','O','b','j','e','c','t','s',
         '\\','_','_','w','i','n','e','b','o','o','t','_','e','v','e','n','t',0};
@@ -1548,6 +1548,7 @@ static void run_wineboot( WCHAR *env, SIZE_T size )
     static const WCHAR cmdlineW[] = {'"','C',':','\\','w','i','n','d','o','w','s','\\',
         's','y','s','t','e','m','3','2','\\','w','i','n','e','b','o','o','t','.','e','x','e','"',
         ' ','-','-','i','n','i','t',0};
+    static const WCHAR preflight_cmdlineW[] = u"\"C:\\windows\\system32\\wineboot.exe\" --w4am-refresh-preflight";
     RTL_USER_PROCESS_PARAMETERS params = { sizeof(params), sizeof(params) };
     ULONG_PTR attr_buffer[offsetof(PS_ATTRIBUTE_LIST,Attributes[2]) / sizeof(ULONG_PTR)];
     PS_ATTRIBUTE_LIST *ps_attr = (PS_ATTRIBUTE_LIST *)attr_buffer;
@@ -1562,10 +1563,20 @@ static void run_wineboot( WCHAR *env, SIZE_T size )
     init_unicode_string( &nameW, eventW );
     InitializeObjectAttributes( &attr, &nameW, OBJ_OPENIF, 0, NULL );
     status = NtCreateEvent( &handles[0], EVENT_ALL_ACCESS, &attr, NotificationEvent, 0 );
-    if (status == STATUS_OBJECT_NAME_EXISTS) goto wait;
+    if (status == STATUS_OBJECT_NAME_EXISTS)
+    {
+        if (preflight)
+        {
+            ERR( "managed refresh preflight requires a new Wine session\n" );
+            NtClose( handles[0] );
+            NtTerminateProcess( GetCurrentProcess(), 1 );
+        }
+        goto wait;
+    }
     if (status)
     {
         ERR( "failed to create wineboot event, expect trouble\n" );
+        if (preflight) NtTerminateProcess( GetCurrentProcess(), 1 );
         return;
     }
 
@@ -1576,7 +1587,7 @@ static void run_wineboot( WCHAR *env, SIZE_T size )
     params.EnvironmentSize = size;
     init_unicode_string( &params.CurrentDirectory.DosPath, system_dir + 4 );
     init_unicode_string( &params.ImagePathName, appnameW + 4 );
-    init_unicode_string( &params.CommandLine, cmdlineW );
+    init_unicode_string( &params.CommandLine, preflight ? preflight_cmdlineW : cmdlineW );
     init_unicode_string( &params.WindowTitle, appnameW + 4 );
     init_unicode_string( &nameW, appnameW );
 
@@ -1599,10 +1610,29 @@ static void run_wineboot( WCHAR *env, SIZE_T size )
     {
         ERR( "failed to start wineboot %x\n", status );
         NtClose( handles[0] );
+        if (preflight) NtTerminateProcess( GetCurrentProcess(), 1 );
         return;
     }
-    NtResumeThread( thread, NULL );
+    status = NtResumeThread( thread, NULL );
     NtClose( thread );
+    if (preflight)
+    {
+        PROCESS_BASIC_INFORMATION info;
+        DWORD result = 1;
+
+        timeout.QuadPart = (ULONGLONG)30 * 1000 * -10000;
+        if (!status && !NtWaitForSingleObject( process, FALSE, &timeout ) &&
+            !NtQueryInformationProcess( process, ProcessBasicInformation, &info, sizeof(info), NULL ) &&
+            !info.ExitStatus)
+            result = 0;
+        else
+            NtTerminateProcess( process, 1 );
+
+        NtClose( process );
+        NtClose( handles[0] );
+        /* The preflight invocation must never continue to the requested executable. */
+        NtTerminateProcess( GetCurrentProcess(), result );
+    }
     handles[count++] = process;
 
 wait:
@@ -1930,6 +1960,7 @@ static RTL_USER_PROCESS_PARAMETERS *build_initial_params(void)
 {
     static const WCHAR valueW[] = {'1',0};
     static const WCHAR pathW[] = {'P','A','T','H'};
+    const char *preflight = getenv( "W4AM_MANAGED_REFRESH_PREFLIGHT" );
     RTL_USER_PROCESS_PARAMETERS *params = NULL;
     SIZE_T size, env_pos, env_size;
     WCHAR *dst, *cmdline, *path, *bootstrap;
@@ -1950,7 +1981,12 @@ static RTL_USER_PROCESS_PARAMETERS *build_initial_params(void)
     set_env_var( &env, &env_pos, &env_size, bootstrapW, ARRAY_SIZE(bootstrapW), valueW );
     is_prefix_bootstrap = TRUE;
     env[env_pos] = 0;
-    run_wineboot( env, env_pos );
+    if (preflight && (strcmp( preflight, "1" ) || native_machine != IMAGE_FILE_MACHINE_AMD64))
+    {
+        ERR( "invalid managed refresh preflight request\n" );
+        NtTerminateProcess( GetCurrentProcess(), 1 );
+    }
+    run_wineboot( env, env_pos, !!preflight );
 
     /* reload environment now that wineboot has run */
     set_env_var( &env, &env_pos, &env_size, pathW, 4, path );  /* reset PATH */

@@ -1827,6 +1827,48 @@ static void usage( int status )
     exit( status );
 }
 
+static int managed_refresh_preflight(void)
+{
+    static const WCHAR session[] = L"System\\CurrentControlSet\\Control\\Session Manager";
+    static const WCHAR pending[] = L"PendingFileRenameOperations";
+    WCHAR path[MAX_PATH], value[2];
+    HKEY key;
+    LONG status;
+    UINT len;
+
+    if (GetEnvironmentVariableW( L"WINEBOOTSTRAPMODE", value, ARRAY_SIZE(value) ) != 1 || value[0] != '1' ||
+        GetEnvironmentVariableW( L"W4AM_MANAGED_REFRESH_PREFLIGHT", value, ARRAY_SIZE(value) ) != 1 || value[0] != '1')
+    {
+        WINE_ERR( "Managed refresh preflight requires implicit bootstrap\n" );
+        return 1;
+    }
+
+    status = RegOpenKeyExW( HKEY_LOCAL_MACHINE, session, 0, KEY_QUERY_VALUE | KEY_WOW64_64KEY, &key );
+    if (status)
+    {
+        WINE_ERR( "Managed refresh could not open Session Manager, error %ld\n", status );
+        return 1;
+    }
+    status = RegQueryValueExW( key, pending, NULL, NULL, NULL, NULL );
+    RegCloseKey( key );
+    if (status != ERROR_FILE_NOT_FOUND)
+    {
+        WINE_ERR( "Managed refresh requires no inherited pending renames, query result %ld\n", status );
+        return 1;
+    }
+
+    len = GetWindowsDirectoryW( path, ARRAY_SIZE(path) );
+    if (!len || len > ARRAY_SIZE(path) - ARRAY_SIZE(L"\\wininit.ini")) return 1;
+    memcpy( path + len, L"\\wininit.ini", sizeof(L"\\wininit.ini") );
+    if (GetFileAttributesW( path ) != INVALID_FILE_ATTRIBUTES || GetLastError() != ERROR_FILE_NOT_FOUND)
+    {
+        WINE_ERR( "Managed refresh could not verify that wininit.ini is absent\n" );
+        return 1;
+    }
+    WINE_MESSAGE( "Managed refresh preflight passed\n" );
+    return 0;
+}
+
 int __cdecl main( int argc, char *argv[] )
 {
     /* First, set the current directory to SystemRoot */
@@ -1837,6 +1879,9 @@ int __cdecl main( int argc, char *argv[] )
     UNICODE_STRING nameW = RTL_CONSTANT_STRING( L"\\KernelObjects\\__wineboot_event" );
     HANDLE process = 0;
     BOOL is_wow64;
+
+    if (argc == 2 && !strcmp( argv[1], "--w4am-refresh-preflight" ))
+        return managed_refresh_preflight();
 
     end_session = force = init = kill = restart = shutdown = update = FALSE;
     GetWindowsDirectoryW( windowsdir, MAX_PATH );
