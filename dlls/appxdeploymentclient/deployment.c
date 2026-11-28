@@ -2029,6 +2029,38 @@ static HRESULT check_package_applicability( const struct wine_package_data *data
     return check_package_family( applicability );
 }
 
+static HRESULT check_package_publisher( const struct wine_package_data *data, PCCERT_CONTEXT signer )
+{
+    const WCHAR *publisher = wine_package_string( data, data->publisher );
+    WCHAR *subject;
+    DWORD length;
+    HRESULT hr;
+
+    SetLastError( ERROR_SUCCESS );
+    length = CertNameToStrW( X509_ASN_ENCODING, &signer->pCertInfo->Subject,
+                             CERT_X500_NAME_STR | CERT_NAME_STR_REVERSE_FLAG, NULL, 0 );
+    if (!length)
+    {
+        hr = HRESULT_FROM_WIN32( GetLastError() );
+        return FAILED(hr) ? hr : E_FAIL;
+    }
+    if (!(subject = malloc( length * sizeof(*subject) ))) return E_OUTOFMEMORY;
+    if (CertNameToStrW( X509_ASN_ENCODING, &signer->pCertInfo->Subject,
+                        CERT_X500_NAME_STR | CERT_NAME_STR_REVERSE_FLAG, subject, length ) != length)
+    {
+        hr = HRESULT_FROM_WIN32( GetLastError() );
+        if (SUCCEEDED(hr)) hr = E_FAIL;
+    }
+    else
+    {
+        TRACE( "manifest publisher %s, authenticated signer subject %s.\n",
+               debugstr_w(publisher), debugstr_w(subject) );
+        hr = wcscmp( publisher, subject ) ? TRUST_E_SUBJECT_NOT_TRUSTED : S_OK;
+    }
+    free( subject );
+    return hr;
+}
+
 static HRESULT inspect_archive( IStream *stream, const WCHAR *path, HRESULT *extended_error, BOOL *is_bundle )
 {
     struct deployment_preflight preflight = {path, extended_error, is_bundle};
@@ -2054,6 +2086,7 @@ static HRESULT inspect_archive( IStream *stream, const WCHAR *path, HRESULT *ext
         else if (package && (!preflight.name || !preflight.data || !preflight.applicability.family_count))
             hr = E_UNEXPECTED;
         else if (package) hr = check_package_applicability( preflight.data, &preflight.applicability );
+        if (SUCCEEDED(hr) && package) hr = check_package_publisher( preflight.data, evidence->signer );
         if (SUCCEEDED(hr)) hr = E_NOTIMPL; /* Trust policy and installation remain unimplemented. */
     }
     if (snapshot) IStream_Release( snapshot );
