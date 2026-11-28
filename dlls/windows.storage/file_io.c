@@ -106,11 +106,73 @@ struct completion
 {
     IAsyncOperationCompletedHandler_IInputStream open_iface;
     IAsyncOperationWithProgressCompletedHandler_IBuffer_UINT32 read_iface;
+    SRWLOCK lock;
     HANDLE event;
+    IAgileReference *stream;
+    IBuffer *request;
     LONG ref;
+    BOOL detached;
 };
 
-#define DEFINE_COMPLETION_HANDLER( prefix, type, member, operation_type )                  \
+static void close_input_stream( IInputStream *stream )
+{
+    IClosable *closable;
+
+    if (SUCCEEDED(IInputStream_QueryInterface( stream, &IID_IClosable, (void **)&closable )))
+    {
+        IClosable_Close( closable );
+        IClosable_Release( closable );
+    }
+}
+
+static void completion_notify( struct completion *impl, IUnknown *operation, AsyncStatus status, BOOL reading )
+{
+    IAgileReference *reference;
+    IInputStream *stream = NULL;
+    IAsyncInfo *info;
+    IBuffer *request;
+    HRESULT init_hr;
+
+    AcquireSRWLockExclusive( &impl->lock );
+    if (!impl->detached)
+    {
+        SetEvent( impl->event );
+        ReleaseSRWLockExclusive( &impl->lock );
+        return;
+    }
+    impl->detached = FALSE;
+    reference = impl->stream;
+    impl->stream = NULL;
+    request = impl->request;
+    impl->request = NULL;
+    ReleaseSRWLockExclusive( &impl->lock );
+
+    /* Only the provider's completion notification tells us a canceled read has stopped using the stream. */
+    init_hr = CoInitializeEx( NULL, COINIT_MULTITHREADED );
+    if (SUCCEEDED(init_hr) || init_hr == RPC_E_CHANGED_MODE)
+    {
+        if (reference)
+            IAgileReference_Resolve( reference, &IID_IInputStream, (void **)&stream );
+        else if (!reading && status == Completed)
+            IAsyncOperation_IInputStream_GetResults( (IAsyncOperation_IInputStream *)operation, &stream );
+
+        if (SUCCEEDED(IUnknown_QueryInterface( operation, &IID_IAsyncInfo, (void **)&info )))
+        {
+            if (status != Started) IAsyncInfo_Close( info );
+            IAsyncInfo_Release( info );
+        }
+        if (stream)
+        {
+            if (status != Started) close_input_stream( stream );
+            IInputStream_Release( stream );
+        }
+    }
+    if (reference) IAgileReference_Release( reference );
+    if (request) IBuffer_Release( request );
+    if (SUCCEEDED(init_hr)) CoUninitialize();
+}
+
+#define DEFINE_COMPLETION_HANDLER( prefix, type, member, operation_type, reading )         \
 static struct completion *prefix##_impl( type *iface )                                     \
 {                                                                                          \
     return CONTAINING_RECORD( iface, struct completion, member );                          \
@@ -135,6 +197,8 @@ static ULONG WINAPI prefix##_Release( type *iface )                             
     ULONG ref = InterlockedDecrement( &impl->ref );                                         \
     if (!ref)                                                                             \
     {                                                                                      \
+        if (impl->stream) IAgileReference_Release( impl->stream );                         \
+        if (impl->request) IBuffer_Release( impl->request );                                \
         CloseHandle( impl->event );                                                         \
         free( impl );                                                                      \
     }                                                                                      \
@@ -142,7 +206,7 @@ static ULONG WINAPI prefix##_Release( type *iface )                             
 }                                                                                          \
 static HRESULT WINAPI prefix##_Invoke( type *iface, operation_type *op, AsyncStatus status )\
 {                                                                                          \
-    SetEvent( prefix##_impl( iface )->event );                                              \
+    completion_notify( prefix##_impl( iface ), (IUnknown *)op, status, reading );          \
     return S_OK;                                                                           \
 }                                                                                          \
 static const type##Vtbl prefix##_vtbl =                                                    \
@@ -151,9 +215,9 @@ static const type##Vtbl prefix##_vtbl =                                         
 };
 
 DEFINE_COMPLETION_HANDLER( open_handler, IAsyncOperationCompletedHandler_IInputStream,
-        open_iface, IAsyncOperation_IInputStream )
+        open_iface, IAsyncOperation_IInputStream, FALSE )
 DEFINE_COMPLETION_HANDLER( read_handler, IAsyncOperationWithProgressCompletedHandler_IBuffer_UINT32,
-        read_iface, IAsyncOperationWithProgress_IBuffer_UINT32 )
+        read_iface, IAsyncOperationWithProgress_IBuffer_UINT32, TRUE )
 
 static HRESULT completion_create( struct completion **out )
 {
@@ -170,14 +234,57 @@ static HRESULT completion_create( struct completion **out )
 
     impl->open_iface.lpVtbl = &open_handler_vtbl;
     impl->read_iface.lpVtbl = &read_handler_vtbl;
+    InitializeSRWLock( &impl->lock );
     impl->ref = 1;
     *out = impl;
     return S_OK;
 }
 
-static HRESULT finish_operation( IUnknown *operation, HANDLE cancel_event, BOOL reading, void **out )
+static BOOL completion_detach( struct completion *impl, IInputStream *stream, IBuffer *request )
+{
+    IAgileReference *reference = NULL;
+    BOOL detached;
+
+    if (WaitForSingleObject( impl->event, 0 ) == WAIT_OBJECT_0) return FALSE;
+
+    /* Keep the request and stream alive until terminal notification. If the stream cannot be
+     * marshaled, the provider still owns the references needed by its outstanding read. */
+    if (stream) RoGetAgileReference( AGILEREFERENCE_DEFAULT, &IID_IInputStream, (IUnknown *)stream, &reference );
+    AcquireSRWLockExclusive( &impl->lock );
+    detached = WaitForSingleObject( impl->event, 0 ) == WAIT_TIMEOUT;
+    if (detached)
+    {
+        impl->detached = TRUE;
+        impl->stream = reference;
+        reference = NULL;
+        if ((impl->request = request)) IBuffer_AddRef( request );
+    }
+    ReleaseSRWLockExclusive( &impl->lock );
+    if (reference) IAgileReference_Release( reference );
+    return detached;
+}
+
+/* A child can report Canceled while its provider is still running. In the absence of a
+ * completion notification, leave its final cleanup to the provider in that case. */
+static BOOL cancel_pending_operation( IAsyncInfo *info )
+{
+    AsyncStatus status;
+
+    if (FAILED(IAsyncInfo_get_Status( info, &status ))) return TRUE;
+    if (status == Started) IAsyncInfo_Cancel( info );
+    else if (status != Canceled)
+    {
+        IAsyncInfo_Close( info );
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static HRESULT finish_operation( IUnknown *operation, HANDLE cancel_event, IInputStream *stream, IBuffer *request,
+                                 BOOL *detached, void **out )
 {
     struct completion *completion = NULL;
+    BOOL reading = !!stream;
     BOOL canceled = FALSE;
     AsyncStatus status;
     IAsyncInfo *info;
@@ -186,34 +293,42 @@ static HRESULT finish_operation( IUnknown *operation, HANDLE cancel_event, BOOL 
     HRESULT hr;
 
     *out = NULL;
-    if (FAILED(hr = IUnknown_QueryInterface( operation, &IID_IAsyncInfo, (void **)&info ))) return hr;
+    if (FAILED(hr = IUnknown_QueryInterface( operation, &IID_IAsyncInfo, (void **)&info )))
+    {
+        *detached = TRUE;
+        return hr;
+    }
 
-    if (FAILED(hr = completion_create( &completion ))) goto done;
+    if (FAILED(hr = completion_create( &completion ))) goto abandon;
     if (reading)
         hr = IAsyncOperationWithProgress_IBuffer_UINT32_put_Completed(
                 (IAsyncOperationWithProgress_IBuffer_UINT32 *)operation, &completion->read_iface );
     else
         hr = IAsyncOperation_IInputStream_put_Completed( (IAsyncOperation_IInputStream *)operation,
                                                         &completion->open_iface );
-    if (FAILED(hr)) goto done;
+    if (FAILED(hr)) goto abandon;
 
-    events[0] = cancel_event;
-    events[1] = completion->event;
+    events[0] = completion->event;
+    events[1] = cancel_event;
     wait = WaitForMultipleObjects( ARRAY_SIZE(events), events, FALSE, INFINITE );
-    if (wait == WAIT_OBJECT_0)
+    if (wait == WAIT_OBJECT_0 + 1)
     {
+        HRESULT cancel_hr = IAsyncInfo_Cancel( info );
+        if (FAILED(cancel_hr)) TRACE( "Provider cancel failed, hr %#lx.\n", cancel_hr );
+        if ((*detached = completion_detach( completion, stream, request )))
+        {
+            hr = E_ABORT;
+            goto done;
+        }
         canceled = TRUE;
-        IAsyncInfo_Cancel( info );
-        /* The provider may finish asynchronously after Cancel returns. */
-        wait = WaitForSingleObject( completion->event, INFINITE );
     }
     if (wait == WAIT_FAILED)
     {
         hr = HRESULT_FROM_WIN32( GetLastError() );
-        goto done;
+        goto abandon;
     }
 
-    if (FAILED(hr = IAsyncInfo_get_Status( info, &status ))) goto done;
+    if (FAILED(hr = IAsyncInfo_get_Status( info, &status ))) goto abandon;
     if (status == Completed)
     {
         if (reading)
@@ -230,16 +345,19 @@ static HRESULT finish_operation( IUnknown *operation, HANDLE cancel_event, BOOL 
         HRESULT error;
         if (SUCCEEDED(hr = IAsyncInfo_get_ErrorCode( info, &error ))) hr = FAILED(error) ? error : E_FAIL;
     }
-    else hr = E_UNEXPECTED;
-
-    if (canceled) hr = E_ABORT;
-
-done:
-    if (SUCCEEDED(IAsyncInfo_get_Status( info, &status )))
+    else
     {
-        if (status == Started) IAsyncInfo_Cancel( info );
-        if (SUCCEEDED(IAsyncInfo_get_Status( info, &status )) && status != Started) IAsyncInfo_Close( info );
+        hr = E_UNEXPECTED;
+        goto abandon;
     }
+
+    IAsyncInfo_Close( info );
+    if (canceled) hr = E_ABORT;
+    goto done;
+
+abandon:
+    *detached = cancel_pending_operation( info );
+done:
     IAsyncInfo_Release( info );
     if (completion)
     {
@@ -304,7 +422,7 @@ static HRESULT decode_text( const BYTE *data, UINT32 size, HSTRING *out )
     return storage_utf8_to_hstring( data, size, out );
 }
 
-static HRESULT read_stream( IInputStream *stream, HANDLE cancel_event, HSTRING *text )
+static HRESULT read_stream( IInputStream *stream, HANDLE cancel_event, BOOL *detached, HSTRING *text )
 {
     IAsyncOperationWithProgress_IBuffer_UINT32 *operation;
     UINT32 length = 0, allocated = 0;
@@ -331,7 +449,8 @@ static HRESULT read_stream( IInputStream *stream, HANDLE cancel_event, HSTRING *
             if (!operation) hr = E_UNEXPECTED;
             else
             {
-                hr = finish_operation( (IUnknown *)operation, cancel_event, TRUE, (void **)&result );
+                hr = finish_operation( (IUnknown *)operation, cancel_event, stream, request, detached,
+                                       (void **)&result );
                 if (SUCCEEDED(hr)) hr = append_buffer( result, &data, &length, &allocated, &done );
                 if (result) IBuffer_Release( result );
             }
@@ -373,7 +492,7 @@ static HRESULT read_text_callback( IUnknown *invoker, IUnknown *param, PROPVARIA
     IAgileReference *opening;
     IInputStream *stream = NULL;
     HSTRING text = NULL;
-    IClosable *closable;
+    BOOL detached = FALSE;
     HRESULT hr;
 
     if (!called_async) return STATUS_PENDING;
@@ -384,17 +503,13 @@ static HRESULT read_text_callback( IUnknown *invoker, IUnknown *param, PROPVARIA
     IAgileReference_Release( opening );
     if (SUCCEEDED(hr))
     {
-        hr = finish_operation( (IUnknown *)operation, context->canceled, FALSE, (void **)&stream );
+        hr = finish_operation( (IUnknown *)operation, context->canceled, NULL, NULL, &detached, (void **)&stream );
         IAsyncOperation_IInputStream_Release( operation );
     }
-    if (SUCCEEDED(hr)) hr = read_stream( stream, context->canceled, &text );
+    if (SUCCEEDED(hr)) hr = read_stream( stream, context->canceled, &detached, &text );
     if (stream)
     {
-        if (SUCCEEDED(IInputStream_QueryInterface( stream, &IID_IClosable, (void **)&closable )))
-        {
-            IClosable_Close( closable );
-            IClosable_Release( closable );
-        }
+        if (!detached) close_input_stream( stream );
         IInputStream_Release( stream );
     }
     if (SUCCEEDED(hr)) hr = box_text( text, result );
@@ -455,8 +570,7 @@ done:
         if (FAILED(hr) && SUCCEEDED(IAsyncOperation_IInputStream_QueryInterface( opening, &IID_IAsyncInfo,
                                                                                 (void **)&info )))
         {
-            IAsyncInfo_Cancel( info );
-            IAsyncInfo_Close( info );
+            cancel_pending_operation( info );
             IAsyncInfo_Release( info );
         }
         IAsyncOperation_IInputStream_Release( opening );
