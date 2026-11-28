@@ -60,6 +60,7 @@ extern int wait_for_lock(void);
 extern int kill_lock_owner( int sig );
 extern char *server_dir;
 extern int server_dir_fd, config_dir_fd;
+extern const char *config_dir_path;
 
 extern void trace_request(void);
 extern void trace_reply( enum request req, const union generic_reply *reply );

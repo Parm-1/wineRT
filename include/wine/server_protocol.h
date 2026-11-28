@@ -6449,6 +6449,32 @@ struct describe_appx_file_transaction_reply
     char __pad_36[4];
 };
 
+/* Private first-install request. Prepare borrows a staged tree plan and
+ * an absent-to-present catalog comparison for exactly one framework.
+ * Close all tree handles before committing or aborting the prepared intent. */
+struct execute_appx_install_transaction_request
+{
+    struct request_header __header;
+    obj_handle_t        user;
+    unsigned int        operation;
+    obj_handle_t        target;
+    obj_handle_t        stage;
+    data_size_t         plan_size;
+    /* VARARG(data,appx_recovery); */
+};
+struct execute_appx_install_transaction_reply
+{
+    struct reply_header __header;
+    unsigned int        cookie;
+    unsigned int        publication;
+    unsigned int        state;
+    char __pad_20[4];
+};
+
+#define APPX_INSTALL_PREPARE 0
+#define APPX_INSTALL_COMMIT  1
+#define APPX_INSTALL_ABORT   2
+
 
 enum request
 {
@@ -6769,6 +6795,7 @@ enum request
     REQ_execute_appx_file_transaction,
     REQ_rollback_appx_file_transaction,
     REQ_describe_appx_file_transaction,
+    REQ_execute_appx_install_transaction,
     REQ_NB_REQUESTS
 };
 
@@ -7093,6 +7120,7 @@ union generic_request
     struct execute_appx_file_transaction_request execute_appx_file_transaction_request;
     struct rollback_appx_file_transaction_request rollback_appx_file_transaction_request;
     struct describe_appx_file_transaction_request describe_appx_file_transaction_request;
+    struct execute_appx_install_transaction_request execute_appx_install_transaction_request;
 };
 union generic_reply
 {
@@ -7415,8 +7443,9 @@ union generic_reply
     struct execute_appx_file_transaction_reply execute_appx_file_transaction_reply;
     struct rollback_appx_file_transaction_reply rollback_appx_file_transaction_reply;
     struct describe_appx_file_transaction_reply describe_appx_file_transaction_reply;
+    struct execute_appx_install_transaction_reply execute_appx_install_transaction_reply;
 };
 
-#define SERVER_PROTOCOL_VERSION 989
+#define SERVER_PROTOCOL_VERSION 990
 
 #endif /* __WINE_WINE_SERVER_PROTOCOL_H */

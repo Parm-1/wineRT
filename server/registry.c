@@ -187,6 +187,7 @@ struct appx_hive_record
     enum appx_hive_state state;
     data_size_t size;
     unsigned char *data;
+    bool install_pending; /* Retain a recognized envelope even on a failed load. */
 };
 
 /* information about where to save a registry branch */
@@ -1731,6 +1732,7 @@ static int get_prefix_len( struct key *key, const char *name, struct file_load_i
  * Comments keep it out of registry import. Read it with exact byte counts so
  * NUL, short reads and overlong lines cannot be mistaken for a complete record. */
 #define APPX_HIVE_HEADER  " 1 "
+#define APPX_INSTALL_HEADER " 2 "
 #define APPX_HIVE_DATA    " + "
 #define APPX_HIVE_END     " end\n"
 #define APPX_HIVE_CHUNK   64
@@ -1764,8 +1766,11 @@ static bool load_checked_hive_record( FILE *file, struct appx_hive_record *recor
     record->state = APPX_HIVE_MALFORMED;
     if (len != comment || memcmp( line, format->comment, comment )) return false;
     len = header + 8 + 1;
-    if (fread( line, 1, len, file ) != len ||
-        memcmp( line, APPX_HIVE_HEADER, header ) || line[len - 1] != '\n') return false;
+    count = fread( line, 1, len, file );
+    if (format == &appx_hive_format && count >= header && !memcmp( line, APPX_INSTALL_HEADER, header ))
+        record->install_pending = true;
+    if (count != len || ferror( file ) ||
+        (!record->install_pending && memcmp( line, APPX_HIVE_HEADER, header )) || line[len - 1] != '\n') return false;
     for (i = 0; i < 8; ++i)
     {
         if ((low = appx_hive_hex_digit( line[header + i] )) < 0) return false;
@@ -1812,7 +1817,8 @@ static void save_checked_hive_record( FILE *file, const struct appx_hive_record 
     data_size_t offset, count, i;
 
     if (!record || record->state != APPX_HIVE_ADOPTED) return;
-    fprintf( file, "%s" APPX_HIVE_HEADER "%08x\n", format->comment, record->size );
+    fprintf( file, "%s%s%08x\n", format->comment,
+             record->install_pending ? APPX_INSTALL_HEADER : APPX_HIVE_HEADER, record->size );
     for (offset = 0; offset < record->size && !ferror( file ); offset += count)
     {
         count = min( APPX_HIVE_CHUNK, record->size - offset );
@@ -2027,7 +2033,8 @@ static bool load_keys( struct key *key, const char *filename, FILE *f, int prefi
     if (appx_record && !(valid && complete) && appx_record->state != APPX_HIVE_LEGACY)
     {
         free( appx_record->data );
-        *appx_record = (struct appx_hive_record){.state = APPX_HIVE_MALFORMED};
+        *appx_record = (struct appx_hive_record){.state = APPX_HIVE_MALFORMED,
+                                                .install_pending = appx_record->install_pending};
     }
     if (localstate && !(valid && complete) && localstate->state != APPX_HIVE_LEGACY)
         reject_localstate_provenance( localstate );
@@ -2108,7 +2115,8 @@ static int load_init_registry_from_file( const char *filename, struct key *key )
         if (!admitted && appx_record.state != APPX_HIVE_LEGACY)
         {
             free( appx_record.data );
-            appx_record = (struct appx_hive_record){.state = APPX_HIVE_MALFORMED};
+            appx_record = (struct appx_hive_record){.state = APPX_HIVE_MALFORMED,
+                                                   .install_pending = appx_record.install_pending};
         }
         if (!admitted && localstate.state != APPX_HIVE_LEGACY)
             reject_localstate_provenance( &localstate );
@@ -2173,6 +2181,8 @@ static void init_supported_machines(void)
     supported_machines_count = count;
     native_machine = supported_machines[0];
 }
+
+static void recover_appx_install_at_startup( struct key *user );
 
 /* registry initialisation */
 void init_registry(void)
@@ -2264,6 +2274,7 @@ void init_registry(void)
         fatal_error( "could not create HKEY_CURRENT_USER registry key\n" );
     free( current_user_path );
     load_init_registry_from_file( "user.reg", hkcu );
+    recover_appx_install_at_startup( hkcu );
 
     /* set the shared flag on Software\Classes\Wow6432Node for all platforms */
     for (i = 1; i < supported_machines_count; i++)
@@ -3876,6 +3887,257 @@ static void appx_file_reply_state( const struct save_branch_info *branch, enum r
     if (branch->sync_pending) *state |= APPX_REGISTRY_NEEDS_SYNC;
     if (publication == REGISTRY_PUBLISHED_UNSYNCED) *out = APPX_REGISTRY_PUBLISHED_UNSYNCED;
     else if (publication == REGISTRY_PUBLISHED_SYNCED) *out = APPX_REGISTRY_PUBLISHED_SYNCED;
+}
+
+
+#define APPX_INSTALL_INTENT_TAG 0x31494641u /* AFI1 */
+
+struct appx_install_intent
+{
+    unsigned int tag, file_size, catalog_size;
+    struct package_install_location location;
+};
+
+struct appx_install_view
+{
+    struct appx_install_intent intent;
+    struct wine_appx_recovery_view comparison;
+    const void *file;
+    char leaf[APPX_INSTALL_LEAF_MAX + 1];
+};
+
+static bool appx_install_record_tag( const struct appx_hive_record *record )
+{
+    unsigned int tag;
+
+    if (record->size < sizeof(tag)) return false;
+    memcpy( &tag, record->data, sizeof(tag) );
+    return tag == APPX_INSTALL_INTENT_TAG;
+}
+
+static NTSTATUS get_appx_install_leaf( const struct wine_appx_recovery_view *comparison, char *leaf )
+{
+    static const char root[] = "C:\\Program Files\\WindowsApps\\";
+    const size_t prefix = sizeof(root) - 1;
+    size_t i, length = comparison->header.name_size / sizeof(WCHAR);
+    struct wine_package_data *package;
+    const WCHAR *path;
+    unsigned int dependencies;
+    NTSTATUS status;
+
+    if (comparison->header.plan_size || !(comparison->header.flags & WINE_APPX_RECOVERY_AFTER_VALUE) ||
+        (comparison->header.flags & WINE_APPX_RECOVERY_BEFORE_VALUE)) return STATUS_INVALID_PARAMETER;
+    if ((status = get_appx_file_target( comparison, &package ))) return status;
+    wine_package_dependencies( package, &dependencies );
+    if (native_machine != IMAGE_FILE_MACHINE_AMD64 || package->architecture != PROCESSOR_ARCHITECTURE_AMD64 ||
+        !wine_package_is_framework( package ) || wine_package_is_implicit( package ) || dependencies ||
+        *wine_package_string( package, package->resource_id ))
+    {
+        status = STATUS_NOT_SUPPORTED;
+        goto done;
+    }
+    status = STATUS_INVALID_PARAMETER;
+    path = wine_package_string( package, package->path );
+    if (!length || length > APPX_INSTALL_LEAF_MAX ||
+        comparison->name[0] == '.' || comparison->name[length - 1] == '.' ||
+        wine_package_strlen( path ) != prefix + length) goto done;
+    for (i = 0; i < prefix; ++i)
+        if (path[i] != root[i]) goto done;
+    for (i = 0; i < length; ++i)
+    {
+        WCHAR c = comparison->name[i];
+
+        if (path[prefix + i] != c ||
+            !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+              c == '.' || c == '-' || c == '_')) goto done;
+        leaf[i] = c;
+    }
+    leaf[length] = 0;
+    status = STATUS_SUCCESS;
+
+done:
+    free( package );
+    return status;
+}
+
+static NTSTATUS read_appx_install( const struct save_branch_info *branch, struct appx_install_view *view )
+{
+    const struct appx_hive_record *record = &branch->appx_record;
+    struct appx_file_plan_cursor cursor = {.data = record->data, .remaining = record->size};
+    const void *field;
+
+    if (!branch->checked_admitted || branch->load_incomplete || record->state != APPX_HIVE_ADOPTED ||
+        !record->install_pending || !appx_install_record_tag( record ) ||
+        !appx_file_plan_take( &cursor, sizeof(view->intent), &field )) return STATUS_DATA_ERROR;
+    memcpy( &view->intent, field, sizeof(view->intent) );
+    if (!valid_package_file_drive_anchor( &view->intent.location.drive ) ||
+        !valid_package_file_drive_anchor( &view->intent.location.final_parent ) ||
+        !valid_package_file_drive_anchor( &view->intent.location.stage_parent ) ||
+        !view->intent.file_size || !view->intent.catalog_size ||
+        !appx_file_plan_take( &cursor, view->intent.file_size, &view->file ) ||
+        !appx_file_plan_take( &cursor, view->intent.catalog_size, &field ) || cursor.remaining ||
+        !wine_appx_recovery_decode( field, view->intent.catalog_size, &view->comparison ))
+        return STATUS_DATA_ERROR;
+    return get_appx_install_leaf( &view->comparison, view->leaf );
+}
+
+static NTSTATUS check_appx_install_catalog_empty( struct key *user )
+{
+    struct key *catalog;
+    unsigned int depth;
+    NTSTATUS status = open_appx_catalog( user, &catalog, &depth );
+
+    if (status) return status;
+    if (depth == ARRAY_SIZE(appx_catalog_path) && catalog->last_value >= 0) return STATUS_TRANSACTIONAL_CONFLICT;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS undo_appx_install( struct save_branch_info *branch )
+{
+    struct appx_hive_record clear = {.state = APPX_HIVE_ADOPTED};
+    struct appx_install_view view;
+    enum registry_publication publication;
+    NTSTATUS status;
+    bool moved;
+
+    if ((status = read_appx_install( branch, &view )) ||
+        (status = check_appx_install_catalog_empty( branch->key ))) return status;
+    if (!sync_registered_branch( branch ))
+    {
+        file_set_error();
+        return get_error();
+    }
+    if (!move_package_install( view.leaf, &view.intent.location, view.file,
+                               view.intent.file_size, true, &moved )) return get_error();
+    status = publish_appx_hive_record( branch, NULL, 0, &clear, NULL, &publication );
+    if (publication == REGISTRY_PUBLISHED_UNSYNCED && sync_registered_branch( branch )) status = STATUS_SUCCESS;
+    return status;
+}
+
+static void recover_appx_install_at_startup( struct key *user )
+{
+    struct save_branch_info *branch = find_user_save_branch( user );
+    NTSTATUS status;
+
+    if (branch && (branch->appx_record.install_pending || appx_install_record_tag( &branch->appx_record )) &&
+        (status = undo_appx_install( branch )))
+        fatal_error( "cannot recover pending AppX first install (status %#x)\n", status );
+}
+
+static NTSTATUS prepare_appx_install( struct save_branch_info *branch, obj_handle_t target, obj_handle_t stage,
+                                      const void *data, data_size_t size, data_size_t plan_size )
+{
+    struct appx_hive_record pending = {.state = APPX_HIVE_ADOPTED, .install_pending = true};
+    struct wine_appx_recovery_view comparison;
+    struct appx_install_intent intent = {.tag = APPX_INSTALL_INTENT_TAG};
+    struct registry_value_change catalog = {0};
+    enum registry_publication publication;
+    unsigned char *file = NULL;
+    const void *catalog_data;
+    struct key *parent;
+    unsigned int depth;
+    size_t catalog_extent, file_extent;
+    char leaf[APPX_INSTALL_LEAF_MAX + 1];
+    NTSTATUS status;
+
+    if (!branch->checked_admitted || branch->load_incomplete || branch->appx_record.state == APPX_HIVE_MALFORMED)
+        return STATUS_NOT_SUPPORTED;
+    if (branch->appx_record.size) return STATUS_RETRY;
+    if (!plan_size || plan_size >= size || plan_size % 4 || size > APPX_RECOVERY_MAX_BYTES)
+        return STATUS_INVALID_PARAMETER;
+    catalog_data = (const unsigned char *)data + plan_size;
+    intent.catalog_size = size - plan_size;
+    catalog_extent = (intent.catalog_size + 3) & ~(size_t)3;
+    if (catalog_extent > APPX_RECOVERY_MAX_BYTES - sizeof(intent)) return STATUS_BUFFER_OVERFLOW;
+    if (!wine_appx_recovery_decode( catalog_data, intent.catalog_size, &comparison )) return STATUS_INVALID_PARAMETER;
+    if ((status = get_appx_install_leaf( &comparison, leaf )) ||
+        (status = check_appx_install_catalog_empty( branch->key )) ||
+        (status = compare_appx_file_catalog( branch->key, &comparison, &catalog, &parent, &depth ))) return status;
+    if (!prepare_package_install( target, stage, leaf, data, plan_size, &intent.location,
+                                  APPX_RECOVERY_MAX_BYTES - sizeof(intent) - catalog_extent,
+                                  &file, &intent.file_size )) return get_error();
+    file_extent = (intent.file_size + 3) & ~(size_t)3;
+    pending.size = sizeof(intent) + file_extent + catalog_extent;
+    if ((pending.data = calloc( 1, pending.size )))
+    {
+        memcpy( pending.data, &intent, sizeof(intent) );
+        memcpy( pending.data + sizeof(intent), file, intent.file_size );
+        memcpy( pending.data + sizeof(intent) + file_extent, catalog_data, intent.catalog_size );
+        status = publish_appx_hive_record( branch, NULL, 0, &pending, NULL, &publication );
+    }
+    else status = STATUS_NO_MEMORY;
+    free( pending.data );
+    free( file );
+    return status;
+}
+
+static NTSTATUS commit_appx_install( struct save_branch_info *branch, enum registry_publication *publication )
+{
+    struct appx_hive_record clear = {.state = APPX_HIVE_ADOPTED};
+    struct appx_install_view view;
+    struct registry_value_change catalog = {0};
+    struct appx_created_keys created = {0};
+    struct key *parent, *next;
+    unsigned int depth;
+    NTSTATUS status, cleanup;
+    bool moved;
+
+    if ((status = read_appx_install( branch, &view )) ||
+        (status = check_appx_install_catalog_empty( branch->key )) ||
+        (status = compare_appx_file_catalog( branch->key, &view.comparison, &catalog, &parent, &depth ))) return status;
+    if (!sync_registered_branch( branch ))
+    {
+        file_set_error();
+        return get_error();
+    }
+    for (; depth < ARRAY_SIZE(appx_catalog_path); ++depth)
+    {
+        if ((status = stage_appx_key( parent, appx_catalog_path[depth], &created, &next )))
+        {
+            finish_appx_keys( &created, REGISTRY_UNPUBLISHED );
+            return status;
+        }
+        parent = next;
+    }
+    catalog.key = parent;
+    if (!move_package_install( view.leaf, &view.intent.location, view.file,
+                               view.intent.file_size, false, &moved )) status = get_error();
+    else status = publish_appx_hive_record( branch, &catalog, 1, &clear, NULL, publication );
+    finish_appx_keys( &created, *publication );
+    if (*publication == REGISTRY_PUBLISHED_SYNCED) make_clean( branch->key );
+    if (*publication == REGISTRY_UNPUBLISHED && moved && (cleanup = undo_appx_install( branch )))
+        fatal_error( "cannot reconcile pending AppX first install (status %#x)\n", cleanup );
+    return status;
+}
+
+/* The private caller operates a quiescent prefix. The file plan proves
+ * namespace and ACL authority. Authentication of source bytes belongs to
+ * the producer and has no public deployment consumer for this request. */
+DECL_HANDLER(execute_appx_install_transaction)
+{
+    enum registry_publication publication = REGISTRY_UNPUBLISHED;
+    struct save_branch_info *branch;
+    data_size_t size = get_req_data_size();
+    NTSTATUS status;
+
+    reply->cookie = APPX_REGISTRY_REPLY_COOKIE;
+    reply->publication = APPX_REGISTRY_UNPUBLISHED;
+    reply->state = 0;
+    if (get_reply_max_size() || req->operation > APPX_INSTALL_ABORT ||
+        (req->operation == APPX_INSTALL_PREPARE ? !req->target || !req->stage :
+         size || req->target || req->stage || req->plan_size))
+    {
+        set_error( STATUS_INVALID_PARAMETER );
+        return;
+    }
+    if (!(branch = get_appx_file_branch( req->user ))) return;
+    if (req->operation == APPX_INSTALL_PREPARE)
+        status = prepare_appx_install( branch, req->target, req->stage, get_req_data(), size, req->plan_size );
+    else if (!branch->appx_record.install_pending) status = STATUS_TRANSACTION_NOT_ACTIVE;
+    else if (req->operation == APPX_INSTALL_COMMIT) status = commit_appx_install( branch, &publication );
+    else status = undo_appx_install( branch );
+    appx_file_reply_state( branch, publication, &reply->publication, &reply->state );
+    set_error( status );
 }
 
 struct appx_file_batch_edit
