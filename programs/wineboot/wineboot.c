@@ -71,6 +71,7 @@
 #include <wine/list.h>
 #include <wine/asm.h>
 #include <wine/debug.h>
+#include <wine/appx_recovery.h>
 
 #include <shlobj.h>
 #include <shobjidl.h>
@@ -1827,6 +1828,42 @@ static void usage( int status )
     exit( status );
 }
 
+static BOOL managed_refresh_catalog_settled(void)
+{
+    unsigned int state;
+    NTSTATUS status;
+    BOOL valid;
+    HKEY user;
+    LONG error;
+
+    if ((error = wine_appx_open_user( KEY_QUERY_VALUE | KEY_CREATE_SUB_KEY, &user )))
+    {
+        WINE_ERR( "Managed refresh could not open the effective user hive, error %ld\n", error );
+        return FALSE;
+    }
+
+    /* A pending plan refers to the original filesystem objects. Do not
+     * request recovery or copy its path and topology into the launcher. */
+    SERVER_START_REQ( describe_appx_file_transaction )
+    {
+        req->user = wine_server_obj_handle( user );
+        status = wine_server_call( req );
+        state = reply->state;
+        valid = reply->cookie == APPX_REGISTRY_REPLY_COOKIE &&
+                !wine_server_reply_size( reply ) && !reply->tree_count && !reply->count &&
+                !reply->has_outside && !reply->root_access && !reply->path_size;
+    }
+    SERVER_END_REQ;
+    RegCloseKey( user );
+
+    if (status || state || !valid)
+    {
+        WINE_ERR( "Managed refresh requires a settled AppX catalog, status %08lx state %u\n", status, state );
+        return FALSE;
+    }
+    return TRUE;
+}
+
 static int managed_refresh_preflight(void)
 {
     static const WCHAR session[] = L"System\\CurrentControlSet\\Control\\Session Manager";
@@ -1869,6 +1906,7 @@ static int managed_refresh_preflight(void)
         WINE_ERR( "Managed refresh could not verify that wininit.ini is absent\n" );
         return 1;
     }
+    if (!managed_refresh_catalog_settled()) return 1;
     WINE_MESSAGE( "Managed refresh preflight passed\n" );
     return 0;
 }
