@@ -744,6 +744,7 @@ AC_CHECK_HEADERS(\
 	linux/major.h \
 	linux/memfd.h \
 	linux/ntsync.h \
+	linux/openat2.h \
 	linux/param.h \
 	linux/serial.h \
 	linux/types.h \

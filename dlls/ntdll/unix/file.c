@@ -124,6 +124,8 @@
 #include "wine/server.h"
 #include "wine/list.h"
 #include "wine/debug.h"
+#include "wine/confined_file.h"
+#include "wine/openat2.h"
 #include "unix_private.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(file);
@@ -2666,7 +2668,7 @@ NTSTATUS WINAPI NtQueryDirectoryFile( HANDLE handle, HANDLE event, PIO_APC_ROUTI
  * There must be at least MAX_DIR_ENTRY_LEN+2 chars available at pos.
  */
 static NTSTATUS find_file_in_dir( int root_fd, char *unix_name, int pos, const WCHAR *name, int length,
-                                  BOOLEAN check_case )
+                                  BOOLEAN check_case, BOOL nofollow )
 {
     WCHAR buffer[MAX_DIR_ENTRY_LEN];
     BOOLEAN is_name_8_dot_3;
@@ -2682,7 +2684,7 @@ static NTSTATUS find_file_in_dir( int root_fd, char *unix_name, int pos, const W
     if (ret >= 0 && ret <= MAX_DIR_ENTRY_LEN)
     {
         unix_name[pos + ret] = 0;
-        if (!fstatat( root_fd, unix_name, &st, 0 )) return STATUS_SUCCESS;
+        if (!fstatat( root_fd, unix_name, &st, nofollow ? AT_SYMLINK_NOFOLLOW : 0 )) return STATUS_SUCCESS;
     }
     if (check_case) goto not_found;  /* we want an exact match */
 
@@ -3318,7 +3320,7 @@ static NTSTATUS lookup_unix_name( int root_fd, OBJECT_ATTRIBUTES *attr, UNICODE_
             unix_name = *buffer = new_name;
         }
 
-        status = find_file_in_dir( root_fd, unix_name, pos, name, end - name, is_unix );
+        status = find_file_in_dir( root_fd, unix_name, pos, name, end - name, is_unix, FALSE );
 
         /* try to resolve it as a reparse point */
         if (status == STATUS_OBJECT_NAME_NOT_FOUND && (reparse_name = malloc( (end - name + 1) * sizeof(WCHAR) )))
@@ -3330,11 +3332,11 @@ static NTSTATUS lookup_unix_name( int root_fd, OBJECT_ATTRIBUTES *attr, UNICODE_
 
             if (!name_len && open_reparse)
             {
-                status = find_file_in_dir( root_fd, unix_name, pos, reparse_name, end - name + 1, is_unix );
+                status = find_file_in_dir( root_fd, unix_name, pos, reparse_name, end - name + 1, is_unix, FALSE );
             }
             else
             {
-                if (!find_file_in_dir( root_fd, unix_name, pos, reparse_name, end - name + 1, is_unix )
+                if (!find_file_in_dir( root_fd, unix_name, pos, reparse_name, end - name + 1, is_unix, FALSE )
                     && (reparse_fd = openat( root_fd, unix_name, O_RDONLY )) >= 0)
                 {
                     status = resolve_reparse_point( reparse_fd, root_fd, attr, nt_name, nt_pos, next - name, buffer,
@@ -4321,6 +4323,105 @@ NTSTATUS open_unix_file( HANDLE *handle, const char *unix_name, ACCESS_MASK acce
 }
 
 
+static NTSTATUS open_confined_file( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBUTES *attr,
+                                    IO_STATUS_BLOCK *io, ULONG sharing, ULONG options )
+{
+#if defined(O_PATH) && defined(PATH_MAX)
+    static const WCHAR invalid_chars[] = { INVALID_NT_CHARS, '/', ':', 0 };
+    const WCHAR *name = attr->ObjectName->Buffer;
+    const WCHAR *end = name + attr->ObjectName->Length / sizeof(WCHAR);
+    char resolved[PATH_MAX], match[MAX_DIR_ENTRY_LEN + 3] = ".";
+    enum server_fd_type type;
+    int root, dir, needs_close;
+    size_t used = 0;
+    NTSTATUS status;
+
+    if ((status = server_get_unix_fd( attr->RootDirectory, FILE_TRAVERSE, &root, &needs_close, &type, NULL )))
+        return status;
+    dir = root;
+    if (type != FD_TYPE_DIR)
+    {
+        status = STATUS_NOT_A_DIRECTORY;
+        goto done;
+    }
+
+    /* Discover case-correct names only. Each directory comes from a bounded
+     * prefix, and the server opens the complete name from the original root. */
+    while (name < end)
+    {
+        const WCHAR *next = name;
+        WCHAR alternate[MAX_DIR_ENTRY_LEN];
+        size_t length, bytes;
+
+        while (next < end && *next != '\\')
+        {
+            if (*next < 32 || wcschr( invalid_chars, *next ))
+            {
+                status = STATUS_OBJECT_NAME_INVALID;
+                goto done;
+            }
+            next++;
+        }
+        length = next - name;
+        if (!length || length >= ARRAY_SIZE(alternate) || next[-1] == '.' || next[-1] == ' ')
+        {
+            status = STATUS_OBJECT_NAME_INVALID;
+            goto done;
+        }
+
+        status = find_file_in_dir( dir, match, 1, name, length, FALSE, TRUE );
+        if (status == STATUS_OBJECT_NAME_NOT_FOUND)
+        {
+            memcpy( alternate, name, length * sizeof(WCHAR) );
+            alternate[length] = '?';
+            if (!find_file_in_dir( dir, match, 1, alternate, length + 1, FALSE, TRUE ))
+                status = STATUS_REPARSE_POINT_ENCOUNTERED;
+        }
+        if (status) goto done;
+
+        bytes = strlen( match + 2 );
+        if (used + !!used + bytes >= sizeof(resolved))
+        {
+            status = STATUS_NAME_TOO_LONG;
+            goto done;
+        }
+        if (used) resolved[used++] = '/';
+        memcpy( resolved + used, match + 2, bytes + 1 );
+        used += bytes;
+
+        if (next == end)
+        {
+            status = open_unix_file_info( handle, resolved, access, attr, 0, sharing,
+                                          FILE_OPEN, options, NULL, 0, NULL );
+            if (!status)
+            {
+                io->Status = STATUS_SUCCESS;
+                io->Information = FILE_OPENED;
+            }
+            goto done;
+        }
+        if (dir != root) close( dir );
+        dir = open_confined_path( root, resolved, O_PATH | O_DIRECTORY | O_CLOEXEC );
+        if (dir == -1)
+        {
+            if (errno == ENOSYS) status = STATUS_NOT_SUPPORTED;
+            else if (errno == ELOOP || errno == EXDEV) status = STATUS_REPARSE_POINT_ENCOUNTERED;
+            else status = errno_to_status( errno );
+            goto done;
+        }
+        name = next + 1;
+    }
+    status = STATUS_OBJECT_NAME_INVALID;
+
+done:
+    if (dir != -1 && dir != root) close( dir );
+    if (needs_close) close( root );
+    return status;
+#else
+    return STATUS_NOT_SUPPORTED;
+#endif
+}
+
 /******************************************************************************
  *              NtCreateFile   (NTDLL.@)
  */
@@ -4344,6 +4445,16 @@ NTSTATUS WINAPI NtCreateFile( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBU
 
     *handle = 0;
     if (!attr || !attr->ObjectName) return STATUS_INVALID_PARAMETER;
+
+    if (options & FILE_OPEN_WINE_CONFINED)
+    {
+        if (!attr->RootDirectory || attr->Attributes != OBJ_CASE_INSENSITIVE ||
+            !attr->ObjectName->Buffer || !attr->ObjectName->Length || attr->ObjectName->Length % sizeof(WCHAR) ||
+            attributes || alloc_size || ea_length || attr->SecurityDescriptor ||
+            !valid_confined_file_open( access, disposition, options ))
+            return STATUS_INVALID_PARAMETER;
+        return open_confined_file( handle, access, attr, io, sharing, options );
+    }
 
     if ((options & (FILE_SYNCHRONOUS_IO_ALERT | FILE_SYNCHRONOUS_IO_NONALERT)) && !(access & SYNCHRONIZE))
         return STATUS_INVALID_PARAMETER;

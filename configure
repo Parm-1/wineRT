@@ -1576,6 +1576,7 @@ enable_w32sys
 enable_wbemdisp
 enable_wbemprox
 enable_wdscore
+enable_webauthn
 enable_webservices
 enable_websocket
 enable_wer
@@ -10974,6 +10975,12 @@ ac_fn_c_check_header_compile "$LINENO" "linux/ntsync.h" "ac_cv_header_linux_ntsy
 if test "x$ac_cv_header_linux_ntsync_h" = xyes
 then :
   printf '%s\n' "#define HAVE_LINUX_NTSYNC_H 1" >>confdefs.h
+
+fi
+ac_fn_c_check_header_compile "$LINENO" "linux/openat2.h" "ac_cv_header_linux_openat2_h" "$ac_includes_default"
+if test "x$ac_cv_header_linux_openat2_h" = xyes
+then :
+  printf '%s\n' "#define HAVE_LINUX_OPENAT2_H 1" >>confdefs.h
 
 fi
 ac_fn_c_check_header_compile "$LINENO" "linux/param.h" "ac_cv_header_linux_param_h" "$ac_includes_default"

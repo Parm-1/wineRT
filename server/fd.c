@@ -105,6 +105,8 @@
 #include "winioctl.h"
 #include "ddk/ntifs.h"
 #include "ddk/wdm.h"
+#include "wine/confined_file.h"
+#include "wine/openat2.h"
 
 #if defined(HAVE_SYS_EPOLL_H) && defined(HAVE_EPOLL_CREATE)
 # include <sys/epoll.h>
@@ -2116,6 +2118,56 @@ static int get_file_backing_mode( unsigned int access )
     return O_RDONLY;
 }
 
+/* Resolve the entire name under root on the authoritative open. Inspect an
+ * O_PATH handle first so a non-regular leaf cannot be opened for data I/O. */
+static int open_confined_read( int root, const char *name, unsigned int options )
+{
+#ifdef O_PATH
+    struct stat checked, opened;
+    char proc_path[sizeof("/proc/self/fd/") + 3 * sizeof(int)];
+    int path_fd, fd = -1;
+
+    if ((path_fd = open_confined_path( root, name, O_PATH | O_CLOEXEC )) == -1)
+    {
+        if (errno == ENOSYS) set_error( STATUS_NOT_SUPPORTED );
+        else if (errno == ELOOP || errno == EXDEV) set_error( STATUS_REPARSE_POINT_ENCOUNTERED );
+        else file_set_error();
+        return -1;
+    }
+    if (fstat( path_fd, &checked ) == -1)
+        file_set_error();
+    else if ((options & FILE_DIRECTORY_FILE) && !S_ISDIR(checked.st_mode))
+        set_error( STATUS_NOT_A_DIRECTORY );
+    else if ((options & FILE_NON_DIRECTORY_FILE) && !S_ISREG(checked.st_mode))
+        set_error( S_ISDIR(checked.st_mode) ? STATUS_FILE_IS_A_DIRECTORY : STATUS_OBJECT_TYPE_MISMATCH );
+    else
+    {
+        snprintf( proc_path, sizeof(proc_path), "/proc/self/fd/%d", path_fd );
+        if ((fd = open( proc_path, O_RDONLY | O_NONBLOCK | O_CLOEXEC )) == -1) file_set_error();
+        else
+        {
+            if (fstat( fd, &opened ) == -1) file_set_error();
+            else if (opened.st_dev != checked.st_dev || opened.st_ino != checked.st_ino)
+                set_error( STATUS_FILE_LOCK_CONFLICT );
+            else if (get_fd_xattr( fd, XATTR_REPARSE, NULL, 0 ) >= 0)
+                set_error( STATUS_REPARSE_POINT_ENCOUNTERED );
+            else if (errno != ENODATA && errno != ENOTSUP)
+                file_set_error();
+            if (get_error())
+            {
+                close( fd );
+                fd = -1;
+            }
+        }
+    }
+    close( path_fd );
+    return fd;
+#else
+    set_error( STATUS_NOT_SUPPORTED );
+    return -1;
+#endif
+}
+
 /* openat() wrapper that returns a struct fd with no fd user set */
 struct fd *open_fd( struct fd *root, const char *name, struct unicode_str nt_name,
                     mode_t *mode, unsigned int access, unsigned int sharing,
@@ -2132,10 +2184,16 @@ struct fd *open_fd( struct fd *root, const char *name, struct unicode_str nt_nam
     int parent_fd = -1, lookup_root = AT_FDCWD, created = 0, dir_created = 0;
     unsigned int operation_access = 0, symlinks = 0, error;
     char *path, *last = NULL, *target = NULL;
+    int confined = !!(options & FILE_OPEN_WINE_CONFINED);
 
     assert( !sd || granted );
     if (sd) *sd = NULL;
     if (granted) memset( granted, 0, sizeof(*granted) );
+    if (confined && (!root || creator || !valid_confined_file_open( access, disposition, options )))
+    {
+        set_error( STATUS_INVALID_PARAMETER );
+        return NULL;
+    }
     if (((options & FILE_DELETE_ON_CLOSE) && !(access & DELETE)) ||
         ((options & FILE_DIRECTORY_FILE) && is_replace_file_disposition( disposition )))
     {
@@ -2169,11 +2227,20 @@ struct fd *open_fd( struct fd *root, const char *name, struct unicode_str nt_nam
 
     if (!(fd = alloc_fd_object())) return NULL;
 
-    fd->options = options;
+    fd->options = options & ~FILE_OPEN_WINE_CONFINED;
     if (!(closed_fd = mem_alloc( sizeof(*closed_fd) )))
     {
         release_object( fd );
         return NULL;
+    }
+
+    if (confined)
+    {
+        int anchor = get_unix_fd( root );
+
+        rw_mode = O_RDONLY;
+        if (anchor == -1 || (fd->unix_fd = open_confined_read( anchor, name, options )) == -1) goto error;
+        goto opened;
     }
 
     if (root)
@@ -2306,6 +2373,7 @@ resolve:
         }
     }
 
+opened:
     if (fstat( fd->unix_fd, &st ) == -1)
     {
         file_set_error();
@@ -2343,8 +2411,12 @@ resolve:
 
         if ((path = dup_fd_name( root, name )))
         {
-            fd->unix_name = realpath( path, NULL );
-            free( path );
+            if (confined) fd->unix_name = path;
+            else
+            {
+                fd->unix_name = realpath( path, NULL );
+                free( path );
+            }
         }
 
         closed_fd->unix_fd = fd->unix_fd;
@@ -2365,13 +2437,16 @@ resolve:
             unsigned int required = access | operation_access;
             int parent = parent_fd;
 #ifdef O_PATH
-            int parent_flags = fcntl( parent, F_GETFL );
-            if (parent_flags == -1)
+            if (parent != -1)
             {
-                file_set_error();
-                goto error;
+                int parent_flags = fcntl( parent, F_GETFL );
+                if (parent_flags == -1)
+                {
+                    file_set_error();
+                    goto error;
+                }
+                if (parent_flags & O_PATH) parent = -1;
             }
-            if (parent_flags & O_PATH) parent = -1;
 #endif
             /* Directory parent grants need a separate directory-open contract. */
             if (!S_ISREG(st.st_mode)) parent = -1;

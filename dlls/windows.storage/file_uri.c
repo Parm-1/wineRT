@@ -18,11 +18,11 @@
 
 #include <limits.h>
 
+#include "ntstatus.h"
 #include "private.h"
 #include "appmodel.h"
 #include "winternl.h"
-
-#undef FileAttributes /* WinRT enum collides with FILE_ATTRIBUTE_TAG_INFO. */
+#include "wine/confined_file.h"
 
 struct package_lookup
 {
@@ -149,63 +149,54 @@ static HRESULT parse_application_uri( HSTRING raw, struct package_lookup *lookup
     return decode_uri_path( path, end, &lookup->path );
 }
 
-static HRESULT check_package_handle( HANDLE handle, BOOL directory )
+static HRESULT open_package_relative( HANDLE root, const WCHAR *path, DWORD access, ULONG kind, HANDLE *out )
 {
-    FILE_ATTRIBUTE_TAG_INFO info;
+    OBJECT_ATTRIBUTES attrs;
+    IO_STATUS_BLOCK io;
+    UNICODE_STRING name;
+    SIZE_T length = wcslen( path );
+    NTSTATUS status;
+    DWORD error;
 
-    if (GetFileType( handle ) != FILE_TYPE_DISK) return E_INVALIDARG;
-    if (!GetFileInformationByHandleEx( handle, FileAttributeTagInfo, &info, sizeof(info) ))
-        return HRESULT_FROM_WIN32( GetLastError() );
-    if (info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) return HRESULT_FROM_WIN32( ERROR_CANT_ACCESS_FILE );
-    if (!!(info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != directory) return E_INVALIDARG;
-    return S_OK;
+    *out = NULL;
+    if (!length || length > USHRT_MAX / sizeof(WCHAR)) return E_INVALIDARG;
+    name.Buffer = (WCHAR *)path;
+    name.Length = name.MaximumLength = length * sizeof(WCHAR);
+    InitializeObjectAttributes( &attrs, &name, OBJ_CASE_INSENSITIVE, root, NULL );
+    status = NtOpenFile( out, access | SYNCHRONIZE | FILE_READ_ATTRIBUTES, &attrs, &io,
+                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                         FILE_OPEN_WINE_CONFINED | FILE_SYNCHRONOUS_IO_NONALERT | kind );
+    if (!status) return S_OK;
+    if (status == STATUS_REPARSE_POINT_ENCOUNTERED) return HRESULT_FROM_WIN32( ERROR_CANT_ACCESS_FILE );
+    error = RtlNtStatusToDosError( status );
+    if (error == ERROR_PATH_NOT_FOUND) error = ERROR_FILE_NOT_FOUND;
+    return HRESULT_FROM_WIN32( error );
 }
 
 HRESULT storage_file_open_package_path( HANDLE root, const WCHAR *path, DWORD access, HANDLE *out )
 {
-    HANDLE parent = root, handle = NULL;
-    const WCHAR *end, *component;
+    if (access == GENERIC_READ) access = FILE_GENERIC_READ;
+    return open_package_relative( root, path, access, FILE_NON_DIRECTORY_FILE, out );
+}
+
+static HRESULT open_package_root( const WCHAR *path, HANDLE *out )
+{
+    WCHAR drive[] = L"C:\\";
+    HANDLE anchor;
     HRESULT hr;
 
-    *out = NULL;
-    for (component = path; ; component = end + 1)
-    {
-        OBJECT_ATTRIBUTES attrs;
-        IO_STATUS_BLOCK io;
-        UNICODE_STRING name;
-        ULONG options = FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT;
-        SIZE_T length;
-        NTSTATUS status;
-
-        end = wcschr( component, '\\' );
-        length = end ? end - component : wcslen( component );
-        name.Buffer = (WCHAR *)component;
-        name.Length = name.MaximumLength = length * sizeof(WCHAR);
-        InitializeObjectAttributes( &attrs, &name, OBJ_CASE_INSENSITIVE, parent, NULL );
-        options |= end ? FILE_DIRECTORY_FILE : FILE_NON_DIRECTORY_FILE;
-        status = NtOpenFile( &handle, SYNCHRONIZE | FILE_READ_ATTRIBUTES | (end ? FILE_TRAVERSE : access),
-                             &attrs, &io, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, options );
-
-        if (parent != root) CloseHandle( parent );
-        if (status)
-        {
-            DWORD error = RtlNtStatusToDosError( status );
-
-            if (error == ERROR_PATH_NOT_FOUND) error = ERROR_FILE_NOT_FOUND;
-            return HRESULT_FROM_WIN32( error );
-        }
-        if (FAILED(hr = check_package_handle( handle, !!end )))
-        {
-            CloseHandle( handle );
-            return hr;
-        }
-        if (!end)
-        {
-            *out = handle;
-            return S_OK;
-        }
-        parent = handle;
-    }
+    if (!((path[0] >= 'A' && path[0] <= 'Z') || (path[0] >= 'a' && path[0] <= 'z')) ||
+        path[1] != ':' || path[2] != '\\' || !path[3]) return E_INVALIDARG;
+    drive[0] = path[0];
+    /* The configured DOS drive mapping is the anchor. Descend through the
+     * registered package directory and its resources only with confined opens. */
+    anchor = CreateFileW( drive, FILE_TRAVERSE | FILE_READ_ATTRIBUTES,
+                          FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+                          FILE_FLAG_BACKUP_SEMANTICS, NULL );
+    if (anchor == INVALID_HANDLE_VALUE) return HRESULT_FROM_WIN32( GetLastError() );
+    hr = open_package_relative( anchor, path + 3, FILE_TRAVERSE, FILE_DIRECTORY_FILE, out );
+    CloseHandle( anchor );
+    return hr;
 }
 
 static HRESULT get_package_path( const WCHAR *authority, WCHAR **out )
@@ -306,21 +297,14 @@ static HRESULT package_lookup_callback( IUnknown *invoker, IUnknown *param, PROP
 
     if (!called_async) return STATUS_PENDING;
     if (FAILED(hr = get_package_path( lookup->authority, &package_path ))) return hr;
-    root = CreateFileW( package_path, FILE_TRAVERSE | FILE_READ_ATTRIBUTES,
-                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
-                        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL );
-    if (root == INVALID_HANDLE_VALUE)
+    if (FAILED(hr = open_package_root( package_path, &root )))
     {
-        hr = HRESULT_FROM_WIN32( GetLastError() );
         free( package_path );
         return hr;
     }
-    if (SUCCEEDED(hr = check_package_handle( root, TRUE )))
-    {
-        hr = create_package_file( root, package_path, lookup->path, &file );
-        if (hr == HRESULT_FROM_WIN32( ERROR_FILE_NOT_FOUND ))
-            hr = try_language_qualified_file( root, package_path, lookup->path, lookup->languages, &file );
-    }
+    hr = create_package_file( root, package_path, lookup->path, &file );
+    if (hr == HRESULT_FROM_WIN32( ERROR_FILE_NOT_FOUND ))
+        hr = try_language_qualified_file( root, package_path, lookup->path, lookup->languages, &file );
     free( package_path );
     if (FAILED(hr))
     {

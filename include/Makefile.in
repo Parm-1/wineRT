@@ -1127,6 +1127,7 @@ SOURCES = \
 	wine/appx_recovery.h \
 	wine/asm.h \
 	wine/atsvc.idl \
+	wine/confined_file.h \
 	wine/condrv.h \
 	wine/dcetypes.idl \
 	wine/debug.h \
@@ -1150,6 +1151,7 @@ SOURCES = \
 	wine/mscvpdb.h \
 	wine/mssign.h \
 	wine/nsi.h \
+	wine/openat2.h \
 	wine/opengl_driver.h \
 	wine/orpc.idl \
 	wine/package_identity.h \
