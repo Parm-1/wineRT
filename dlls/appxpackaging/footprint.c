@@ -245,7 +245,7 @@ enum opc_layout
     OPC_STANDALONE_PACKAGE,
 };
 
-static HRESULT classify_members(struct appx_opc_member *parts, SIZE_T count, enum opc_layout layout, BOOL unsigned_only)
+static HRESULT classify_members(struct appx_opc_member *parts, SIZE_T count, enum opc_layout layout)
 {
     BOOL present[ARRAY_SIZE(part_roles)] = {0}, bundle = layout == OPC_BUNDLE;
     SIZE_T i;
@@ -270,14 +270,11 @@ static HRESULT classify_members(struct appx_opc_member *parts, SIZE_T count, enu
         part->bound = bundle && role != PART_PAYLOAD;
     }
 
-    if (present[PART_SIGNATURE] || present[PART_CODE_INTEGRITY])
-    {
-        if (unsigned_only || (layout == OPC_STANDALONE_PACKAGE &&
-            find_part(parts, count, part_role(PART_MANIFEST, TRUE)->name))) return E_NOTIMPL;
-    }
+    if ((present[PART_SIGNATURE] || present[PART_CODE_INTEGRITY]) && layout == OPC_STANDALONE_PACKAGE &&
+        find_part(parts, count, part_role(PART_MANIFEST, TRUE)->name)) return E_NOTIMPL;
     if (!present[PART_CONTENT_TYPES] && layout == OPC_STANDALONE_PACKAGE) return OPC_E_MISSING_CONTENT_TYPES;
     if (!present[PART_CONTENT_TYPES] || !present[PART_MANIFEST] || !present[PART_BLOCK_MAP] ||
-        (layout != OPC_CHILD_PACKAGE && present[PART_CODE_INTEGRITY] && !present[PART_SIGNATURE]))
+        (present[PART_CODE_INTEGRITY] && !present[PART_SIGNATURE]))
         return APPX_E_MISSING_REQUIRED_FILE;
 
     for (i = 0; i < count; ++i)
@@ -294,16 +291,6 @@ static HRESULT classify_members(struct appx_opc_member *parts, SIZE_T count, enu
         }
     }
     return S_OK;
-}
-
-HRESULT appx_bundle_classify_members(struct appx_opc_member *parts, SIZE_T count)
-{
-    return classify_members(parts, count, OPC_BUNDLE, FALSE);
-}
-
-HRESULT appx_bundle_classify_unsigned_members(struct appx_opc_member *parts, SIZE_T count)
-{
-    return classify_members(parts, count, OPC_BUNDLE, TRUE);
 }
 
 static BOOL valid_extension(const WCHAR *extension)
@@ -507,7 +494,7 @@ static void free_inventory(struct appx_opc_member *parts, size_t count)
     free(parts);
 }
 
-static HRESULT capture_inventory(const struct appx_archive *archive, enum opc_layout layout, BOOL unsigned_only,
+static HRESULT capture_inventory(const struct appx_archive *archive, enum opc_layout layout,
                                  struct appx_opc_member **out)
 {
     struct appx_opc_member *parts;
@@ -520,7 +507,7 @@ static HRESULT capture_inventory(const struct appx_archive *archive, enum opc_la
     for (i = 0; i < archive->count; ++i)
         if (FAILED(hr = appx_archive_get_member_name(archive, i, &parts[i].name))) break;
     if (i == archive->count)
-        hr = classify_members(parts, archive->count, layout, unsigned_only);
+        hr = classify_members(parts, archive->count, layout);
     if (FAILED(hr)) free_inventory(parts, archive->count);
     else *out = parts;
     return hr;
@@ -591,7 +578,7 @@ HRESULT appx_archive_check_bundle_parts(const struct appx_archive *archive, cons
     struct appx_opc_member *parts;
     HRESULT hr;
 
-    if (FAILED(hr = capture_inventory(archive, OPC_BUNDLE, FALSE, &parts))) return hr;
+    if (FAILED(hr = capture_inventory(archive, OPC_BUNDLE, &parts))) return hr;
     hr = check_bundle_parts(archive, parts, manifest, types_xml, types_length, 0, FALSE, NULL);
     free_inventory(parts, archive->count);
     return hr;
@@ -1011,7 +998,7 @@ static HRESULT check_child_file(IXmlReader *reader, BCRYPT_ALG_HANDLE alg, const
 }
 
 static HRESULT check_child_block_map(IXmlReader *reader, const struct appx_archive *child,
-                                     struct appx_opc_member *parts, BOOL standalone)
+                                     struct appx_opc_member *parts, BOOL allow_file_hash)
 {
     static const HRESULT invalid = APPX_E_INVALID_BLOCKMAP;
     BCRYPT_ALG_HANDLE alg;
@@ -1022,10 +1009,7 @@ static HRESULT check_child_block_map(IXmlReader *reader, const struct appx_archi
     HRESULT hr;
     NTSTATUS status;
 
-    if (!standalone)
-        for (i = 0; i < child->count; ++i)
-            if (parts[i].role == PART_SIGNATURE || parts[i].role == PART_CODE_INTEGRITY) return E_NOTIMPL;
-    if (FAILED(hr = read_block_map_root(reader, standalone ? &file_hash : NULL))) return hr;
+    if (FAILED(hr = read_block_map_root(reader, allow_file_hash ? &file_hash : NULL))) return hr;
     if ((status = BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, NULL, 0)))
         return appx_block_crypto_failure(status);
     if (!(seen = calloc(child->count, sizeof(*seen))) || !(buffer = malloc(APPX_BLOCK_SIZE + 1)))
@@ -1061,7 +1045,7 @@ done:
 }
 
 static HRESULT validate_package_block_map(const struct appx_archive *child, struct appx_opc_member *parts,
-                                          UINT limit, BOOL standalone)
+                                          UINT limit, BOOL allow_file_hash)
 {
     IXmlReader *reader;
     BYTE *map;
@@ -1071,7 +1055,7 @@ static HRESULT validate_package_block_map(const struct appx_archive *child, stru
     if (FAILED(hr = appx_archive_read_package_part(child, PART_BLOCK_MAP, limit, &map, &length, NULL))) return hr;
     if (SUCCEEDED(hr = create_reader(map, length, &reader)))
     {
-        hr = check_child_block_map(reader, child, parts, standalone);
+        hr = check_child_block_map(reader, child, parts, allow_file_hash);
         IXmlReader_Release(reader);
     }
     free(map);
@@ -1086,31 +1070,14 @@ static HRESULT check_package_parts(const struct appx_archive *archive, UINT limi
     SIZE_T length;
     HRESULT hr;
 
-    if (FAILED(hr = capture_inventory(archive, layout, FALSE, &parts))) return hr;
+    if (FAILED(hr = capture_inventory(archive, layout, &parts))) return hr;
     if (SUCCEEDED(hr = appx_archive_read_package_part(archive, PART_CONTENT_TYPES, limit, &types, &length, NULL)) &&
         SUCCEEDED(hr = resolve_part_types(parts, archive->count, FALSE, types, length, TRUE)))
-        hr = validate_package_block_map(archive, parts, limit, layout == OPC_STANDALONE_PACKAGE);
+        hr = validate_package_block_map(archive, parts, limit, layout == OPC_STANDALONE_PACKAGE ||
+                                        find_part(parts, archive->count, part_role(PART_SIGNATURE, FALSE)->name));
     free(types);
     if (SUCCEEDED(hr)) *out = parts;
     else free_inventory(parts, archive->count);
-    return hr;
-}
-
-static HRESULT visit_child_parts(const struct appx_archive *parent, const WCHAR *name,
-                                 const struct appx_archive_range *range, UINT limit,
-                                 appx_child_parts_callback callback, void *context)
-{
-    struct appx_opc_member *parts;
-    struct appx_archive child;
-    HRESULT hr;
-
-    if (FAILED(hr = appx_archive_open_child(parent, name, range, &child))) return hr;
-    if (SUCCEEDED(hr = check_package_parts(&child, limit, OPC_CHILD_PACKAGE, &parts)))
-    {
-        if (callback) hr = callback(&child, parts, context);
-        free_inventory(parts, child.count);
-    }
-    appx_archive_close(&child);
     return hr;
 }
 
@@ -1337,6 +1304,47 @@ static HRESULT check_signature_format(const struct appx_file_data *signature)
     return hr;
 }
 
+static HRESULT read_signature_footprint(const struct appx_archive *archive, struct appx_opc_member *parts,
+                                        UINT limit, struct appx_file_data *signature)
+{
+    struct appx_opc_member *part = find_part(parts, archive->count, part_role(PART_SIGNATURE, FALSE)->name);
+    HRESULT hr;
+
+    if (!part) return S_OK;
+    if (FAILED(hr = read_package_footprint(archive, parts, part, limit, signature))) return hr;
+    return check_signature_format(signature);
+}
+
+static HRESULT check_child_signature(const struct appx_archive *archive, struct appx_opc_member *parts,
+                                     UINT limit)
+{
+    struct appx_file_data signature = {0};
+    BYTE *data;
+    SIZE_T size;
+    HRESULT hr;
+
+    if (!find_part(parts, archive->count, part_role(PART_SIGNATURE, FALSE)->name)) return S_OK;
+    if (FAILED(hr = appx_archive_read_package_part(archive, PART_SIGNATURE, limit, &data, &size, NULL))) return hr;
+    signature.data = data;
+    signature.size = size;
+    hr = check_signature_format(&signature);
+    free(data);
+    return hr;
+}
+
+static HRESULT check_code_integrity_footprint(const struct appx_archive *archive,
+                                              struct appx_opc_member *parts, UINT limit)
+{
+    BYTE *data;
+    SIZE_T size;
+    HRESULT hr;
+
+    if (!find_part(parts, archive->count, part_role(PART_CODE_INTEGRITY, FALSE)->name)) return S_OK;
+    if (FAILED(hr = appx_archive_read_package_part(archive, PART_CODE_INTEGRITY, limit, &data, &size, NULL))) return hr;
+    free(data);
+    return S_OK;
+}
+
 void appx_package_view_clear(struct appx_package_view *view)
 {
     free(view->manifest.media_type);
@@ -1348,7 +1356,7 @@ void appx_package_view_clear(struct appx_package_view *view)
 HRESULT appx_archive_get_package_footprints(const struct appx_archive *archive, UINT limit,
                                             struct appx_package_view *out)
 {
-    struct appx_opc_member *parts, *part, *signature;
+    struct appx_opc_member *parts, *part;
     struct appx_package_view view = {0};
     IXmlReader *reader;
     BYTE *code_integrity;
@@ -1363,10 +1371,7 @@ HRESULT appx_archive_get_package_footprints(const struct appx_archive *archive, 
         hr = check_package_manifest(reader);
         IXmlReader_Release(reader);
     }
-    signature = find_part(parts, archive->count, part_role(PART_SIGNATURE, FALSE)->name);
-    if (SUCCEEDED(hr) && signature && SUCCEEDED(hr = read_package_footprint(archive, parts, signature, limit,
-                                                                          &view.signature)))
-        hr = check_signature_format(&view.signature);
+    if (SUCCEEDED(hr)) hr = read_signature_footprint(archive, parts, limit, &view.signature);
     if (SUCCEEDED(hr) && find_part(parts, archive->count, part_role(PART_CODE_INTEGRITY, FALSE)->name))
     {
         if (SUCCEEDED(hr = appx_archive_read_package_part(archive, PART_CODE_INTEGRITY, limit,
@@ -1379,6 +1384,26 @@ HRESULT appx_archive_get_package_footprints(const struct appx_archive *archive, 
     free_inventory(parts, archive->count);
     if (FAILED(hr)) appx_package_view_clear(&view);
     else *out = view;
+    return hr;
+}
+
+static HRESULT visit_child_parts(const struct appx_archive *parent, const WCHAR *name,
+                                 const struct appx_archive_range *range, UINT limit,
+                                 appx_child_parts_callback callback, void *context)
+{
+    struct appx_opc_member *parts;
+    struct appx_archive child;
+    HRESULT hr;
+
+    if (FAILED(hr = appx_archive_open_child(parent, name, range, &child))) return hr;
+    if (SUCCEEDED(hr = check_package_parts(&child, limit, OPC_CHILD_PACKAGE, &parts)))
+    {
+        if (SUCCEEDED(hr = check_child_signature(&child, parts, limit)) &&
+            SUCCEEDED(hr = check_code_integrity_footprint(&child, parts, limit)) && callback)
+            hr = callback(&child, parts, context);
+        free_inventory(parts, child.count);
+    }
+    appx_archive_close(&child);
     return hr;
 }
 
@@ -1421,6 +1446,8 @@ void appx_bundle_view_clear(struct appx_bundle_view *view)
     free(view->payloads);
     free(view->manifest_file.media_type);
     free(view->block_map_file.media_type);
+    free(view->signature_file.media_type);
+    free((void *)view->signature_file.data);
     if (view->manifest) IAppxBundleManifestReader_Release(view->manifest);
     if (view->block_map) IAppxBlockMapReader_Release(view->block_map);
 }
@@ -1443,7 +1470,7 @@ static HRESULT validate_bundle(const struct appx_archive *archive, UINT limit,
 
     *manifest = NULL;
     if (block_map) *block_map = NULL;
-    if (FAILED(hr = capture_inventory(archive, OPC_BUNDLE, !!public_view, &parts))) return hr;
+    if (FAILED(hr = capture_inventory(archive, OPC_BUNDLE, &parts))) return hr;
     if (FAILED(hr = appx_archive_read_bundle_part(archive, APPX_BUNDLE_CONTENT_TYPES, limit, &types, &types_length)) ||
         FAILED(hr = appx_archive_read_bundle_part(archive, APPX_BUNDLE_BLOCK_MAP, limit, &map, &map_length)))
         goto done;
@@ -1486,6 +1513,9 @@ static HRESULT validate_bundle(const struct appx_archive *archive, UINT limit,
 
     bundle = CONTAINING_RECORD(snapshot, struct bundle_manifest, IAppxBundleManifestReader_iface);
     hr = check_bundle_parts(archive, parts, bundle, types, types_length, limit, TRUE, public_view ? &view : NULL);
+    if (SUCCEEDED(hr) && public_view &&
+        SUCCEEDED(hr = read_signature_footprint(archive, parts, limit, &view.signature_file)))
+        hr = check_code_integrity_footprint(archive, parts, limit);
     if (SUCCEEDED(hr) && block_map)
     {
         verified.xml = map;

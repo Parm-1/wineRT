@@ -20,6 +20,96 @@ static const char example[] =
     "<b:Identity Name='Demo.App' Publisher='CN=Expected-Signer' Version='2.5.0.0'/>"
     "</b:Bundle>";
 
+static BYTE *read_fixture(const WCHAR *path, DWORD *length)
+{
+    LARGE_INTEGER size;
+    HANDLE file;
+    BYTE *data = NULL;
+
+    file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (file == INVALID_HANDLE_VALUE) return NULL;
+    if (GetFileSizeEx(file, &size) && size.QuadPart > 0 && size.QuadPart <= 1024 * 1024 &&
+        (data = malloc(size.QuadPart)))
+    {
+        if (!ReadFile(file, data, size.QuadPart, length, NULL) || *length != size.QuadPart)
+        {
+            free(data);
+            data = NULL;
+        }
+    }
+    CloseHandle(file);
+    return data;
+}
+
+static IAppxBundleReader *create_fixture_reader(IAppxBundleFactory *factory, const WCHAR *path)
+{
+    IAppxBundleReader *reader = NULL;
+    IStream *stream;
+    BYTE *data;
+    DWORD size;
+    HRESULT hr;
+
+    if (!(data = read_fixture(path, &size))) return NULL;
+    stream = SHCreateMemStream(data, size);
+    ok(!!stream, "Could not create %s input stream.\n", wine_dbgstr_w(path));
+    if (stream)
+    {
+        hr = IAppxBundleFactory_CreateBundleReader(factory, stream, &reader);
+        ok(hr == S_OK, "Could not read %s, hr %#lx.\n", wine_dbgstr_w(path), hr);
+        IStream_Release(stream);
+    }
+    free(data);
+    return reader;
+}
+
+static void test_signature_footprint(IAppxBundleFactory *factory)
+{
+    IAppxFile *file = (void *)0xdeadbeef;
+    IAppxBundleReader *reader;
+    IStream *stream;
+    BYTE header[4];
+    WCHAR *name = NULL;
+    ULONG count;
+    HRESULT hr;
+
+    if (!(reader = create_fixture_reader(factory, L"signed-bundle.msixbundle")))
+    {
+        win_skip("Supply the owned signed-bundle.msixbundle beside the test working directory.\n");
+        return;
+    }
+    hr = IAppxBundleReader_GetFootprintFile(reader, APPX_BUNDLE_FOOTPRINT_FILE_TYPE_SIGNATURE, &file);
+    ok(hr == S_OK && !!file, "Signed signature footprint returned %#lx, %p.\n", hr, file);
+    if (SUCCEEDED(hr))
+    {
+        hr = IAppxFile_GetName(file, &name);
+        ok(hr == S_OK && !lstrcmpW(name, L"AppxSignature.p7x"), "Signature name %s, hr %#lx.\n",
+           wine_dbgstr_w(name), hr);
+        CoTaskMemFree(name);
+        hr = IAppxFile_GetStream(file, &stream);
+        ok(hr == S_OK, "Signature stream returned %#lx.\n", hr);
+        if (SUCCEEDED(hr))
+        {
+            hr = IStream_Read(stream, header, sizeof(header), &count);
+            ok(hr == S_OK && count == sizeof(header) && !memcmp(header, "PKCX", sizeof(header)),
+               "Signature framing returned %#lx and %lu bytes.\n", hr, count);
+            IStream_Release(stream);
+        }
+        IAppxFile_Release(file);
+    }
+    IAppxBundleReader_Release(reader);
+
+    if (!(reader = create_fixture_reader(factory, L"unsigned-bundle.msixbundle")))
+    {
+        win_skip("Supply the Windows-compared unsigned-bundle.msixbundle beside the test working directory.\n");
+        return;
+    }
+    file = (void *)0xdeadbeef;
+    hr = IAppxBundleReader_GetFootprintFile(reader, APPX_BUNDLE_FOOTPRINT_FILE_TYPE_SIGNATURE, &file);
+    ok(hr == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) && file == (void *)0xdeadbeef,
+       "Unsigned signature footprint returned %#lx, %p.\n", hr, file);
+    IAppxBundleReader_Release(reader);
+}
+
 static void test_metadata(IAppxBundleFactory *factory)
 {
     IAppxBundleManifestPackageInfoEnumerator *packages, *other_packages;
@@ -245,6 +335,7 @@ START_TEST(bundle)
     {
         test_metadata(factory);
         test_invalid_manifests(factory);
+        test_signature_footprint(factory);
         IAppxBundleFactory_Release(factory);
     }
     CoUninitialize();

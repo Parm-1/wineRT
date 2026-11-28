@@ -137,6 +137,8 @@ static HRESULT WINAPI reader_GetFootprintFile(IAppxBundleReader *iface, APPX_BUN
     struct bundle_reader *bundle = impl_from_IAppxBundleReader(iface);
 
     if (!out) return E_POINTER;
+    if (type == APPX_BUNDLE_FOOTPRINT_FILE_TYPE_SIGNATURE && !bundle->view.signature_file.data)
+        return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
     *out = NULL;
     switch (type)
     {
@@ -145,7 +147,7 @@ static HRESULT WINAPI reader_GetFootprintFile(IAppxBundleReader *iface, APPX_BUN
     case APPX_BUNDLE_FOOTPRINT_FILE_TYPE_BLOCKMAP:
         return bundle_file_create(bundle, &bundle->view.block_map_file, out);
     case APPX_BUNDLE_FOOTPRINT_FILE_TYPE_SIGNATURE:
-        return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
+        return bundle_file_create(bundle, &bundle->view.signature_file, out);
     default:
         return E_INVALIDARG;
     }
