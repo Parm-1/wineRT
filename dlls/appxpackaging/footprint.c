@@ -448,6 +448,16 @@ static HRESULT visit_child_parts(const struct appx_archive *parent, const WCHAR 
                                  const struct appx_archive_range *range, UINT limit,
                                  appx_child_parts_callback callback, void *context);
 
+struct child_binding_context
+{
+    const struct bundle_manifest *manifest;
+    const struct bundle_package *package;
+    UINT limit;
+};
+
+static HRESULT bind_child_identity(const struct appx_archive *child,
+                                   const struct child_binding_context *binding);
+
 static HRESULT bind_packages(const struct appx_archive *archive, struct appx_opc_member *parts,
                              const struct bundle_manifest *manifest, UINT limit, BOOL verify_children,
                              struct appx_bundle_view *view)
@@ -935,11 +945,12 @@ static HRESULT check_block_map(IXmlReader *reader, struct block_stream *stream)
     static const HRESULT invalid = APPX_E_INVALID_BLOCKMAP;
     struct outer_block_map *map = stream->map;
     BCRYPT_ALG_HANDLE alg;
+    BOOL file_hash;
     XmlNodeType node;
     NTSTATUS status;
     HRESULT hr;
 
-    if (FAILED(hr = read_block_map_root(reader, NULL))) return hr;
+    if (FAILED(hr = read_block_map_root(reader, &file_hash))) return hr;
     if (map) map->hash_method = sha256_uri;
     if ((hr = next_node(reader, &node, invalid)) != S_OK) return FAILED(hr) ? hr : invalid;
     if (node != XmlNodeType_Element || !element_is(reader, block_map_ns, L"File")) return invalid;
@@ -1081,8 +1092,35 @@ static HRESULT check_package_parts(const struct appx_archive *archive, UINT limi
     return hr;
 }
 
-static BOOL valid_package_version(const WCHAR *text)
+enum package_identity_architecture
 {
+    PACKAGE_IDENTITY_X86,
+    PACKAGE_IDENTITY_X64,
+    PACKAGE_IDENTITY_ARM,
+    PACKAGE_IDENTITY_ARM64,
+    PACKAGE_IDENTITY_X86A64,
+    PACKAGE_IDENTITY_NEUTRAL,
+};
+
+struct package_identity
+{
+    WCHAR *name, *publisher, *resource_id;
+    PACKAGE_VERSION version;
+    enum package_identity_architecture architecture;
+    BOOL resource_package;
+};
+
+static void clear_package_identity(struct package_identity *identity)
+{
+    free(identity->name);
+    free(identity->publisher);
+    free(identity->resource_id);
+    *identity = (struct package_identity){0};
+}
+
+static BOOL parse_package_version(const WCHAR *text, PACKAGE_VERSION *version)
+{
+    UINT64 result = 0;
     unsigned int i, value;
 
     for (i = 0; i < 4; ++i)
@@ -1095,18 +1133,22 @@ static BOOL valid_package_version(const WCHAR *text)
             value = value * 10 + *text++ - '0';
             if (value > UINT16_MAX) return FALSE;
         } while (*text >= '0' && *text <= '9');
+        result = (result << 16) | value;
         if (i != 3 && *text++ != '.') return FALSE;
     }
-    return !*text;
+    if (*text) return FALSE;
+    version->Version = result;
+    return TRUE;
 }
 
-static HRESULT check_package_identity(IXmlReader *reader)
+static HRESULT check_package_identity(IXmlReader *reader, struct package_identity *identity)
 {
     static const WCHAR *const architectures[] = {L"x86", L"x64", L"arm", L"arm64", L"x86a64", L"neutral"};
     static const HRESULT invalid = APPX_E_INVALID_MANIFEST;
     struct xml_attribute attrs[] = {{L"Name"}, {L"Publisher"}, {L"Version"},
                                     {.name = L"ProcessorArchitecture", .optional = TRUE},
                                     {.name = L"ResourceId", .optional = TRUE}};
+    PACKAGE_VERSION version;
     const WCHAR *architecture;
     DWORD publisher_size;
     unsigned int i;
@@ -1114,12 +1156,13 @@ static HRESULT check_package_identity(IXmlReader *reader)
 
     if (SUCCEEDED(hr = read_attributes(reader, attrs, ARRAY_SIZE(attrs), invalid)))
     {
-        architecture = attrs[3].value;
+        architecture = attrs[3].value ? attrs[3].value : L"neutral";
         for (i = 0; architecture && i < ARRAY_SIZE(architectures); ++i)
             if (!wcscmp(architecture, architectures[i])) break;
 
         if (!wine_package_valid_string(attrs[0].value, PACKAGE_NAME_MIN_LENGTH, PACKAGE_NAME_MAX_LENGTH) ||
-            wcslen(attrs[1].value) > PACKAGE_PUBLISHER_MAX_LENGTH || !valid_package_version(attrs[2].value) ||
+            wcslen(attrs[1].value) > PACKAGE_PUBLISHER_MAX_LENGTH ||
+            !parse_package_version(attrs[2].value, &version) ||
             i == ARRAY_SIZE(architectures) ||
             (attrs[4].value && !wine_package_valid_string(attrs[4].value, 1, PACKAGE_RESOURCEID_MAX_LENGTH)))
             hr = invalid;
@@ -1127,8 +1170,18 @@ static HRESULT check_package_identity(IXmlReader *reader)
                                &publisher_size, NULL))
             hr = GetLastError() == ERROR_OUTOFMEMORY ? E_OUTOFMEMORY : invalid;
     }
+    if (SUCCEEDED(hr)) hr = close_leaf(reader, invalid);
+    if (SUCCEEDED(hr) && identity)
+    {
+        identity->name = attrs[0].value;
+        identity->publisher = attrs[1].value;
+        identity->version = version;
+        identity->architecture = i;
+        identity->resource_id = attrs[4].value;
+        attrs[0].value = attrs[1].value = attrs[4].value = NULL;
+    }
     free_attributes(attrs, ARRAY_SIZE(attrs));
-    return FAILED(hr) ? hr : close_leaf(reader, invalid);
+    return hr;
 }
 
 static const WCHAR package_manifest_ns[] = L"http://schemas.microsoft.com/appx/manifest/foundation/windows10";
@@ -1157,6 +1210,124 @@ static HRESULT check_required_group(IXmlReader *reader, const WCHAR *const *requ
         if (node == XmlNodeType_Element && !IXmlReader_IsEmptyElement(reader)) ++depth;
     }
     return FAILED(hr) ? hr : invalid;
+}
+
+static BOOL xml_space(WCHAR ch)
+{
+    return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n';
+}
+
+static HRESULT read_boolean_leaf(IXmlReader *reader, BOOL *value)
+{
+    static const HRESULT invalid = APPX_E_INVALID_MANIFEST;
+    WCHAR text[6] = {0};
+    BOOL trailing = FALSE;
+    const WCHAR *part;
+    UINT length, i, count = 0;
+    XmlNodeType node;
+    HRESULT hr;
+
+    if (IXmlReader_IsEmptyElement(reader)) return invalid;
+    while ((hr = IXmlReader_Read(reader, &node)) == S_OK)
+    {
+        if (node == XmlNodeType_EndElement)
+        {
+            if (!count) return invalid;
+            if (!wcscmp(text, L"true") || !wcscmp(text, L"1")) *value = TRUE;
+            else if (!wcscmp(text, L"false") || !wcscmp(text, L"0")) *value = FALSE;
+            else return invalid;
+            return S_OK;
+        }
+        if (node == XmlNodeType_Comment || node == XmlNodeType_ProcessingInstruction) continue;
+        if (node != XmlNodeType_Text && node != XmlNodeType_CDATA && node != XmlNodeType_Whitespace)
+            return invalid;
+        if (FAILED(hr = IXmlReader_GetValue(reader, &part, &length))) return hr;
+        for (i = 0; i < length; ++i)
+        {
+            if (xml_space(part[i]))
+            {
+                if (count) trailing = TRUE;
+                continue;
+            }
+            if (trailing || count == ARRAY_SIZE(text) - 1) return invalid;
+            text[count++] = part[i];
+        }
+    }
+    return FAILED(hr) && hr != E_OUTOFMEMORY ? invalid : hr == S_FALSE ? invalid : hr;
+}
+
+static HRESULT read_child_properties_role(IXmlReader *reader, BOOL *resource_package)
+{
+    static const HRESULT invalid = APPX_E_INVALID_MANIFEST;
+    unsigned int depth = 1;
+    BOOL seen = FALSE, value;
+    XmlNodeType node;
+    HRESULT hr;
+
+    if (IXmlReader_IsEmptyElement(reader)) return S_OK;
+    while ((hr = next_node(reader, &node, invalid)) == S_OK)
+    {
+        if (node == XmlNodeType_EndElement)
+        {
+            if (!--depth) return S_OK;
+            continue;
+        }
+        if (depth == 1 && node == XmlNodeType_Element &&
+            element_is(reader, package_manifest_ns, L"ResourcePackage"))
+        {
+            if (seen || FAILED(hr = read_attributes(reader, NULL, 0, invalid)) ||
+                FAILED(hr = read_boolean_leaf(reader, &value))) return FAILED(hr) ? hr : invalid;
+            seen = TRUE;
+            *resource_package = value;
+            continue;
+        }
+        if (node == XmlNodeType_Element && !IXmlReader_IsEmptyElement(reader)) ++depth;
+    }
+    return FAILED(hr) ? hr : invalid;
+}
+
+static HRESULT read_child_identity(IXmlReader *reader, struct package_identity *identity)
+{
+    static const HRESULT invalid = APPX_E_INVALID_MANIFEST;
+    BOOL identity_seen = FALSE, properties_seen = FALSE;
+    unsigned int depth = 1;
+    XmlNodeType node;
+    HRESULT hr;
+
+    if ((hr = next_node(reader, &node, invalid)) != S_OK) return FAILED(hr) ? hr : invalid;
+    if (node != XmlNodeType_Element || !element_is(reader, package_manifest_ns, L"Package") ||
+        IXmlReader_IsEmptyElement(reader)) return invalid;
+    while ((hr = next_node(reader, &node, invalid)) == S_OK)
+    {
+        if (node == XmlNodeType_EndElement)
+        {
+            if (!--depth) break;
+            continue;
+        }
+        if (depth == 1 && node == XmlNodeType_Element)
+        {
+            if (element_is(reader, package_manifest_ns, L"Identity"))
+            {
+                if (identity_seen) return invalid;
+                identity_seen = TRUE;
+                if (FAILED(hr = check_package_identity(reader, identity))) return hr;
+                continue;
+            }
+            if (element_is(reader, package_manifest_ns, L"Properties"))
+            {
+                if (properties_seen) return invalid;
+                properties_seen = TRUE;
+                if (FAILED(hr = read_child_properties_role(reader, &identity->resource_package))) return hr;
+                continue;
+            }
+        }
+        if (node == XmlNodeType_Element && !IXmlReader_IsEmptyElement(reader)) ++depth;
+    }
+    if (FAILED(hr)) return hr;
+    if (hr != S_OK || !identity_seen || !element_is(reader, package_manifest_ns, L"Package")) return invalid;
+    hr = next_node(reader, &node, invalid);
+    if (FAILED(hr)) return hr;
+    return hr == S_FALSE ? S_OK : invalid;
 }
 
 static BOOL valid_phone_identity_guid(const WCHAR *value)
@@ -1226,7 +1397,7 @@ static HRESULT check_package_manifest(IXmlReader *reader)
             switch (section)
             {
             case IDENTITY:
-                if (FAILED(hr = check_package_identity(reader))) return hr;
+                if (FAILED(hr = check_package_identity(reader, NULL))) return hr;
                 continue;
             case PHONE_IDENTITY:
                 if (FAILED(hr = check_phone_identity(reader))) return hr;
@@ -1385,6 +1556,81 @@ HRESULT appx_archive_get_package_footprints(const struct appx_archive *archive, 
     if (FAILED(hr)) appx_package_view_clear(&view);
     else *out = view;
     return hr;
+}
+
+static BOOL package_architecture_matches(enum package_identity_architecture child,
+                                         APPX_PACKAGE_ARCHITECTURE outer)
+{
+    switch (child)
+    {
+    case PACKAGE_IDENTITY_X86: return outer == APPX_PACKAGE_ARCHITECTURE_X86;
+    case PACKAGE_IDENTITY_X64: return outer == APPX_PACKAGE_ARCHITECTURE_X64;
+    case PACKAGE_IDENTITY_ARM: return outer == APPX_PACKAGE_ARCHITECTURE_ARM;
+    case PACKAGE_IDENTITY_ARM64: return outer == APPX_PACKAGE_ARCHITECTURE_ARM64;
+    case PACKAGE_IDENTITY_NEUTRAL: return outer == APPX_PACKAGE_ARCHITECTURE_NEUTRAL;
+    case PACKAGE_IDENTITY_X86A64: return FALSE;
+    }
+    return FALSE;
+}
+
+static HRESULT bind_child_identity(const struct appx_archive *child,
+                                   const struct child_binding_context *binding)
+{
+    const struct bundle_manifest *manifest = binding->manifest;
+    const struct bundle_package *package = binding->package;
+    const WCHAR *child_resource, *outer_resource;
+    struct package_identity identity = {0};
+    APPX_BUNDLE_PAYLOAD_PACKAGE_TYPE type;
+    BYTE *xml = NULL;
+    SIZE_T length;
+    IXmlReader *reader;
+    HRESULT hr;
+
+    if (FAILED(hr = appx_archive_read_package_part(child, PART_MANIFEST, binding->limit,
+                                                   &xml, &length, NULL))) goto done;
+    if (FAILED(hr = create_reader(xml, length, &reader))) goto done;
+    hr = read_child_identity(reader, &identity);
+    IXmlReader_Release(reader);
+    if (FAILED(hr)) goto done;
+
+    child_resource = identity.resource_id ? identity.resource_id : L"";
+    outer_resource = package->resource_id ? package->resource_id : L"";
+    type = identity.resource_package ? APPX_BUNDLE_PAYLOAD_PACKAGE_TYPE_RESOURCE
+                                     : APPX_BUNDLE_PAYLOAD_PACKAGE_TYPE_APPLICATION;
+    if (wcscmp(identity.name, manifest->name) || wcscmp(identity.publisher, manifest->publisher) ||
+        identity.version.Version != package->version.Version ||
+        !package_architecture_matches(identity.architecture, package->architecture) ||
+        wcscmp(child_resource, outer_resource) || type != package->type)
+        hr = APPX_E_INVALID_PACKAGING_LAYOUT;
+
+done:
+    clear_package_identity(&identity);
+    free(xml);
+    return hr;
+}
+
+HRESULT appx_archive_bind_bundle_identities(const struct appx_archive *archive,
+                                            IAppxBundleManifestReader *reader, UINT limit)
+{
+    const struct bundle_manifest *manifest;
+    ULONG i;
+
+    if (!archive || !reader) return E_INVALIDARG;
+    manifest = CONTAINING_RECORD(reader, struct bundle_manifest, IAppxBundleManifestReader_iface);
+    for (i = 0; i < manifest->package_count; ++i)
+    {
+        const struct bundle_package *package = manifest->packages + i;
+        struct child_binding_context context = {manifest, package, limit};
+        struct appx_archive_range range = {package->offset, package->size};
+        struct appx_archive child;
+        HRESULT hr;
+
+        if (FAILED(hr = appx_archive_open_child(archive, package->filename, &range, &child))) return hr;
+        hr = bind_child_identity(&child, &context);
+        appx_archive_close(&child);
+        if (FAILED(hr)) return hr;
+    }
+    return S_OK;
 }
 
 static HRESULT visit_child_parts(const struct appx_archive *parent, const WCHAR *name,
