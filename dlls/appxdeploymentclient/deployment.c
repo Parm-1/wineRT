@@ -2081,6 +2081,59 @@ static HRESULT find_unique_certificate_extension( PCCERT_CONTEXT cert, const cha
     return S_OK;
 }
 
+static HRESULT read_der_value( const BYTE *encoded, DWORD size, BYTE tag, const BYTE **value,
+                               DWORD *value_size, DWORD *consumed )
+{
+    DWORD header = 2, length, count, i;
+
+    *value = NULL;
+    *value_size = *consumed = 0;
+    if (!encoded || size < 2 || encoded[0] != tag) return CRYPT_E_ASN1_CORRUPT;
+    length = encoded[1];
+    if (length & 0x80)
+    {
+        count = length & 0x7f;
+        if (!count || count > sizeof(DWORD) || size < header + count || !encoded[2])
+            return CRYPT_E_ASN1_CORRUPT;
+        length = 0;
+        for (i = 0; i < count; ++i) length = (length << 8) | encoded[header + i];
+        if (length < 0x80) return CRYPT_E_ASN1_CORRUPT;
+        header += count;
+    }
+    if (length > size - header) return CRYPT_E_ASN1_CORRUPT;
+    *value = encoded + header;
+    *value_size = length;
+    *consumed = header + length;
+    return S_OK;
+}
+
+static HRESULT validate_eku_der( const CRYPT_DATA_BLOB *encoded )
+{
+    const BYTE *sequence, *oid;
+    DWORD sequence_size, oid_size, consumed, offset = 0, i;
+    BOOL component_start;
+    HRESULT hr;
+
+    if (FAILED(hr = read_der_value( encoded->pbData, encoded->cbData, 0x30, &sequence,
+                                    &sequence_size, &consumed )) || consumed != encoded->cbData)
+        return FAILED(hr) ? hr : CRYPT_E_ASN1_CORRUPT;
+    while (offset < sequence_size)
+    {
+        if (FAILED(hr = read_der_value( sequence + offset, sequence_size - offset, 0x06,
+                                        &oid, &oid_size, &consumed ))) return hr;
+        if (!oid_size) return CRYPT_E_ASN1_CORRUPT;
+        component_start = TRUE;
+        for (i = 0; i < oid_size; ++i)
+        {
+            if (component_start && oid[i] == 0x80) return CRYPT_E_ASN1_CORRUPT;
+            component_start = !(oid[i] & 0x80);
+        }
+        if (!component_start) return CRYPT_E_ASN1_CORRUPT;
+        offset += consumed;
+    }
+    return offset == sequence_size ? S_OK : CRYPT_E_ASN1_CORRUPT;
+}
+
 static HRESULT check_certificate_eku( PCCERT_CONTEXT cert, const char *required_usage, BOOL leaf,
                                       BOOL *lifetime_signing )
 {
@@ -2094,6 +2147,7 @@ static HRESULT check_certificate_eku( PCCERT_CONTEXT cert, const char *required_
     if (lifetime_signing) *lifetime_signing = FALSE;
     if (FAILED(hr = find_unique_certificate_extension( cert, szOID_ENHANCED_KEY_USAGE, &extension ))) return hr;
     if (!extension) return leaf ? CERT_E_WRONG_USAGE : S_OK;
+    if (FAILED(hr = validate_eku_der( &extension->Value ))) return hr;
     SetLastError( ERROR_SUCCESS );
     if (!CryptDecodeObjectEx( X509_ASN_ENCODING, X509_ENHANCED_KEY_USAGE, extension->Value.pbData,
                               extension->Value.cbData, CRYPT_DECODE_ALLOC_FLAG, NULL, &usage, &size ))
@@ -2129,22 +2183,37 @@ done:
     return hr;
 }
 
+static HRESULT check_certificate_key_usage( PCCERT_CONTEXT cert, BYTE required_usage, BOOL required )
+{
+    const BYTE *encoded, *usage;
+    PCERT_EXTENSION extension;
+    DWORD encoded_size, consumed, unused, usage_size, trailing = 0;
+    HRESULT hr;
+
+    if (FAILED(hr = find_unique_certificate_extension( cert, szOID_KEY_USAGE, &extension ))) return hr;
+    if (!extension) return required ? CERT_E_WRONG_USAGE : S_OK;
+    if (FAILED(hr = read_der_value( extension->Value.pbData, extension->Value.cbData, 0x03,
+                                    &encoded, &encoded_size, &consumed ))) return hr;
+    if (consumed != extension->Value.cbData || encoded_size < 2 || encoded_size > 3)
+        return CRYPT_E_ASN1_CORRUPT;
+    unused = encoded[0];
+    usage = encoded + 1;
+    usage_size = encoded_size - 1;
+    if (unused > 7 || (usage[usage_size - 1] & ((1u << unused) - 1)) ||
+        (usage_size == 2 && (usage[1] & ~CERT_DECIPHER_ONLY_KEY_USAGE)))
+        return CRYPT_E_ASN1_CORRUPT;
+    while (trailing < 8 && !(usage[usage_size - 1] & (1u << trailing))) ++trailing;
+    if (trailing == 8 || unused != trailing) return CRYPT_E_ASN1_CORRUPT;
+    return usage[0] & required_usage ? S_OK : CERT_E_WRONG_USAGE;
+}
+
 static HRESULT check_package_leaf_constraints( PCCERT_CONTEXT signer, BOOL *lifetime_signing )
 {
-    PCERT_EXTENSION extension;
-    BYTE usage[2] = {0};
     HRESULT hr;
 
     if (FAILED(hr = check_certificate_eku( signer, szOID_PKIX_KP_CODE_SIGNING, TRUE,
                                            lifetime_signing ))) return hr;
-    if (FAILED(hr = find_unique_certificate_extension( signer, szOID_KEY_USAGE, &extension ))) return hr;
-    SetLastError( ERROR_SUCCESS );
-    if (!CertGetIntendedKeyUsage( X509_ASN_ENCODING, signer->pCertInfo, usage, sizeof(usage) ))
-    {
-        hr = HRESULT_FROM_WIN32( GetLastError() );
-        return FAILED(hr) ? hr : CERT_E_WRONG_USAGE;
-    }
-    return usage[0] & CERT_DIGITAL_SIGNATURE_KEY_USAGE ? S_OK : CERT_E_WRONG_USAGE;
+    return check_certificate_key_usage( signer, CERT_DIGITAL_SIGNATURE_KEY_USAGE, TRUE );
 }
 
 static HRESULT certificate_in_system_store( PCCERT_CONTEXT cert, const WCHAR *name, DWORD location, BOOL *found )
@@ -2278,13 +2347,13 @@ static HRESULT check_package_chain_trust( const struct wine_appx_authentication_
 static HRESULT check_timestamp_leaf_constraints( PCCERT_CONTEXT signer )
 {
     CERT_ENHKEY_USAGE *eku = NULL;
-    CRYPT_BIT_BLOB key_usage;
     PCERT_EXTENSION extension = NULL;
     DWORD size = 0;
     HRESULT hr;
 
     if (FAILED(hr = find_unique_certificate_extension( signer, szOID_ENHANCED_KEY_USAGE, &extension ))) return hr;
     if (!extension || !extension->fCritical) return CERT_E_WRONG_USAGE;
+    if (FAILED(hr = validate_eku_der( &extension->Value ))) return hr;
     SetLastError( ERROR_SUCCESS );
     if (!CryptDecodeObjectEx( X509_ASN_ENCODING, X509_ENHANCED_KEY_USAGE, extension->Value.pbData,
                               extension->Value.cbData, CRYPT_DECODE_ALLOC_FLAG, NULL, &eku, &size ))
@@ -2299,27 +2368,8 @@ static HRESULT check_timestamp_leaf_constraints( PCCERT_CONTEXT signer )
     else hr = S_OK;
     LocalFree( eku );
     if (FAILED(hr)) return hr;
-
-    if (FAILED(hr = find_unique_certificate_extension( signer, szOID_KEY_USAGE, &extension ))) return hr;
-    if (!extension) return S_OK;
-    size = sizeof(key_usage);
-    memset( &key_usage, 0, sizeof(key_usage) );
-    SetLastError( ERROR_SUCCESS );
-    if (!CryptDecodeObjectEx( X509_ASN_ENCODING, X509_BITS, extension->Value.pbData,
-                              extension->Value.cbData, CRYPT_DECODE_NOCOPY_FLAG, NULL,
-                              &key_usage, &size ))
-    {
-        hr = HRESULT_FROM_WIN32( GetLastError() );
-        return FAILED(hr) ? hr : E_FAIL;
-    }
-    if (!key_usage.cbData || !key_usage.pbData || key_usage.cbData > 2)
-        return CRYPT_E_ASN1_CORRUPT;
-    if (key_usage.cUnusedBits > 7 ||
-        (key_usage.pbData[key_usage.cbData - 1] & ((1u << key_usage.cUnusedBits) - 1)) ||
-        (key_usage.cbData == 2 && (key_usage.pbData[1] & ~CERT_DECIPHER_ONLY_KEY_USAGE)))
-        return CRYPT_E_ASN1_CORRUPT;
-    return key_usage.pbData[0] & (CERT_DIGITAL_SIGNATURE_KEY_USAGE |
-                                  CERT_NON_REPUDIATION_KEY_USAGE) ? S_OK : CERT_E_WRONG_USAGE;
+    return check_certificate_key_usage( signer, CERT_DIGITAL_SIGNATURE_KEY_USAGE |
+                                        CERT_NON_REPUDIATION_KEY_USAGE, FALSE );
 }
 
 static HRESULT create_timestamp_chain_store( const struct wine_appx_authentication_evidence *evidence,
