@@ -49,6 +49,7 @@
 #include "windef.h"
 #include "winternl.h"
 #include "wine/appx_file_plan.h"
+#include "wine/confined_file.h"
 
 #include "file.h"
 #include "handle.h"
@@ -3674,8 +3675,9 @@ DECL_HANDLER(create_file)
     if (params.objattr->rootdir)
     {
         struct dir *root;
+        unsigned int access = req->options & FILE_OPEN_WINE_CONFINED ? FILE_TRAVERSE : 0;
 
-        if (!(root = get_dir_obj( current->process, params.objattr->rootdir, 0 ))) return;
+        if (!(root = get_dir_obj( current->process, params.objattr->rootdir, access ))) return;
         root_fd = get_obj_fd( (struct object *)root );
         release_object( root );
         if (!root_fd) return;
