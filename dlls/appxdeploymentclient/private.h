@@ -95,6 +95,9 @@ extern void release_package_install_plan( struct package_install_plan *plan );
 extern HRESULT submit_package_install( HKEY user, unsigned int operation, HANDLE target, HANDLE staging,
                                       const struct package_install_plan *plan, const void *catalog,
                                       UINT32 catalog_size, struct wine_appx_registry_result *result );
+extern HRESULT submit_package_stage_move( HKEY user, unsigned int operation, HANDLE target, HANDLE staging,
+                                          LONGLONG file_id, const BYTE *nonce, const void *catalog,
+                                          UINT32 catalog_size, unsigned int *movement );
 /* The caller retains the stream. The path is the intended package directory. */
 extern HRESULT package_manifest_read_stream( IStream *stream, const WCHAR *path, WCHAR **full_name,
                                              struct wine_package_data **data, HRESULT *extended_error );

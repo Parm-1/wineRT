@@ -29,12 +29,15 @@
 #include "wine/acl_normalize.h"
 #include "wine/appx_file_plan.h"
 #include "wine/appx_recovery.h"
+#include "wine/debug.h"
 #include "wine/file_dacl.h"
 #include "wine/rbtree.h"
 #include "private.h"
 #include "localstate.h"
 
 #undef FileAttributes /* WinRT enum collides with FILE_DIRECTORY_INFORMATION. */
+
+WINE_DEFAULT_DEBUG_CHANNEL(appx);
 
 struct package_plan_entry
 {
@@ -754,6 +757,35 @@ HRESULT submit_package_install( HKEY user, unsigned int operation, HANDLE target
     if (result->publication == WINE_APPX_PUBLICATION_UNKNOWN)
         return HRESULT_FROM_WIN32( ERROR_RECOVERY_FAILURE );
     return HRESULT_FROM_WIN32( RtlNtStatusToDosError( status ) );
+}
+
+HRESULT submit_package_stage_move( HKEY user, unsigned int operation, HANDLE target, HANDLE staging,
+                                   LONGLONG file_id, const BYTE *nonce, const void *catalog,
+                                   UINT32 catalog_size, unsigned int *movement )
+{
+    NTSTATUS status;
+
+    *movement = ~0u;
+    SERVER_START_REQ( move_appx_stage )
+    {
+        req->user = wine_server_obj_handle( user );
+        req->operation = operation;
+        req->target = wine_server_obj_handle( target );
+        req->stage = wine_server_obj_handle( staging );
+        req->file_id = file_id;
+        memcpy( &req->nonce_lo, nonce, sizeof(req->nonce_lo) );
+        memcpy( &req->nonce_hi, nonce + sizeof(req->nonce_lo), sizeof(req->nonce_hi) );
+        wine_server_add_data( req, catalog, catalog_size );
+        status = wine_server_call( req );
+        if (reply->cookie == APPX_STAGE_REPLY_COOKIE && reply->movement <= APPX_STAGE_MOVED_SYNCED)
+            *movement = reply->movement;
+    }
+    SERVER_END_REQ;
+    TRACE( "stage move %u, status %#lx, movement %u.\n", operation, status, *movement );
+    if ((status && *movement == APPX_STAGE_NO_MOVE) || (!status && *movement == APPX_STAGE_MOVED_SYNCED))
+        return HRESULT_FROM_WIN32( RtlNtStatusToDosError( status ) );
+    if (!status || *movement != APPX_STAGE_MOVED_UNSYNCED) *movement = ~0u;
+    return HRESULT_FROM_WIN32( ERROR_RECOVERY_FAILURE );
 }
 
 static NTSTATUS write_contained_plan_tree( struct plan_buffer *buffer, const struct package_plan *plan,

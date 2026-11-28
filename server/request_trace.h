@@ -3678,6 +3678,24 @@ static void dump_execute_appx_install_transaction_reply( const struct execute_ap
     fprintf( stderr, ", state=%08x", req->state );
 }
 
+static void dump_move_appx_stage_request( const struct move_appx_stage_request *req )
+{
+    fprintf( stderr, " user=%04x", req->user );
+    dump_uint64( ", file_id=", &req->file_id );
+    dump_uint64( ", nonce_lo=", &req->nonce_lo );
+    dump_uint64( ", nonce_hi=", &req->nonce_hi );
+    fprintf( stderr, ", target=%04x", req->target );
+    fprintf( stderr, ", stage=%04x", req->stage );
+    fprintf( stderr, ", operation=%08x", req->operation );
+    dump_varargs_appx_recovery( ", data=", cur_size );
+}
+
+static void dump_move_appx_stage_reply( const struct move_appx_stage_reply *req )
+{
+    fprintf( stderr, " cookie=%08x", req->cookie );
+    fprintf( stderr, ", movement=%08x", req->movement );
+}
+
 typedef void (*dump_func)( const void *req );
 
 static const dump_func req_dumpers[REQ_NB_REQUESTS] =
@@ -4000,6 +4018,7 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_rollback_appx_file_transaction_request,
     (dump_func)dump_describe_appx_file_transaction_request,
     (dump_func)dump_execute_appx_install_transaction_request,
+    (dump_func)dump_move_appx_stage_request,
 };
 
 static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
@@ -4322,6 +4341,7 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_rollback_appx_file_transaction_reply,
     (dump_func)dump_describe_appx_file_transaction_reply,
     (dump_func)dump_execute_appx_install_transaction_reply,
+    (dump_func)dump_move_appx_stage_reply,
 };
 
 static const char * const req_names[REQ_NB_REQUESTS] =
@@ -4644,6 +4664,7 @@ static const char * const req_names[REQ_NB_REQUESTS] =
     "rollback_appx_file_transaction",
     "describe_appx_file_transaction",
     "execute_appx_install_transaction",
+    "move_appx_stage",
 };
 
 static const struct

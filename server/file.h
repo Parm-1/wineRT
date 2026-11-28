@@ -239,6 +239,8 @@ extern bool prepare_package_install( obj_handle_t final_parent, obj_handle_t sta
                                      unsigned char **record, data_size_t *record_size );
 extern bool move_package_install( const char *leaf, const struct package_install_location *location,
                                   const void *record, data_size_t record_size, bool rollback, bool *moved );
+extern unsigned int move_package_stage( obj_handle_t final_parent, obj_handle_t stage_parent, const char *leaf,
+                                        file_pos_t file_id, const unsigned char *nonce, bool claim );
 
 /* Check the canonical shape accepted for a persisted V3 drive anchor. */
 extern bool valid_package_file_drive_anchor( const struct package_file_identity *anchor );
