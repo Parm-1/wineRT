@@ -670,6 +670,7 @@ static HRESULT check_file_hash_namespace(IXmlReader *reader, const WCHAR *prefix
     BOOL declared = FALSE, matches = FALSE;
     HRESULT hr;
 
+    if (!wcscmp(prefix, L"xmlns")) return invalid;
     for (hr = IXmlReader_MoveToFirstAttribute(reader); hr == S_OK; hr = IXmlReader_MoveToNextAttribute(reader))
     {
         if (FAILED(hr = IXmlReader_GetNamespaceUri(reader, &ns, NULL)) ||
