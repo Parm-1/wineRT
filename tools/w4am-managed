@@ -36,6 +36,7 @@ DESKTOP_ENV = ("DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR",
                "DBUS_SESSION_BUS_ADDRESS", "PULSE_SERVER", "LANG", "LC_ALL", "LC_CTYPE")
 SYSTEM_ENV = {"PATH": "/usr/bin", "LC_ALL": "C"}
 FICLONE = 0x40049409  # Linux FICLONE on x86_64.
+SHELL_FOLDERS = {"Desktop", "Documents", "Downloads", "Music", "Pictures", "Templates", "Videos"}
 
 
 class ManagedError(ValueError):
@@ -291,11 +292,9 @@ def verify_profile(generation):
     # This controller sets HOME inside the selected generation.
     users = drive / "users"
     require_directory(users, os.getuid())
-    shell_folders = {"Desktop", "Documents", "Downloads", "Music",
-                     "Pictures", "Templates", "Videos"}
     for user in users.iterdir():
         require_directory(user, os.getuid())
-        for name in shell_folders:
+        for name in SHELL_FOLDERS:
             path = user / name
             if path.is_symlink() and not path.resolve().is_relative_to(generation):
                 raise ManagedError(f"Managed shell folder leaves this generation: {path}")
@@ -491,6 +490,122 @@ def mount_points():
     for line in Path("/proc/self/mountinfo").read_text().splitlines():
         field = line.split()[4]
         yield re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), field)
+
+
+def profile_copy_paths(root):
+    yield root
+    directories = [root]
+    while directories:
+        with os.scandir(directories.pop()) as children:
+            for child in children:
+                path = Path(child.path)
+                yield path
+                if child.is_dir(follow_symlinks=False):
+                    directories.append(path)
+
+
+def profile_copy_entries(generation, device):
+    uid = os.getuid()
+    entries = {}
+    for root in (generation / "prefix", generation / "home"):
+        require_directory(root, uid, private=True)
+        for path in profile_copy_paths(root):
+            info = path.lstat()
+            if info.st_uid != uid or info.st_dev != device:
+                raise ManagedError("Unsupported profile entry ownership or device")
+            target = None
+            if stat.S_ISLNK(info.st_mode) and info.st_nlink == 1:
+                target = os.readlink(path)
+            elif (info.st_mode & 0o7022 or not (stat.S_ISDIR(info.st_mode)
+                  or (stat.S_ISREG(info.st_mode) and info.st_nlink == 1))):
+                raise ManagedError("Unsupported profile entry type, permissions or link count")
+            xattrs = os.listxattr(path, follow_symlinks=False)
+            if {"user.WINEREPARSE", "security.capability"}.intersection(xattrs):
+                raise ManagedError("Unsupported reparse point or privileged profile entry")
+            attrs = {name: os.getxattr(path, name, follow_symlinks=False) for name in xattrs}
+            entries[path.relative_to(generation)] = (info, target, attrs)
+    return entries
+
+
+def profile_copy_links(entries, predecessor, stage):
+    drive = Path("prefix/drive_c")
+    c_mapping = Path("prefix/dosdevices/c:")
+    z_mapping = Path("prefix/dosdevices/z:")
+    if (c_mapping not in entries or entries[c_mapping][1] != "../drive_c"
+            or drive not in entries or not stat.S_ISDIR(entries[drive][0].st_mode)
+            or (z_mapping in entries and entries[z_mapping][1] != "/")):
+        raise ManagedError("Unsupported profile drive mapping")
+    replacements = {}
+    home = predecessor / "home"
+    for relative, (_, target, attrs) in entries.items():
+        if target is None or relative in (c_mapping, z_mapping):
+            continue
+        destination = Path(target)
+        if (len(relative.parts) != 5 or relative.parts[:3] != ("prefix", "drive_c", "users")
+                or relative.name not in SHELL_FOLDERS or attrs or str(destination) != target
+                or not destination.is_relative_to(home) or ".." in destination.parts):
+            raise ManagedError("Unsupported profile link")
+        home_entry = destination.relative_to(predecessor)
+        if home_entry not in entries or not stat.S_ISDIR(entries[home_entry][0].st_mode):
+            raise ManagedError("Profile shell folder must point to a private home directory")
+        replacements[relative] = str(stage / home_entry)
+    return replacements
+
+
+def profile_copy_metadata(info):
+    return info.st_mode, info.st_uid, info.st_gid, info.st_mtime_ns
+
+
+def clone_profile(predecessor, stage):
+    """Copy closed profile data. Caller owns custody and failed-stage cleanup."""
+    uid = os.getuid()
+    if (predecessor == stage or predecessor.parent != stage.parent or not stage.is_absolute()
+            or stage.parent.resolve(strict=True) != stage.parent):
+        raise ManagedError("Managed profile copies require distinct sibling directories")
+    require_directory(stage.parent, uid, private=True)
+    original = require_directory(predecessor, uid, private=True)
+    private_stage = require_directory(stage, uid, private=True)
+    if any(Path(path).is_relative_to(predecessor) or Path(path).is_relative_to(stage)
+           for path in mount_points()):
+        raise ManagedError("Mounted entries are unsupported in a managed profile copy")
+    if original.st_dev != private_stage.st_dev or any(stage.iterdir()):
+        raise ManagedError("Managed profile copy requires an empty stage on the same device")
+
+    before = profile_copy_entries(predecessor, original.st_dev)
+    replacements = profile_copy_links(before, predecessor, stage)
+    subprocess.run(("/usr/bin/cp", "--recursive", "--no-dereference", "--one-file-system",
+                    "--reflink=auto", "--preserve=mode,ownership,timestamps,xattr", "--",
+                    predecessor / "prefix", predecessor / "home", stage),
+                   env=SYSTEM_ENV, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+    copied = profile_copy_entries(stage, private_stage.st_dev)
+    if before.keys() != copied.keys():
+        raise ManagedError("Copied profile paths do not match")
+    for relative, (info, target, attrs) in before.items():
+        clone, clone_target, clone_attrs = copied[relative]
+        if (os.path.samestat(info, clone) or profile_copy_metadata(info) != profile_copy_metadata(clone)
+                or target != clone_target or attrs != clone_attrs
+                or (stat.S_ISREG(info.st_mode) and info.st_size != clone.st_size)):
+            raise ManagedError("Copied profile entry does not match")
+
+    # Recreate only the known shell-folder links, without following their targets.
+    for relative, replacement in replacements.items():
+        link = stage / relative
+        info = copied[relative][0]
+        link.unlink()
+        link.symlink_to(replacement)
+        os.chown(link, -1, info.st_gid, follow_symlinks=False)
+        os.utime(link, ns=(info.st_atime_ns, info.st_mtime_ns), follow_symlinks=False)
+    for relative in {path.parent for path in replacements}:
+        info = copied[relative][0]
+        os.utime(stage / relative, ns=(info.st_atime_ns, info.st_mtime_ns), follow_symlinks=False)
+
+    after = profile_copy_entries(predecessor, original.st_dev)
+    if before.keys() != after.keys() or any(
+            not os.path.samestat(info, after[relative][0])
+            or info.st_ctime_ns != after[relative][0].st_ctime_ns
+            or (target, attrs) != after[relative][1:]
+            for relative, (info, target, attrs) in before.items()):
+        raise ManagedError("Retained profile changed during the copy")
 
 
 def prepare(root, raw, release, count):
