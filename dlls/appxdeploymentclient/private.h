@@ -44,6 +44,19 @@ struct _FILE_OBJECTID_BUFFER;
 extern HRESULT query_package_file_id( HANDLE file, struct _FILE_OBJECTID_BUFFER *id );
 
 struct wine_package_data;
+struct wine_package_target_family
+{
+    WCHAR *name;
+    UINT64 minimum_version;
+    UINT64 maximum_tested;
+};
+struct wine_package_applicability
+{
+    struct wine_package_target_family *families;
+    UINT32 family_count;
+    BOOL framework;
+};
+extern void package_applicability_clear( struct wine_package_applicability *applicability );
 extern HRESULT package_registration_acl( const struct wine_package_data *data, BOOL add, PACL original,
                                          PACL *replacement, BOOL *changed );
 enum package_file_acl
@@ -74,6 +87,9 @@ extern HRESULT recover_package_files( HKEY user );
 /* The caller retains the stream. The path is the intended package directory. */
 extern HRESULT package_manifest_read_stream( IStream *stream, const WCHAR *path, WCHAR **full_name,
                                              struct wine_package_data **data, HRESULT *extended_error );
+extern HRESULT package_manifest_read_deployment_stream( IStream *stream, const WCHAR *path, WCHAR **full_name,
+        struct wine_package_data **data, struct wine_package_applicability *applicability,
+        HRESULT *extended_error );
 extern HRESULT package_manifest_read( const WCHAR *filename, WCHAR **full_name, struct wine_package_data **data,
                                       HRESULT *extended_error );
 enum deployment_kind
