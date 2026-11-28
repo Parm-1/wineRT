@@ -242,3 +242,8 @@ HRESULT appx_bundle_reader_create(unixlib_handle_t unixlib, IStream *input, IApp
     appx_archive_close(&archive);
     return hr;
 }
+
+const struct appx_archive *appx_bundle_reader_archive(IAppxBundleReader *iface)
+{
+    return &impl_from_IAppxBundleReader(iface)->archive;
+}
