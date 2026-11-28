@@ -2081,7 +2081,8 @@ static HRESULT find_unique_certificate_extension( PCCERT_CONTEXT cert, const cha
     return S_OK;
 }
 
-static HRESULT check_certificate_eku( PCCERT_CONTEXT cert, BOOL leaf )
+static HRESULT check_certificate_eku( PCCERT_CONTEXT cert, const char *required_usage, BOOL leaf,
+                                      BOOL *lifetime_signing )
 {
     static const char any_enhanced_key_usage[] = "2.5.29.37.0";
     PCERT_EXTENSION extension = NULL;
@@ -2090,6 +2091,7 @@ static HRESULT check_certificate_eku( PCCERT_CONTEXT cert, BOOL leaf )
     BOOL allowed = FALSE;
     HRESULT hr;
 
+    if (lifetime_signing) *lifetime_signing = FALSE;
     if (FAILED(hr = find_unique_certificate_extension( cert, szOID_ENHANCED_KEY_USAGE, &extension ))) return hr;
     if (!extension) return leaf ? CERT_E_WRONG_USAGE : S_OK;
     SetLastError( ERROR_SUCCESS );
@@ -2115,8 +2117,10 @@ static HRESULT check_certificate_eku( PCCERT_CONTEXT cert, BOOL leaf )
                 hr = CRYPT_E_ASN1_CORRUPT;
                 goto done;
             }
-            if (!strcmp( identifier, szOID_PKIX_KP_CODE_SIGNING ) ||
+            if (!strcmp( identifier, required_usage ) ||
                 (!leaf && !strcmp( identifier, any_enhanced_key_usage ))) allowed = TRUE;
+            if (lifetime_signing && !strcmp( identifier, szOID_KP_LIFETIME_SIGNING ))
+                *lifetime_signing = TRUE;
         }
         hr = allowed ? S_OK : CERT_E_WRONG_USAGE;
     }
@@ -2125,13 +2129,14 @@ done:
     return hr;
 }
 
-static HRESULT check_package_leaf_constraints( PCCERT_CONTEXT signer )
+static HRESULT check_package_leaf_constraints( PCCERT_CONTEXT signer, BOOL *lifetime_signing )
 {
     PCERT_EXTENSION extension;
     BYTE usage[2] = {0};
     HRESULT hr;
 
-    if (FAILED(hr = check_certificate_eku( signer, TRUE ))) return hr;
+    if (FAILED(hr = check_certificate_eku( signer, szOID_PKIX_KP_CODE_SIGNING, TRUE,
+                                           lifetime_signing ))) return hr;
     if (FAILED(hr = find_unique_certificate_extension( signer, szOID_KEY_USAGE, &extension ))) return hr;
     SetLastError( ERROR_SUCCESS );
     if (!CertGetIntendedKeyUsage( X509_ASN_ENCODING, signer->pCertInfo, usage, sizeof(usage) ))
@@ -2194,7 +2199,8 @@ static HRESULT certificate_is_disallowed( PCCERT_CONTEXT cert )
     return S_OK;
 }
 
-static HRESULT check_package_chain_usage( PCCERT_CHAIN_CONTEXT chain, PCCERT_CONTEXT signer )
+static HRESULT check_package_chain_usage( PCCERT_CHAIN_CONTEXT chain, PCCERT_CONTEXT signer,
+                                          const char *required_usage )
 {
     PCERT_SIMPLE_CHAIN simple;
     PCCERT_CONTEXT cert;
@@ -2211,15 +2217,29 @@ static HRESULT check_package_chain_usage( PCCERT_CHAIN_CONTEXT chain, PCCERT_CON
         if (!simple->rgpElement[i]) return E_UNEXPECTED;
         cert = simple->rgpElement[i]->pCertContext;
         if (!cert || FAILED(hr = certificate_is_disallowed( cert ))) return cert ? hr : E_UNEXPECTED;
-        if (i && FAILED(hr = check_certificate_eku( cert, FALSE ))) return hr;
+        if (i && FAILED(hr = check_certificate_eku( cert, required_usage, FALSE, NULL ))) return hr;
     }
     return S_OK;
 }
 
-static HRESULT check_package_trust( const struct wine_appx_authentication_evidence *evidence )
+static HRESULT check_certificate_chain_policy( LPCSTR policy_oid, PCCERT_CHAIN_CONTEXT chain )
 {
     CERT_CHAIN_POLICY_STATUS policy_status = {sizeof(policy_status)};
     CERT_CHAIN_POLICY_PARA policy = {sizeof(policy)};
+    HRESULT hr;
+
+    SetLastError( ERROR_SUCCESS );
+    if (!CertVerifyCertificateChainPolicy( policy_oid, chain, &policy, &policy_status ))
+    {
+        hr = HRESULT_FROM_WIN32( GetLastError() );
+        return FAILED(hr) ? hr : E_FAIL;
+    }
+    return policy_status.dwError;
+}
+
+static HRESULT check_package_chain_trust( const struct wine_appx_authentication_evidence *evidence,
+                                          FILETIME *time )
+{
     CERT_CHAIN_PARA parameters = {sizeof(parameters)};
     PCCERT_CHAIN_CONTEXT chain = NULL;
     LPSTR usage = (char *)szOID_PKIX_KP_CODE_SIGNING;
@@ -2227,21 +2247,19 @@ static HRESULT check_package_trust( const struct wine_appx_authentication_eviden
     DWORD error;
     HRESULT hr;
 
-    if (FAILED(hr = check_package_leaf_constraints( evidence->signer )) ||
-        FAILED(hr = certificate_is_disallowed( evidence->signer )) ||
-        FAILED(hr = certificate_in_system_store( evidence->signer, L"TrustedPeople",
+    if (FAILED(hr = certificate_in_system_store( evidence->signer, L"TrustedPeople",
                                                   CERT_SYSTEM_STORE_LOCAL_MACHINE, &peer ))) return hr;
     if (peer)
     {
         TRACE( "authenticated signer is an exact Local Machine TrustedPeople certificate.\n" );
-        return CertVerifyTimeValidity( NULL, evidence->signer->pCertInfo ) ? CERT_E_EXPIRED : S_OK;
+        return CertVerifyTimeValidity( time, evidence->signer->pCertInfo ) ? CERT_E_EXPIRED : S_OK;
     }
 
     parameters.RequestedUsage.dwType = USAGE_MATCH_TYPE_AND;
     parameters.RequestedUsage.Usage.cUsageIdentifier = 1;
     parameters.RequestedUsage.Usage.rgpszUsageIdentifier = &usage;
     SetLastError( ERROR_SUCCESS );
-    if (!CertGetCertificateChain( HCCE_LOCAL_MACHINE, evidence->signer, NULL, evidence->message_store,
+    if (!CertGetCertificateChain( HCCE_LOCAL_MACHINE, evidence->signer, time, evidence->message_store,
                                   &parameters, CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL |
                                   CERT_CHAIN_DISABLE_AUTH_ROOT_AUTO_UPDATE, NULL, &chain ))
     {
@@ -2250,17 +2268,143 @@ static HRESULT check_package_trust( const struct wine_appx_authentication_eviden
         return FAILED(hr) ? hr : E_FAIL;
     }
     if (chain->TrustStatus.dwErrorStatus) hr = TRUST_E_SUBJECT_NOT_TRUSTED;
-    else hr = check_package_chain_usage( chain, evidence->signer );
-    if (SUCCEEDED(hr) &&
-        !CertVerifyCertificateChainPolicy( CERT_CHAIN_POLICY_AUTHENTICODE, chain, &policy, &policy_status ))
-    {
-        hr = HRESULT_FROM_WIN32( GetLastError() );
-        if (SUCCEEDED(hr)) hr = E_FAIL;
-    }
-    else if (SUCCEEDED(hr)) hr = policy_status.dwError;
+    else hr = check_package_chain_usage( chain, evidence->signer, szOID_PKIX_KP_CODE_SIGNING );
+    if (SUCCEEDED(hr)) hr = check_certificate_chain_policy( CERT_CHAIN_POLICY_AUTHENTICODE, chain );
     if (SUCCEEDED(hr)) TRACE( "authenticated signer passed the Local Machine Authenticode chain policy.\n" );
     CertFreeCertificateChain( chain );
     return hr;
+}
+
+static HRESULT check_timestamp_leaf_constraints( PCCERT_CONTEXT signer )
+{
+    CERT_ENHKEY_USAGE *eku = NULL;
+    CRYPT_BIT_BLOB key_usage;
+    PCERT_EXTENSION extension = NULL;
+    DWORD size = 0;
+    HRESULT hr;
+
+    if (FAILED(hr = find_unique_certificate_extension( signer, szOID_ENHANCED_KEY_USAGE, &extension ))) return hr;
+    if (!extension || !extension->fCritical) return CERT_E_WRONG_USAGE;
+    SetLastError( ERROR_SUCCESS );
+    if (!CryptDecodeObjectEx( X509_ASN_ENCODING, X509_ENHANCED_KEY_USAGE, extension->Value.pbData,
+                              extension->Value.cbData, CRYPT_DECODE_ALLOC_FLAG, NULL, &eku, &size ))
+    {
+        hr = HRESULT_FROM_WIN32( GetLastError() );
+        return FAILED(hr) ? hr : E_FAIL;
+    }
+    if (!eku || eku->cUsageIdentifier != 1 || !eku->rgpszUsageIdentifier ||
+        !eku->rgpszUsageIdentifier[0] ||
+        strcmp( eku->rgpszUsageIdentifier[0], szOID_PKIX_KP_TIMESTAMP_SIGNING ))
+        hr = CRYPT_E_ASN1_CORRUPT;
+    else hr = S_OK;
+    LocalFree( eku );
+    if (FAILED(hr)) return hr;
+
+    if (FAILED(hr = find_unique_certificate_extension( signer, szOID_KEY_USAGE, &extension ))) return hr;
+    if (!extension) return S_OK;
+    size = sizeof(key_usage);
+    memset( &key_usage, 0, sizeof(key_usage) );
+    SetLastError( ERROR_SUCCESS );
+    if (!CryptDecodeObjectEx( X509_ASN_ENCODING, X509_BITS, extension->Value.pbData,
+                              extension->Value.cbData, CRYPT_DECODE_NOCOPY_FLAG, NULL,
+                              &key_usage, &size ))
+    {
+        hr = HRESULT_FROM_WIN32( GetLastError() );
+        return FAILED(hr) ? hr : E_FAIL;
+    }
+    if (!key_usage.cbData || !key_usage.pbData || key_usage.cbData > 2)
+        return CRYPT_E_ASN1_CORRUPT;
+    return key_usage.pbData[0] & (CERT_DIGITAL_SIGNATURE_KEY_USAGE |
+                                  CERT_NON_REPUDIATION_KEY_USAGE) ? S_OK : CERT_E_WRONG_USAGE;
+}
+
+static HRESULT create_timestamp_chain_store( const struct wine_appx_authentication_evidence *evidence,
+                                             HCERTSTORE *store )
+{
+    DWORD error;
+    HRESULT hr;
+
+    *store = NULL;
+    SetLastError( ERROR_SUCCESS );
+    if (!(*store = CertOpenStore( CERT_STORE_PROV_COLLECTION, 0, 0,
+                                  CERT_STORE_CREATE_NEW_FLAG, NULL )))
+    {
+        error = GetLastError();
+        return error ? HRESULT_FROM_WIN32( error ) : E_FAIL;
+    }
+    SetLastError( ERROR_SUCCESS );
+    if (!CertAddStoreToCollection( *store, evidence->timestamp_store, 0, 100 ) ||
+        !CertAddStoreToCollection( *store, evidence->message_store, 0, 50 ))
+    {
+        error = GetLastError();
+        hr = error ? HRESULT_FROM_WIN32( error ) : E_FAIL;
+        CertCloseStore( *store, 0 );
+        *store = NULL;
+        return hr;
+    }
+    return S_OK;
+}
+
+static HRESULT check_timestamp_trust( const struct wine_appx_authentication_evidence *evidence,
+                                      FILETIME *time )
+{
+    CERT_CHAIN_PARA parameters = {sizeof(parameters)};
+    PCCERT_CHAIN_CONTEXT chain = NULL;
+    HCERTSTORE store = NULL;
+    LPSTR usage = (char *)szOID_PKIX_KP_TIMESTAMP_SIGNING;
+    DWORD error;
+    HRESULT hr;
+
+    if (FAILED(hr = check_timestamp_leaf_constraints( evidence->timestamp_signer )) ||
+        FAILED(hr = certificate_is_disallowed( evidence->timestamp_signer )) ||
+        FAILED(hr = create_timestamp_chain_store( evidence, &store ))) return hr;
+    parameters.RequestedUsage.dwType = USAGE_MATCH_TYPE_AND;
+    parameters.RequestedUsage.Usage.cUsageIdentifier = 1;
+    parameters.RequestedUsage.Usage.rgpszUsageIdentifier = &usage;
+    SetLastError( ERROR_SUCCESS );
+    if (!CertGetCertificateChain( HCCE_LOCAL_MACHINE, evidence->timestamp_signer, time, store,
+                                  &parameters, CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL |
+                                  CERT_CHAIN_DISABLE_AUTH_ROOT_AUTO_UPDATE, NULL, &chain ))
+    {
+        error = GetLastError();
+        hr = error ? HRESULT_FROM_WIN32( error ) : E_FAIL;
+    }
+    else if (chain->TrustStatus.dwErrorStatus) hr = TRUST_E_TIME_STAMP;
+    else
+    {
+        hr = check_package_chain_usage( chain, evidence->timestamp_signer,
+                                        szOID_PKIX_KP_TIMESTAMP_SIGNING );
+        if (SUCCEEDED(hr)) hr = check_certificate_chain_policy( CERT_CHAIN_POLICY_BASE, chain );
+    }
+    if (SUCCEEDED(hr)) TRACE( "RFC 3161 signer passed the Local Machine base chain policy.\n" );
+    CertFreeCertificateChain( chain );
+    CertCloseStore( store, 0 );
+    return hr;
+}
+
+static HRESULT check_package_trust( const struct wine_appx_authentication_evidence *evidence )
+{
+    FILETIME *timestamp = NULL;
+    FILETIME now;
+    BOOL lifetime_signing;
+    HRESULT hr;
+
+    if (FAILED(hr = check_package_leaf_constraints( evidence->signer, &lifetime_signing )) ||
+        FAILED(hr = certificate_is_disallowed( evidence->signer ))) return hr;
+    if (evidence->timestamp || evidence->timestamp_signer || evidence->timestamp_store)
+    {
+        if (!evidence->timestamp || !evidence->timestamp_signer || !evidence->timestamp_store ||
+            !evidence->timestamp->pTimeStamp) return E_UNEXPECTED;
+        timestamp = &evidence->timestamp->pTimeStamp->ftTime;
+        if (!timestamp->dwLowDateTime && !timestamp->dwHighDateTime) return TRUST_E_TIME_STAMP;
+        GetSystemTimeAsFileTime( &now );
+        /* Historical validity cannot pre-authorize a package with a future signing time. */
+        if (CompareFileTime( timestamp, &now ) > 0) return TRUST_E_TIME_STAMP;
+        if (FAILED(hr = check_timestamp_trust( evidence, timestamp ))) return hr;
+        if (lifetime_signing && CertVerifyTimeValidity( NULL, evidence->signer->pCertInfo ))
+            return CERT_E_EXPIRED;
+    }
+    return check_package_chain_trust( evidence, timestamp );
 }
 
 static HRESULT inspect_archive( IStream *stream, const WCHAR *path, HRESULT *extended_error, BOOL *is_bundle )
