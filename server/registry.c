@@ -146,6 +146,8 @@ static struct key_value *find_value( const struct key *key, struct unicode_str n
 
 #define APPX_HIVE_PREFIX  ";; Wine-AppX-"
 #define APPX_HIVE_COMMENT APPX_HIVE_PREFIX "Recovery"
+#define OWNERSHIP_HIVE_PREFIX ";; Wine-AppXOwned-"
+#define OWNERSHIP_HIVE_COMMENT OWNERSHIP_HIVE_PREFIX "Install"
 #define LOCALSTATE_HIVE_PREFIX ";; Wine-LocalState-"
 #define LOCALSTATE_HIVE_COMMENT LOCALSTATE_HIVE_PREFIX "Provenance"
 #define LOCALSTATE_MAX_RECORDS 256
@@ -170,6 +172,8 @@ struct checked_hive_format
 
 static const struct checked_hive_format appx_hive_format =
     {APPX_HIVE_PREFIX, APPX_HIVE_COMMENT, APPX_RECOVERY_MAX_BYTES};
+static const struct checked_hive_format ownership_hive_format =
+    {OWNERSHIP_HIVE_PREFIX, OWNERSHIP_HIVE_COMMENT, APPX_RECOVERY_MAX_BYTES};
 static const struct checked_hive_format localstate_hive_format =
     {LOCALSTATE_HIVE_PREFIX, LOCALSTATE_HIVE_COMMENT, LOCALSTATE_MAX_RECORDS * sizeof(struct localstate_record)};
 
@@ -187,6 +191,7 @@ struct appx_hive_record
     enum appx_hive_state state;
     data_size_t size;
     unsigned char *data;
+    bool install_pending; /* Retain a recognized envelope even on a failed load. */
 };
 
 /* information about where to save a registry branch */
@@ -200,6 +205,7 @@ struct save_branch_info
     bool         sync_pending;
     struct appx_hive_record appx_record;
     struct appx_hive_record localstate_record;
+    struct appx_hive_record ownership_record;
 };
 
 #define MAX_SAVE_BRANCH_INFO 3
@@ -1417,7 +1423,8 @@ static void file_read_error( const char *err, struct file_load_info *info )
     const char *line = info->buffer, *start = line;
 
     while (isspace( (unsigned char)*start )) ++start;
-    if (!strncmp( start, APPX_HIVE_PREFIX, sizeof(APPX_HIVE_PREFIX) - 1 )) line = "(private AppX metadata)";
+    if (!strncmp( start, APPX_HIVE_PREFIX, sizeof(APPX_HIVE_PREFIX) - 1 ) ||
+        !strncmp( start, OWNERSHIP_HIVE_PREFIX, sizeof(OWNERSHIP_HIVE_PREFIX) - 1 )) line = "(private AppX metadata)";
     if (info->filename)
         fprintf( stderr, "%s:%d: %s '%s'\n", info->filename, info->line, err, line );
     else
@@ -1731,6 +1738,7 @@ static int get_prefix_len( struct key *key, const char *name, struct file_load_i
  * Comments keep it out of registry import. Read it with exact byte counts so
  * NUL, short reads and overlong lines cannot be mistaken for a complete record. */
 #define APPX_HIVE_HEADER  " 1 "
+#define APPX_INSTALL_HEADER " 2 "
 #define APPX_HIVE_DATA    " + "
 #define APPX_HIVE_END     " end\n"
 #define APPX_HIVE_CHUNK   64
@@ -1764,8 +1772,11 @@ static bool load_checked_hive_record( FILE *file, struct appx_hive_record *recor
     record->state = APPX_HIVE_MALFORMED;
     if (len != comment || memcmp( line, format->comment, comment )) return false;
     len = header + 8 + 1;
-    if (fread( line, 1, len, file ) != len ||
-        memcmp( line, APPX_HIVE_HEADER, header ) || line[len - 1] != '\n') return false;
+    count = fread( line, 1, len, file );
+    if (format == &appx_hive_format && count >= header && !memcmp( line, APPX_INSTALL_HEADER, header ))
+        record->install_pending = true;
+    if (count != len || ferror( file ) ||
+        (!record->install_pending && memcmp( line, APPX_HIVE_HEADER, header )) || line[len - 1] != '\n') return false;
     for (i = 0; i < 8; ++i)
     {
         if ((low = appx_hive_hex_digit( line[header + i] )) < 0) return false;
@@ -1812,7 +1823,8 @@ static void save_checked_hive_record( FILE *file, const struct appx_hive_record 
     data_size_t offset, count, i;
 
     if (!record || record->state != APPX_HIVE_ADOPTED) return;
-    fprintf( file, "%s" APPX_HIVE_HEADER "%08x\n", format->comment, record->size );
+    fprintf( file, "%s%s%08x\n", format->comment,
+             record->install_pending ? APPX_INSTALL_HEADER : APPX_HIVE_HEADER, record->size );
     for (offset = 0; offset < record->size && !ferror( file ); offset += count)
     {
         count = min( APPX_HIVE_CHUNK, record->size - offset );
@@ -1898,7 +1910,7 @@ static bool valid_localstate_provenance( const struct appx_hive_record *data )
     return true;
 }
 
-static void reject_localstate_provenance( struct appx_hive_record *record )
+static void reject_hive_record( struct appx_hive_record *record )
 {
     free( record->data );
     *record = (struct appx_hive_record){.state = APPX_HIVE_MALFORMED};
@@ -1907,7 +1919,8 @@ static void reject_localstate_provenance( struct appx_hive_record *record )
 /* load all the keys from the input file */
 /* prefix_len is the number of key name prefixes to skip, or -1 for autodetection */
 static bool load_keys( struct key *key, const char *filename, FILE *f, int prefix_len,
-                       struct appx_hive_record *appx_record, struct appx_hive_record *localstate )
+                       struct appx_hive_record *appx_record, struct appx_hive_record *localstate,
+                       struct appx_hive_record *ownership )
 {
     struct key *subkey = NULL;
     struct file_load_info info;
@@ -1938,25 +1951,37 @@ static bool load_keys( struct key *key, const char *filename, FILE *f, int prefi
     if (appx_record)
     {
         unsigned int saved_error = get_error();
-        fpos_t localstate_pos;
+        fpos_t record_pos;
 
         if (!load_checked_hive_record( f, appx_record, &appx_hive_format )) goto done;
         if (appx_record->state == APPX_HIVE_ADOPTED)
             info.line += 2 + (appx_record->size + APPX_HIVE_CHUNK - 1) / APPX_HIVE_CHUNK;
         /* If the optional envelope cannot be decoded, replay it as ordinary
          * comments. The decoder may have read past the last comment. */
-        if (fgetpos( f, &localstate_pos )) goto done;
+        if (fgetpos( f, &record_pos )) goto done;
         if (!load_checked_hive_record( f, localstate, &localstate_hive_format ))
         {
-            if (ferror( f ) || fsetpos( f, &localstate_pos )) goto done;
-            reject_localstate_provenance( localstate );
+            if (ferror( f ) || fsetpos( f, &record_pos )) goto done;
+            reject_hive_record( localstate );
             set_error( saved_error );
         }
         else if (localstate->state == APPX_HIVE_ADOPTED)
         {
             info.line += 2 + (localstate->size + APPX_HIVE_CHUNK - 1) / APPX_HIVE_CHUNK;
             if (appx_record->state != APPX_HIVE_ADOPTED || !valid_localstate_provenance( localstate ))
-                reject_localstate_provenance( localstate );
+                reject_hive_record( localstate );
+        }
+        if (fgetpos( f, &record_pos )) goto done;
+        if (!load_checked_hive_record( f, ownership, &ownership_hive_format ))
+        {
+            if (ferror( f ) || fsetpos( f, &record_pos )) goto done;
+            reject_hive_record( ownership );
+            set_error( saved_error );
+        }
+        else if (ownership->state == APPX_HIVE_ADOPTED)
+        {
+            info.line += 2 + (ownership->size + APPX_HIVE_CHUNK - 1) / APPX_HIVE_CHUNK;
+            if (appx_record->state != APPX_HIVE_ADOPTED || !ownership->size) reject_hive_record( ownership );
         }
     }
     while ((ret = read_next_line( &info )) == 1)
@@ -2004,7 +2029,9 @@ static bool load_keys( struct key *key, const char *filename, FILE *f, int prefi
                 goto done;
             }
             if (localstate && !strncmp( p, LOCALSTATE_HIVE_PREFIX, sizeof(LOCALSTATE_HIVE_PREFIX) - 1 ))
-                reject_localstate_provenance( localstate );
+                reject_hive_record( localstate );
+            if (ownership && !strncmp( p, OWNERSHIP_HIVE_PREFIX, sizeof(OWNERSHIP_HIVE_PREFIX) - 1 ))
+                reject_hive_record( ownership );
             break;
         case 0:     /* empty line */
             break;
@@ -2027,10 +2054,13 @@ static bool load_keys( struct key *key, const char *filename, FILE *f, int prefi
     if (appx_record && !(valid && complete) && appx_record->state != APPX_HIVE_LEGACY)
     {
         free( appx_record->data );
-        *appx_record = (struct appx_hive_record){.state = APPX_HIVE_MALFORMED};
+        *appx_record = (struct appx_hive_record){.state = APPX_HIVE_MALFORMED,
+                                                .install_pending = appx_record->install_pending};
     }
     if (localstate && !(valid && complete) && localstate->state != APPX_HIVE_LEGACY)
-        reject_localstate_provenance( localstate );
+        reject_hive_record( localstate );
+    if (ownership && !(valid && complete) && ownership->state != APPX_HIVE_LEGACY)
+        reject_hive_record( ownership );
     return valid && complete;
 }
 
@@ -2048,7 +2078,7 @@ static void load_registry( struct key *key, obj_handle_t handle )
         FILE *f = fdopen( fd, "r" );
         if (f)
         {
-            load_keys( key, NULL, f, -1, NULL, NULL );
+            load_keys( key, NULL, f, -1, NULL, NULL, NULL );
             fclose( f );
         }
         else file_set_error();
@@ -2061,7 +2091,7 @@ static int load_init_registry_from_file( const char *filename, struct key *key )
     bool user_hive = !strcmp( filename, "user.reg" ), admitted = false, loaded = false;
     struct save_branch_info *branch;
     struct appx_hive_record appx_record = {0};
-    struct appx_hive_record localstate = {0};
+    struct appx_hive_record localstate = {0}, ownership = {0};
     struct stat before, opened, after;
     struct key *recovery;
     int target = -1, index;
@@ -2073,7 +2103,7 @@ static int load_init_registry_from_file( const char *filename, struct key *key )
         bool ordinary = target == 1 && !fstat( fileno(f), &opened ) && S_ISREG(opened.st_mode) &&
                         opened.st_nlink == 1 && before.st_dev == opened.st_dev && before.st_ino == opened.st_ino;
         bool valid = load_keys( key, filename, f, 0, user_hive ? &appx_record : NULL,
-                                user_hive ? &localstate : NULL );
+                                user_hive ? &localstate : NULL, user_hive ? &ownership : NULL );
 
         if (fclose( f )) valid = false;
         if (get_error() == STATUS_NOT_REGISTRY_FILE)
@@ -2081,6 +2111,7 @@ static int load_init_registry_from_file( const char *filename, struct key *key )
             fprintf( stderr, "%s is not a valid registry file\n", filename );
             free( appx_record.data );
             free( localstate.data );
+            free( ownership.data );
             return 1;
         }
         loaded = valid;
@@ -2108,13 +2139,17 @@ static int load_init_registry_from_file( const char *filename, struct key *key )
         if (!admitted && appx_record.state != APPX_HIVE_LEGACY)
         {
             free( appx_record.data );
-            appx_record = (struct appx_hive_record){.state = APPX_HIVE_MALFORMED};
+            appx_record = (struct appx_hive_record){.state = APPX_HIVE_MALFORMED,
+                                                   .install_pending = appx_record.install_pending};
         }
         if (!admitted && localstate.state != APPX_HIVE_LEGACY)
-            reject_localstate_provenance( &localstate );
+            reject_hive_record( &localstate );
+        if (!admitted && ownership.state != APPX_HIVE_LEGACY)
+            reject_hive_record( &ownership );
         branch->appx_record = appx_record;
         branch->localstate_record = localstate;
-        branch->checked_adopted = recovery || appx_record.state != APPX_HIVE_LEGACY;
+        branch->ownership_record = ownership;
+        branch->checked_adopted = recovery || appx_record.state != APPX_HIVE_LEGACY || ownership.state != APPX_HIVE_LEGACY;
         branch->checked_admitted = admitted && (appx_record.state == APPX_HIVE_ADOPTED ||
             (!recovery || !(recovery->flags & (KEY_VOLATILE | KEY_DELETED | KEY_SYMLINK | KEY_PREDEF))));
     }
@@ -2173,6 +2208,8 @@ static void init_supported_machines(void)
     supported_machines_count = count;
     native_machine = supported_machines[0];
 }
+
+static void recover_appx_install_at_startup( struct key *user );
 
 /* registry initialisation */
 void init_registry(void)
@@ -2264,6 +2301,7 @@ void init_registry(void)
         fatal_error( "could not create HKEY_CURRENT_USER registry key\n" );
     free( current_user_path );
     load_init_registry_from_file( "user.reg", hkcu );
+    recover_appx_install_at_startup( hkcu );
 
     /* set the shared flag on Software\Classes\Wow6432Node for all platforms */
     for (i = 1; i < supported_machines_count; i++)
@@ -2324,6 +2362,7 @@ static void save_all_subkeys( struct key *key, FILE *f, bool exact_keys,
     {
         save_checked_hive_record( f, &branch->appx_record, &appx_hive_format );
         save_checked_hive_record( f, &branch->localstate_record, &localstate_hive_format );
+        save_checked_hive_record( f, &branch->ownership_record, &ownership_hive_format );
     }
     fprintf( f, ";; All keys relative to " );
     dump_path( key, NULL, f );
@@ -2381,6 +2420,7 @@ static enum registry_publication save_branch_checked( const struct save_branch_i
     struct stat before, after;
     const struct appx_hive_record *record = &branch->appx_record;
     const struct appx_hive_record *localstate = &branch->localstate_record;
+    const struct appx_hive_record *ownership = &branch->ownership_record;
     const char *name = branch->filename;
     unsigned int count;
     char tmp[48];
@@ -2394,7 +2434,11 @@ static enum registry_publication save_branch_checked( const struct save_branch_i
         (localstate->state == APPX_HIVE_ADOPTED ? record->state != APPX_HIVE_ADOPTED || !localstate->size
                                               : (localstate->state != APPX_HIVE_LEGACY &&
                                                  localstate->state != APPX_HIVE_MALFORMED) || localstate->size) ||
-        (!!localstate->size != !!localstate->data))
+        (!!localstate->size != !!localstate->data) ||
+        ownership->size > ownership_hive_format.limit || ownership->install_pending ||
+        (!!ownership->size != !!ownership->data) ||
+        (ownership->state == APPX_HIVE_ADOPTED ? record->state != APPX_HIVE_ADOPTED || !ownership->size
+                                             : ownership->state != APPX_HIVE_LEGACY || ownership->size))
     {
         errno = EINVAL;
         return REGISTRY_UNPUBLISHED;
@@ -3337,13 +3381,14 @@ static void finish_appx_keys( struct appx_created_keys *created, enum registry_p
  * batch of changes to the same catalog key. The caller has checked the catalog and
  * handle authority. A visible rename transfers next's allocation to the
  * branch even when the directory sync subsequently fails. */
-static NTSTATUS publish_appx_hive_record( struct save_branch_info *branch, const struct registry_value_change *changes,
-                                          unsigned int count, struct appx_hive_record *next,
-                                          struct appx_hive_record *localstate,
-                                          enum registry_publication *publication )
+static NTSTATUS replace_appx_hive_records( struct save_branch_info *branch, const struct registry_value_change *changes,
+                                           unsigned int count, struct appx_hive_record *next,
+                                           struct appx_hive_record *localstate, struct appx_hive_record *ownership,
+                                           enum registry_publication *publication )
 {
     struct appx_hive_record old = branch->appx_record;
     struct appx_hive_record old_localstate = branch->localstate_record;
+    struct appx_hive_record old_ownership = branch->ownership_record;
     struct staged_value_change staged = {0};
     struct staged_catalog_entry *entries = NULL;
     struct key *legacy;
@@ -3353,15 +3398,12 @@ static NTSTATUS publish_appx_hive_record( struct save_branch_info *branch, const
     *publication = REGISTRY_UNPUBLISHED;
     if (!branch->checked_admitted || branch->load_incomplete ||
         branch != find_user_save_branch( branch->key ) ||
-        (old.state != APPX_HIVE_LEGACY && old.state != APPX_HIVE_ADOPTED)) return STATUS_NOT_SUPPORTED;
+        (old.state != APPX_HIVE_LEGACY && old.state != APPX_HIVE_ADOPTED) ||
+        old_ownership.state == APPX_HIVE_MALFORMED) return STATUS_NOT_SUPPORTED;
     if (next->state != APPX_HIVE_ADOPTED || next->size > APPX_RECOVERY_MAX_BYTES ||
-        !!next->size != !!next->data || (count && (!changes || next->size))) return STATUS_INVALID_PARAMETER;
-    if (!!old.size == !!next->size) return STATUS_TRANSACTIONAL_CONFLICT;
-    if (old.state == APPX_HIVE_LEGACY)
-    {
-        if ((status = find_appx_child( branch->key, appx_recovery_key_name, &legacy ))) return status;
-        if (legacy && find_value( legacy, appx_prepared, &index )) return STATUS_TRANSACTIONAL_CONFLICT;
-    }
+        !!next->size != !!next->data || (count && !changes)) return STATUS_INVALID_PARAMETER;
+    if ((status = find_appx_child( branch->key, appx_recovery_key_name, &legacy ))) return status;
+    if (legacy && find_value( legacy, appx_prepared, &index )) return STATUS_TRANSACTIONAL_CONFLICT;
     if (count)
     {
         if (find_user_save_branch( changes[0].key ) != branch) return STATUS_NOT_SUPPORTED;
@@ -3375,6 +3417,7 @@ static NTSTATUS publish_appx_hive_record( struct save_branch_info *branch, const
     }
 
     if (localstate) branch->localstate_record = *localstate;
+    if (ownership) branch->ownership_record = *ownership;
     branch->appx_record = *next;
     swap_staged_value( &staged );
     *publication = publish_checked_branch( branch );
@@ -3382,6 +3425,7 @@ static NTSTATUS publish_appx_hive_record( struct save_branch_info *branch, const
     if (*publication == REGISTRY_UNPUBLISHED)
     {
         branch->localstate_record = old_localstate;
+        branch->ownership_record = old_ownership;
         branch->appx_record = old;
         swap_staged_value( &staged );
     }
@@ -3391,6 +3435,11 @@ static NTSTATUS publish_appx_hive_record( struct save_branch_info *branch, const
         {
             *localstate = (struct appx_hive_record){0};
             free( old_localstate.data );
+        }
+        if (ownership)
+        {
+            *ownership = (struct appx_hive_record){0};
+            free( old_ownership.data );
         }
         *next = (struct appx_hive_record){0};
         free( old.data );
@@ -3410,6 +3459,18 @@ done:
     release_appx_catalog_entries( entries, count, *publication );
     release_staged_value( &staged, *publication );
     return status;
+}
+
+static NTSTATUS publish_appx_hive_record( struct save_branch_info *branch, const struct registry_value_change *changes,
+                                          unsigned int count, struct appx_hive_record *next,
+                                          struct appx_hive_record *localstate,
+                                          enum registry_publication *publication )
+{
+    *publication = REGISTRY_UNPUBLISHED;
+    if (branch->ownership_record.state != APPX_HIVE_LEGACY) return STATUS_TRANSACTIONAL_CONFLICT;
+    if (count && next->size) return STATUS_INVALID_PARAMETER;
+    if (!!branch->appx_record.size == !!next->size) return STATUS_TRANSACTIONAL_CONFLICT;
+    return replace_appx_hive_records( branch, changes, count, next, localstate, NULL, publication );
 }
 
 static NTSTATUS validate_appx_catalog_image( const struct wine_appx_recovery_view *view )
@@ -3538,7 +3599,7 @@ DECL_HANDLER(package_registry_transaction)
 
     recovery = NULL;
     if (branch->appx_record.state == APPX_HIVE_MALFORMED ||
-        (branch->appx_record.state == APPX_HIVE_ADOPTED && !query))
+        (!query && (branch->appx_record.state == APPX_HIVE_ADOPTED || branch->ownership_record.state != APPX_HIVE_LEGACY)))
     {
         status = STATUS_NOT_SUPPORTED;
         goto done;
@@ -3876,6 +3937,640 @@ static void appx_file_reply_state( const struct save_branch_info *branch, enum r
     if (branch->sync_pending) *state |= APPX_REGISTRY_NEEDS_SYNC;
     if (publication == REGISTRY_PUBLISHED_UNSYNCED) *out = APPX_REGISTRY_PUBLISHED_UNSYNCED;
     else if (publication == REGISTRY_PUBLISHED_SYNCED) *out = APPX_REGISTRY_PUBLISHED_SYNCED;
+}
+
+
+#define APPX_INSTALL_INTENT_TAG 0x31494641u /* AFI1 */
+#define APPX_OWNED_INSTALL_TAG  0x314f4641u /* AFO1 */
+#define APPX_RETAINED_INSTALL_TAG 0x31544641u /* AFT1 */
+#define APPX_REMOVE_INTENT_TAG  0x31524641u /* AFR1 */
+
+struct appx_remove_intent
+{
+    unsigned int tag, phase;
+    unsigned char nonce[16];
+};
+C_ASSERT( sizeof(struct appx_remove_intent) == 24 );
+
+struct appx_install_intent
+{
+    unsigned int tag, file_size, catalog_size;
+    struct package_install_location location;
+};
+
+struct appx_install_view
+{
+    struct appx_install_intent intent;
+    struct wine_appx_recovery_view comparison;
+    const void *file, *catalog;
+    char leaf[APPX_INSTALL_LEAF_MAX + 1];
+};
+
+static bool appx_record_tag( const struct appx_hive_record *record, unsigned int expected )
+{
+    unsigned int tag;
+
+    if (record->size < sizeof(tag)) return false;
+    memcpy( &tag, record->data, sizeof(tag) );
+    return tag == expected;
+}
+
+static unsigned int appx_ownership_state( const struct appx_hive_record *record )
+{
+    if (record->state == APPX_HIVE_ADOPTED && appx_record_tag( record, APPX_OWNED_INSTALL_TAG ))
+        return APPX_OWNERSHIP_ACTIVE;
+    if (record->state == APPX_HIVE_ADOPTED && appx_record_tag( record, APPX_RETAINED_INSTALL_TAG ))
+        return APPX_OWNERSHIP_RETAINED;
+    return APPX_OWNERSHIP_NONE;
+}
+
+static NTSTATUS get_appx_install_leaf( const struct wine_appx_recovery_view *comparison, char *leaf )
+{
+    static const char root[] = "C:\\Program Files\\WindowsApps\\";
+    const size_t prefix = sizeof(root) - 1;
+    size_t i, length = comparison->header.name_size / sizeof(WCHAR);
+    struct wine_package_data *package;
+    const WCHAR *path;
+    unsigned int dependencies;
+    NTSTATUS status;
+
+    if (comparison->header.plan_size || !(comparison->header.flags & WINE_APPX_RECOVERY_AFTER_VALUE) ||
+        (comparison->header.flags & WINE_APPX_RECOVERY_BEFORE_VALUE)) return STATUS_INVALID_PARAMETER;
+    if ((status = get_appx_file_target( comparison, &package ))) return status;
+    wine_package_dependencies( package, &dependencies );
+    if (native_machine != IMAGE_FILE_MACHINE_AMD64 || package->architecture != PROCESSOR_ARCHITECTURE_AMD64 ||
+        !wine_package_is_framework( package ) || wine_package_is_implicit( package ) || dependencies ||
+        *wine_package_string( package, package->resource_id ))
+    {
+        status = STATUS_NOT_SUPPORTED;
+        goto done;
+    }
+    status = STATUS_INVALID_PARAMETER;
+    path = wine_package_string( package, package->path );
+    if (!length || length > APPX_INSTALL_LEAF_MAX ||
+        comparison->name[0] == '.' || comparison->name[length - 1] == '.' ||
+        wine_package_strlen( path ) != prefix + length) goto done;
+    for (i = 0; i < prefix; ++i)
+        if (path[i] != root[i]) goto done;
+    for (i = 0; i < length; ++i)
+    {
+        WCHAR c = comparison->name[i];
+
+        if (path[prefix + i] != c ||
+            !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+              c == '.' || c == '-' || c == '_')) goto done;
+        leaf[i] = c;
+    }
+    leaf[length] = 0;
+    status = STATUS_SUCCESS;
+
+done:
+    free( package );
+    return status;
+}
+
+static NTSTATUS read_appx_install_image( const struct appx_hive_record *record, unsigned int tag,
+                                         struct appx_install_view *view )
+{
+    struct appx_file_plan_cursor cursor = {.data = record->data, .remaining = record->size};
+    const void *field;
+
+    if (record->state != APPX_HIVE_ADOPTED || !appx_record_tag( record, tag ) ||
+        !appx_file_plan_take( &cursor, sizeof(view->intent), &field )) return STATUS_DATA_ERROR;
+    memcpy( &view->intent, field, sizeof(view->intent) );
+    if (!valid_package_file_drive_anchor( &view->intent.location.drive ) ||
+        !valid_package_file_drive_anchor( &view->intent.location.final_parent ) ||
+        !valid_package_file_drive_anchor( &view->intent.location.stage_parent ) ||
+        !view->intent.file_size || !view->intent.catalog_size ||
+        !appx_file_plan_take( &cursor, view->intent.file_size, &view->file ) ||
+        !appx_file_plan_take( &cursor, view->intent.catalog_size, &view->catalog ) || cursor.remaining ||
+        !wine_appx_recovery_decode( view->catalog, view->intent.catalog_size, &view->comparison ))
+        return STATUS_DATA_ERROR;
+    return get_appx_install_leaf( &view->comparison, view->leaf );
+}
+
+static NTSTATUS read_appx_install( const struct save_branch_info *branch, struct appx_install_view *view )
+{
+    if (!branch->checked_admitted || branch->load_incomplete || !branch->appx_record.install_pending)
+        return STATUS_DATA_ERROR;
+    return read_appx_install_image( &branch->appx_record, APPX_INSTALL_INTENT_TAG, view );
+}
+
+static NTSTATUS check_appx_install_catalog_empty( struct key *user )
+{
+    struct key *catalog;
+    unsigned int depth;
+    NTSTATUS status = open_appx_catalog( user, &catalog, &depth );
+
+    if (status) return status;
+    if (depth == ARRAY_SIZE(appx_catalog_path) && catalog->last_value >= 0) return STATUS_TRANSACTIONAL_CONFLICT;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS undo_appx_install( struct save_branch_info *branch )
+{
+    struct appx_hive_record clear = {.state = APPX_HIVE_ADOPTED};
+    struct appx_install_view view;
+    enum registry_publication publication;
+    NTSTATUS status;
+    bool moved;
+
+    if ((status = read_appx_install( branch, &view )) ||
+        (status = check_appx_install_catalog_empty( branch->key ))) return status;
+    if (!sync_registered_branch( branch ))
+    {
+        file_set_error();
+        return get_error();
+    }
+    if (!move_package_install( view.leaf, &view.intent.location, view.file,
+                               view.intent.file_size, true, &moved )) return get_error();
+    status = publish_appx_hive_record( branch, NULL, 0, &clear, NULL, &publication );
+    if (publication == REGISTRY_PUBLISHED_UNSYNCED && sync_registered_branch( branch )) status = STATUS_SUCCESS;
+    return status;
+}
+
+static NTSTATUS recover_appx_remove( struct save_branch_info *branch );
+
+static void recover_appx_install_at_startup( struct key *user )
+{
+    struct save_branch_info *branch = find_user_save_branch( user );
+    NTSTATUS status;
+
+    if (!branch) return;
+    if (appx_record_tag( &branch->appx_record, APPX_REMOVE_INTENT_TAG ))
+    {
+        if ((status = recover_appx_remove( branch )))
+            fatal_error( "cannot recover pending AppX removal (status %#x)\n", status );
+    }
+    else if ((branch->appx_record.install_pending || appx_record_tag( &branch->appx_record, APPX_INSTALL_INTENT_TAG )) &&
+             (status = undo_appx_install( branch )))
+        fatal_error( "cannot recover pending AppX first install (status %#x)\n", status );
+}
+
+static NTSTATUS prepare_appx_install( struct save_branch_info *branch, obj_handle_t target, obj_handle_t stage,
+                                      const void *data, data_size_t size, data_size_t plan_size )
+{
+    struct appx_hive_record pending = {.state = APPX_HIVE_ADOPTED, .install_pending = true};
+    struct wine_appx_recovery_view comparison;
+    struct appx_install_intent intent = {.tag = APPX_INSTALL_INTENT_TAG};
+    struct registry_value_change catalog = {0};
+    enum registry_publication publication;
+    unsigned char *file = NULL;
+    const void *catalog_data;
+    struct key *parent;
+    unsigned int depth;
+    size_t catalog_extent, file_extent;
+    char leaf[APPX_INSTALL_LEAF_MAX + 1];
+    NTSTATUS status;
+
+    if (!branch->checked_admitted || branch->load_incomplete || branch->appx_record.state == APPX_HIVE_MALFORMED)
+        return STATUS_NOT_SUPPORTED;
+    if (branch->appx_record.size) return STATUS_RETRY;
+    if (branch->ownership_record.state != APPX_HIVE_LEGACY) return STATUS_TRANSACTIONAL_CONFLICT;
+    if (!plan_size || plan_size >= size || plan_size % 4 || size > APPX_RECOVERY_MAX_BYTES)
+        return STATUS_INVALID_PARAMETER;
+    catalog_data = (const unsigned char *)data + plan_size;
+    intent.catalog_size = size - plan_size;
+    catalog_extent = (intent.catalog_size + 3) & ~(size_t)3;
+    if (catalog_extent > APPX_RECOVERY_MAX_BYTES - sizeof(intent) - sizeof(struct appx_remove_intent))
+        return STATUS_BUFFER_OVERFLOW;
+    if (!wine_appx_recovery_decode( catalog_data, intent.catalog_size, &comparison )) return STATUS_INVALID_PARAMETER;
+    if ((status = get_appx_install_leaf( &comparison, leaf )) ||
+        (status = check_appx_install_catalog_empty( branch->key )) ||
+        (status = compare_appx_file_catalog( branch->key, &comparison, &catalog, &parent, &depth ))) return status;
+    if (!prepare_package_install( target, stage, leaf, data, plan_size, &intent.location,
+                                  APPX_RECOVERY_MAX_BYTES - sizeof(intent) - sizeof(struct appx_remove_intent) - catalog_extent,
+                                  &file, &intent.file_size )) return get_error();
+    file_extent = (intent.file_size + 3) & ~(size_t)3;
+    pending.size = sizeof(intent) + file_extent + catalog_extent;
+    if ((pending.data = calloc( 1, pending.size )))
+    {
+        memcpy( pending.data, &intent, sizeof(intent) );
+        memcpy( pending.data + sizeof(intent), file, intent.file_size );
+        memcpy( pending.data + sizeof(intent) + file_extent, catalog_data, intent.catalog_size );
+        status = publish_appx_hive_record( branch, NULL, 0, &pending, NULL, &publication );
+    }
+    else status = STATUS_NO_MEMORY;
+    free( pending.data );
+    free( file );
+    return status;
+}
+
+static NTSTATUS make_appx_ownership( const struct appx_install_view *view, struct appx_hive_record *ownership )
+{
+    struct appx_install_intent header = view->intent;
+    unsigned char *inventory, *record;
+    size_t file_extent, size;
+
+    if (!(inventory = make_package_install_inventory( view->file, header.file_size, &header.file_size )))
+        return get_error();
+    header.tag = APPX_OWNED_INSTALL_TAG;
+    file_extent = (header.file_size + 3) & ~(size_t)3;
+    size = sizeof(header) + file_extent + ((header.catalog_size + 3) & ~(size_t)3);
+    if (size > APPX_RECOVERY_MAX_BYTES - sizeof(struct appx_remove_intent))
+    {
+        free( inventory );
+        return STATUS_BUFFER_OVERFLOW;
+    }
+    if ((record = calloc( 1, size )))
+    {
+        memcpy( record, &header, sizeof(header) );
+        memcpy( record + sizeof(header), inventory, header.file_size );
+        memcpy( record + sizeof(header) + file_extent, view->catalog, header.catalog_size );
+        *ownership = (struct appx_hive_record){APPX_HIVE_ADOPTED, size, record};
+    }
+    free( inventory );
+    return record ? STATUS_SUCCESS : STATUS_NO_MEMORY;
+}
+
+static NTSTATUS commit_appx_install( struct save_branch_info *branch, enum registry_publication *publication )
+{
+    struct appx_hive_record clear = {.state = APPX_HIVE_ADOPTED};
+    struct appx_hive_record ownership = {0};
+    struct appx_install_view view;
+    struct registry_value_change catalog = {0};
+    struct appx_created_keys created = {0};
+    struct key *parent, *next;
+    unsigned int depth;
+    NTSTATUS status, cleanup;
+    bool moved;
+
+    if (branch->ownership_record.state != APPX_HIVE_LEGACY) return STATUS_TRANSACTIONAL_CONFLICT;
+    if ((status = read_appx_install( branch, &view )) ||
+        (status = check_appx_install_catalog_empty( branch->key )) ||
+        (status = compare_appx_file_catalog( branch->key, &view.comparison, &catalog, &parent, &depth ))) return status;
+    if (!sync_registered_branch( branch ))
+    {
+        file_set_error();
+        return get_error();
+    }
+    if ((status = make_appx_ownership( &view, &ownership ))) return status;
+    for (; depth < ARRAY_SIZE(appx_catalog_path); ++depth)
+    {
+        if ((status = stage_appx_key( parent, appx_catalog_path[depth], &created, &next )))
+        {
+            finish_appx_keys( &created, REGISTRY_UNPUBLISHED );
+            free( ownership.data );
+            return status;
+        }
+        parent = next;
+    }
+    catalog.key = parent;
+    if (!move_package_install( view.leaf, &view.intent.location, view.file,
+                               view.intent.file_size, false, &moved )) status = get_error();
+    else status = replace_appx_hive_records( branch, &catalog, 1, &clear, NULL, &ownership, publication );
+    free( ownership.data );
+    finish_appx_keys( &created, *publication );
+    if (*publication == REGISTRY_PUBLISHED_SYNCED) make_clean( branch->key );
+    if (*publication == REGISTRY_UNPUBLISHED && moved && (cleanup = undo_appx_install( branch )))
+        fatal_error( "cannot reconcile pending AppX first install (status %#x)\n", cleanup );
+    return status;
+}
+
+/* The private caller operates a quiescent prefix. The file plan proves
+ * namespace and ACL authority. Authentication of source bytes belongs to
+ * the producer and has no public deployment consumer for this request. */
+DECL_HANDLER(execute_appx_install_transaction)
+{
+    enum registry_publication publication = REGISTRY_UNPUBLISHED;
+    struct save_branch_info *branch;
+    data_size_t size = get_req_data_size();
+    NTSTATUS status;
+
+    reply->cookie = APPX_REGISTRY_REPLY_COOKIE;
+    reply->publication = APPX_REGISTRY_UNPUBLISHED;
+    reply->state = 0;
+    if (get_reply_max_size() || req->operation > APPX_INSTALL_ABORT ||
+        (req->operation == APPX_INSTALL_PREPARE ? !req->target || !req->stage :
+         size || req->target || req->stage || req->plan_size))
+    {
+        set_error( STATUS_INVALID_PARAMETER );
+        return;
+    }
+    if (!(branch = get_appx_file_branch( req->user ))) return;
+    if (req->operation == APPX_INSTALL_PREPARE)
+        status = prepare_appx_install( branch, req->target, req->stage, get_req_data(), size, req->plan_size );
+    else if (!branch->appx_record.install_pending) status = STATUS_TRANSACTION_NOT_ACTIVE;
+    else if (req->operation == APPX_INSTALL_COMMIT) status = commit_appx_install( branch, &publication );
+    else status = undo_appx_install( branch );
+    appx_file_reply_state( branch, publication, &reply->publication, &reply->state );
+    set_error( status );
+}
+
+static NTSTATUS check_appx_remove_hive( const struct save_branch_info *branch )
+{
+    struct key *legacy;
+    NTSTATUS status;
+    int index;
+
+    if (!branch->checked_admitted || branch->load_incomplete ||
+        branch->appx_record.state == APPX_HIVE_MALFORMED || branch->ownership_record.state == APPX_HIVE_MALFORMED)
+        return STATUS_NOT_SUPPORTED;
+    if ((status = find_appx_child( branch->key, appx_recovery_key_name, &legacy ))) return status;
+    if (legacy && find_value( legacy, appx_prepared, &index )) return STATUS_RETRY;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS check_owned_catalog( struct key *user, const struct appx_install_view *view, bool published,
+                                     struct registry_value_change *change )
+{
+    const struct wine_appx_recovery_view *image = &view->comparison;
+    struct key_value *value;
+    struct key *key;
+    unsigned int depth;
+    NTSTATUS status;
+    int index;
+
+    if ((status = open_appx_catalog( user, &key, &depth ))) return status;
+    if (depth != ARRAY_SIZE(appx_catalog_path) || key->last_value != (published ? 0 : -1))
+        return STATUS_TRANSACTIONAL_CONFLICT;
+    if (!published)
+    {
+        *change = (struct registry_value_change){.key = key};
+        return STATUS_SUCCESS;
+    }
+    *change = (struct registry_value_change)
+    {
+        .key = key,
+        .name = {image->name, image->header.name_size},
+        .before = {REG_BINARY, image->header.after_size, image->after, true},
+    };
+    value = find_value( key, change->name, &index );
+    if (!registry_value_matches( value, &change->before ) ||
+        value->namelen != change->name.len || memcmp( value->name, change->name.str, value->namelen ))
+        return STATUS_TRANSACTIONAL_CONFLICT;
+    return STATUS_SUCCESS;
+}
+
+static unsigned int appx_remove_phase( const struct appx_hive_record *record )
+{
+    struct appx_remove_intent header;
+
+    if (record->size < sizeof(header) || !appx_record_tag( record, APPX_REMOVE_INTENT_TAG ))
+        return APPX_REMOVE_NONE;
+    memcpy( &header, record->data, sizeof(header) );
+    return header.phase;
+}
+
+static NTSTATUS clear_appx_remove( struct save_branch_info *branch )
+{
+    struct appx_hive_record clear = {.state = APPX_HIVE_ADOPTED};
+    enum registry_publication publication;
+    NTSTATUS status = replace_appx_hive_records( branch, NULL, 0, &clear, NULL, NULL, &publication );
+
+    if (publication == REGISTRY_PUBLISHED_UNSYNCED && sync_registered_branch( branch )) return STATUS_SUCCESS;
+    return status;
+}
+
+static NTSTATUS recover_appx_remove( struct save_branch_info *branch )
+{
+    const struct appx_hive_record *record = &branch->appx_record;
+    struct registry_value_change catalog;
+    struct appx_install_view view;
+    struct appx_remove_intent intent;
+    struct appx_hive_record image;
+    struct package_retirement *retirement;
+    unsigned int movement, tag;
+    bool prepared, published, settled;
+    NTSTATUS status;
+
+    if ((status = check_appx_remove_hive( branch ))) return status;
+    if (record->state != APPX_HIVE_ADOPTED || !record->install_pending || record->size < sizeof(intent))
+        return STATUS_DATA_ERROR;
+    memcpy( &intent, record->data, sizeof(intent) );
+    published = intent.phase == APPX_REMOVE_PREPARED;
+    prepared = published || intent.phase == APPX_REMOVE_RECLAIM_PREPARED;
+    if (intent.tag != APPX_REMOVE_INTENT_TAG || (!prepared && intent.phase != APPX_REMOVE_CLEANUP))
+        return STATUS_DATA_ERROR;
+    image = (struct appx_hive_record){APPX_HIVE_ADOPTED, record->size - sizeof(intent), record->data + sizeof(intent)};
+    if (prepared ? (branch->ownership_record.state != APPX_HIVE_ADOPTED ||
+                    branch->ownership_record.size != image.size ||
+                    memcmp( branch->ownership_record.data, image.data, image.size )) :
+                   branch->ownership_record.state != APPX_HIVE_LEGACY)
+        return STATUS_TRANSACTIONAL_CONFLICT;
+    tag = published ? APPX_OWNED_INSTALL_TAG : APPX_RETAINED_INSTALL_TAG;
+    if (!prepared && appx_record_tag( &image, APPX_OWNED_INSTALL_TAG )) tag = APPX_OWNED_INSTALL_TAG;
+    if ((status = read_appx_install_image( &image, tag, &view )) ||
+        (status = check_owned_catalog( branch->key, &view, published, &catalog ))) return status;
+    if (!sync_registered_branch( branch ))
+    {
+        file_set_error();
+        return get_error();
+    }
+    if (!(retirement = open_package_retirement( &view.intent.location, view.leaf, intent.nonce,
+                                                view.file, view.intent.file_size,
+                                                prepared ? PACKAGE_RETIRE_ROLLBACK : PACKAGE_RETIRE_CLEANUP, 0, 0 )))
+        return get_error();
+    settled = prepared ? move_package_retirement( retirement, true, &movement ) :
+                         delete_package_retirement( retirement );
+    status = settled ? clear_appx_remove( branch ) : get_error();
+    close_package_retirement( retirement );
+    return status;
+}
+
+static bool match_appx_remove_comparison( const struct wine_appx_recovery_view *input,
+                                          const struct wine_appx_recovery_view *owned, bool reclaim )
+{
+    unsigned int flags = WINE_APPX_RECOVERY_BEFORE_KEY;
+
+    flags |= reclaim ? WINE_APPX_RECOVERY_AFTER_VALUE : WINE_APPX_RECOVERY_BEFORE_VALUE;
+    if (input->header.flags != flags || input->header.plan_size || input->header.name_size != owned->header.name_size ||
+        memcmp( input->name, owned->name, input->header.name_size )) return false;
+    if (reclaim)
+        return input->header.after_size == owned->header.after_size &&
+               !memcmp( input->after, owned->after, owned->header.after_size );
+    return input->header.before_type == REG_BINARY && input->header.before_size == owned->header.after_size &&
+           !memcmp( input->before, owned->after, owned->header.after_size );
+}
+
+/* A passive file holder does not confer permission to move the tree.
+ * Settle the unregister decision and keep its exact install inventory for
+ * a later authenticated Add. Nothing is queued for background deletion. */
+static NTSTATUS retain_appx_install( struct save_branch_info *branch, const struct registry_value_change *catalog,
+                                      enum registry_publication *publication )
+{
+    const unsigned int tag = APPX_RETAINED_INSTALL_TAG;
+    struct appx_hive_record clear = {.state = APPX_HIVE_ADOPTED};
+    struct appx_hive_record retained = branch->ownership_record;
+    NTSTATUS status;
+
+    if (!(retained.data = memdup( retained.data, retained.size ))) return get_error();
+    memcpy( retained.data, &tag, sizeof(tag) );
+    status = replace_appx_hive_records( branch, catalog, 1, &clear, NULL, &retained, publication );
+    free( retained.data );
+    return status;
+}
+
+static NTSTATUS execute_appx_remove( struct save_branch_info *branch, const struct wine_appx_recovery_view *comparison,
+                                      obj_handle_t target, obj_handle_t stage, const unsigned char *nonce,
+                                      bool reclaim, enum registry_publication *publication, unsigned int *movement )
+{
+    struct appx_hive_record pending = {.state = APPX_HIVE_ADOPTED, .install_pending = true}, cleanup = pending;
+    struct appx_hive_record clear_ownership = {0};
+    struct appx_remove_intent intent = {APPX_REMOVE_INTENT_TAG};
+    const struct appx_hive_record *ownership = &branch->ownership_record;
+    struct registry_value_change catalog;
+    struct appx_install_view view;
+    struct package_retirement *retirement;
+    enum registry_publication prepared;
+    NTSTATUS status, settle_status;
+    unsigned int access = KEY_QUERY_VALUE | KEY_SET_VALUE;
+
+    if (branch->appx_record.size || branch->appx_record.install_pending || branch->sync_pending) return STATUS_RETRY;
+    if (appx_ownership_state( ownership ) != (reclaim ? APPX_OWNERSHIP_RETAINED : APPX_OWNERSHIP_ACTIVE))
+        return STATUS_TRANSACTIONAL_CONFLICT;
+    if ((status = read_appx_install_image( ownership, reclaim ? APPX_RETAINED_INSTALL_TAG : APPX_OWNED_INSTALL_TAG, &view )) ||
+        (status = check_owned_catalog( branch->key, &view, !reclaim, &catalog ))) return status;
+    if (!match_appx_remove_comparison( comparison, &view.comparison, reclaim )) return STATUS_TRANSACTIONAL_CONFLICT;
+    if (!check_object_access( NULL, &catalog.key->obj, &access )) return get_error();
+    if (ownership->size > APPX_RECOVERY_MAX_BYTES - sizeof(intent)) return STATUS_DATA_ERROR;
+    intent.phase = reclaim ? APPX_REMOVE_RECLAIM_PREPARED : APPX_REMOVE_PREPARED;
+    memcpy( intent.nonce, nonce, sizeof(intent.nonce) );
+    if (!(retirement = open_package_retirement( &view.intent.location, view.leaf, intent.nonce,
+                                                view.file, view.intent.file_size, PACKAGE_RETIRE_ADMIT, target, stage )))
+        return get_error();
+    if (!package_retirement_is_idle( retirement ))
+    {
+        status = reclaim ? STATUS_SHARING_VIOLATION : retain_appx_install( branch, &catalog, publication );
+        goto done;
+    }
+    pending.size = cleanup.size = sizeof(intent) + ownership->size;
+    if (!(pending.data = mem_alloc( pending.size )) || !(cleanup.data = mem_alloc( cleanup.size )))
+    {
+        status = STATUS_NO_MEMORY;
+        goto done;
+    }
+    memcpy( pending.data, &intent, sizeof(intent) );
+    memcpy( pending.data + sizeof(intent), ownership->data, ownership->size );
+    memcpy( cleanup.data, pending.data, pending.size );
+    intent.phase = APPX_REMOVE_CLEANUP;
+    memcpy( cleanup.data, &intent, sizeof(intent) );
+
+    status = replace_appx_hive_records( branch, NULL, 0, &pending, NULL, NULL, &prepared );
+    if (status) goto done;
+    if (prepared != REGISTRY_PUBLISHED_SYNCED)
+    {
+        status = STATUS_UNSUCCESSFUL;
+        goto done;
+    }
+    if (!move_package_retirement( retirement, false, movement )) status = get_error();
+    else status = replace_appx_hive_records( branch, reclaim ? NULL : &catalog, reclaim ? 0 : 1,
+                                             &cleanup, NULL, &clear_ownership, publication );
+
+    if (*publication == REGISTRY_UNPUBLISHED)
+    {
+        /* A refused move did not alter either name, even if its destination
+         * became occupied. A physical move requires identity-checked rollback. */
+        settle_status = *movement == APPX_STAGE_NO_MOVE ? clear_appx_remove( branch ) : recover_appx_remove( branch );
+        if (settle_status) status = settle_status;
+    }
+    else if (*publication == REGISTRY_PUBLISHED_SYNCED)
+    {
+        if (!delete_package_retirement( retirement )) status = get_error();
+        else status = clear_appx_remove( branch );
+    }
+
+done:
+    close_package_retirement( retirement );
+    free( pending.data );
+    free( cleanup.data );
+    return status;
+}
+
+DECL_HANDLER(execute_appx_remove_transaction)
+{
+    enum registry_publication publication = REGISTRY_UNPUBLISHED;
+    struct wine_appx_recovery_view comparison;
+    struct save_branch_info *branch;
+    data_size_t size = get_req_data_size();
+    unsigned char nonce[16];
+    NTSTATUS status;
+
+    reply->cookie = APPX_REMOVE_REPLY_COOKIE;
+    reply->publication = APPX_REGISTRY_UNPUBLISHED;
+    reply->state = reply->witnessed = 0;
+    reply->phase = APPX_REMOVE_NONE;
+    reply->movement = APPX_STAGE_NO_MOVE;
+    if (get_reply_max_size() || req->operation > APPX_REMOVE_RECLAIM ||
+        (req->operation == APPX_REMOVE_QUERY ? size || req->target || req->stage || req->nonce_lo || req->nonce_hi :
+         !req->target || !req->stage || !wine_appx_recovery_decode( get_req_data(), size, &comparison )))
+    {
+        set_error( STATUS_INVALID_PARAMETER );
+        return;
+    }
+    if (!(branch = get_appx_file_branch( req->user ))) return;
+    status = check_appx_remove_hive( branch );
+    if (!status && branch->ownership_record.state == APPX_HIVE_ADOPTED && !appx_ownership_state( &branch->ownership_record ))
+        status = STATUS_DATA_ERROR;
+    if (!status && req->operation != APPX_REMOVE_QUERY)
+    {
+        memcpy( nonce, &req->nonce_lo, sizeof(req->nonce_lo) );
+        memcpy( nonce + sizeof(req->nonce_lo), &req->nonce_hi, sizeof(req->nonce_hi) );
+        status = execute_appx_remove( branch, &comparison, req->target, req->stage, nonce,
+                                      req->operation == APPX_REMOVE_RECLAIM, &publication, &reply->movement );
+    }
+    reply->phase = appx_remove_phase( &branch->appx_record );
+    reply->witnessed = appx_ownership_state( &branch->ownership_record );
+    appx_file_reply_state( branch, publication, &reply->publication, &reply->state );
+    set_error( status );
+}
+
+DECL_HANDLER(move_appx_stage)
+{
+    struct wine_appx_recovery_view comparison;
+    struct registry_value_change catalog = {0};
+    struct save_branch_info *branch;
+    data_size_t size = get_req_data_size();
+    char leaf[APPX_INSTALL_LEAF_MAX + 1];
+    unsigned char nonce[16];
+    struct key *legacy, *parent;
+    unsigned int depth;
+    NTSTATUS status;
+    int index;
+
+    reply->cookie = APPX_STAGE_REPLY_COOKIE;
+    reply->movement = APPX_STAGE_NO_MOVE;
+    if (get_reply_max_size() || req->operation > APPX_STAGE_QUARANTINE || !req->target || !req->stage ||
+        !req->file_id || size > APPX_RECOVERY_MAX_BYTES ||
+        !wine_appx_recovery_decode( get_req_data(), size, &comparison ))
+    {
+        set_error( STATUS_INVALID_PARAMETER );
+        return;
+    }
+    if (!(branch = get_appx_file_branch( req->user ))) return;
+    if (!branch->checked_admitted || branch->load_incomplete ||
+        (branch->appx_record.state != APPX_HIVE_LEGACY && branch->appx_record.state != APPX_HIVE_ADOPTED))
+    {
+        set_error( STATUS_NOT_SUPPORTED );
+        return;
+    }
+    if ((status = find_appx_child( branch->key, appx_recovery_key_name, &legacy )))
+    {
+        set_error( status );
+        return;
+    }
+    if (branch->sync_pending || branch->appx_record.size || branch->appx_record.install_pending ||
+        (legacy && find_value( legacy, appx_prepared, &index )))
+    {
+        set_error( STATUS_RETRY );
+        return;
+    }
+    if (branch->ownership_record.state != APPX_HIVE_LEGACY)
+    {
+        set_error( STATUS_TRANSACTIONAL_CONFLICT );
+        return;
+    }
+    if ((status = get_appx_install_leaf( &comparison, leaf )) ||
+        (status = check_appx_install_catalog_empty( branch->key )) ||
+        (status = compare_appx_file_catalog( branch->key, &comparison, &catalog, &parent, &depth )))
+    {
+        set_error( status );
+        return;
+    }
+    memcpy( nonce, &req->nonce_lo, sizeof(req->nonce_lo) );
+    memcpy( nonce + sizeof(req->nonce_lo), &req->nonce_hi, sizeof(req->nonce_hi) );
+    reply->movement = move_package_stage( req->target, req->stage, leaf, req->file_id, nonce,
+                                          req->operation == APPX_STAGE_CLAIM );
 }
 
 struct appx_file_batch_edit
@@ -4290,6 +4985,11 @@ DECL_HANDLER(execute_appx_file_transaction)
         return;
     }
     if (!(branch = get_appx_file_branch( req->user ))) return;
+    if (branch->ownership_record.state != APPX_HIVE_LEGACY)
+    {
+        set_error( STATUS_TRANSACTIONAL_CONFLICT );
+        return;
+    }
     if (plan_size && size >= sizeof(version))
     {
         memcpy( &version, data, sizeof(version) );
@@ -4695,7 +5395,7 @@ done:
 
 DECL_HANDLER(rollback_appx_file_transaction)
 {
-    enum registry_publication publication;
+    enum registry_publication publication = REGISTRY_UNPUBLISHED;
     struct save_branch_info *branch;
     data_size_t size = get_req_data_size();
     NTSTATUS status;
@@ -4709,7 +5409,9 @@ DECL_HANDLER(rollback_appx_file_transaction)
         return;
     }
     if (!(branch = get_appx_file_branch( req->user ))) return;
-    status = rollback_appx_file_plan( branch, get_req_data(), size, req->tree_count, &publication );
+    if (appx_record_tag( &branch->appx_record, APPX_REMOVE_INTENT_TAG ))
+        status = size || req->tree_count ? STATUS_INVALID_PARAMETER : recover_appx_remove( branch );
+    else status = rollback_appx_file_plan( branch, get_req_data(), size, req->tree_count, &publication );
     appx_file_reply_state( branch, publication, &reply->publication, &reply->state );
     set_error( status );
 }
@@ -4747,6 +5449,12 @@ static NTSTATUS describe_appx_file_plan( struct save_branch_info *branch, unsign
     if (branch->appx_record.state != APPX_HIVE_ADOPTED) return STATUS_NOT_SUPPORTED;
     if (!branch->appx_record.size) return open_appx_catalog( branch->key, &catalog, &depth );
 
+    if (appx_record_tag( &branch->appx_record, APPX_REMOVE_INTENT_TAG ))
+    {
+        if (root || tree_index) return STATUS_INVALID_PARAMETER;
+        reply->state |= APPX_REGISTRY_SERVER_RECOVERY;
+        return STATUS_SUCCESS;
+    }
     reply->state |= APPX_REGISTRY_HAS_INTENT;
     if (is_appx_contained_file_frame( branch->appx_record.data, branch->appx_record.size ))
         status = read_appx_contained_file_intent( branch, &trees, &tree_count, NULL );

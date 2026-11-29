@@ -7,12 +7,10 @@
 
 #define APPX_BLOCK_SIZE 65536
 
-/* The outer profile has one STORE row and does not admit a wire Size
- * attribute on a Block. length describes the physical and decoded span. */
 struct outer_map_block
 {
     BYTE digest[32];
-    UINT length;
+    UINT length, compressed_length;
 };
 
 struct outer_block_map

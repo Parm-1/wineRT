@@ -37,7 +37,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(crypt);
 
 struct timestamp_token
 {
-    CRYPT_DATA_BLOB signed_data, info, digest_algorithm, signer_digest, signature_algorithm, attrs;
+    CRYPT_DATA_BLOB signed_data, info, digest_algorithm, signer_digest, signature_algorithm, attrs, certificates;
 };
 
 struct timestamp_digest
@@ -165,7 +165,7 @@ static BOOL timestamp_read_token(CRYPT_DATA_BLOB encoded, struct timestamp_token
         return FALSE;
 
     if (data.cbData && data.pbData[0] == ASN_CONSTRUCTED_CONTEXT(0) &&
-        !timestamp_take_der(&data, ASN_CONSTRUCTED_CONTEXT(0), NULL, NULL))
+        !timestamp_take_der(&data, ASN_CONSTRUCTED_CONTEXT(0), NULL, &token->certificates))
         return FALSE;
     if (data.cbData && data.pbData[0] == ASN_CONSTRUCTED_CONTEXT(1) &&
         !timestamp_take_der(&data, ASN_CONSTRUCTED_CONTEXT(1), NULL, NULL))
@@ -236,19 +236,11 @@ static BOOL timestamp_check_digest(const struct timestamp_digest *digest, const 
            timestamp_error(error);
 }
 
-static BOOL timestamp_read_cert_id(CRYPT_DATA_BLOB encoded, BOOL v2, struct timestamp_cert_id *id)
+static BOOL timestamp_read_cert_id_entry(CRYPT_DATA_BLOB entry, BOOL v2, struct timestamp_cert_id *id)
 {
-    CRYPT_DATA_BLOB list, entry, alg, oid, issuer_serial, names, name, serial;
+    CRYPT_DATA_BLOB alg, oid, issuer_serial, names, name, serial;
     DWORD size;
 
-    if (!timestamp_unwrap_der(encoded, ASN_SEQUENCEOF, &encoded) ||
-        !timestamp_take_der(&encoded, ASN_SEQUENCEOF, NULL, &list) ||
-        !timestamp_take_der(&list, ASN_SEQUENCEOF, NULL, &entry))
-        return FALSE;
-
-    /* Only one ESS certificate ID is supported. Further IDs and policies
-     * constrain validation paths, which this verifier does not evaluate. */
-    if (encoded.cbData || list.cbData) return timestamp_error(ERROR_NOT_SUPPORTED);
     id->digest = &timestamp_digests[v2 ? TIMESTAMP_SHA256 : TIMESTAMP_SHA1];
     if (v2 && entry.cbData && entry.pbData[0] == ASN_SEQUENCEOF)
     {
@@ -269,8 +261,36 @@ static BOOL timestamp_read_cert_id(CRYPT_DATA_BLOB encoded, BOOL v2, struct time
         issuer_serial.cbData)
         return timestamp_error(CRYPT_E_ASN1_CORRUPT);
     id->issuer = name;
-    return CryptDecodeObjectEx(X509_ASN_ENCODING, X509_INTEGER, serial.pbData, serial.cbData,
+    return CryptDecodeObjectEx(X509_ASN_ENCODING, X509_MULTI_BYTE_INTEGER, serial.pbData, serial.cbData,
                                CRYPT_DECODE_ALLOC_FLAG, NULL, &id->serial, &size);
+}
+
+static BOOL timestamp_read_cert_id(CRYPT_DATA_BLOB encoded, BOOL v2, struct timestamp_cert_id *id)
+{
+    CRYPT_DATA_BLOB list, entry;
+    struct timestamp_cert_id additional;
+
+    if (!timestamp_unwrap_der(encoded, ASN_SEQUENCEOF, &encoded) ||
+        !timestamp_take_der(&encoded, ASN_SEQUENCEOF, NULL, &list) ||
+        !timestamp_take_der(&list, ASN_SEQUENCEOF, NULL, &entry))
+        return FALSE;
+
+    /* The first ESSCertID binds the signer. Later IDs constrain path or
+     * authorization validation, which this API leaves to the caller. */
+    if (encoded.cbData) return timestamp_error(ERROR_NOT_SUPPORTED);
+    if (!timestamp_read_cert_id_entry(entry, v2, id)) return FALSE;
+    while (list.cbData)
+    {
+        memset(&additional, 0, sizeof(additional));
+        if (!timestamp_take_der(&list, ASN_SEQUENCEOF, NULL, &entry) ||
+            !timestamp_read_cert_id_entry(entry, v2, &additional))
+        {
+            LocalFree(additional.serial);
+            return FALSE;
+        }
+        LocalFree(additional.serial);
+    }
+    return TRUE;
 }
 
 static BOOL timestamp_check_attrs(const struct timestamp_token *token, const CRYPT_ATTRIBUTES *attrs,
@@ -361,6 +381,41 @@ static PCCERT_CONTEXT timestamp_find_signer(HCERTSTORE store, const CERT_ID *sig
     return NULL;
 }
 
+static HCERTSTORE timestamp_open_certificate_store(const CRYPT_DATA_BLOB *certificates)
+{
+    CRYPT_DATA_BLOB set = *certificates, encoded;
+    HCERTSTORE store;
+    BYTE tag;
+    DWORD error;
+
+    if (!(store = CertOpenStore(CERT_STORE_PROV_MEMORY, X509_ASN_ENCODING, 0, 0, NULL))) return NULL;
+    while (set.cbData)
+    {
+        tag = set.pbData[0];
+        if (!timestamp_take_der(&set, tag, &encoded, NULL)) goto error;
+        if (tag == ASN_SEQUENCEOF)
+        {
+            if (!CertAddEncodedCertificateToStore(store, X509_ASN_ENCODING, encoded.pbData,
+                                                  encoded.cbData, CERT_STORE_ADD_ALWAYS, NULL))
+                goto error;
+        }
+        else if (tag < ASN_CONSTRUCTED_CONTEXT(0) || tag > ASN_CONSTRUCTED_CONTEXT(3))
+        {
+            timestamp_error(CRYPT_E_ASN1_CORRUPT);
+            goto error;
+        }
+        /* Attribute and other CertificateChoices are not X.509 signer
+         * certificates. The original token remains available to the caller. */
+    }
+    return store;
+
+error:
+    error = GetLastError();
+    CertCloseStore(store, 0);
+    SetLastError(error);
+    return NULL;
+}
+
 
 static BOOL timestamp_null_parameters(const CRYPT_DATA_BLOB *parameters)
 {
@@ -434,7 +489,7 @@ BOOL WINAPI CryptVerifyTimeStampSignature(const BYTE *encoded, DWORD encoded_siz
 {
     CMSG_CTRL_VERIFY_SIGNATURE_EX_PARA verify = { sizeof(verify), 0, 0, CMSG_VERIFY_SIGNER_CERT, NULL };
     struct timestamp_cert_id ids[2] = {0};
-    struct timestamp_token token;
+    struct timestamp_token token = {0};
     CRYPT_DATA_BLOB message = { encoded_size, NULL };
     CRYPT_TIMESTAMP_CONTEXT *context;
     const CRYPT_ALGORITHM_IDENTIFIER *key_alg;
@@ -484,7 +539,7 @@ BOOL WINAPI CryptVerifyTimeStampSignature(const BYTE *encoded, DWORD encoded_siz
     }
     if (!timestamp_check_attrs(&token, &signer->AuthAttrs, digest, ids)) goto done;
 
-    if (!(store = CertOpenStore(CERT_STORE_PROV_MSG, X509_ASN_ENCODING, 0, 0, msg))) goto done;
+    if (!(store = timestamp_open_certificate_store(&token.certificates))) goto done;
     cert = timestamp_find_signer(store, &signer->SignerId, ids);
     if (!cert && GetLastError() == (DWORD)CRYPT_E_NOT_FOUND && additional_store)
         cert = timestamp_find_signer(additional_store, &signer->SignerId, ids);

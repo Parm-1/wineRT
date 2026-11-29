@@ -3761,6 +3761,62 @@ static void dump_alpc_impersonate_request( const struct alpc_impersonate_request
     fprintf( stderr, ", message_id=%08x", req->message_id );
 }
 
+static void dump_execute_appx_install_transaction_request( const struct execute_appx_install_transaction_request *req )
+{
+    fprintf( stderr, " user=%04x", req->user );
+    fprintf( stderr, ", operation=%08x", req->operation );
+    fprintf( stderr, ", target=%04x", req->target );
+    fprintf( stderr, ", stage=%04x", req->stage );
+    fprintf( stderr, ", plan_size=%u", req->plan_size );
+    dump_varargs_appx_recovery( ", data=", cur_size );
+}
+
+static void dump_execute_appx_install_transaction_reply( const struct execute_appx_install_transaction_reply *req )
+{
+    fprintf( stderr, " cookie=%08x", req->cookie );
+    fprintf( stderr, ", publication=%08x", req->publication );
+    fprintf( stderr, ", state=%08x", req->state );
+}
+
+static void dump_move_appx_stage_request( const struct move_appx_stage_request *req )
+{
+    fprintf( stderr, " user=%04x", req->user );
+    dump_uint64( ", file_id=", &req->file_id );
+    dump_uint64( ", nonce_lo=", &req->nonce_lo );
+    dump_uint64( ", nonce_hi=", &req->nonce_hi );
+    fprintf( stderr, ", target=%04x", req->target );
+    fprintf( stderr, ", stage=%04x", req->stage );
+    fprintf( stderr, ", operation=%08x", req->operation );
+    dump_varargs_appx_recovery( ", data=", cur_size );
+}
+
+static void dump_move_appx_stage_reply( const struct move_appx_stage_reply *req )
+{
+    fprintf( stderr, " cookie=%08x", req->cookie );
+    fprintf( stderr, ", movement=%08x", req->movement );
+}
+
+static void dump_execute_appx_remove_transaction_request( const struct execute_appx_remove_transaction_request *req )
+{
+    fprintf( stderr, " user=%04x", req->user );
+    fprintf( stderr, ", operation=%08x", req->operation );
+    fprintf( stderr, ", target=%04x", req->target );
+    fprintf( stderr, ", stage=%04x", req->stage );
+    dump_uint64( ", nonce_lo=", &req->nonce_lo );
+    dump_uint64( ", nonce_hi=", &req->nonce_hi );
+    dump_varargs_appx_recovery( ", data=", cur_size );
+}
+
+static void dump_execute_appx_remove_transaction_reply( const struct execute_appx_remove_transaction_reply *req )
+{
+    fprintf( stderr, " cookie=%08x", req->cookie );
+    fprintf( stderr, ", publication=%08x", req->publication );
+    fprintf( stderr, ", state=%08x", req->state );
+    fprintf( stderr, ", phase=%08x", req->phase );
+    fprintf( stderr, ", movement=%08x", req->movement );
+    fprintf( stderr, ", witnessed=%08x", req->witnessed );
+}
+
 typedef void (*dump_func)( const void *req );
 
 static const dump_func req_dumpers[REQ_NB_REQUESTS] =
@@ -4091,6 +4147,9 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_alpc_receive_request,
     (dump_func)dump_alpc_disconnect_request,
     (dump_func)dump_alpc_impersonate_request,
+    (dump_func)dump_execute_appx_install_transaction_request,
+    (dump_func)dump_move_appx_stage_request,
+    (dump_func)dump_execute_appx_remove_transaction_request,
 };
 
 static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
@@ -4421,6 +4480,9 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_alpc_receive_reply,
     NULL,
     NULL,
+    (dump_func)dump_execute_appx_install_transaction_reply,
+    (dump_func)dump_move_appx_stage_reply,
+    (dump_func)dump_execute_appx_remove_transaction_reply,
 };
 
 static const char * const req_names[REQ_NB_REQUESTS] =
@@ -4751,6 +4813,9 @@ static const char * const req_names[REQ_NB_REQUESTS] =
     "alpc_receive",
     "alpc_disconnect",
     "alpc_impersonate",
+    "execute_appx_install_transaction",
+    "move_appx_stage",
+    "execute_appx_remove_transaction",
 };
 
 static const struct
@@ -4896,6 +4961,7 @@ static const struct
     { "PROCESS_NOT_IN_JOB",          STATUS_PROCESS_NOT_IN_JOB },
     { "QUOTA_EXCEEDED",              STATUS_QUOTA_EXCEEDED },
     { "RANGE_NOT_LOCKED",            STATUS_RANGE_NOT_LOCKED },
+    { "REPARSE_POINT_ENCOUNTERED",   STATUS_REPARSE_POINT_ENCOUNTERED },
     { "REPARSE_POINT_NOT_RESOLVED",  STATUS_REPARSE_POINT_NOT_RESOLVED },
     { "REPLY_MESSAGE_MISMATCH",      STATUS_REPLY_MESSAGE_MISMATCH },
     { "RETRY",                       STATUS_RETRY },
@@ -4910,6 +4976,7 @@ static const struct
     { "TIMEOUT",                     STATUS_TIMEOUT },
     { "TOO_MANY_OPENED_FILES",       STATUS_TOO_MANY_OPENED_FILES },
     { "TRANSACTIONAL_CONFLICT",      STATUS_TRANSACTIONAL_CONFLICT },
+    { "TRANSACTION_NOT_ACTIVE",      STATUS_TRANSACTION_NOT_ACTIVE },
     { "UNSUCCESSFUL",                STATUS_UNSUCCESSFUL },
     { "USER_APC",                    STATUS_USER_APC },
     { "USER_MAPPED_FILE",            STATUS_USER_MAPPED_FILE },

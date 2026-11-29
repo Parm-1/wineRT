@@ -25,6 +25,22 @@ previous preview's reproducibility check compared independent fresh
 checkouts on one host using the same pinned SDK. New revisions require
 their own comparison.
 
+## RFC 3161 timestamp verification repair
+
+The local Wine 11.22 source candidate
+`5cd75fa62c36e1f91bc7457c98385089b67921f2` updates the timestamp verifier to
+parse additional ESS certificate references, handle large issuer serials as
+integer blobs, and build its supporting store from public-key X.509 certificate
+choices while retaining attribute-certificate choices in the signed token. A
+focused, isolated Crypt32 component overlay matched the retained Windows
+comparison for four genuine timestamp tokens and rejected unrelated data with
+`NTE_BAD_HASH`. This verifies the public timestamp API path only; it does not
+establish APPX package trust, Store policy, package installation, or Apple Music
+compatibility. The exact local source and evidence record is
+`/home/parm/w4am-distribution/20261121/wine-11.22-timestamp-ess-r1/REPORT.md`.
+Independent review remains outstanding, and the candidate has not been
+released or pushed.
+
 ## Licensing and source
 
 Wine's license terms and upstream attribution are in `LICENSE`,
