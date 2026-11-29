@@ -33,6 +33,7 @@
 #include "windef.h"
 #include "winbase.h"
 #include "winnt.h"
+#include "winnls.h"
 #include "winternl.h"
 #include "ntdll_misc.h"
 #include "wine/asm.h"
@@ -197,6 +198,407 @@ done:
     return STATUS_SUCCESS;
 }
 
+struct mui_mapping
+{
+    struct mui_mapping *next;
+    HMODULE image;
+    SIZE_T size;
+    LANGID lang;
+};
+
+struct mui_config
+{
+    ULONG signature, size, version, path_type, file_type, attributes, fallback;
+    BYTE service_checksum[16], checksum[16];
+    ULONG unknown1[2], path_off, path_size, unknown2[2];
+    ULONG ln_name_off, ln_name_size, ln_id_off, ln_id_size;
+    ULONG mui_name_off, mui_name_size, mui_id_off, mui_id_size;
+    ULONG lang_off, lang_size, fallback_off, fallback_size;
+};
+
+static BOOL resource_contains( const void *base, SIZE_T size, const void *ptr, SIZE_T length )
+{
+    ULONG_PTR offset = (ULONG_PTR)ptr - (ULONG_PTR)base;
+    return (ULONG_PTR)ptr >= (ULONG_PTR)base && offset <= size && length <= size - offset;
+}
+
+static BOOL resource_range_readable( HMODULE module, const void *ptr, SIZE_T size )
+{
+    MEMORY_BASIC_INFORMATION info;
+    ULONG_PTR addr = (ULONG_PTR)ptr;
+    SIZE_T remaining;
+
+    /* Validate the address even when the resource has no payload. */
+    if (!size) size = 1;
+    if (size - 1 > ~(ULONG_PTR)0 - addr) return FALSE;
+    for (;;)
+    {
+        if (NtQueryVirtualMemory( NtCurrentProcess(), (const void *)addr, MemoryBasicInformation,
+                                  &info, sizeof(info), NULL ) ||
+            info.AllocationBase != module || info.State != MEM_COMMIT || (info.Protect & PAGE_GUARD))
+            return FALSE;
+        switch (info.Protect & 0xff)
+        {
+        case PAGE_READONLY:
+        case PAGE_READWRITE:
+        case PAGE_WRITECOPY:
+        case PAGE_EXECUTE_READ:
+        case PAGE_EXECUTE_READWRITE:
+        case PAGE_EXECUTE_WRITECOPY:
+            break;
+        default:
+            return FALSE;
+        }
+        if (!resource_contains( info.BaseAddress, info.RegionSize, (const void *)addr, 1 )) return FALSE;
+        remaining = info.RegionSize - (addr - (ULONG_PTR)info.BaseAddress);
+        if (size <= remaining) return TRUE;
+        addr += remaining;
+        size -= remaining;
+    }
+}
+
+static void *mui_resource_data( HMODULE module, const IMAGE_RESOURCE_DATA_ENTRY *entry )
+{
+    ULONG_PTR offset = entry->OffsetToData;
+    void *data;
+
+    if (offset > ~(ULONG_PTR)0 - (ULONG_PTR)module) return NULL;
+    data = (void *)((ULONG_PTR)module + offset);
+    return resource_range_readable( module, data, entry->Size ) ? data : NULL;
+}
+
+static const IMAGE_RESOURCE_DIRECTORY *mui_root( HMODULE module, SIZE_T size, ULONG *length )
+{
+    const void *root = RtlImageDirectoryEntryToData( module, TRUE, IMAGE_DIRECTORY_ENTRY_RESOURCE, length );
+    if (!root || *length < sizeof(IMAGE_RESOURCE_DIRECTORY) ||
+        !resource_contains( module, size, root, *length ) ||
+        !resource_range_readable( module, root, *length ))
+        return NULL;
+    return root;
+}
+
+static const IMAGE_RESOURCE_DIRECTORY_ENTRY *resource_dir_entries( const void *root, ULONG length,
+                                                                    const IMAGE_RESOURCE_DIRECTORY *dir,
+                                                                    ULONG *count )
+{
+    const IMAGE_RESOURCE_DIRECTORY_ENTRY *entries;
+
+    if (!resource_contains( root, length, dir, sizeof(*dir) )) return NULL;
+    *count = dir->NumberOfNamedEntries + dir->NumberOfIdEntries;
+    entries = (const IMAGE_RESOURCE_DIRECTORY_ENTRY *)(dir + 1);
+    if (!resource_contains( root, length, entries, *count * sizeof(*entries) )) return NULL;
+    return entries;
+}
+
+/* Satellite lookup returns a data entry at the type, name and language depth. */
+static BOOL resource_entry_owned( const void *root, ULONG length, const IMAGE_RESOURCE_DIRECTORY *dir,
+                                  const IMAGE_RESOURCE_DATA_ENTRY *entry, unsigned int level )
+{
+    const IMAGE_RESOURCE_DIRECTORY_ENTRY *children;
+    ULONG count, i;
+
+    if (!(children = resource_dir_entries( root, length, dir, &count ))) return FALSE;
+    for (i = 0; i < count; i++)
+    {
+        ULONG offset = children[i].OffsetToDirectory;
+        const void *child;
+
+        if (children[i].DataIsDirectory != (level > 1) || offset >= length) continue;
+        child = (const char *)root + offset;
+        if (level > 1)
+        {
+            if (resource_entry_owned( root, length, child, entry, level - 1 )) return TRUE;
+        }
+        else if (child == entry) return TRUE;
+    }
+    return FALSE;
+}
+
+/* Mapped sidecars have an independent resource tree and must not escape that tree. */
+static const void *mui_child( const IMAGE_RESOURCE_DIRECTORY *root, ULONG length,
+                              const IMAGE_RESOURCE_DIRECTORY *dir, ULONG_PTR name, BOOL directory, BOOL any )
+{
+    const IMAGE_RESOURCE_DIRECTORY_ENTRY *entries;
+    ULONG count, i, size, offset;
+
+    if (!(entries = resource_dir_entries( root, length, dir, &count ))) return NULL;
+    size = directory ? sizeof(*dir) : sizeof(IMAGE_RESOURCE_DATA_ENTRY);
+    for (i = 0; i < count; i++)
+    {
+        if (entries[i].DataIsDirectory != directory) continue;
+        if (any)
+        {
+            if (entries[i].NameIsString) continue;
+        }
+        else if (IS_INTRESOURCE(name))
+        {
+            if (entries[i].NameIsString || entries[i].Id != name) continue;
+        }
+        else
+        {
+            const IMAGE_RESOURCE_DIR_STRING_U *str;
+            if (!entries[i].NameIsString) continue;
+            offset = entries[i].NameOffset;
+            if (offset > length || offset % sizeof(WCHAR)) return NULL;
+            str = (const IMAGE_RESOURCE_DIR_STRING_U *)((const char *)root + offset);
+            if (!resource_contains( root, length, str, sizeof(str->Length) ) ||
+                !resource_contains( root, length, str->NameString, str->Length * sizeof(WCHAR) ))
+                return NULL;
+            if (wcslen( (const WCHAR *)name ) != str->Length ||
+                wcsncmp( (const WCHAR *)name, str->NameString, str->Length )) continue;
+        }
+        offset = entries[i].OffsetToDirectory;
+        if (offset > length || size > length - offset || offset % sizeof(ULONG)) return NULL;
+        return (const char *)root + offset;
+    }
+    return NULL;
+}
+
+static const IMAGE_RESOURCE_DATA_ENTRY *mui_entry( HMODULE module, SIZE_T size, ULONG_PTR type,
+                                                   ULONG_PTR name, LANGID lang, BOOL any )
+{
+    const IMAGE_RESOURCE_DIRECTORY *root, *dir;
+    const IMAGE_RESOURCE_DATA_ENTRY *data;
+    ULONG length;
+
+    if (!(root = mui_root( module, size, &length ))) return NULL;
+    if (!(dir = mui_child( root, length, root, type, TRUE, FALSE ))) return NULL;
+    if (!(dir = mui_child( root, length, dir, name, TRUE, FALSE ))) return NULL;
+    if (!(data = mui_child( root, length, dir, lang, FALSE, any ))) return NULL;
+    if (data->OffsetToData > size || data->Size > size - data->OffsetToData) return NULL;
+    return mui_resource_data( module, data ) ? data : NULL;
+}
+
+static const struct mui_config *mui_read_config( HMODULE module, SIZE_T size )
+{
+    const IMAGE_RESOURCE_DATA_ENTRY *entry = mui_entry( module, size, (ULONG_PTR)L"MUI", 1, 0, TRUE );
+    const struct mui_config *config;
+
+    if (!entry || entry->Size < sizeof(*config) || entry->OffsetToData % sizeof(ULONG)) return NULL;
+    config = (const struct mui_config *)((const char *)module + entry->OffsetToData);
+    if (config->signature != 0xfecdfecd || config->size < sizeof(*config) || config->size > entry->Size)
+        return NULL;
+    return config;
+}
+
+static const void *mui_config_field( const struct mui_config *config, ULONG offset, ULONG size, ULONG unit )
+{
+    if (offset < sizeof(*config) || offset > config->size || size > config->size - offset ||
+        offset % unit || size % unit) return NULL;
+    return (const char *)config + offset;
+}
+
+static BOOL locale_component( const WCHAR *name )
+{
+    if (!*name) return FALSE;
+    for (; *name; name++)
+        if (!((*name >= 'a' && *name <= 'z') || (*name >= 'A' && *name <= 'Z') ||
+              (*name >= '0' && *name <= '9') || *name == '-')) return FALSE;
+    return TRUE;
+}
+
+static BOOL mui_localizes( const struct mui_config *config, ULONG_PTR type )
+{
+    if (IS_INTRESOURCE(type))
+    {
+        const ULONG *ids = mui_config_field( config, config->mui_id_off, config->mui_id_size, sizeof(*ids) );
+        ULONG i;
+        if (!ids) return FALSE;
+        for (i = 0; i < config->mui_id_size / sizeof(*ids); i++) if (ids[i] == type) return TRUE;
+    }
+    else
+    {
+        const WCHAR *name = mui_config_field( config, config->mui_name_off, config->mui_name_size, sizeof(*name) );
+        SIZE_T end, i = 0, len;
+        if (!name) return FALSE;
+        end = config->mui_name_size / sizeof(*name);
+        while (i < end && name[i])
+        {
+            for (len = 0; i + len < end && name[i + len]; len++) {}
+            if (i + len == end) break;
+            if (wcslen( (const WCHAR *)type ) == len && !wcsncmp( (const WCHAR *)type, name + i, len ))
+                return TRUE;
+            i += len + 1;
+        }
+    }
+    return FALSE;
+}
+
+static BOOL map_mui_image( const UNICODE_STRING *base_path, const UNICODE_STRING *lang, HMODULE *image, SIZE_T *size )
+{
+    const WCHAR *tail = wcsrchr( base_path->Buffer, '\\' );
+    HANDLE file, section;
+    UNICODE_STRING path;
+    OBJECT_ATTRIBUTES attr;
+    IO_STATUS_BLOCK io;
+    NTSTATUS status;
+    WCHAR *dos_path, *pos;
+    SIZE_T prefix, name_len, length;
+    void *base = NULL;
+
+    if (!tail) return FALSE;
+    prefix = tail + 1 - base_path->Buffer;
+    name_len = base_path->Length / sizeof(WCHAR) - prefix;
+    length = prefix + lang->Length / sizeof(WCHAR) + 1 + name_len + ARRAY_SIZE(L".mui");
+    if (length > 0x7fff || !(dos_path = RtlAllocateHeap( GetProcessHeap(), 0, length * sizeof(WCHAR) )))
+        return FALSE;
+    memcpy( dos_path, base_path->Buffer, prefix * sizeof(WCHAR) );
+    pos = dos_path + prefix;
+    memcpy( pos, lang->Buffer, lang->Length );
+    pos += lang->Length / sizeof(WCHAR);
+    *pos++ = '\\';
+    memcpy( pos, tail + 1, name_len * sizeof(WCHAR) );
+    memcpy( pos + name_len, L".mui", sizeof(L".mui") );
+    status = RtlDosPathNameToNtPathName_U_WithStatus( dos_path, &path, NULL, NULL );
+    RtlFreeHeap( GetProcessHeap(), 0, dos_path );
+    if (status) return FALSE;
+
+    InitializeObjectAttributes( &attr, &path, OBJ_CASE_INSENSITIVE, NULL, NULL );
+    status = NtOpenFile( &file, GENERIC_READ | SYNCHRONIZE, &attr, &io,
+                         FILE_SHARE_READ | FILE_SHARE_DELETE, FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT );
+    RtlFreeUnicodeString( &path );
+    if (status) return FALSE;
+    status = NtCreateSection( &section, SECTION_MAP_READ, NULL, NULL, PAGE_READONLY, SEC_IMAGE, file );
+    NtClose( file );
+    if (status) return FALSE;
+    *size = 0;
+    status = NtMapViewOfSection( section, NtCurrentProcess(), &base, 0, 0, NULL, size, ViewUnmap, 0, PAGE_READONLY );
+    NtClose( section );
+    if (!NT_SUCCESS(status)) return FALSE;
+    *image = base;
+    return TRUE;
+}
+
+static BOOL mui_matches( HMODULE module, SIZE_T size, const struct mui_config *base, const UNICODE_STRING *language )
+{
+    const struct mui_config *config = mui_read_config( module, size );
+    const WCHAR *name;
+    UNICODE_STRING actual;
+
+    if (!config || (config->file_type & 3) != 2 ||
+        memcmp( config->checksum, base->checksum, sizeof(base->checksum) ) ||
+        memcmp( config->service_checksum, base->service_checksum, sizeof(base->service_checksum) ) ||
+        config->lang_size != language->Length + sizeof(WCHAR)) return FALSE;
+    name = mui_config_field( config, config->lang_off, config->lang_size, sizeof(*name) );
+    if (!name || name[language->Length / sizeof(WCHAR)]) return FALSE;
+    actual.Length = language->Length;
+    actual.MaximumLength = config->lang_size;
+    actual.Buffer = (WCHAR *)name;
+    return RtlEqualUnicodeString( &actual, language, TRUE );
+}
+
+static void WINAPI unmap_pending_mui_view( BOOL normal, void *context )
+{
+    HMODULE *satellite = context;
+    if (*satellite) NtUnmapViewOfSection( NtCurrentProcess(), *satellite );
+}
+
+static struct mui_mapping *load_mui_mapping( const UNICODE_STRING *path, const UNICODE_STRING *language,
+                                             const struct mui_config *config, LANGID lang, NTSTATUS *status )
+{
+    struct mui_mapping *mapping = NULL;
+    HMODULE satellite = NULL;
+    SIZE_T size;
+
+    *status = STATUS_SUCCESS;
+
+    /* The loader does not own the mapped view while its metadata is probed. */
+    __TRY
+    {
+        if (map_mui_image( path, language, &satellite, &size ) &&
+            mui_matches( satellite, size, config, language ))
+        {
+            if ((mapping = RtlAllocateHeap( GetProcessHeap(), 0, sizeof(*mapping) )))
+            {
+                mapping->image = satellite;
+                mapping->size = size;
+                mapping->lang = lang;
+                satellite = NULL;
+            }
+            else *status = STATUS_NO_MEMORY;
+        }
+    }
+    __FINALLY_CTX( unmap_pending_mui_view, &satellite )
+    return mapping;
+}
+
+NTSTATUS find_mui_resource( HMODULE module, SIZE_T image_size, const UNICODE_STRING *path,
+                            struct mui_mapping **mappings, const LDR_RESOURCE_INFO *info,
+                            const void **entry, NTSTATUS fallback )
+{
+    const struct mui_config *config = mui_read_config( module, image_size );
+    const IMAGE_RESOURCE_DATA_ENTRY *data;
+    LANGID langs[128];
+    ULONG count, i;
+    BOOL found_mapping = FALSE;
+
+    if (!config || (config->file_type & 3) != 1 || !mui_localizes( config, info->Type )) return fallback;
+    count = get_resource_lcids( langs, ARRAY_SIZE(langs), info->Language );
+    for (i = 0; i < count; i++)
+    {
+        struct mui_mapping *mapping;
+        NTSTATUS status;
+        WCHAR name[LOCALE_NAME_MAX_LENGTH];
+        UNICODE_STRING language = { 0, sizeof(name), name };
+
+        if (!langs[i]) continue;
+        for (mapping = *mappings; mapping; mapping = mapping->next)
+            if (mapping->lang == langs[i]) break;
+        if (!mapping)
+        {
+            if (RtlLcidToLocaleName( langs[i], &language, 0, FALSE ) || !locale_component( name )) continue;
+            if (!(mapping = load_mui_mapping( path, &language, config, langs[i], &status )))
+            {
+                if (status) return status;
+                continue;
+            }
+            mapping->next = *mappings;
+            *mappings = mapping;
+        }
+        found_mapping = TRUE;
+        if ((data = mui_entry( mapping->image, mapping->size, info->Type, info->Name, langs[i], FALSE )))
+        {
+            *entry = data;
+            return STATUS_SUCCESS;
+        }
+    }
+    return found_mapping ? fallback : STATUS_MUI_FILE_NOT_LOADED;
+}
+
+NTSTATUS access_mui_resource( struct mui_mapping *mapping, const IMAGE_RESOURCE_DATA_ENTRY *entry,
+                              void **ptr, ULONG *size )
+{
+    ULONG length;
+    const void *root;
+
+    for (; mapping; mapping = mapping->next)
+    {
+        void *data;
+
+        if (!resource_contains( mapping->image, mapping->size, entry, sizeof(*entry) )) continue;
+        root = mui_root( mapping->image, mapping->size, &length );
+        if (!root || !resource_contains( root, length, entry, sizeof(*entry) ) ||
+            !resource_entry_owned( root, length, root, entry, 3 ) ||
+            entry->OffsetToData > mapping->size || entry->Size > mapping->size - entry->OffsetToData ||
+            !(data = mui_resource_data( mapping->image, entry )))
+            break;
+        if (ptr) *ptr = data;
+        if (size) *size = entry->Size;
+        return STATUS_SUCCESS;
+    }
+    return STATUS_RESOURCE_DATA_NOT_FOUND;
+}
+
+void free_mui_mappings( struct mui_mapping *mapping )
+{
+    while (mapping)
+    {
+        struct mui_mapping *next = mapping->next;
+        NtUnmapViewOfSection( NtCurrentProcess(), mapping->image );
+        RtlFreeHeap( GetProcessHeap(), 0, mapping );
+        mapping = next;
+    }
+}
 
 /**********************************************************************
  *	LdrFindResourceDirectory_U  (NTDLL.@)
@@ -243,6 +645,10 @@ NTSTATUS WINAPI DECLSPEC_HOTPATCH LdrFindResource_U( HMODULE hmod, const LDR_RES
                      level > 2 ? info->Language : 0, level );
 
         status = find_entry( hmod, info, level, &res, FALSE );
+        if (level == 3 && hmod && !((ULONG_PTR)hmod & 3) &&
+            (status == STATUS_RESOURCE_TYPE_NOT_FOUND || status == STATUS_RESOURCE_NAME_NOT_FOUND ||
+             status == STATUS_RESOURCE_LANG_NOT_FOUND))
+            status = find_module_mui_resource( hmod, info, &res, status );
         if (status == STATUS_SUCCESS) *entry = res;
     }
     __EXCEPT_PAGE_FAULT
@@ -268,9 +674,12 @@ static inline NTSTATUS access_resource( HMODULE hmod, const IMAGE_RESOURCE_DATA_
     __TRY
     {
         ULONG dirsize;
+        const void *root = RtlImageDirectoryEntryToData( hmod, TRUE, IMAGE_DIRECTORY_ENTRY_RESOURCE, &dirsize );
 
-        if (!RtlImageDirectoryEntryToData( hmod, TRUE, IMAGE_DIRECTORY_ENTRY_RESOURCE, &dirsize ))
+        if (!root)
             status = STATUS_RESOURCE_DATA_NOT_FOUND;
+        else if (!((ULONG_PTR)hmod & 3) && !resource_contains( root, dirsize, entry, sizeof(*entry) ))
+            status = access_module_mui_resource( hmod, entry, ptr, size );
         else
         {
             if (ptr)

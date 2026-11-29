@@ -142,6 +142,7 @@ typedef struct _wine_modref
     struct file_id        id;
     ULONG                 CheckSum;
     BOOL                  system;
+    struct mui_mapping   *mui_mappings;
 } WINE_MODREF;
 
 /* context passed around when resolving imports */
@@ -594,6 +595,43 @@ static WINE_MODREF *get_modref( HMODULE hmod )
     if (!(node = rtl_rb_tree_get( &base_address_index_tree, hmod, base_address_compare ))) return NULL;
     mod = CONTAINING_RECORD(node, LDR_DATA_TABLE_ENTRY, BaseAddressIndexNode);
     return cached_modref = CONTAINING_RECORD(mod, WINE_MODREF, ldr);
+}
+
+static void WINAPI leave_mui_loader_section( BOOL normal )
+{
+    RtlLeaveCriticalSection( &loader_section );
+}
+
+NTSTATUS find_module_mui_resource( HMODULE module, const LDR_RESOURCE_INFO *info,
+                                   const void **entry, NTSTATUS fallback )
+{
+    WINE_MODREF *wm;
+    NTSTATUS status = fallback;
+
+    RtlEnterCriticalSection( &loader_section );
+    __TRY
+    {
+        if ((wm = get_modref( module )))
+            status = find_mui_resource( module, wm->ldr.SizeOfImage, &wm->ldr.FullDllName,
+                                        &wm->mui_mappings, info, entry, fallback );
+    }
+    __FINALLY( leave_mui_loader_section )
+    return status;
+}
+
+NTSTATUS access_module_mui_resource( HMODULE module, const IMAGE_RESOURCE_DATA_ENTRY *entry,
+                                     void **ptr, ULONG *size )
+{
+    WINE_MODREF *wm;
+    NTSTATUS status = STATUS_RESOURCE_DATA_NOT_FOUND;
+
+    RtlEnterCriticalSection( &loader_section );
+    __TRY
+    {
+        if ((wm = get_modref( module ))) status = access_mui_resource( wm->mui_mappings, entry, ptr, size );
+    }
+    __FINALLY( leave_mui_loader_section )
+    return status;
 }
 
 
@@ -4253,6 +4291,7 @@ static void free_modref( WINE_MODREF *wm )
 
     free_tls_slot( &wm->ldr );
     RtlReleaseActivationContext( wm->ldr.ActivationContext );
+    free_mui_mappings( wm->mui_mappings );
     NtUnmapViewOfSection( NtCurrentProcess(), wm->ldr.DllBase );
     if (cached_modref == wm) cached_modref = NULL;
     RtlFreeUnicodeString( &wm->ldr.FullDllName );
