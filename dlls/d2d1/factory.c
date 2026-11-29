@@ -19,6 +19,8 @@
 #define D2D1_INIT_GUID
 #include "d2d1_private.h"
 
+#include <limits.h>
+
 #include "xmllite.h"
 #include "wine/list.h"
 
@@ -242,8 +244,354 @@ static ULONG STDMETHODCALLTYPE d2d_private_factory_Release(IUnknown *iface)
 static HRESULT STDMETHODCALLTYPE d2d_private_factory_CreateRegionGeometry(IUnknown *iface,
         const RECT *rects, UINT32 rect_count, ID2D1Geometry **geometry)
 {
-    FIXME("iface %p: private region geometry is not implemented.\n", iface);
-    return E_NOTIMPL;
+    struct d2d_factory *factory = impl_from_ID2D1PrivateFactory(iface);
+    ID2D1Factory *public_factory = (ID2D1Factory *)&factory->ID2D1Factory7_iface;
+    ID2D1Geometry **rect_geometries;
+    ID2D1GeometryGroup *group;
+    HRESULT hr = S_OK;
+    UINT32 i;
+
+    TRACE("iface %p, rects %p, rect_count %u, geometry %p.\n", iface, rects, rect_count, geometry);
+
+    if (!geometry)
+        return E_INVALIDARG;
+    *geometry = NULL;
+
+    if (!rects || !rect_count)
+        return E_INVALIDARG;
+
+    if (!(rect_geometries = calloc(rect_count, sizeof(*rect_geometries))))
+        return E_OUTOFMEMORY;
+
+    for (i = 0; i < rect_count; ++i)
+    {
+        D2D1_RECT_F rect = {rects[i].left, rects[i].top, rects[i].right, rects[i].bottom};
+        ID2D1RectangleGeometry *rect_geometry;
+
+        if (FAILED(hr = ID2D1Factory_CreateRectangleGeometry(public_factory, &rect, &rect_geometry)))
+            break;
+        rect_geometries[i] = (ID2D1Geometry *)rect_geometry;
+    }
+
+    if (SUCCEEDED(hr) && rect_count == 1)
+    {
+        *geometry = rect_geometries[0];
+        rect_geometries[0] = NULL;
+    }
+    else if (SUCCEEDED(hr))
+    {
+        hr = ID2D1Factory_CreateGeometryGroup(public_factory, D2D1_FILL_MODE_WINDING,
+                rect_geometries, rect_count, &group);
+        if (SUCCEEDED(hr))
+            *geometry = (ID2D1Geometry *)group;
+    }
+
+    for (i = 0; i < rect_count; ++i)
+    {
+        if (rect_geometries[i])
+            ID2D1Geometry_Release(rect_geometries[i]);
+    }
+    free(rect_geometries);
+    return hr;
+}
+
+#define D2D_PRIVATE_REGION_SCALE 256.0f
+
+struct d2d_private_region_sink
+{
+    ID2D1SimplifiedGeometrySink ID2D1SimplifiedGeometrySink_iface;
+    D2D1_POINT_2F *points;
+    size_t points_size;
+    size_t point_count;
+    INT *counts;
+    size_t counts_size;
+    size_t count_count;
+    size_t figure_start;
+    D2D1_FILL_MODE fill_mode;
+    HRESULT hr;
+    BOOL figure_active;
+    BOOL figure_filled;
+};
+
+static inline struct d2d_private_region_sink *impl_from_ID2D1SimplifiedGeometrySink(
+        ID2D1SimplifiedGeometrySink *iface)
+{
+    return CONTAINING_RECORD(iface, struct d2d_private_region_sink, ID2D1SimplifiedGeometrySink_iface);
+}
+
+static HRESULT STDMETHODCALLTYPE d2d_private_region_sink_QueryInterface(
+        ID2D1SimplifiedGeometrySink *iface, REFIID iid, void **out)
+{
+    if (!out)
+        return E_POINTER;
+    *out = NULL;
+
+    if (IsEqualGUID(iid, &IID_IUnknown) || IsEqualGUID(iid, &IID_ID2D1SimplifiedGeometrySink))
+    {
+        *out = iface;
+        ID2D1SimplifiedGeometrySink_AddRef(iface);
+        return S_OK;
+    }
+    return E_NOINTERFACE;
+}
+
+static ULONG STDMETHODCALLTYPE d2d_private_region_sink_AddRef(ID2D1SimplifiedGeometrySink *iface)
+{
+    return 2;
+}
+
+static ULONG STDMETHODCALLTYPE d2d_private_region_sink_Release(ID2D1SimplifiedGeometrySink *iface)
+{
+    return 1;
+}
+
+static void STDMETHODCALLTYPE d2d_private_region_sink_SetFillMode(
+        ID2D1SimplifiedGeometrySink *iface, D2D1_FILL_MODE fill_mode)
+{
+    struct d2d_private_region_sink *sink = impl_from_ID2D1SimplifiedGeometrySink(iface);
+
+    sink->fill_mode = fill_mode;
+}
+
+static void STDMETHODCALLTYPE d2d_private_region_sink_SetSegmentFlags(
+        ID2D1SimplifiedGeometrySink *iface, D2D1_PATH_SEGMENT flags)
+{
+}
+
+static void d2d_private_region_sink_add_points(struct d2d_private_region_sink *sink,
+        const D2D1_POINT_2F *points, UINT32 count)
+{
+    if (FAILED(sink->hr) || !sink->figure_active || !sink->figure_filled || !count)
+        return;
+    if (!points)
+    {
+        sink->hr = E_INVALIDARG;
+        return;
+    }
+    if (!d2d_array_reserve((void **)&sink->points, &sink->points_size,
+            sink->point_count + count, sizeof(*sink->points)))
+    {
+        sink->hr = E_OUTOFMEMORY;
+        return;
+    }
+    memcpy(&sink->points[sink->point_count], points, count * sizeof(*points));
+    sink->point_count += count;
+}
+
+static void STDMETHODCALLTYPE d2d_private_region_sink_BeginFigure(
+        ID2D1SimplifiedGeometrySink *iface, D2D1_POINT_2F start,
+        D2D1_FIGURE_BEGIN figure_begin)
+{
+    struct d2d_private_region_sink *sink = impl_from_ID2D1SimplifiedGeometrySink(iface);
+
+    if (sink->figure_active)
+    {
+        sink->hr = D2DERR_WRONG_STATE;
+        return;
+    }
+
+    sink->figure_active = TRUE;
+    sink->figure_filled = figure_begin == D2D1_FIGURE_BEGIN_FILLED;
+    sink->figure_start = sink->point_count;
+    d2d_private_region_sink_add_points(sink, &start, 1);
+}
+
+static void STDMETHODCALLTYPE d2d_private_region_sink_AddLines(
+        ID2D1SimplifiedGeometrySink *iface, const D2D1_POINT_2F *points, UINT32 count)
+{
+    struct d2d_private_region_sink *sink = impl_from_ID2D1SimplifiedGeometrySink(iface);
+
+    d2d_private_region_sink_add_points(sink, points, count);
+}
+
+static void STDMETHODCALLTYPE d2d_private_region_sink_AddBeziers(
+        ID2D1SimplifiedGeometrySink *iface, const D2D1_BEZIER_SEGMENT *beziers, UINT32 count)
+{
+    struct d2d_private_region_sink *sink = impl_from_ID2D1SimplifiedGeometrySink(iface);
+
+    if (count)
+        sink->hr = E_NOTIMPL;
+}
+
+static void STDMETHODCALLTYPE d2d_private_region_sink_EndFigure(
+        ID2D1SimplifiedGeometrySink *iface, D2D1_FIGURE_END figure_end)
+{
+    struct d2d_private_region_sink *sink = impl_from_ID2D1SimplifiedGeometrySink(iface);
+    size_t count;
+
+    if (!sink->figure_active)
+    {
+        sink->hr = D2DERR_WRONG_STATE;
+        return;
+    }
+
+    count = sink->point_count - sink->figure_start;
+    if (sink->figure_filled && count >= 3 && count <= INT_MAX)
+    {
+        if (d2d_array_reserve((void **)&sink->counts, &sink->counts_size,
+                sink->count_count + 1, sizeof(*sink->counts)))
+            sink->counts[sink->count_count++] = count;
+        else
+            sink->hr = E_OUTOFMEMORY;
+    }
+    else
+    {
+        sink->point_count = sink->figure_start;
+        if (sink->figure_filled && count > INT_MAX)
+            sink->hr = E_OUTOFMEMORY;
+    }
+
+    sink->figure_active = FALSE;
+    sink->figure_filled = FALSE;
+}
+
+static HRESULT STDMETHODCALLTYPE d2d_private_region_sink_Close(ID2D1SimplifiedGeometrySink *iface)
+{
+    struct d2d_private_region_sink *sink = impl_from_ID2D1SimplifiedGeometrySink(iface);
+
+    if (sink->figure_active)
+        return D2DERR_WRONG_STATE;
+    return sink->hr;
+}
+
+static const ID2D1SimplifiedGeometrySinkVtbl d2d_private_region_sink_vtbl =
+{
+    d2d_private_region_sink_QueryInterface,
+    d2d_private_region_sink_AddRef,
+    d2d_private_region_sink_Release,
+    d2d_private_region_sink_SetFillMode,
+    d2d_private_region_sink_SetSegmentFlags,
+    d2d_private_region_sink_BeginFigure,
+    d2d_private_region_sink_AddLines,
+    d2d_private_region_sink_AddBeziers,
+    d2d_private_region_sink_EndFigure,
+    d2d_private_region_sink_Close,
+};
+
+static HRESULT d2d_private_geometry_to_region(ID2D1Geometry *geometry,
+        const D2D1_MATRIX_3X2_F *transform, float tolerance, HRGN *region)
+{
+    struct d2d_private_region_sink sink = {{&d2d_private_region_sink_vtbl}};
+    POINT *points = NULL;
+    HRESULT hr;
+    size_t i;
+
+    *region = NULL;
+    sink.fill_mode = D2D1_FILL_MODE_ALTERNATE;
+    sink.hr = S_OK;
+
+    if (tolerance <= 0.0f)
+        tolerance = D2D1_DEFAULT_FLATTENING_TOLERANCE;
+    hr = ID2D1Geometry_Simplify(geometry, D2D1_GEOMETRY_SIMPLIFICATION_OPTION_LINES,
+            transform, tolerance, &sink.ID2D1SimplifiedGeometrySink_iface);
+    if (SUCCEEDED(hr))
+        hr = ID2D1SimplifiedGeometrySink_Close(&sink.ID2D1SimplifiedGeometrySink_iface);
+    if (FAILED(hr))
+        goto done;
+
+    if (!sink.count_count)
+    {
+        if (!(*region = CreateRectRgn(0, 0, 0, 0)))
+            hr = HRESULT_FROM_WIN32(GetLastError());
+        goto done;
+    }
+    if (sink.count_count > INT_MAX || !(points = malloc(sink.point_count * sizeof(*points))))
+    {
+        hr = E_OUTOFMEMORY;
+        goto done;
+    }
+
+    for (i = 0; i < sink.point_count; ++i)
+    {
+        float x = sink.points[i].x * D2D_PRIVATE_REGION_SCALE;
+        float y = sink.points[i].y * D2D_PRIVATE_REGION_SCALE;
+
+        if (!isfinite(x) || !isfinite(y) || x < INT_MIN || x > INT_MAX || y < INT_MIN || y > INT_MAX)
+        {
+            hr = E_INVALIDARG;
+            goto done;
+        }
+        points[i].x = lroundf(x);
+        points[i].y = lroundf(y);
+    }
+
+    if (!(*region = CreatePolyPolygonRgn(points, sink.counts, sink.count_count,
+            sink.fill_mode == D2D1_FILL_MODE_WINDING ? WINDING : ALTERNATE)))
+        hr = HRESULT_FROM_WIN32(GetLastError());
+
+done:
+    free(points);
+    free(sink.counts);
+    free(sink.points);
+    return hr;
+}
+
+static HRESULT d2d_private_region_to_geometry(ID2D1Factory *factory, HRGN region,
+        ID2D1Geometry **geometry)
+{
+    ID2D1PathGeometry *path = NULL;
+    ID2D1GeometrySink *sink = NULL;
+    ID2D1RectangleGeometry *empty = NULL;
+    RGNDATA *data = NULL;
+    const RECT *rects;
+    DWORD size;
+    HRESULT hr;
+    UINT32 i;
+
+    if (!(size = GetRegionData(region, 0, NULL)) || !(data = malloc(size)))
+        return E_OUTOFMEMORY;
+    if (GetRegionData(region, size, data) != size || data->rdh.dwSize != sizeof(data->rdh)
+            || data->rdh.iType != RDH_RECTANGLES
+            || data->rdh.nRgnSize < data->rdh.nCount * sizeof(*rects))
+    {
+        hr = E_FAIL;
+        goto done;
+    }
+
+    if (!data->rdh.nCount)
+    {
+        D2D1_RECT_F rect = {0.0f, 0.0f, 0.0f, 0.0f};
+
+        hr = ID2D1Factory_CreateRectangleGeometry(factory, &rect, &empty);
+        if (SUCCEEDED(hr))
+            *geometry = (ID2D1Geometry *)empty;
+        goto done;
+    }
+
+    if (FAILED(hr = ID2D1Factory_CreatePathGeometry(factory, &path)))
+        goto done;
+    if (FAILED(hr = ID2D1PathGeometry_Open(path, &sink)))
+        goto done;
+
+    ID2D1GeometrySink_SetFillMode(sink, D2D1_FILL_MODE_WINDING);
+    rects = (const RECT *)data->Buffer;
+    for (i = 0; i < data->rdh.nCount; ++i)
+    {
+        D2D1_POINT_2F points[4] =
+        {
+            {rects[i].left / D2D_PRIVATE_REGION_SCALE, rects[i].top / D2D_PRIVATE_REGION_SCALE},
+            {rects[i].right / D2D_PRIVATE_REGION_SCALE, rects[i].top / D2D_PRIVATE_REGION_SCALE},
+            {rects[i].right / D2D_PRIVATE_REGION_SCALE, rects[i].bottom / D2D_PRIVATE_REGION_SCALE},
+            {rects[i].left / D2D_PRIVATE_REGION_SCALE, rects[i].bottom / D2D_PRIVATE_REGION_SCALE},
+        };
+
+        ID2D1GeometrySink_BeginFigure(sink, points[0], D2D1_FIGURE_BEGIN_FILLED);
+        ID2D1GeometrySink_AddLines(sink, &points[1], 3);
+        ID2D1GeometrySink_EndFigure(sink, D2D1_FIGURE_END_CLOSED);
+    }
+    if (SUCCEEDED(hr = ID2D1GeometrySink_Close(sink)))
+    {
+        *geometry = (ID2D1Geometry *)path;
+        path = NULL;
+    }
+
+done:
+    if (sink)
+        ID2D1GeometrySink_Release(sink);
+    if (path)
+        ID2D1PathGeometry_Release(path);
+    free(data);
+    return hr;
 }
 
 static HRESULT STDMETHODCALLTYPE d2d_private_factory_CombineGeometry(IUnknown *iface,
@@ -251,8 +599,50 @@ static HRESULT STDMETHODCALLTYPE d2d_private_factory_CombineGeometry(IUnknown *i
         ID2D1Geometry *geometry_b, const D2D1_MATRIX_3X2_F *transform_b,
         FLOAT flattening_tolerance, ID2D1Geometry **geometry)
 {
-    FIXME("iface %p: private geometry combination is not implemented.\n", iface);
-    return E_NOTIMPL;
+    struct d2d_factory *factory = impl_from_ID2D1PrivateFactory(iface);
+    ID2D1Factory *public_factory = (ID2D1Factory *)&factory->ID2D1Factory7_iface;
+    static const int gdi_modes[] = {RGN_OR, RGN_AND, RGN_XOR, RGN_DIFF};
+    HRGN region_a = NULL, region_b = NULL, combined = NULL;
+    HRESULT hr;
+
+    TRACE("iface %p, combine_mode %u, geometry_a %p, transform_a %p, geometry_b %p, "
+            "transform_b %p, flattening_tolerance %.8e, geometry %p.\n",
+            iface, combine_mode, geometry_a, transform_a, geometry_b, transform_b,
+            flattening_tolerance, geometry);
+
+    if (!geometry)
+        return E_INVALIDARG;
+    *geometry = NULL;
+
+    if (!geometry_a || !geometry_b || combine_mode > D2D1_COMBINE_MODE_EXCLUDE)
+        return E_INVALIDARG;
+
+    if (FAILED(hr = d2d_private_geometry_to_region(geometry_a, transform_a,
+            flattening_tolerance, &region_a)))
+        goto done;
+    if (FAILED(hr = d2d_private_geometry_to_region(geometry_b, transform_b,
+            flattening_tolerance, &region_b)))
+        goto done;
+    if (!(combined = CreateRectRgn(0, 0, 0, 0)))
+    {
+        hr = HRESULT_FROM_WIN32(GetLastError());
+        goto done;
+    }
+    if (CombineRgn(combined, region_a, region_b, gdi_modes[combine_mode]) == ERROR)
+    {
+        hr = E_FAIL;
+        goto done;
+    }
+    hr = d2d_private_region_to_geometry(public_factory, combined, geometry);
+
+done:
+    if (combined)
+        DeleteObject(combined);
+    if (region_b)
+        DeleteObject(region_b);
+    if (region_a)
+        DeleteObject(region_a);
+    return hr;
 }
 
 static HRESULT STDMETHODCALLTYPE d2d_private_factory_CreateGradientTable(IUnknown *iface,
