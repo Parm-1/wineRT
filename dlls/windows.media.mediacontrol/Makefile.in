@@ -1,6 +1,7 @@
 MODULE  = windows.media.mediacontrol.dll
-IMPORTS = combase
+IMPORTS = combase user32
 
 SOURCES = \
 	classes.idl \
-	main.c
+	main.c \
+	weakref.c
