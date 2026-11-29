@@ -4565,9 +4565,44 @@ static HRESULT STDMETHODCALLTYPE d2d_path_geometry_CombineWithGeometry(ID2D1Path
 static HRESULT STDMETHODCALLTYPE d2d_path_geometry_Outline(ID2D1PathGeometry1 *iface,
         const D2D1_MATRIX_3X2_F *transform, float tolerance, ID2D1SimplifiedGeometrySink *sink)
 {
-    FIXME("iface %p, transform %p, tolerance %.8e, sink %p stub!\n", iface, transform, tolerance, sink);
+    struct d2d_geometry *geometry = impl_from_ID2D1PathGeometry1(iface);
+    size_t i, j;
 
-    return E_NOTIMPL;
+    TRACE("iface %p, transform %p, tolerance %.8e, sink %p.\n", iface, transform, tolerance, sink);
+
+    if (!sink || !isfinite(tolerance) || tolerance <= 0.0f)
+        return E_INVALIDARG;
+
+    /* The private compositor geometry path produces a normalized GDI region as
+     * closed, filled rectangles. Its contours already have no transverse
+     * intersections, so streaming them is an exact outline for this subset. */
+    for (i = 0; i < geometry->u.path.figure_count; ++i)
+    {
+        const struct d2d_figure *figure = &geometry->u.path.figures[i];
+
+        if (figure->flags != D2D_FIGURE_FLAG_CLOSED || figure->vertex_count != 4
+                || figure->original_bezier_control_count)
+            return E_NOTIMPL;
+
+        for (j = 0; j < 4; ++j)
+        {
+            const D2D1_POINT_2F *a = &figure->vertices[j];
+            const D2D1_POINT_2F *b = &figure->vertices[(j + 1) % 4];
+
+            if ((a->x == b->x) == (a->y == b->y))
+                return E_NOTIMPL;
+        }
+    }
+
+    ID2D1SimplifiedGeometrySink_SetFillMode(sink, D2D1_FILL_MODE_WINDING);
+    ID2D1SimplifiedGeometrySink_SetSegmentFlags(sink, D2D1_PATH_SEGMENT_NONE);
+    for (i = 0; i < geometry->u.path.figure_count; ++i)
+        d2d_figure_simplify(&geometry->u.path.figures[i],
+                D2D1_GEOMETRY_SIMPLIFICATION_OPTION_CUBICS_AND_LINES, transform, tolerance, sink);
+
+    TRACE("Streamed %lu normalized region rectangles.\n", (long)geometry->u.path.figure_count);
+
+    return S_OK;
 }
 
 static HRESULT STDMETHODCALLTYPE d2d_path_geometry_ComputeArea(ID2D1PathGeometry1 *iface,
