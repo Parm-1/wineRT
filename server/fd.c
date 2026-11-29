@@ -1196,6 +1196,49 @@ static int inode_has_pending_close( struct inode *inode, const char *path )
     return 0;
 }
 
+/* Observe the same access, sharing and disposition that the open and
+ * close paths use. Only passive readers with a delete-sharing conflict
+ * qualify to retain a tree without altering its names or ACLs. */
+static enum package_inode_busy classify_package_inode( const struct inode *inode )
+{
+    const struct fd *fd;
+    bool denies_delete = false;
+
+    if (!list_empty( &inode->locks ) || !list_empty( &inode->closed )) return PACKAGE_INODE_BUSY;
+    if (list_empty( &inode->open )) return PACKAGE_INODE_IDLE;
+    LIST_FOR_EACH_ENTRY( fd, &inode->open, const struct fd, inode_entry )
+    {
+        if (fd->unix_fd < 0 || !(fd->access & FILE_READ_DATA) || (fd->access & ~FILE_GENERIC_READ) ||
+            (fd->options & FILE_DELETE_ON_CLOSE) || fd->closed->disp_flags)
+            return PACKAGE_INODE_BUSY;
+        if (!(fd->sharing & FILE_SHARE_DELETE)) denies_delete = true;
+    }
+    return denies_delete ? PACKAGE_INODE_PASSIVE_READ : PACKAGE_INODE_BUSY;
+}
+
+/* A directory move must not strand a cached Wine name or pending unlink. */
+enum package_inode_busy package_inode_busy( dev_t dev, ino_t ino )
+{
+    struct device *device;
+    struct inode *inode;
+    enum package_inode_busy busy = PACKAGE_INODE_IDLE;
+
+    if (!(device = get_device( dev, -1 ))) return busy;
+    LIST_FOR_EACH_ENTRY( inode, &device->inode_hash[ino % INODE_HASH_SIZE], struct inode, entry )
+    {
+        if (inode->ino != ino) continue;
+        busy = classify_package_inode( inode );
+        break;
+    }
+    release_object( device );
+    return busy;
+}
+
+bool package_inode_is_idle( dev_t dev, ino_t ino )
+{
+    return package_inode_busy( dev, ino ) == PACKAGE_INODE_IDLE;
+}
+
 /* add fd to the inode list of file descriptors to close */
 static void inode_add_closed_fd( struct inode *inode, struct closed_fd *fd )
 {

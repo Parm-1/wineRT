@@ -100,6 +100,7 @@ timeout_t server_start_time = 0;  /* server startup time */
 char *server_dir = NULL;   /* server directory */
 int server_dir_fd = -1;    /* file descriptor for the server dir */
 int config_dir_fd = -1;    /* file descriptor for the config dir */
+const char *config_dir_path;
 
 static struct master_socket *master_socket;  /* the master socket object */
 static struct timeout_user *master_timeout;
@@ -620,6 +621,7 @@ static char *create_server_dir( int force )
     if (chdir( config_dir ) == -1)
     {
         if (errno != ENOENT || force) fatal_error( "chdir to %s: %s\n", config_dir, strerror( errno ));
+        free( config_dir );
         return NULL;
     }
     if ((config_dir_fd = open( ".", O_RDONLY )) == -1)
@@ -658,7 +660,7 @@ static char *create_server_dir( int force )
         fatal_error( "chdir did not end up in %s\n", server_dir );
 
     free( base_dir );
-    free( config_dir );
+    config_dir_path = config_dir;
     return server_dir;
 }
 

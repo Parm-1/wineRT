@@ -8,18 +8,20 @@
 #include "archive_private.h"
 #include "msopc.h"
 #include <stdint.h>
+#include <zlib.h>
 
 static HRESULT archive_error(NTSTATUS status);
 
 static HRESULT open_catalogue(unixlib_handle_t unixlib, enum archive_unix_call call, const BYTE *data,
-                              SIZE_T size, UINT64 *catalogue, SIZE_T *count)
+                              SIZE_T size, UINT64 *catalogue, SIZE_T *count, enum appx_archive_kind *kind)
 {
-    struct archive_request args = {.input = (ULONG_PTR)data, .input_size = size};
+    struct archive_deployment_request args = {.archive = {.input = (ULONG_PTR)data, .input_size = size}};
     NTSTATUS status = __wine_unix_call(unixlib, call, &args);
 
-    *catalogue = args.catalogue;
-    if (count) *count = args.size;
-    if (call == archive_unix_open_package && status == STATUS_NOT_FOUND)
+    *catalogue = args.archive.catalogue;
+    if (count) *count = args.archive.size;
+    if (kind) *kind = args.kind;
+    if (status == STATUS_NOT_FOUND && (call == archive_unix_open_package || call == archive_unix_open_deployment))
         return OPC_E_ZIP_MISSING_END_OF_CENTRAL_DIRECTORY;
     return archive_error(status);
 }
@@ -32,7 +34,7 @@ static void close_catalogue(unixlib_handle_t unixlib, UINT64 catalogue)
 }
 
 static HRESULT open_stream_archive(unixlib_handle_t unixlib, enum archive_unix_call call, IStream *input,
-                                   SIZE_T limit, struct appx_archive *archive)
+                                   SIZE_T limit, struct appx_archive *archive, enum appx_archive_kind *kind)
 {
     LARGE_INTEGER origin = {0};
     STATSTG stat = {0};
@@ -60,7 +62,7 @@ static HRESULT open_stream_archive(unixlib_handle_t unixlib, enum archive_unix_c
         }
         pos += got;
     }
-    if (FAILED(hr = open_catalogue(unixlib, call, data, size, &archive->catalogue, &archive->count))) goto failed;
+    if (FAILED(hr = open_catalogue(unixlib, call, data, size, &archive->catalogue, &archive->count, kind))) goto failed;
     archive->data = data;
     archive->size = size;
     archive->unixlib = unixlib;
@@ -73,12 +75,18 @@ failed:
 
 HRESULT appx_archive_open(unixlib_handle_t unixlib, IStream *input, SIZE_T limit, struct appx_archive *archive)
 {
-    return open_stream_archive(unixlib, archive_unix_open, input, limit, archive);
+    return open_stream_archive(unixlib, archive_unix_open, input, limit, archive, NULL);
 }
 
 HRESULT appx_archive_open_package(unixlib_handle_t unixlib, IStream *input, SIZE_T limit, struct appx_archive *archive)
 {
-    return open_stream_archive(unixlib, archive_unix_open_package, input, limit, archive);
+    return open_stream_archive(unixlib, archive_unix_open_package, input, limit, archive, NULL);
+}
+
+HRESULT appx_archive_open_deployment(unixlib_handle_t unixlib, IStream *input, SIZE_T limit,
+                                     struct appx_archive *archive, enum appx_archive_kind *kind)
+{
+    return open_stream_archive(unixlib, archive_unix_open_deployment, input, limit, archive, kind);
 }
 
 void appx_archive_close(struct appx_archive *archive)
@@ -140,7 +148,7 @@ HRESULT appx_archive_open_child(const struct appx_archive *parent, const WCHAR *
     if (!parent->data) return E_INVALIDARG;
     if (FAILED(hr = appx_archive_match_child(parent, name, range))) return hr;
     if (FAILED(hr = open_catalogue(parent->unixlib, archive_unix_open, parent->data + range->offset, range->size,
-                                   &child->catalogue, &child->count))) return hr;
+                                   &child->catalogue, &child->count, NULL))) return hr;
     child->view = parent->data + range->offset;
     child->size = range->size;
     child->unixlib = parent->unixlib;
@@ -166,6 +174,131 @@ HRESULT appx_archive_get_member_span(const struct appx_archive *archive, SIZE_T 
     span->header_size = args.header_size;
     span->crc = args.crc;
     span->method = args.method;
+    return S_OK;
+}
+
+static void *archive_inflate_alloc(void *opaque, unsigned int items, unsigned int size)
+{
+    return calloc(items, size);
+}
+
+static void archive_inflate_free(void *opaque, void *address)
+{
+    free(address);
+}
+
+HRESULT appx_archive_read_member(const struct appx_archive *archive, SIZE_T index, SIZE_T limit,
+                                 BYTE **data, SIZE_T *size)
+{
+    struct appx_member_span span;
+    BYTE *buffer;
+    HRESULT hr;
+
+    *data = NULL;
+    *size = 0;
+    if (FAILED(hr = appx_archive_get_member_span(archive, index, &span))) return hr;
+    /* The current zlib ABI reports total output in a 32-bit uLong. Keep this
+     * whole-entry interface fail-closed until staging owns a streaming path. */
+    if (span.size > limit || span.size > UINT_MAX) return HRESULT_FROM_WIN32(ERROR_FILE_TOO_LARGE);
+    if (!(buffer = malloc(span.size ? span.size : 1))) return E_OUTOFMEMORY;
+
+    if (span.method == APPX_COMPRESSION_STORE)
+    {
+        if (span.compressed != span.size) hr = APPX_E_INVALID_PACKAGING_LAYOUT;
+        else
+        {
+            memcpy(buffer, span.data, span.size);
+            hr = S_OK;
+        }
+    }
+    else
+    {
+        z_stream stream = {0};
+        SIZE_T input = 0, output = 0;
+        int result;
+
+        stream.zalloc = archive_inflate_alloc;
+        stream.zfree = archive_inflate_free;
+        if ((result = inflateInit2(&stream, -MAX_WBITS)) != Z_OK)
+            hr = result == Z_MEM_ERROR ? E_OUTOFMEMORY : E_FAIL;
+        else
+        {
+            do
+            {
+                if (!stream.avail_in && input < span.compressed)
+                {
+                    stream.next_in = (Bytef *)span.data + input;
+                    stream.avail_in = min(span.compressed - input, UINT_MAX);
+                    input += stream.avail_in;
+                }
+                if (!stream.avail_out && output < span.size)
+                {
+                    stream.next_out = buffer + output;
+                    stream.avail_out = min(span.size - output, UINT_MAX);
+                    output += stream.avail_out;
+                }
+                /* An empty file still needs one byte of output capacity so
+                 * zlib can consume the raw stream terminator. */
+                if (!stream.avail_out && !span.size)
+                {
+                    stream.next_out = buffer;
+                    stream.avail_out = 1;
+                }
+                result = inflate(&stream, Z_NO_FLUSH);
+            } while (result == Z_OK && (stream.avail_in || input < span.compressed));
+            if (result == Z_MEM_ERROR) hr = E_OUTOFMEMORY;
+            else hr = result == Z_STREAM_END && stream.total_in == span.compressed &&
+                      stream.total_out == span.size ? S_OK : APPX_E_INVALID_PACKAGING_LAYOUT;
+            inflateEnd(&stream);
+        }
+    }
+    if (SUCCEEDED(hr))
+    {
+        SIZE_T offset = 0;
+        UINT crc = crc32(0, NULL, 0);
+
+        do
+        {
+            UINT chunk = min(span.size - offset, UINT_MAX);
+
+            crc = crc32(crc, buffer + offset, chunk);
+            offset += chunk;
+        } while (offset < span.size);
+        if (crc != span.crc) hr = APPX_E_INVALID_PACKAGING_LAYOUT;
+    }
+    if (FAILED(hr)) free(buffer);
+    else
+    {
+        *data = buffer;
+        *size = span.size;
+    }
+    return hr;
+}
+
+HRESULT appx_archive_get_signature_layout(const struct appx_archive *archive, struct appx_signature_layout *layout)
+{
+    struct archive_signature_request args = {.catalogue = archive->catalogue};
+    const BYTE *data = archive->data ? archive->data : archive->view;
+    NTSTATUS status;
+
+    *layout = (struct appx_signature_layout){0};
+    if (!data || !archive->catalogue) return E_INVALIDARG;
+    status = __wine_unix_call(archive->unixlib, archive_unix_get_signature_layout, &args);
+    if (status) return archive_error(status);
+    if (!args.count || args.count != archive->count ||
+        args.signature_header >= args.directory ||
+        args.directory > args.signature_central ||
+        args.signature_central >= args.directory_end ||
+        args.directory_end > args.legacy_end || args.legacy_end >= archive->size ||
+        (args.zip64_end && (args.directory_end != args.zip64_end || args.zip64_end >= args.legacy_end)) ||
+        (!args.zip64_end && args.directory_end != args.legacy_end))
+        return APPX_E_INVALID_PACKAGING_LAYOUT;
+    *layout = (struct appx_signature_layout)
+    {
+        args.signature_header, args.signature_central,
+        args.directory, args.directory_end,
+        args.zip64_end, args.legacy_end, args.count
+    };
     return S_OK;
 }
 
@@ -228,23 +361,20 @@ static HRESULT read_archive_part(unixlib_handle_t unixlib, enum archive_unix_cal
 }
 
 HRESULT appx_archive_read_bundle_part(const struct appx_archive *archive, enum appx_bundle_part part,
-                                     SIZE_T limit, BYTE **data, SIZE_T *length, UINT *header_size)
+                                     SIZE_T limit, BYTE **data, SIZE_T *length)
 {
     static const char *const names[] =
     {
-        "[Content_Types].xml", "AppxBlockMap.xml", "AppxMetadata/AppxBundleManifest.xml"
+        "[Content_Types].xml", "AppxBlockMap.xml"
     };
     HRESULT hr;
 
     *data = NULL;
     *length = 0;
-    if (header_size) *header_size = 0;
     if ((unsigned int)part >= ARRAY_SIZE(names)) return E_INVALIDARG;
     if (!archive->unixlib) return E_NOTIMPL;
-    /* This footprint validator supports a stored bundle manifest. */
-    hr = read_archive_part(archive->unixlib,
-                           part == APPX_BUNDLE_MANIFEST ? archive_unix_read_stored_entry : archive_unix_read_entry,
-                           archive->catalogue, names[part], limit, data, length, header_size);
+    hr = read_archive_part(archive->unixlib, archive_unix_read_entry,
+                           archive->catalogue, names[part], limit, data, length, NULL);
     return hr == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) ? APPX_E_MISSING_REQUIRED_FILE : hr;
 }
 
@@ -276,6 +406,8 @@ HRESULT appx_archive_read_package_part(const struct appx_archive *archive, enum 
         [PART_CONTENT_TYPES] = "[Content_Types].xml",
         [PART_MANIFEST] = "AppxManifest.xml",
         [PART_BLOCK_MAP] = "AppxBlockMap.xml",
+        [PART_SIGNATURE] = "AppxSignature.p7x",
+        [PART_CODE_INTEGRITY] = "AppxMetadata/CodeIntegrity.cat",
     };
     HRESULT hr;
 

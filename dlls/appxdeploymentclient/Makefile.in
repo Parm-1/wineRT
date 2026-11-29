@@ -1,6 +1,6 @@
 MODULE  = appxdeploymentclient.dll
 IMPORTLIB = appxdeploymentclient
-IMPORTS = combase ntdll advapi32 bcrypt shlwapi userenv xmllite uuid
+IMPORTS = combase ntdll advapi32 bcrypt crypt32 shlwapi userenv xmllite uuid
 
 SOURCES = \
 	classes.idl \

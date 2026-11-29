@@ -44,6 +44,19 @@ struct _FILE_OBJECTID_BUFFER;
 extern HRESULT query_package_file_id( HANDLE file, struct _FILE_OBJECTID_BUFFER *id );
 
 struct wine_package_data;
+struct wine_package_target_family
+{
+    WCHAR *name;
+    UINT64 minimum_version;
+    UINT64 maximum_tested;
+};
+struct wine_package_applicability
+{
+    struct wine_package_target_family *families;
+    UINT32 family_count;
+    BOOL framework;
+};
+extern void package_applicability_clear( struct wine_package_applicability *applicability );
 extern HRESULT package_registration_acl( const struct wine_package_data *data, BOOL add, PACL original,
                                          PACL *replacement, BOOL *changed );
 enum package_file_acl
@@ -71,9 +84,29 @@ struct package_file_edit
  * increasing case-insensitive registry value-name order. */
 extern HRESULT execute_package_file_batch( HKEY user, const struct package_file_edit *edits, unsigned int count );
 extern HRESULT recover_package_files( HKEY user );
+
+#define PACKAGE_INSTALL_ROOT L"C:\\Program Files\\WindowsApps"
+
+struct package_install_plan;
+struct wine_appx_registry_result;
+extern HRESULT create_package_install_plan( const struct wine_package_data *data, HANDLE directory,
+                                           struct package_install_plan **out );
+extern void release_package_install_plan( struct package_install_plan *plan );
+extern HRESULT submit_package_install( HKEY user, unsigned int operation, HANDLE target, HANDLE staging,
+                                      const struct package_install_plan *plan, const void *catalog,
+                                      UINT32 catalog_size, struct wine_appx_registry_result *result );
+extern HRESULT submit_package_stage_move( HKEY user, unsigned int operation, HANDLE target, HANDLE staging,
+                                          LONGLONG file_id, const BYTE *nonce, const void *catalog,
+                                          UINT32 catalog_size, unsigned int *movement );
+extern HRESULT submit_package_remove( HKEY user, unsigned int operation, HANDLE target, HANDLE staging,
+                                      const BYTE *nonce, const void *catalog, UINT32 catalog_size,
+                                      unsigned int *ownership );
 /* The caller retains the stream. The path is the intended package directory. */
 extern HRESULT package_manifest_read_stream( IStream *stream, const WCHAR *path, WCHAR **full_name,
                                              struct wine_package_data **data, HRESULT *extended_error );
+extern HRESULT package_manifest_read_deployment_stream( IStream *stream, WCHAR **full_name,
+        struct wine_package_data **data, struct wine_package_applicability *applicability,
+        HRESULT *extended_error );
 extern HRESULT package_manifest_read( const WCHAR *filename, WCHAR **full_name, struct wine_package_data **data,
                                       HRESULT *extended_error );
 enum deployment_kind
@@ -83,7 +116,7 @@ enum deployment_kind
     DEPLOYMENT_REMOVE,
 };
 
-extern HRESULT deployment_operation_create( const WCHAR *path, enum deployment_kind kind, RemovalOptions options,
+extern HRESULT deployment_operation_create( const WCHAR *path, enum deployment_kind kind, unsigned int options,
         IAsyncOperationWithProgress_DeploymentResult_DeploymentProgress **out );
 extern HRESULT package_lookup( HSTRING full_name, IPackage **out );
 extern HRESULT packages_enumerate( HSTRING name, HSTRING publisher, HSTRING family, IIterable_Package **out );

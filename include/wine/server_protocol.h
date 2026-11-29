@@ -6373,6 +6373,7 @@ struct package_registry_transaction_reply
 #define APPX_REGISTRY_PUBLISHED_SYNCED  2
 #define APPX_REGISTRY_HAS_INTENT        0x01
 #define APPX_REGISTRY_NEEDS_SYNC        0x02
+#define APPX_REGISTRY_SERVER_RECOVERY   0x04
 #define APPX_REGISTRY_REPLY_COOKIE      0x58505041
 #define APPX_RECOVERY_MAX_BYTES         (16u * 1024u * 1024u)
 #define APPX_FILE_PLAN_MAX_ENTRIES       4096u
@@ -6603,6 +6604,98 @@ struct alpc_impersonate_reply
 {
     struct reply_header __header;
 };
+
+/* Private first-install request. Prepare borrows a staged tree plan and
+ * an absent-to-present catalog comparison for exactly one framework.
+ * Close all tree handles before committing or aborting the prepared intent. */
+struct execute_appx_install_transaction_request
+{
+    struct request_header __header;
+    obj_handle_t        user;
+    unsigned int        operation;
+    obj_handle_t        target;
+    obj_handle_t        stage;
+    data_size_t         plan_size;
+    /* VARARG(data,appx_recovery); */
+};
+struct execute_appx_install_transaction_reply
+{
+    struct reply_header __header;
+    unsigned int        cookie;
+    unsigned int        publication;
+    unsigned int        state;
+    char __pad_20[4];
+};
+
+#define APPX_INSTALL_PREPARE 0
+#define APPX_INSTALL_COMMIT  1
+#define APPX_INSTALL_ABORT   2
+
+
+struct move_appx_stage_request
+{
+    struct request_header __header;
+    obj_handle_t        user;
+    file_pos_t          file_id;
+    file_pos_t          nonce_lo;
+    file_pos_t          nonce_hi;
+    obj_handle_t        target;
+    obj_handle_t        stage;
+    unsigned int        operation;
+    /* VARARG(data,appx_recovery); */
+    char __pad_52[4];
+};
+struct move_appx_stage_reply
+{
+    struct reply_header __header;
+    unsigned int        cookie;
+    unsigned int        movement;
+};
+
+#define APPX_STAGE_CLAIM          0
+#define APPX_STAGE_QUARANTINE     1
+#define APPX_STAGE_NO_MOVE        0
+#define APPX_STAGE_MOVED_UNSYNCED 1
+#define APPX_STAGE_MOVED_SYNCED   2
+#define APPX_STAGE_REPLY_COOKIE   0x316d7341u
+
+/* Remove one witnessed framework. The server takes the exact live row
+ * and its install inventory from its checked hive, never from a file plan. */
+struct execute_appx_remove_transaction_request
+{
+    struct request_header __header;
+    obj_handle_t        user;
+    unsigned int        operation;
+    obj_handle_t        target;
+    obj_handle_t        stage;
+    char __pad_28[4];
+    file_pos_t          nonce_lo;
+    file_pos_t          nonce_hi;
+    /* VARARG(data,appx_recovery); */
+};
+struct execute_appx_remove_transaction_reply
+{
+    struct reply_header __header;
+    unsigned int        cookie;
+    unsigned int        publication;
+    unsigned int        state;
+    unsigned int        phase;
+    unsigned int        movement;
+    unsigned int        witnessed;
+};
+
+#define APPX_REMOVE_QUERY       0
+#define APPX_REMOVE_EXECUTE     1
+#define APPX_REMOVE_RECLAIM     2
+#define APPX_REMOVE_NONE        0
+#define APPX_REMOVE_PREPARED    1
+#define APPX_REMOVE_CLEANUP     2
+#define APPX_REMOVE_RECLAIM_PREPARED 3
+#define APPX_REMOVE_REPLY_COOKIE 0x31726d41u
+
+#define APPX_OWNERSHIP_NONE     0
+#define APPX_OWNERSHIP_ACTIVE   1
+#define APPX_OWNERSHIP_RETAINED 2
 
 
 enum request
@@ -6933,6 +7026,9 @@ enum request
     REQ_alpc_receive,
     REQ_alpc_disconnect,
     REQ_alpc_impersonate,
+    REQ_execute_appx_install_transaction,
+    REQ_move_appx_stage,
+    REQ_execute_appx_remove_transaction,
     REQ_NB_REQUESTS
 };
 
@@ -7266,6 +7362,9 @@ union generic_request
     struct alpc_receive_request alpc_receive_request;
     struct alpc_disconnect_request alpc_disconnect_request;
     struct alpc_impersonate_request alpc_impersonate_request;
+    struct execute_appx_install_transaction_request execute_appx_install_transaction_request;
+    struct move_appx_stage_request move_appx_stage_request;
+    struct execute_appx_remove_transaction_request execute_appx_remove_transaction_request;
 };
 union generic_reply
 {
@@ -7597,8 +7696,11 @@ union generic_reply
     struct alpc_receive_reply alpc_receive_reply;
     struct alpc_disconnect_reply alpc_disconnect_reply;
     struct alpc_impersonate_reply alpc_impersonate_reply;
+    struct execute_appx_install_transaction_reply execute_appx_install_transaction_reply;
+    struct move_appx_stage_reply move_appx_stage_reply;
+    struct execute_appx_remove_transaction_reply execute_appx_remove_transaction_reply;
 };
 
-#define SERVER_PROTOCOL_VERSION 992
+#define SERVER_PROTOCOL_VERSION 994
 
 #endif /* __WINE_WINE_SERVER_PROTOCOL_H */

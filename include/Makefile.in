@@ -1125,6 +1125,7 @@ SOURCES = \
 	wine/appmodel.h \
 	wine/appx_file_plan.h \
 	wine/appx_recovery.h \
+	wine/appxpackaging.h \
 	wine/asm.h \
 	wine/atsvc.idl \
 	wine/confined_file.h \

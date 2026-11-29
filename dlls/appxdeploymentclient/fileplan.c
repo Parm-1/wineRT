@@ -29,12 +29,15 @@
 #include "wine/acl_normalize.h"
 #include "wine/appx_file_plan.h"
 #include "wine/appx_recovery.h"
+#include "wine/debug.h"
 #include "wine/file_dacl.h"
 #include "wine/rbtree.h"
 #include "private.h"
 #include "localstate.h"
 
 #undef FileAttributes /* WinRT enum collides with FILE_DIRECTORY_INFORMATION. */
+
+WINE_DEFAULT_DEBUG_CHANNEL(appx);
 
 struct package_plan_entry
 {
@@ -665,6 +668,175 @@ cleanup:
     free( buffer.data );
     release_plan( &plan );
     return hr;
+}
+
+struct package_install_plan
+{
+    struct package_plan files;
+    struct plan_buffer buffer;
+};
+
+void release_package_install_plan( struct package_install_plan *plan )
+{
+    if (!plan) return;
+    release_plan( &plan->files );
+    free( plan->buffer.data );
+    free( plan );
+}
+
+HRESULT create_package_install_plan( const struct wine_package_data *data, HANDLE directory,
+                                     struct package_install_plan **out )
+{
+    struct package_install_plan *plan;
+    unsigned int i;
+    NTSTATUS status;
+    HRESULT hr;
+
+    *out = NULL;
+    if (!(plan = calloc( 1, sizeof(*plan) ))) return E_OUTOFMEMORY;
+    plan->files.max_entries = APPX_FILE_PLAN_MAX_ENTRIES;
+    plan->files.max_retained_bytes = APPX_RECOVERY_MAX_BYTES;
+    if (FAILED(hr = collect_package_plan( data, directory, PACKAGE_FILE_ACL_ADD, &plan->files ))) goto failed;
+    if (plan->files.outside || !plan->files.count || !plan->files.entries[0].projected)
+    {
+        hr = HRESULT_FROM_WIN32( ERROR_INVALID_ACL );
+        goto failed;
+    }
+    for (i = 0; i < plan->files.count; ++i)
+    {
+        unsigned int flags = plan->files.entries[i].flags;
+
+        if ((flags & APPX_FILE_PLAN_DIRECTORY) && !(flags & APPX_FILE_PLAN_ENUMERATED))
+        {
+            hr = HRESULT_FROM_WIN32( ERROR_INVALID_ACL );
+            goto failed;
+        }
+    }
+    if ((status = write_package_plan( &plan->files, &plan->buffer )))
+    {
+        hr = HRESULT_FROM_WIN32( RtlNtStatusToDosError( status ) );
+        goto failed;
+    }
+    *out = plan;
+    return S_OK;
+
+failed:
+    release_package_install_plan( plan );
+    return hr;
+}
+
+HRESULT submit_package_install( HKEY user, unsigned int operation, HANDLE target, HANDLE staging,
+                                const struct package_install_plan *plan, const void *catalog,
+                                UINT32 catalog_size, struct wine_appx_registry_result *result )
+{
+    NTSTATUS status;
+
+    *result = (struct wine_appx_registry_result){APPX_REGISTRY_UNPUBLISHED};
+    if (plan && catalog_size > APPX_RECOVERY_MAX_BYTES - plan->buffer.size)
+        return HRESULT_FROM_WIN32( ERROR_BUFFER_OVERFLOW );
+    result->publication = WINE_APPX_PUBLICATION_UNKNOWN;
+    SERVER_START_REQ( execute_appx_install_transaction )
+    {
+        req->user = wine_server_obj_handle( user );
+        req->operation = operation;
+        req->target = wine_server_obj_handle( target );
+        req->stage = wine_server_obj_handle( staging );
+        req->plan_size = plan ? plan->buffer.size : 0;
+        if (plan) wine_server_add_data( req, plan->buffer.data, plan->buffer.size );
+        if (catalog_size) wine_server_add_data( req, catalog, catalog_size );
+        status = wine_server_call( req );
+        if (reply->cookie == APPX_REGISTRY_REPLY_COOKIE &&
+            reply->publication <= APPX_REGISTRY_PUBLISHED_SYNCED &&
+            !(reply->state & ~(APPX_REGISTRY_HAS_INTENT | APPX_REGISTRY_NEEDS_SYNC)))
+        {
+            result->publication = reply->publication;
+            result->state = reply->state;
+        }
+    }
+    SERVER_END_REQ;
+    if (result->publication == WINE_APPX_PUBLICATION_UNKNOWN)
+        return HRESULT_FROM_WIN32( ERROR_RECOVERY_FAILURE );
+    return HRESULT_FROM_WIN32( RtlNtStatusToDosError( status ) );
+}
+
+HRESULT submit_package_stage_move( HKEY user, unsigned int operation, HANDLE target, HANDLE staging,
+                                   LONGLONG file_id, const BYTE *nonce, const void *catalog,
+                                   UINT32 catalog_size, unsigned int *movement )
+{
+    NTSTATUS status;
+
+    *movement = ~0u;
+    SERVER_START_REQ( move_appx_stage )
+    {
+        req->user = wine_server_obj_handle( user );
+        req->operation = operation;
+        req->target = wine_server_obj_handle( target );
+        req->stage = wine_server_obj_handle( staging );
+        req->file_id = file_id;
+        memcpy( &req->nonce_lo, nonce, sizeof(req->nonce_lo) );
+        memcpy( &req->nonce_hi, nonce + sizeof(req->nonce_lo), sizeof(req->nonce_hi) );
+        wine_server_add_data( req, catalog, catalog_size );
+        status = wine_server_call( req );
+        if (reply->cookie == APPX_STAGE_REPLY_COOKIE && reply->movement <= APPX_STAGE_MOVED_SYNCED)
+            *movement = reply->movement;
+    }
+    SERVER_END_REQ;
+    TRACE( "stage move %u, status %#lx, movement %u.\n", operation, status, *movement );
+    if ((status && *movement == APPX_STAGE_NO_MOVE) || (!status && *movement == APPX_STAGE_MOVED_SYNCED))
+        return HRESULT_FROM_WIN32( RtlNtStatusToDosError( status ) );
+    if (!status || *movement != APPX_STAGE_MOVED_UNSYNCED) *movement = ~0u;
+    return HRESULT_FROM_WIN32( ERROR_RECOVERY_FAILURE );
+}
+
+HRESULT submit_package_remove( HKEY user, unsigned int operation, HANDLE target, HANDLE staging,
+                               const BYTE *nonce, const void *catalog, UINT32 catalog_size,
+                               unsigned int *ownership )
+{
+    unsigned int cookie, publication, state, phase, movement, owned;
+    NTSTATUS status;
+
+    SERVER_START_REQ( execute_appx_remove_transaction )
+    {
+        req->user = wine_server_obj_handle( user );
+        req->operation = operation;
+        req->target = wine_server_obj_handle( target );
+        req->stage = wine_server_obj_handle( staging );
+        if (operation != APPX_REMOVE_QUERY)
+        {
+            memcpy( &req->nonce_lo, nonce, sizeof(req->nonce_lo) );
+            memcpy( &req->nonce_hi, nonce + sizeof(req->nonce_lo), sizeof(req->nonce_hi) );
+            wine_server_add_data( req, catalog, catalog_size );
+        }
+        status = wine_server_call( req );
+        cookie = reply->cookie;
+        publication = reply->publication;
+        state = reply->state;
+        phase = reply->phase;
+        movement = reply->movement;
+        owned = reply->witnessed;
+    }
+    SERVER_END_REQ;
+
+    TRACE( "remove %s, status %#lx, publication %u, state %#x, phase %u, movement %u, witnessed %u.\n",
+           operation == APPX_REMOVE_QUERY ? "query" : operation == APPX_REMOVE_RECLAIM ? "reclaim" : "execute",
+           status, publication, state, phase, movement, owned );
+    if (cookie != APPX_REMOVE_REPLY_COOKIE || publication > APPX_REGISTRY_PUBLISHED_SYNCED ||
+        (state & ~(APPX_REGISTRY_HAS_INTENT | APPX_REGISTRY_NEEDS_SYNC)) || phase > APPX_REMOVE_RECLAIM_PREPARED ||
+        movement > APPX_STAGE_MOVED_SYNCED || owned > APPX_OWNERSHIP_RETAINED)
+        return HRESULT_FROM_WIN32( ERROR_RECOVERY_FAILURE );
+    if (status) return HRESULT_FROM_WIN32( RtlNtStatusToDosError( status ) );
+    if (phase || state) return HRESULT_FROM_WIN32( ERROR_RECOVERY_FAILURE );
+    if (operation == APPX_REMOVE_QUERY)
+    {
+        if (publication != APPX_REGISTRY_UNPUBLISHED || movement != APPX_STAGE_NO_MOVE)
+            return HRESULT_FROM_WIN32( ERROR_RECOVERY_FAILURE );
+    }
+    else if (publication != APPX_REGISTRY_PUBLISHED_SYNCED ||
+             !((owned == APPX_OWNERSHIP_NONE && movement == APPX_STAGE_MOVED_SYNCED) ||
+               (operation == APPX_REMOVE_EXECUTE && owned == APPX_OWNERSHIP_RETAINED && movement == APPX_STAGE_NO_MOVE)))
+        return HRESULT_FROM_WIN32( ERROR_RECOVERY_FAILURE );
+    if (ownership) *ownership = owned;
+    return S_OK;
 }
 
 static NTSTATUS write_contained_plan_tree( struct plan_buffer *buffer, const struct package_plan *plan,
@@ -1381,7 +1553,9 @@ static NTSTATUS describe_package_recovery( HKEY user, unsigned int tree_index, H
     SERVER_END_REQ;
 
     if (status) return status;
-    if (cookie != APPX_REGISTRY_REPLY_COOKIE || (value.state & ~(APPX_REGISTRY_HAS_INTENT | APPX_REGISTRY_NEEDS_SYNC)) ||
+    if (cookie != APPX_REGISTRY_REPLY_COOKIE ||
+        (value.state & ~(APPX_REGISTRY_HAS_INTENT | APPX_REGISTRY_NEEDS_SYNC | APPX_REGISTRY_SERVER_RECOVERY)) ||
+        ((value.state & APPX_REGISTRY_SERVER_RECOVERY) && (root || tree_index || value.state & APPX_REGISTRY_HAS_INTENT)) ||
         value.count > APPX_FILE_PLAN_MAX_ENTRIES || value.has_outside > 1 || value.path_size > PACKAGE_RECOVERY_PATH_BYTES ||
         value.path_size % sizeof(WCHAR)) return STATUS_DATA_ERROR;
     if (value.state & APPX_REGISTRY_HAS_INTENT)
@@ -1643,6 +1817,11 @@ HRESULT recover_package_files( HKEY user )
 
     status = describe_package_recovery( user, 0, NULL, path, PACKAGE_RECOVERY_PATH_BYTES, &initial );
     if (status) goto done;
+    if (initial.state & APPX_REGISTRY_SERVER_RECOVERY)
+    {
+        status = restore_package_recovery( user, NULL, 0, 0 );
+        goto done;
+    }
     if (!(initial.state & APPX_REGISTRY_HAS_INTENT))
     {
         if (initial.state & APPX_REGISTRY_NEEDS_SYNC) status = restore_package_recovery( user, NULL, 0, 0 );

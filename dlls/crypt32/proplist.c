@@ -47,7 +47,8 @@ CONTEXT_PROPERTY_LIST *ContextPropertyList_Create(void)
     if (list)
     {
         InitializeCriticalSectionEx(&list->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO);
-        list->cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": PCONTEXT_PROPERTY_LIST->cs");
+        if (list->cs.DebugInfo)
+            list->cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": PCONTEXT_PROPERTY_LIST->cs");
         list_init(&list->properties);
     }
     return list;
@@ -64,7 +65,7 @@ void ContextPropertyList_Free(CONTEXT_PROPERTY_LIST *list)
         CryptMemFree(prop->pbData);
         CryptMemFree(prop);
     }
-    list->cs.DebugInfo->Spare[0] = 0;
+    if (list->cs.DebugInfo) list->cs.DebugInfo->Spare[0] = 0;
     DeleteCriticalSection(&list->cs);
     CryptMemFree(list);
 }
