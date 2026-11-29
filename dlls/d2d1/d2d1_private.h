@@ -691,6 +691,9 @@ struct d2d_geometry_realization *unsafe_impl_from_ID2D1GeometryRealization(ID2D1
 struct d2d_device
 {
     ID2D1Device6 ID2D1Device6_iface;
+#ifdef __x86_64__
+    IUnknown ID2D1PrivateDevice_iface;
+#endif
     LONG refcount;
     ID2D1Factory1 *factory;
     IDXGIDevice *dxgi_device;

@@ -25,6 +25,32 @@ WINE_DEFAULT_DEBUG_CHANNEL(d2d);
 #ifdef __x86_64__
 static const GUID IID_D2DDeviceContextPartner =
         {0x2ea67ed7,0xd42e,0x4c07,{0x9d,0xd5,0xa9,0x1e,0xa2,0x3e,0x01,0xd2}};
+
+static const GUID IID_ID2D1PrivateDevice =
+        {0x46fdbfea,0x53f8,0x440c,{0xb9,0xe2,0x81,0xdf,0xec,0x61,0x2a,0x72}};
+
+struct d2d_private_device_vtbl
+{
+    IUnknownVtbl unknown;
+    void (STDMETHODCALLTYPE *get_resource_usage)(IUnknown *iface, void *usage);
+    void (STDMETHODCALLTYPE *flush_d3d_device)(IUnknown *iface);
+    void (STDMETHODCALLTYPE *clear_resources)(IUnknown *iface, UINT msec_since_use,
+            UINT64 max_bytes, BOOL *resources_discarded);
+    void (STDMETHODCALLTYPE *clear_protected_resources)(IUnknown *iface);
+    HRESULT (STDMETHODCALLTYPE *create_depth_buffer)(IUnknown *iface, UINT64 size,
+            BOOL is_protected, void **depth_buffer);
+    void (STDMETHODCALLTYPE *set_map_default_texture_enabled)(IUnknown *iface, BOOL enabled);
+    void (STDMETHODCALLTYPE *log_encode_event)(IUnknown *iface, UINT event,
+            ID2D1Image *image, RECT rect);
+    void (STDMETHODCALLTYPE *set_private_dxgi_format_support_overrides)(IUnknown *iface,
+            const DXGI_FORMAT *formats, const UINT *support, UINT count);
+    UINT (STDMETHODCALLTYPE *get_private_device_options)(IUnknown *iface);
+    void (STDMETHODCALLTYPE *set_pixel_counting_threshold)(IUnknown *iface, const UINT *threshold);
+    HRESULT (STDMETHODCALLTYPE *create_resource_weak_reference)(IUnknown *iface,
+            ID2D1Resource *resource, IUnknown **weak_reference);
+};
+
+static const struct d2d_private_device_vtbl d2d_private_device_vtbl;
 #endif
 #define INITIAL_CLIP_STACK_SIZE 4
 
@@ -4832,6 +4858,16 @@ static HRESULT WINAPI d2d_device_QueryInterface(ID2D1Device6 *iface, REFIID iid,
         *out = iface;
         return S_OK;
     }
+#ifdef __x86_64__
+    else if (IsEqualGUID(iid, &IID_ID2D1PrivateDevice))
+    {
+        struct d2d_device *device = impl_from_ID2D1Device(iface);
+
+        ID2D1Device6_AddRef(iface);
+        *out = &device->ID2D1PrivateDevice_iface;
+        return S_OK;
+    }
+#endif
 
     WARN("%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid));
 
@@ -4883,6 +4919,137 @@ static ULONG WINAPI d2d_device_Release(ID2D1Device6 *iface)
 
     return refcount;
 }
+
+#ifdef __x86_64__
+static struct d2d_device *impl_from_ID2D1PrivateDevice(IUnknown *iface)
+{
+    return CONTAINING_RECORD(iface, struct d2d_device, ID2D1PrivateDevice_iface);
+}
+
+static HRESULT STDMETHODCALLTYPE d2d_private_device_QueryInterface(IUnknown *iface, REFIID iid, void **out)
+{
+    struct d2d_device *device = impl_from_ID2D1PrivateDevice(iface);
+
+    return ID2D1Device6_QueryInterface(&device->ID2D1Device6_iface, iid, out);
+}
+
+static ULONG STDMETHODCALLTYPE d2d_private_device_AddRef(IUnknown *iface)
+{
+    struct d2d_device *device = impl_from_ID2D1PrivateDevice(iface);
+
+    return ID2D1Device6_AddRef(&device->ID2D1Device6_iface);
+}
+
+static ULONG STDMETHODCALLTYPE d2d_private_device_Release(IUnknown *iface)
+{
+    struct d2d_device *device = impl_from_ID2D1PrivateDevice(iface);
+
+    return ID2D1Device6_Release(&device->ID2D1Device6_iface);
+}
+
+static void STDMETHODCALLTYPE d2d_private_device_GetResourceUsage(IUnknown *iface, void *usage)
+{
+    FIXME("iface %p, usage %p unsupported.\n", iface, usage);
+}
+
+static void STDMETHODCALLTYPE d2d_private_device_FlushD3DDevice(IUnknown *iface)
+{
+    struct d2d_device *device = impl_from_ID2D1PrivateDevice(iface);
+    ID3D11DeviceContext *context;
+    ID3D11Device *d3d_device;
+
+    TRACE("iface %p.\n", iface);
+
+    if (SUCCEEDED(IDXGIDevice_QueryInterface(device->dxgi_device,
+            &IID_ID3D11Device, (void **)&d3d_device)))
+    {
+        ID3D11Device_GetImmediateContext(d3d_device, &context);
+        ID3D11DeviceContext_Flush(context);
+        ID3D11DeviceContext_Release(context);
+        ID3D11Device_Release(d3d_device);
+    }
+}
+
+static void STDMETHODCALLTYPE d2d_private_device_ClearResources(IUnknown *iface, UINT msec_since_use,
+        UINT64 max_bytes, BOOL *resources_discarded)
+{
+    struct d2d_device *device = impl_from_ID2D1PrivateDevice(iface);
+
+    FIXME("iface %p, msec_since_use %u, max_bytes %s, resources_discarded %p semi-stub.\n",
+            iface, msec_since_use, wine_dbgstr_longlong(max_bytes), resources_discarded);
+    if (resources_discarded) *resources_discarded = FALSE;
+    ID2D1Device6_ClearResources(&device->ID2D1Device6_iface, msec_since_use);
+}
+
+static void STDMETHODCALLTYPE d2d_private_device_ClearProtectedResources(IUnknown *iface)
+{
+    FIXME("iface %p unsupported.\n", iface);
+}
+
+static HRESULT STDMETHODCALLTYPE d2d_private_device_CreateDepthBuffer(IUnknown *iface, UINT64 size,
+        BOOL is_protected, void **depth_buffer)
+{
+    FIXME("iface %p, size %s, is_protected %d, depth_buffer %p unsupported.\n",
+            iface, wine_dbgstr_longlong(size), is_protected, depth_buffer);
+    if (depth_buffer) *depth_buffer = NULL;
+    return E_NOTIMPL;
+}
+
+static void STDMETHODCALLTYPE d2d_private_device_SetMapDefaultTextureEnabled(IUnknown *iface, BOOL enabled)
+{
+    FIXME("iface %p, enabled %d unsupported.\n", iface, enabled);
+}
+
+static void STDMETHODCALLTYPE d2d_private_device_LogEncodeEvent(IUnknown *iface, UINT event,
+        ID2D1Image *image, RECT rect)
+{
+    FIXME("iface %p, event %u, image %p, rect %s unsupported.\n",
+            iface, event, image, wine_dbgstr_rect(&rect));
+}
+
+static void STDMETHODCALLTYPE d2d_private_device_SetPrivateDxgiFormatSupportOverrides(IUnknown *iface,
+        const DXGI_FORMAT *formats, const UINT *support, UINT count)
+{
+    FIXME("iface %p, formats %p, support %p, count %u unsupported.\n",
+            iface, formats, support, count);
+}
+
+static UINT STDMETHODCALLTYPE d2d_private_device_GetPrivateDeviceOptions(IUnknown *iface)
+{
+    FIXME("iface %p semi-stub.\n", iface);
+    return 0;
+}
+
+static void STDMETHODCALLTYPE d2d_private_device_SetPixelCountingThreshold(IUnknown *iface,
+        const UINT *threshold)
+{
+    FIXME("iface %p, threshold %p unsupported.\n", iface, threshold);
+}
+
+static HRESULT STDMETHODCALLTYPE d2d_private_device_CreateResourceWeakReference(IUnknown *iface,
+        ID2D1Resource *resource, IUnknown **weak_reference)
+{
+    FIXME("iface %p, resource %p, weak_reference %p unsupported.\n", iface, resource, weak_reference);
+    if (weak_reference) *weak_reference = NULL;
+    return E_NOTIMPL;
+}
+
+static const struct d2d_private_device_vtbl d2d_private_device_vtbl =
+{
+    {d2d_private_device_QueryInterface, d2d_private_device_AddRef, d2d_private_device_Release},
+    d2d_private_device_GetResourceUsage,
+    d2d_private_device_FlushD3DDevice,
+    d2d_private_device_ClearResources,
+    d2d_private_device_ClearProtectedResources,
+    d2d_private_device_CreateDepthBuffer,
+    d2d_private_device_SetMapDefaultTextureEnabled,
+    d2d_private_device_LogEncodeEvent,
+    d2d_private_device_SetPrivateDxgiFormatSupportOverrides,
+    d2d_private_device_GetPrivateDeviceOptions,
+    d2d_private_device_SetPixelCountingThreshold,
+    d2d_private_device_CreateResourceWeakReference,
+};
+#endif
 
 static void WINAPI d2d_device_GetFactory(ID2D1Device6 *iface, ID2D1Factory **factory)
 {
@@ -5109,6 +5276,9 @@ HRESULT d2d_device_init(struct d2d_device *device, ID2D1Factory1 *factory, IDXGI
     ID3D10Blob *compiled;
 
     device->ID2D1Device6_iface.lpVtbl = &d2d_device_vtbl;
+#ifdef __x86_64__
+    device->ID2D1PrivateDevice_iface.lpVtbl = &d2d_private_device_vtbl.unknown;
+#endif
     device->refcount = 1;
     device->factory = factory;
     ID2D1Factory1_AddRef(device->factory);
