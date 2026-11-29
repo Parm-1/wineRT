@@ -4407,14 +4407,159 @@ static HRESULT STDMETHODCALLTYPE d2d_path_geometry_Tessellate(ID2D1PathGeometry1
     return d2d_geometry_tessellate(&geometry->ID2D1Geometry_iface, transform, tolerance, sink);
 }
 
+struct d2d_convex_contour
+{
+    D2D1_POINT_2F points[256];
+    unsigned int count;
+    int winding;
+};
+
+static double d2d_contour_side(const D2D1_POINT_2F *a, const D2D1_POINT_2F *b, const D2D1_POINT_2F *p)
+{
+    return ((double)b->x - a->x) * ((double)p->y - a->y) - ((double)b->y - a->y) * ((double)p->x - a->x);
+}
+
+static bool d2d_contour_same_point(const D2D1_POINT_2F *a, const D2D1_POINT_2F *b)
+{
+    return a->x == b->x && a->y == b->y;
+}
+
+static bool d2d_contour_convex(struct d2d_convex_contour *contour)
+{
+    const D2D1_POINT_2F *v = contour->points;
+    unsigned int n = contour->count, i, j;
+    double area = 0.0;
+
+    if (n < 3)
+        return false;
+    for (i = 1; i + 1 < n; ++i)
+        area += d2d_contour_side(&v[0], &v[i], &v[i + 1]);
+    if (!area)
+        return false;
+    contour->winding = area > 0.0 ? 1 : -1;
+    /* Every edge must support the polygon; local turns alone accept stars. */
+    for (i = 0; i < n; ++i)
+    {
+        for (j = 0; j < n; ++j)
+        {
+            if (j > i && d2d_contour_same_point(&v[i], &v[j]))
+                return false;
+            if (contour->winding * d2d_contour_side(&v[i], &v[(i + 1) % n], &v[j]) < 0.0)
+                return false;
+        }
+    }
+    return true;
+}
+
+static HRESULT d2d_geometry_get_convex_contour(ID2D1Geometry *geometry, const D2D1_MATRIX_3X2_F *transform,
+        float tolerance, struct d2d_convex_contour *contour)
+{
+    struct d2d_geometry *impl = unsafe_impl_from_ID2D1Geometry(geometry);
+    ID2D1PathGeometry *simplified;
+    const struct d2d_figure *figure;
+    unsigned int n;
+    HRESULT hr;
+    size_t i, j;
+
+    if (impl->u.path.state != D2D_GEOMETRY_STATE_CLOSED)
+        return D2DERR_WRONG_STATE;
+    if (impl->u.path.figure_count != 1)
+        return E_NOTIMPL;
+    figure = &impl->u.path.figures[0];
+    if (!(figure->flags & D2D_FIGURE_FLAG_CLOSED) || (figure->flags & D2D_FIGURE_FLAG_HOLLOW))
+        return E_NOTIMPL;
+    /* Reject inputs too large for safe subdivision at the requested tolerance. */
+    for (i = 0; i < 2; ++i)
+    {
+        const D2D1_POINT_2F *points = i ? figure->original_bezier_controls : figure->vertices;
+        size_t count = i ? figure->original_bezier_control_count : figure->vertex_count;
+        if (count > ARRAY_SIZE(contour->points))
+            return E_NOTIMPL;
+        for (j = 0; j < count; ++j)
+        {
+            D2D1_POINT_2F point = points[j];
+            if (transform) d2d_point_transform(&point, transform, point.x, point.y);
+            if (!isfinite(point.x) || !isfinite(point.y))
+                return E_INVALIDARG;
+            if (max(fabsf(point.x), fabsf(point.y)) * (4.0f * FLT_EPSILON) >= tolerance)
+                return E_NOTIMPL;
+        }
+    }
+    if (FAILED(hr = d2d_geometry_get_simplified(geometry, transform, tolerance, &simplified)))
+        return hr;
+    impl = unsafe_impl_from_ID2D1Geometry((ID2D1Geometry *)simplified);
+    if (impl->u.path.figure_count != 1)
+    {
+        ID2D1PathGeometry_Release(simplified);
+        return E_NOTIMPL;
+    }
+
+    figure = &impl->u.path.figures[0];
+    for (i = 0, n = 0; i < figure->vertex_count; ++i)
+    {
+        const D2D1_POINT_2F *point = &figure->vertices[i];
+        if (figure->vertex_types[i] == D2D_VERTEX_TYPE_NONE
+                || (n && d2d_contour_same_point(point, &contour->points[n - 1])))
+            continue;
+        if (n == ARRAY_SIZE(contour->points)) break;
+        contour->points[n++] = *point;
+    }
+    hr = i == figure->vertex_count ? S_OK : E_NOTIMPL;
+    ID2D1PathGeometry_Release(simplified);
+    if (FAILED(hr)) return hr;
+    if (n > 1 && d2d_contour_same_point(&contour->points[0], &contour->points[n - 1])) --n;
+    contour->count = n;
+    return d2d_contour_convex(contour) ? S_OK : E_NOTIMPL;
+}
+
+static void d2d_contour_emit(const struct d2d_convex_contour *contour, bool reverse,
+        ID2D1SimplifiedGeometrySink *sink)
+{
+    const D2D1_POINT_2F *points = contour->points;
+    unsigned int i;
+
+    ID2D1SimplifiedGeometrySink_BeginFigure(sink, points[0], D2D1_FIGURE_BEGIN_FILLED);
+    if (reverse)
+        for (i = contour->count - 1; i; --i)
+            ID2D1SimplifiedGeometrySink_AddLines(sink, &points[i], 1);
+    else
+        ID2D1SimplifiedGeometrySink_AddLines(sink, points + 1, contour->count - 1);
+    ID2D1SimplifiedGeometrySink_EndFigure(sink, D2D1_FIGURE_END_CLOSED);
+}
+
 static HRESULT STDMETHODCALLTYPE d2d_path_geometry_CombineWithGeometry(ID2D1PathGeometry1 *iface,
         ID2D1Geometry *geometry, D2D1_COMBINE_MODE combine_mode, const D2D1_MATRIX_3X2_F *transform,
         float tolerance, ID2D1SimplifiedGeometrySink *sink)
 {
-    FIXME("iface %p, geometry %p, combine_mode %#x, transform %p, tolerance %.8e, sink %p stub!\n",
+    struct d2d_convex_contour outer, inner;
+    ID2D1Geometry *source = (ID2D1Geometry *)iface;
+    unsigned int i, j;
+    HRESULT hr;
+
+    TRACE("iface %p, geometry %p, combine_mode %#x, transform %p, tolerance %.8e, sink %p.\n",
             iface, geometry, combine_mode, transform, tolerance, sink);
 
-    return E_NOTIMPL;
+    if (!geometry || !sink || !isfinite(tolerance) || tolerance <= 0.0f) return E_INVALIDARG;
+    if (combine_mode != D2D1_COMBINE_MODE_EXCLUDE || geometry->lpVtbl != source->lpVtbl)
+        return E_NOTIMPL;
+    if (unsafe_impl_from_ID2D1Geometry(source)->factory != unsafe_impl_from_ID2D1Geometry(geometry)->factory)
+        return D2DERR_WRONG_FACTORY;
+    if (FAILED(hr = d2d_geometry_get_convex_contour(source, NULL, tolerance, &outer))
+            || FAILED(hr = d2d_geometry_get_convex_contour(geometry, transform, tolerance, &inner)))
+        return hr;
+
+    /* Convex containment also permits a hole to touch the outer boundary. */
+    for (i = 0; i < outer.count; ++i)
+        for (j = 0; j < inner.count; ++j)
+            if (outer.winding * d2d_contour_side(&outer.points[i],
+                    &outer.points[(i + 1) % outer.count], &inner.points[j]) < 0.0)
+                return E_NOTIMPL;
+
+    ID2D1SimplifiedGeometrySink_SetFillMode(sink, D2D1_FILL_MODE_WINDING);
+    ID2D1SimplifiedGeometrySink_SetSegmentFlags(sink, D2D1_PATH_SEGMENT_NONE);
+    d2d_contour_emit(&outer, false, sink);
+    d2d_contour_emit(&inner, outer.winding == inner.winding, sink);
+    return S_OK;
 }
 
 static HRESULT STDMETHODCALLTYPE d2d_path_geometry_Outline(ID2D1PathGeometry1 *iface,
