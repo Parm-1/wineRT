@@ -1132,6 +1132,8 @@ struct new_process_request
     data_size_t  handles_size;
     data_size_t  jobs_size;
     unsigned int desktop_policy;
+    obj_handle_t expected_image;
+    obj_handle_t image_file;
     /* VARARG(objattr,object_attributes); */
     /* VARARG(handles,uints,handles_size); */
     /* VARARG(jobs,uints,jobs_size); */
@@ -1198,9 +1200,10 @@ struct get_startup_info_reply
     data_size_t  info_size;
     int          debugged;
     unsigned short machine;
+    char __pad_18[2];
+    int          bound_image;
     /* VARARG(info,startup_info,info_size); */
     /* VARARG(env,unicode_str); */
-    char __pad_18[6];
 };
 
 
@@ -2261,8 +2264,8 @@ struct create_mapping_request
     unsigned int file_access;
     mem_size_t   size;
     obj_handle_t file_handle;
+    int          startup_image;
     /* VARARG(objattr,object_attributes); */
-    char __pad_36[4];
 };
 struct create_mapping_reply
 {
@@ -7701,6 +7704,6 @@ union generic_reply
     struct execute_appx_remove_transaction_reply execute_appx_remove_transaction_reply;
 };
 
-#define SERVER_PROTOCOL_VERSION 994
+#define SERVER_PROTOCOL_VERSION 995
 
 #endif /* __WINE_WINE_SERVER_PROTOCOL_H */

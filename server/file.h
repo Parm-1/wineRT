@@ -135,6 +135,7 @@ extern int remove_fd_xattr( int unix_fd, const char *name );
 extern client_ptr_t get_fd_map_address( struct fd *fd );
 extern void set_fd_map_address( struct fd *fd, client_ptr_t addr, mem_size_t size );
 extern int is_same_file_fd( struct fd *fd1, struct fd *fd2 );
+extern int has_file_identity( struct fd *fd );
 extern int is_fd_removable( struct fd *fd );
 extern int check_fd_events( struct fd *fd, int events );
 extern void set_fd_events( struct fd *fd, int events );
@@ -367,6 +368,7 @@ extern struct file *get_view_file( const struct memory_view *view, unsigned int 
 extern const struct pe_image_info *get_view_image_info( const struct memory_view *view, client_ptr_t *base );
 extern int get_view_nt_name( const struct memory_view *view, struct unicode_str *name );
 extern void free_mapped_views( struct process *process );
+extern int has_startup_image_view( struct process *process );
 extern size_t get_page_size(void);
 extern struct mapping *create_fd_mapping( struct object *root, struct unicode_str name, struct fd *fd,
                                           unsigned int attr, const struct security_descriptor *sd );

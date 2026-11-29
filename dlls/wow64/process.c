@@ -29,6 +29,7 @@
 #include "wow64_private.h"
 #include "wine/asm.h"
 #include "wine/exception.h"
+#include "wine/startup_image.h"
 #include "wine/debug.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(wow);
@@ -187,6 +188,10 @@ static PS_ATTRIBUTE_LIST *ps_attributes_32to64( PS_ATTRIBUTE_LIST **attr, const 
         case PS_ATTRIBUTE_DEBUG_PORT:
         case PS_ATTRIBUTE_TOKEN:
             ret->Attributes[i].Size     = sizeof(HANDLE);
+            ret->Attributes[i].ValuePtr = LongToHandle( attr32->Attributes[i].Value );
+            break;
+        case PS_ATTRIBUTE_WINE_STARTUP_IMAGE:
+            ret->Attributes[i].Size = attr32->Attributes[i].Size == sizeof(ULONG) ? sizeof(HANDLE) : 0;
             ret->Attributes[i].ValuePtr = LongToHandle( attr32->Attributes[i].Value );
             break;
         case PS_ATTRIBUTE_CLIENT_ID:

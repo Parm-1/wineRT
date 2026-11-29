@@ -2821,6 +2821,12 @@ int is_same_file_fd( struct fd *fd1, struct fd *fd2 )
     return fd1->inode == fd2->inode;
 }
 
+/* Anonymous descriptors cannot supply a tracked file identity. */
+int has_file_identity( struct fd *fd )
+{
+    return fd->inode != NULL;
+}
+
 /* allow the fd to be cached (can't be reset once set) */
 void allow_fd_caching( struct fd *fd )
 {

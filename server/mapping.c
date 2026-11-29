@@ -106,6 +106,7 @@ struct memory_view
     client_ptr_t    base;            /* view base address (in process addr space) */
     mem_size_t      size;            /* view size */
     file_pos_t      start;           /* start offset in mapping */
+    int             startup_image;   /* admitted main image during process startup */
     data_size_t     namelen;
     WCHAR           name[1];         /* filename for .so dll image views */
 };
@@ -145,6 +146,7 @@ struct mapping_init_data
     mem_size_t   size;
     unsigned int flags;
     unsigned int file_access;
+    int          startup_image;
     struct fd   *fd;
 };
 
@@ -433,6 +435,11 @@ struct memory_view *get_exe_view( struct process *process )
     return LIST_ENTRY( list_head( &process->views ), struct memory_view, entry );
 }
 
+int has_startup_image_view( struct process *process )
+{
+    return !list_empty( &process->views ) && get_exe_view( process )->startup_image;
+}
+
 static int generate_dll_event( struct thread *thread, int code, struct memory_view *view )
 {
     if (!(view->flags & SEC_IMAGE)) return 0;
@@ -470,13 +477,14 @@ static void destroy_memory_view( struct memory_view *view )
 
 /* add a view to the process list */
 /* return 1 for the main exe, 0 for another view, or -1 on failure */
-static int add_process_view( struct thread *thread, struct memory_view *view, struct fd *image_fd )
+static int add_process_view( struct thread *thread, struct memory_view *view, struct mapping *mapping )
 {
     struct process *process = thread->process;
     struct unicode_str name;
     WCHAR *image = NULL;
     data_size_t image_len = 0;
 
+    view->startup_image = 0;
     if (view->flags & SEC_IMAGE)
     {
         if (is_process_init_done( process ))
@@ -486,12 +494,21 @@ static int add_process_view( struct thread *thread, struct memory_view *view, st
         else if (!(view->image.image_charact & IMAGE_FILE_DLL))
         {
             /* main exe */
+            if (process->expected_image)
+            {
+                if (!mapping || mapping != process->startup_image || process->package_associated)
+                {
+                    set_error( STATUS_INVALID_IMAGE_FORMAT );
+                    return -1;
+                }
+                view->startup_image = 1;
+            }
             if (get_view_nt_name( view, &name ))
             {
                 if (!(image = memdup( name.str, name.len ))) return -1;
                 image_len = name.len;
             }
-            if (!associate_process_package( process, image_fd ))
+            if (!associate_process_package( process, mapping ? mapping->fd : NULL ))
             {
                 free( image );
                 return -1;
@@ -1157,7 +1174,7 @@ static bool mapping_init( struct object *obj, const void *init_data )
         if (data->flags & SEC_IMAGE) mapping_access |= FILE_MAPPING_IMAGE;
         else if (data->file_access & FILE_WRITE_DATA) mapping_access |= FILE_MAPPING_WRITE;
 
-        if (!(mapping->fd = get_fd_object_for_mapping( data->fd, mapping_access, sharing )))
+        if (data->startup_image || !(mapping->fd = get_fd_object_for_mapping( data->fd, mapping_access, sharing )))
         {
             mapping->fd = dup_fd_object( data->fd, mapping_access, sharing, FILE_SYNCHRONOUS_IO_NONALERT );
             if (mapping->fd) set_fd_user( mapping->fd, &mapping_fd_ops, NULL );
@@ -1173,6 +1190,10 @@ static bool mapping_init( struct object *obj, const void *init_data )
         if (data->flags & SEC_IMAGE)
         {
             unsigned int err = get_image_params( mapping, st.st_size, unix_fd );
+            if (!err && data->startup_image &&
+                (mapping->image.wine_builtin || mapping->image.wine_fakedll ||
+                 (mapping->image.image_charact & IMAGE_FILE_DLL)))
+                err = STATUS_INVALID_IMAGE_FORMAT;
             if (!err) return true;
             set_error( err );
             goto error;
@@ -1599,29 +1620,41 @@ struct object *create_user_data_mapping( struct object *root, struct unicode_str
 /* create a file mapping */
 DECL_HANDLER(create_mapping)
 {
+    struct process *process = current->process;
     struct file *file = NULL;
     struct mapping_init_data data = { .size = req->size, .file_access = req->file_access };
     struct object_params params = { .ops = &mapping_ops, .access = req->access, .init_data = &data };
 
     if (!get_req_object_attributes( &params )) return;
 
-    if (!(data.flags = get_mapping_flags( req->file_handle, req->flags )))
+    if (req->startup_image &&
+        (!process->expected_image || process->startup_image ||
+         req->flags != SEC_IMAGE || req->size || !req->file_handle || params.root || params.name.len))
     {
-        if (params.root) release_object( params.root );
-        return;
+        set_error( STATUS_INVALID_PARAMETER );
+        goto done;
     }
+
+    if (!(data.flags = get_mapping_flags( req->file_handle, req->flags )))
+        goto done;
     if (req->file_handle)
     {
-        if (!(file = get_file_obj( current->process, req->file_handle, req->file_access )))
-        {
-            if (params.root) release_object( params.root );
-            return;
-        }
+        if (!(file = get_file_obj( process, req->file_handle,
+                                  req->startup_image ? FILE_READ_DATA : req->file_access ))) goto done;
         data.fd = get_obj_fd( (struct object *)file );
     }
 
-    reply->handle = create_named_obj_handle( current->process, &params );
+    if (req->startup_image && (!data.fd || !is_same_file_fd( process->expected_image, data.fd )))
+    {
+        set_error( STATUS_INVALID_IMAGE_FORMAT );
+        goto done;
+    }
+    data.startup_image = req->startup_image;
+    reply->handle = create_named_obj_handle( process, &params );
+    if (reply->handle && data.startup_image)
+        process->startup_image = get_mapping_obj( process, reply->handle, 0 );
 
+done:
     if (file) release_object( file );
     if (data.fd) release_object( data.fd );
     if (params.root) release_object( params.root );
@@ -1773,7 +1806,7 @@ DECL_HANDLER(map_image_view)
         view->committed = NULL;
         view->shared    = mapping->shared ? (struct shared_map *)grab_object( mapping->shared ) : NULL;
         view->image     = mapping->image;
-        if ((main_image = add_process_view( current, view, mapping->fd )) < 0)
+        if ((main_image = add_process_view( current, view, mapping )) < 0)
         {
             destroy_memory_view( view );
             goto done;

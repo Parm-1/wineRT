@@ -74,6 +74,8 @@ static void dump_new_process_request( const struct new_process_request *req )
     fprintf( stderr, ", handles_size=%u", req->handles_size );
     fprintf( stderr, ", jobs_size=%u", req->jobs_size );
     fprintf( stderr, ", desktop_policy=%08x", req->desktop_policy );
+    fprintf( stderr, ", expected_image=%04x", req->expected_image );
+    fprintf( stderr, ", image_file=%04x", req->image_file );
     dump_varargs_object_attributes( ", objattr=", cur_size );
     dump_varargs_uints( ", handles=", min( cur_size, req->handles_size ));
     dump_varargs_uints( ", jobs=", min( cur_size, req->jobs_size ));
@@ -124,6 +126,7 @@ static void dump_get_startup_info_reply( const struct get_startup_info_reply *re
     fprintf( stderr, " info_size=%u", req->info_size );
     fprintf( stderr, ", debugged=%d", req->debugged );
     fprintf( stderr, ", machine=%04x", req->machine );
+    fprintf( stderr, ", bound_image=%d", req->bound_image );
     dump_varargs_startup_info( ", info=", min( cur_size, req->info_size ));
     dump_varargs_unicode_str( ", env=", cur_size );
 }
@@ -883,6 +886,7 @@ static void dump_create_mapping_request( const struct create_mapping_request *re
     fprintf( stderr, ", file_access=%08x", req->file_access );
     dump_uint64( ", size=", &req->size );
     fprintf( stderr, ", file_handle=%04x", req->file_handle );
+    fprintf( stderr, ", startup_image=%d", req->startup_image );
     dump_varargs_object_attributes( ", objattr=", cur_size );
 }
 

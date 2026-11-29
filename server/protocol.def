@@ -1145,6 +1145,8 @@ typedef volatile struct
     data_size_t  handles_size;   /* length of explicit handles list */
     data_size_t  jobs_size;      /* length of jobs list */
     unsigned int desktop_policy; /* desktop app inheritance policy */
+    obj_handle_t expected_image; /* optional admitted executable */
+    obj_handle_t image_file;     /* file used for PE metadata, when bound */
     VARARG(objattr,object_attributes);   /* object attributes */
     VARARG(handles,uints,handles_size);  /* handles list */
     VARARG(jobs,uints,jobs_size);        /* jobs list */
@@ -1191,6 +1193,7 @@ typedef volatile struct
     data_size_t  info_size;    /* size of startup info */
     int          debugged;     /* being debugged? */
     unsigned short machine;    /* architecture for the new process */
+    int          bound_image;  /* main executable must use its bound section */
     VARARG(info,startup_info,info_size); /* startup information */
     VARARG(env,unicode_str);   /* environment */
 @END
@@ -1879,6 +1882,7 @@ enum server_fd_type
     unsigned int file_access;   /* file access rights */
     mem_size_t   size;          /* mapping size */
     obj_handle_t file_handle;   /* file handle */
+    int          startup_image; /* check against the retained executable */
     VARARG(objattr,object_attributes); /* object attributes */
 @REPLY
     obj_handle_t handle;        /* handle to the mapping */

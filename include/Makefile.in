@@ -1160,6 +1160,7 @@ SOURCES = \
 	wine/rbtree.h \
 	wine/schrpc.idl \
 	wine/server.h \
+	wine/startup_image.h \
 	wine/server_protocol.h \
 	wine/storage.h \
 	wine/strmbase.h \

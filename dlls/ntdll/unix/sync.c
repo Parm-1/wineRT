@@ -3049,12 +3049,9 @@ NTSTATUS WINAPI NtQueryIoCompletion( HANDLE handle, IO_COMPLETION_INFORMATION_CL
 }
 
 
-/***********************************************************************
- *             NtCreateSection (NTDLL.@)
- */
-NTSTATUS WINAPI NtCreateSection( HANDLE *handle, ACCESS_MASK access, const OBJECT_ATTRIBUTES *attr,
-                                 const LARGE_INTEGER *size, ULONG protect,
-                                 ULONG sec_flags, HANDLE file )
+static NTSTATUS create_section( HANDLE *handle, ACCESS_MASK access, const OBJECT_ATTRIBUTES *attr,
+                                const LARGE_INTEGER *size, ULONG protect, ULONG sec_flags, HANDLE file,
+                                BOOL startup_image )
 {
     unsigned int ret;
     unsigned int file_access;
@@ -3093,6 +3090,7 @@ NTSTATUS WINAPI NtCreateSection( HANDLE *handle, ACCESS_MASK access, const OBJEC
         req->file_handle = wine_server_obj_handle( file );
         req->file_access = file_access;
         req->size        = size ? size->QuadPart : 0;
+        req->startup_image = startup_image;
         wine_server_add_data( req, objattr, len );
         ret = wine_server_call( req );
         *handle = wine_server_ptr_handle( reply->handle );
@@ -3101,6 +3099,22 @@ NTSTATUS WINAPI NtCreateSection( HANDLE *handle, ACCESS_MASK access, const OBJEC
 
     free( objattr );
     return ret;
+}
+
+NTSTATUS create_startup_image_section( HANDLE *section, ACCESS_MASK access, HANDLE file )
+{
+    return create_section( section, access, NULL, NULL, PAGE_EXECUTE_READ, SEC_IMAGE, file, TRUE );
+}
+
+
+/***********************************************************************
+ *             NtCreateSection (NTDLL.@)
+ */
+NTSTATUS WINAPI NtCreateSection( HANDLE *handle, ACCESS_MASK access, const OBJECT_ATTRIBUTES *attr,
+                                 const LARGE_INTEGER *size, ULONG protect,
+                                 ULONG sec_flags, HANDLE file )
+{
+    return create_section( handle, access, attr, size, protect, sec_flags, file, FALSE );
 }
 
 

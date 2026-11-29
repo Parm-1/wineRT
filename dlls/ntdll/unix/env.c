@@ -2130,7 +2130,7 @@ static RTL_USER_PROCESS_PARAMETERS *build_initial_params(void)
     open_option_keys( &nt_name, &session_key, &ifeo_key );
     load_mitigation_options( session_key, ifeo_key );
 
-    status = load_main_exe( &nt_name, 0 );
+    status = load_main_exe( &nt_name, 0, FALSE );
     /* fail only if the file contained an explicit path */
     if (status == STATUS_DLL_NOT_FOUND &&
         (strpbrk( main_argv[1], "/\\" ) || (main_argv[1][0] && main_argv[1][1] == ':')))
@@ -2231,7 +2231,7 @@ void init_startup_info(void)
     UNICODE_STRING nt_name;
     HANDLE session_key, ifeo_key;
     USHORT machine;
-    BOOL debugged;
+    BOOL debugged, bound_image;
 
     if (!startup_info_size)
     {
@@ -2248,6 +2248,7 @@ void init_startup_info(void)
         status = wine_server_call( req );
         machine = reply->machine;
         debugged = reply->debugged;
+        bound_image = reply->bound_image;
         info_size = reply->info_size;
         env_size = (wine_server_reply_size( reply ) - info_size) / sizeof(WCHAR);
     }
@@ -2266,7 +2267,7 @@ void init_startup_info(void)
     open_option_keys( &nt_name, &session_key, &ifeo_key );
     load_mitigation_options( session_key, ifeo_key );
 
-    status = load_main_exe( &nt_name, machine );
+    status = load_main_exe( &nt_name, machine, bound_image );
     if (!NT_SUCCESS(status))
     {
         MESSAGE( "wine: failed to start %s: %x\n", debugstr_us(&nt_name), status );
