@@ -260,8 +260,73 @@ static HRESULT STDMETHODCALLTYPE d2d_private_factory_CreateGradientTable(IUnknow
         UINT32 value_a, UINT32 value_b, UINT32 value_c, UINT32 value_d,
         UINT32 value_e, UINT32 format, void *buffer, UINT32 buffer_size)
 {
-    FIXME("iface %p: private gradient tables are not implemented.\n", iface);
-    return E_NOTIMPL;
+    unsigned int sample_count, sample_idx, stop_idx;
+    const D2D1_COLOR_F *lower, *upper;
+    float position, span, t, r, g, b, a;
+    BYTE *table = buffer;
+
+    TRACE("iface %p, stops %p, stop_count %u, derived_flag %u, values %u/%u/%u/%u/%u, "
+            "format %#x, buffer %p, buffer_size %u.\n", iface, stops, stop_count,
+            derived_flag, value_a, value_b, value_c, value_d, value_e, format,
+            buffer, buffer_size);
+
+    if (!stops || !stop_count || !buffer || buffer_size < 4 || buffer_size % 4)
+        return E_INVALIDARG;
+
+    if (derived_flag || value_a != D2D1_COLOR_SPACE_SRGB || value_b != D2D1_COLOR_SPACE_SRGB
+            || value_c != D2D1_BUFFER_PRECISION_8BPC_UNORM || value_d != D2D1_EXTEND_MODE_CLAMP
+            || value_e != D2D1_COLOR_INTERPOLATION_MODE_STRAIGHT
+            || format != DXGI_FORMAT_B8G8R8A8_UNORM)
+    {
+        FIXME("Unsupported gradient table configuration %u, %u/%u/%u/%u/%u, format %#x.\n",
+                derived_flag, value_a, value_b, value_c, value_d, value_e, format);
+        return E_NOTIMPL;
+    }
+
+    for (stop_idx = 1; stop_idx < stop_count; ++stop_idx)
+        if (stops[stop_idx].position < stops[stop_idx - 1].position)
+            return E_INVALIDARG;
+
+    sample_count = buffer_size / 4;
+    stop_idx = 1;
+    for (sample_idx = 0; sample_idx < sample_count; ++sample_idx)
+    {
+        if (sample_count <= 2)
+            position = sample_idx ? 1.0f : 0.0f;
+        else
+            position = fminf(fmaxf(((float)sample_idx - 0.5f) / (sample_count - 2), 0.0f), 1.0f);
+        while (stop_idx < stop_count && position > stops[stop_idx].position)
+            ++stop_idx;
+
+        if (position <= stops[0].position || stop_count == 1)
+        {
+            lower = upper = &stops[0].color;
+            t = 0.0f;
+        }
+        else if (stop_idx == stop_count)
+        {
+            lower = upper = &stops[stop_count - 1].color;
+            t = 0.0f;
+        }
+        else
+        {
+            lower = &stops[stop_idx - 1].color;
+            upper = &stops[stop_idx].color;
+            span = stops[stop_idx].position - stops[stop_idx - 1].position;
+            t = span > 0.0f ? (position - stops[stop_idx - 1].position) / span : 1.0f;
+        }
+
+        a = lower->a + t * (upper->a - lower->a);
+        r = (lower->r + t * (upper->r - lower->r)) * a;
+        g = (lower->g + t * (upper->g - lower->g)) * a;
+        b = (lower->b + t * (upper->b - lower->b)) * a;
+        table[4 * sample_idx] = lroundf(fminf(fmaxf(b, 0.0f), 1.0f) * 255.0f);
+        table[4 * sample_idx + 1] = lroundf(fminf(fmaxf(g, 0.0f), 1.0f) * 255.0f);
+        table[4 * sample_idx + 2] = lroundf(fminf(fmaxf(r, 0.0f), 1.0f) * 255.0f);
+        table[4 * sample_idx + 3] = lroundf(fminf(fmaxf(a, 0.0f), 1.0f) * 255.0f);
+    }
+
+    return S_OK;
 }
 
 static HRESULT STDMETHODCALLTYPE d2d_private_factory_Configure(IUnknown *iface, UINT32 value)
