@@ -1047,8 +1047,10 @@ static inline char *prepend_build_dir_path( char *ptr, const char *ext, const ch
  *
  * Open a file for a new dll. Helper for open_builtin_pe_file.
  */
-static NTSTATUS open_dll_file( const char *name, OBJECT_ATTRIBUTES *attr, HANDLE *mapping )
+static NTSTATUS open_dll_file( const char *name, OBJECT_ATTRIBUTES *attr, HANDLE *mapping, BOOL bound_image )
 {
+    static const ACCESS_MASK section_access = STANDARD_RIGHTS_REQUIRED | SECTION_QUERY |
+                                              SECTION_MAP_READ | SECTION_MAP_EXECUTE;
     LARGE_INTEGER size;
     NTSTATUS status;
     HANDLE handle;
@@ -1057,6 +1059,7 @@ static NTSTATUS open_dll_file( const char *name, OBJECT_ATTRIBUTES *attr, HANDLE
                                   FILE_SHARE_READ | FILE_SHARE_DELETE, FILE_OPEN,
                                   FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE, NULL, 0 )))
     {
+        if (bound_image) return status;
         if (status != STATUS_OBJECT_PATH_NOT_FOUND && status != STATUS_OBJECT_NAME_NOT_FOUND)
         {
             /* if the file exists but failed to open, report the error */
@@ -1068,9 +1071,8 @@ static NTSTATUS open_dll_file( const char *name, OBJECT_ATTRIBUTES *attr, HANDLE
     }
 
     size.QuadPart = 0;
-    status = NtCreateSection( mapping, STANDARD_RIGHTS_REQUIRED | SECTION_QUERY |
-                              SECTION_MAP_READ | SECTION_MAP_EXECUTE,
-                              NULL, &size, PAGE_EXECUTE_READ, SEC_IMAGE, handle );
+    if (bound_image) status = create_startup_image_section( mapping, section_access, handle );
+    else status = NtCreateSection( mapping, section_access, NULL, &size, PAGE_EXECUTE_READ, SEC_IMAGE, handle );
     NtClose( handle );
     return status;
 }
@@ -1088,7 +1090,7 @@ static NTSTATUS open_builtin_pe_file( const char *name, OBJECT_ATTRIBUTES *attr,
     HANDLE mapping;
 
     *module = NULL;
-    status = open_dll_file( name, attr, &mapping );
+    status = open_dll_file( name, attr, &mapping, FALSE );
     if (!status)
     {
         status = virtual_map_builtin_module( mapping, module, size, image_info,
@@ -1406,7 +1408,7 @@ BOOL is_system_dir_path( const UNICODE_STRING *path, WORD *machine )
 /***********************************************************************
  *           load_main_exe
  */
-NTSTATUS load_main_exe( UNICODE_STRING *nt_name, USHORT load_machine )
+NTSTATUS load_main_exe( UNICODE_STRING *nt_name, USHORT load_machine, BOOL bound_image )
 {
     NTSTATUS status = STATUS_DLL_NOT_FOUND;
     OBJECT_ATTRIBUTES attr;
@@ -1421,12 +1423,13 @@ NTSTATUS load_main_exe( UNICODE_STRING *nt_name, USHORT load_machine )
     if (loadorder == LO_DISABLED) NtTerminateProcess( GetCurrentProcess(), status );
 
     InitializeObjectAttributes( &attr, nt_name, OBJ_CASE_INSENSITIVE, 0, NULL );
-    if (!get_nt_and_unix_names( &attr, &true_nt_name, &unix_name, FILE_OPEN, FALSE ))
-        status = open_dll_file( unix_name, &attr, &mapping );
+    status = get_nt_and_unix_names( &attr, &true_nt_name, &unix_name, FILE_OPEN, FALSE );
+    if (!status) status = open_dll_file( unix_name, &attr, &mapping, bound_image );
+    else if (!bound_image) status = STATUS_DLL_NOT_FOUND;
 
     if (!status)
     {
-        status = virtual_map_main_module( mapping, load_machine );
+        status = virtual_map_main_module( mapping, load_machine, bound_image );
         if (status == STATUS_IMAGE_MACHINE_TYPE_MISMATCH && main_image_info.ComPlusNativeReady)
         {
             main_image_info.Machine = is_machine_64bit( native_machine ) ? IMAGE_FILE_MACHINE_AMD64 : native_machine;
@@ -1434,12 +1437,14 @@ NTSTATUS load_main_exe( UNICODE_STRING *nt_name, USHORT load_machine )
         }
         NtClose( mapping );
     }
-    else if (status == STATUS_INVALID_IMAGE_NOT_MZ && loadorder != LO_NATIVE)
+    else if (!bound_image && status == STATUS_INVALID_IMAGE_NOT_MZ && loadorder != LO_NATIVE)
     {
         status = open_main_image_so_file( unix_name, attr.ObjectName );
     }
     free( unix_name );
     free( true_nt_name.Buffer );
+
+    if (bound_image) return status;
 
     switch (status)
     {

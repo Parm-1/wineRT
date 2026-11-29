@@ -26,6 +26,7 @@
 struct atom_table;
 struct handle_table;
 struct startup_info;
+struct mapping;
 struct job;
 
 /* process startup state */
@@ -81,6 +82,8 @@ struct process
     struct console      *console;         /* console input */
     enum startup_state   startup_state;   /* startup state */
     struct startup_info *startup_info;    /* startup info while init is in progress */
+    struct fd           *expected_image;  /* retained image identity until startup completes */
+    struct mapping      *startup_image;   /* section created from the child's checked open */
     struct event        *idle_event;      /* event for input idle */
     obj_handle_t         winstation;      /* main handle to process window station */
     obj_handle_t         desktop;         /* handle to desktop to use for new threads */
