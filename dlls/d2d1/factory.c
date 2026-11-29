@@ -46,6 +46,50 @@ static inline struct d2d_factory *impl_from_ID2D1Multithread(ID2D1Multithread *i
     return CONTAINING_RECORD(iface, struct d2d_factory, ID2D1Multithread_iface);
 }
 
+static inline struct d2d_factory *impl_from_ID2D1PrivateFactory(IUnknown *iface)
+{
+    return CONTAINING_RECORD(iface, struct d2d_factory, ID2D1PrivateFactory_iface);
+}
+
+static const GUID IID_ID2D1PrivateFactory =
+        {0x6f72c0a2, 0x6db7, 0x46e9, {0x9b, 0x62, 0xb5, 0x8a, 0x23, 0xf4, 0x92, 0x8b}};
+
+struct d2d_private_factory_vtbl
+{
+    HRESULT (STDMETHODCALLTYPE *QueryInterface)(IUnknown *iface, REFIID iid, void **out);
+    ULONG (STDMETHODCALLTYPE *AddRef)(IUnknown *iface);
+    ULONG (STDMETHODCALLTYPE *Release)(IUnknown *iface);
+    HRESULT (STDMETHODCALLTYPE *CreateRegionGeometry)(IUnknown *iface, const RECT *rects,
+            UINT32 rect_count, ID2D1Geometry **geometry);
+    HRESULT (STDMETHODCALLTYPE *CombineGeometry)(IUnknown *iface, UINT32 combine_mode,
+            ID2D1Geometry *geometry_a, const D2D1_MATRIX_3X2_F *transform_a,
+            ID2D1Geometry *geometry_b, const D2D1_MATRIX_3X2_F *transform_b,
+            FLOAT flattening_tolerance, ID2D1Geometry **geometry);
+    HRESULT (STDMETHODCALLTYPE *CreateGradientTable)(IUnknown *iface,
+            const D2D1_GRADIENT_STOP *stops, UINT32 stop_count, UINT32 derived_flag,
+            UINT32 value_a, UINT32 value_b, UINT32 value_c, UINT32 value_d,
+            UINT32 value_e, UINT32 format, void *buffer, UINT32 buffer_size);
+    HRESULT (STDMETHODCALLTYPE *Configure)(IUnknown *iface, UINT32 value);
+    HRESULT (STDMETHODCALLTYPE *slot7)(IUnknown *iface, ...);
+    HRESULT (STDMETHODCALLTYPE *slot8)(IUnknown *iface, ...);
+    HRESULT (STDMETHODCALLTYPE *slot9)(IUnknown *iface, ...);
+    HRESULT (STDMETHODCALLTYPE *slot10)(IUnknown *iface, ...);
+    HRESULT (STDMETHODCALLTYPE *slot11)(IUnknown *iface, ...);
+    HRESULT (STDMETHODCALLTYPE *slot12)(IUnknown *iface, ...);
+    HRESULT (STDMETHODCALLTYPE *slot13)(IUnknown *iface, ...);
+    HRESULT (STDMETHODCALLTYPE *slot14)(IUnknown *iface, ...);
+    HRESULT (STDMETHODCALLTYPE *CreateDevice)(IUnknown *iface, UINT32 mode,
+            IDXGIDevice *dxgi_device, IUnknown **device);
+    HRESULT (STDMETHODCALLTYPE *slot16)(IUnknown *iface, ...);
+    HRESULT (STDMETHODCALLTYPE *slot17)(IUnknown *iface, ...);
+    HRESULT (STDMETHODCALLTYPE *slot18)(IUnknown *iface, ...);
+    HRESULT (STDMETHODCALLTYPE *slot19)(IUnknown *iface, ...);
+    HRESULT (STDMETHODCALLTYPE *slot20)(IUnknown *iface, ...);
+    HRESULT (STDMETHODCALLTYPE *slot21)(IUnknown *iface, ...);
+};
+
+static const struct d2d_private_factory_vtbl d2d_private_factory_vtbl;
+
 static BOOL WINAPI d2d_factory_builtins_initonce(INIT_ONCE *once, void *param, void **context)
 {
     d2d_effects_init_builtins(param);
@@ -123,6 +167,12 @@ static HRESULT STDMETHODCALLTYPE d2d_factory_QueryInterface(ID2D1Factory7 *iface
         *out = &factory->ID2D1Multithread_iface;
         return S_OK;
     }
+    else if (IsEqualGUID(iid, &IID_ID2D1PrivateFactory))
+    {
+        ID2D1Factory7_AddRef(iface);
+        *out = &factory->ID2D1PrivateFactory_iface;
+        return S_OK;
+    }
 
     WARN("%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid));
 
@@ -162,6 +212,116 @@ static ULONG STDMETHODCALLTYPE d2d_factory_Release(ID2D1Factory7 *iface)
 
     return refcount;
 }
+
+static HRESULT STDMETHODCALLTYPE d2d_private_factory_QueryInterface(IUnknown *iface, REFIID iid, void **out)
+{
+    struct d2d_factory *factory = impl_from_ID2D1PrivateFactory(iface);
+
+    return d2d_factory_QueryInterface(&factory->ID2D1Factory7_iface, iid, out);
+}
+
+static ULONG STDMETHODCALLTYPE d2d_private_factory_AddRef(IUnknown *iface)
+{
+    struct d2d_factory *factory = impl_from_ID2D1PrivateFactory(iface);
+
+    return d2d_factory_AddRef(&factory->ID2D1Factory7_iface);
+}
+
+static ULONG STDMETHODCALLTYPE d2d_private_factory_Release(IUnknown *iface)
+{
+    struct d2d_factory *factory = impl_from_ID2D1PrivateFactory(iface);
+
+    return d2d_factory_Release(&factory->ID2D1Factory7_iface);
+}
+
+static HRESULT STDMETHODCALLTYPE d2d_private_factory_CreateRegionGeometry(IUnknown *iface,
+        const RECT *rects, UINT32 rect_count, ID2D1Geometry **geometry)
+{
+    FIXME("iface %p: private region geometry is not implemented.\n", iface);
+    return E_NOTIMPL;
+}
+
+static HRESULT STDMETHODCALLTYPE d2d_private_factory_CombineGeometry(IUnknown *iface,
+        UINT32 combine_mode, ID2D1Geometry *geometry_a, const D2D1_MATRIX_3X2_F *transform_a,
+        ID2D1Geometry *geometry_b, const D2D1_MATRIX_3X2_F *transform_b,
+        FLOAT flattening_tolerance, ID2D1Geometry **geometry)
+{
+    FIXME("iface %p: private geometry combination is not implemented.\n", iface);
+    return E_NOTIMPL;
+}
+
+static HRESULT STDMETHODCALLTYPE d2d_private_factory_CreateGradientTable(IUnknown *iface,
+        const D2D1_GRADIENT_STOP *stops, UINT32 stop_count, UINT32 derived_flag,
+        UINT32 value_a, UINT32 value_b, UINT32 value_c, UINT32 value_d,
+        UINT32 value_e, UINT32 format, void *buffer, UINT32 buffer_size)
+{
+    FIXME("iface %p: private gradient tables are not implemented.\n", iface);
+    return E_NOTIMPL;
+}
+
+static HRESULT STDMETHODCALLTYPE d2d_private_factory_Configure(IUnknown *iface, UINT32 value)
+{
+    TRACE("iface %p, value %u.\n", iface, value);
+
+    if (value)
+    {
+        FIXME("Unsupported private factory configuration value %u.\n", value);
+        return E_NOTIMPL;
+    }
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE d2d_private_factory_NotImplemented(IUnknown *iface, ...)
+{
+    FIXME("iface %p: private factory method not implemented.\n", iface);
+    return E_NOTIMPL;
+}
+
+static HRESULT STDMETHODCALLTYPE d2d_private_factory_CreateDevice(IUnknown *iface, UINT32 mode,
+        IDXGIDevice *dxgi_device, IUnknown **device)
+{
+    struct d2d_factory *factory = impl_from_ID2D1PrivateFactory(iface);
+
+    TRACE("iface %p, mode %u, dxgi_device %p, device %p.\n", iface, mode, dxgi_device, device);
+
+    if (!device)
+        return E_INVALIDARG;
+    *device = NULL;
+
+    if (mode != 4 || !dxgi_device)
+        return E_INVALIDARG;
+
+    return d2d_factory_create_device((ID2D1Factory1 *)&factory->ID2D1Factory7_iface,
+            dxgi_device, true, &IID_ID2D1Device, (void **)device);
+}
+
+static const struct d2d_private_factory_vtbl d2d_private_factory_vtbl =
+{
+    d2d_private_factory_QueryInterface,
+    d2d_private_factory_AddRef,
+    d2d_private_factory_Release,
+    d2d_private_factory_CreateRegionGeometry,
+    d2d_private_factory_CombineGeometry,
+    d2d_private_factory_CreateGradientTable,
+    d2d_private_factory_Configure,
+    d2d_private_factory_NotImplemented,
+    d2d_private_factory_NotImplemented,
+    d2d_private_factory_NotImplemented,
+    d2d_private_factory_NotImplemented,
+    d2d_private_factory_NotImplemented,
+    d2d_private_factory_NotImplemented,
+    d2d_private_factory_NotImplemented,
+    d2d_private_factory_NotImplemented,
+    d2d_private_factory_CreateDevice,
+    d2d_private_factory_NotImplemented,
+    d2d_private_factory_NotImplemented,
+    d2d_private_factory_NotImplemented,
+    d2d_private_factory_NotImplemented,
+    d2d_private_factory_NotImplemented,
+    d2d_private_factory_NotImplemented,
+};
+
+C_ASSERT(sizeof(d2d_private_factory_vtbl) == 22 * sizeof(void *));
 
 static HRESULT STDMETHODCALLTYPE d2d_factory_ReloadSystemMetrics(ID2D1Factory7 *iface)
 {
@@ -1357,6 +1517,7 @@ static void d2d_factory_init(struct d2d_factory *factory, D2D1_FACTORY_TYPE fact
     factory->ID2D1Factory7_iface.lpVtbl = &d2d_factory_vtbl;
     factory->ID2D1Multithread_iface.lpVtbl = factory_type == D2D1_FACTORY_TYPE_SINGLE_THREADED ?
             &d2d_factory_multithread_noop_vtbl : &d2d_factory_multithread_vtbl;
+    factory->ID2D1PrivateFactory_iface.lpVtbl = (const IUnknownVtbl *)&d2d_private_factory_vtbl;
     factory->factory_type = factory_type;
     factory->refcount = 1;
     d2d_factory_reload_sysmetrics(factory);

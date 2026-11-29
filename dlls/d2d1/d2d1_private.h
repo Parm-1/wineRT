@@ -755,6 +755,7 @@ struct d2d_factory
 {
     ID2D1Factory7 ID2D1Factory7_iface;
     ID2D1Multithread ID2D1Multithread_iface;
+    IUnknown ID2D1PrivateFactory_iface;
     LONG refcount;
 
     ID3D10Device1 *device;
