@@ -86,6 +86,12 @@ DXGI_ALPHA_MODE dcomp_surface_alpha(struct dcomp_surface *surface)
     return surface->alpha;
 }
 
+void dcomp_surface_get_size(struct dcomp_surface *surface, unsigned int *width, unsigned int *height)
+{
+    *width = surface->width;
+    *height = surface->height;
+}
+
 static HRESULT update_end_drawing(struct surface_update *update)
 {
     ID2D1DeviceContext *context = update->context;

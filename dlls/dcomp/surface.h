@@ -70,6 +70,7 @@ HRESULT dcomp_surface_create(IDCompositionDevice *owner, struct dcomp_rendering_
 struct dcomp_surface *dcomp_surface_from_iface(IDCompositionSurface *iface);
 BOOL dcomp_surface_has_device(struct dcomp_surface *surface, IDCompositionDevice *device);
 DXGI_ALPHA_MODE dcomp_surface_alpha(struct dcomp_surface *surface);
+void dcomp_surface_get_size(struct dcomp_surface *surface, unsigned int *width, unsigned int *height);
 ULONG dcomp_surface_addref(struct dcomp_surface *surface);
 ULONG dcomp_surface_release(struct dcomp_surface *surface);
 

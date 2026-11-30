@@ -336,6 +336,8 @@ DECL_HANDLER(alpc_impersonate);
 DECL_HANDLER(execute_appx_install_transaction);
 DECL_HANDLER(move_appx_stage);
 DECL_HANDLER(execute_appx_remove_transaction);
+DECL_HANDLER(dcomp_shared_resource_create);
+DECL_HANDLER(dcomp_shared_resource_attach);
 
 typedef void (*req_handler)( const void *req, void *reply );
 static const req_handler req_handlers[REQ_NB_REQUESTS] =
@@ -669,6 +671,8 @@ static const req_handler req_handlers[REQ_NB_REQUESTS] =
     (req_handler)req_execute_appx_install_transaction,
     (req_handler)req_move_appx_stage,
     (req_handler)req_execute_appx_remove_transaction,
+    (req_handler)req_dcomp_shared_resource_create,
+    (req_handler)req_dcomp_shared_resource_attach,
 };
 
 C_ASSERT( sizeof(abstime_t) == 8 );
@@ -2588,3 +2592,15 @@ C_ASSERT( offsetof(struct execute_appx_remove_transaction_reply, phase) == 20 );
 C_ASSERT( offsetof(struct execute_appx_remove_transaction_reply, movement) == 24 );
 C_ASSERT( offsetof(struct execute_appx_remove_transaction_reply, witnessed) == 28 );
 C_ASSERT( sizeof(struct execute_appx_remove_transaction_reply) == 32 );
+C_ASSERT( offsetof(struct dcomp_shared_resource_create_request, resource_type) == 12 );
+C_ASSERT( sizeof(struct dcomp_shared_resource_create_request) == 16 );
+C_ASSERT( offsetof(struct dcomp_shared_resource_create_reply, handle) == 8 );
+C_ASSERT( sizeof(struct dcomp_shared_resource_create_reply) == 16 );
+C_ASSERT( offsetof(struct dcomp_shared_resource_attach_request, handle) == 12 );
+C_ASSERT( offsetof(struct dcomp_shared_resource_attach_request, destroyed) == 16 );
+C_ASSERT( offsetof(struct dcomp_shared_resource_attach_request, role) == 20 );
+C_ASSERT( sizeof(struct dcomp_shared_resource_attach_request) == 24 );
+C_ASSERT( offsetof(struct dcomp_shared_resource_attach_reply, resource_id) == 8 );
+C_ASSERT( offsetof(struct dcomp_shared_resource_attach_reply, retained) == 16 );
+C_ASSERT( offsetof(struct dcomp_shared_resource_attach_reply, first_binding) == 20 );
+C_ASSERT( sizeof(struct dcomp_shared_resource_attach_reply) == 24 );

@@ -23,3 +23,10 @@
 #include "d3d11.h"
 #include "dcomp.h"
 #include "d2d1_3.h"
+
+#define WIDL_using_Windows_UI_Composition
+#define WIDL_using_Windows_Foundation
+#define WIDL_using_Windows_System
+#include "activation.h"
+#include "windows.ui.composition.h"
+#include "windows.system.h"
