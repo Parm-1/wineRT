@@ -62,6 +62,9 @@ enum wine_package_v5_type
     WINE_V5_PROXY,
     WINE_V5_PROXY_PATH,
     WINE_V5_INTERFACE,
+    WINE_V5_REGISTRY_WRITE_VIRTUALIZATION,
+    WINE_V5_EXCLUDED_KEYS,
+    WINE_V5_EXCLUDED_KEY,
 };
 
 #define WINE_V5_STRING_FIELDS 5
@@ -86,6 +89,7 @@ enum wine_package_v5_namespace
     WINE_V5_NS_DESKTOP,
     WINE_V5_NS_DESKTOP2,
     WINE_V5_NS_COM,
+    WINE_V5_NS_VIRTUALIZATION,
 };
 
 enum wine_package_v5_string_kind
@@ -105,6 +109,9 @@ enum wine_package_v5_string_kind
     WINE_V5_DIRECTION,
     WINE_V5_IP_PROTOCOL,
     WINE_V5_PROFILE,
+    WINE_V5_DNS_HOST,
+    WINE_V5_ASSOCIATION_NAME,
+    WINE_V5_USER_REGISTRY_KEY,
 };
 
 struct wine_package_v5_field
@@ -166,9 +173,9 @@ static inline const struct wine_package_v5_schema *wine_package_v5_schema( UINT1
                 {{"Alias", 255, WINE_V5_ALIAS_NAME, TRUE}}},
         [WINE_V5_URI_HANDLER] = {"AppUriHandler", NULL, WINE_V5_NS_UAP3, FALSE, {{0}},
                 {{WINE_V5_HOST, 0, 1000}}},
-        [WINE_V5_HOST] = {"Host", NULL, WINE_V5_NS_UAP3, FALSE, {{"Name", 255, WINE_V5_TRIMMED, TRUE}}},
+        [WINE_V5_HOST] = {"Host", NULL, WINE_V5_NS_UAP3, FALSE, {{"Name", 253, WINE_V5_DNS_HOST, TRUE}}},
         [WINE_V5_ASSOCIATION] = {"FileTypeAssociation", NULL, WINE_V5_NS_UAP3, TRUE,
-                {{"Name", 64, WINE_V5_TEXT, TRUE}, {"Parameters", 32767, WINE_V5_TRIMMED},
+                {{"Name", 64, WINE_V5_ASSOCIATION_NAME, TRUE}, {"Parameters", 32767, WINE_V5_TRIMMED},
                  {"MultiSelectModel", 8, WINE_V5_MULTISELECT}},
                 {{WINE_V5_DISPLAY_NAME, 0, 1}, {WINE_V5_LOGO, 0, 1}, {WINE_V5_EDIT_FLAGS, 0, 1},
                  {WINE_V5_FILE_TYPES, 1, 1}, {WINE_V5_VERBS, 0, 1}}},
@@ -202,6 +209,12 @@ static inline const struct wine_package_v5_schema *wine_package_v5_schema( UINT1
         [WINE_V5_PROXY_PATH] = {"Path", NULL, WINE_V5_NS_FOUNDATION, FALSE, {{NULL, 256, WINE_V5_DLL, TRUE}}},
         [WINE_V5_INTERFACE] = {"Interface", "InterfaceId", WINE_V5_NS_FOUNDATION, FALSE,
                 {{"Name", 256, WINE_V5_TEXT, TRUE}}},
+        [WINE_V5_REGISTRY_WRITE_VIRTUALIZATION] = {"RegistryWriteVirtualization", NULL,
+                WINE_V5_NS_VIRTUALIZATION, FALSE, {{0}}, {{WINE_V5_EXCLUDED_KEYS, 1, 1}}},
+        [WINE_V5_EXCLUDED_KEYS] = {"ExcludedKeys", NULL, WINE_V5_NS_VIRTUALIZATION, FALSE, {{0}},
+                {{WINE_V5_EXCLUDED_KEY, 0, 1000}}},
+        [WINE_V5_EXCLUDED_KEY] = {"ExcludedKey", NULL, WINE_V5_NS_VIRTUALIZATION, FALSE,
+                {{NULL, 32767, WINE_V5_USER_REGISTRY_KEY, TRUE}}},
     };
 
     return type && type < ARRAY_SIZE(schemas) ? &schemas[type] : NULL;
@@ -221,6 +234,7 @@ static inline BOOL wine_package_v5_scope_valid( UINT32 type, UINT32 owner, UINT3
     case WINE_V5_FIREWALL_EXTENSION:
     case WINE_V5_CACHE_EXTENSION:
     case WINE_V5_PROXY_EXTENSION:
+    case WINE_V5_REGISTRY_WRITE_VIRTUALIZATION:
         return owner == WINE_PACKAGE_EXTENSION_PACKAGE_SCOPE;
     default:
         return FALSE;
@@ -263,6 +277,48 @@ static inline BOOL wine_package_v5_one_of( const WCHAR *str, const char *const *
     for (i = 0; i < count; ++i)
         if (wine_package_v5_exact_ascii( str, choices[i] )) return TRUE;
     return FALSE;
+}
+
+/* DNS host names in this subset have fully qualified ASCII labels.
+ * Internationalized names can use their DNS A-label spelling. */
+static inline BOOL wine_package_v5_dns_host( const WCHAR *str )
+{
+    unsigned int ch, length = 0;
+    BOOL qualified = FALSE, nonnumeric = FALSE;
+    const WCHAR *p;
+
+    for (p = str; (ch = *p); ++p)
+    {
+        if (ch == '.')
+        {
+            if (!length || p[-1] == '-') return FALSE;
+            qualified = TRUE;
+            nonnumeric = FALSE;
+            length = 0;
+            continue;
+        }
+        if (ch >= 'A' && ch <= 'Z') ch += 'a' - 'A';
+        if ((ch >= 'a' && ch <= 'z') || (ch == '-' && length)) nonnumeric = TRUE;
+        else if (ch < '0' || ch > '9') return FALSE;
+        if (++length > 63) return FALSE;
+    }
+    return qualified && length && nonnumeric && p[-1] != '-';
+}
+
+static inline BOOL wine_package_v5_user_registry_key( const WCHAR *str )
+{
+    const WCHAR *component, *p;
+
+    if (!wine_package_ascii_compare( str, "HKCU\\", 5 )) str += 5;
+    else if (!wine_package_ascii_compare( str, "HKEY_CURRENT_USER\\", 18 )) str += 18;
+    else return FALSE;
+    for (component = p = str; ; ++p)
+    {
+        if (*p && *p != '\\') continue;
+        if (p == component) return FALSE;
+        if (!*p) return TRUE;
+        component = p + 1;
+    }
 }
 
 static inline BOOL wine_package_v5_string_valid( const struct wine_package_v5_field *field, const WCHAR *str )
@@ -337,6 +393,18 @@ static inline BOOL wine_package_v5_string_valid( const struct wine_package_v5_fi
         return wine_package_v5_one_of( str, protocols, ARRAY_SIZE(protocols) );
     case WINE_V5_PROFILE:
         return wine_package_v5_one_of( str, profiles, ARRAY_SIZE(profiles) );
+    case WINE_V5_DNS_HOST:
+        return wine_package_v5_dns_host( str );
+    case WINE_V5_ASSOCIATION_NAME:
+        for (i = 0; i < len; ++i)
+        {
+            ch = str[i];
+            if (!(ch >= 'a' && ch <= 'z') && !(ch >= '0' && ch <= '9') && ch != '.' && ch != '-' && ch != '_')
+                return FALSE;
+        }
+        return TRUE;
+    case WINE_V5_USER_REGISTRY_KEY:
+        return wine_package_v5_user_registry_key( str );
     }
     return FALSE;
 }
@@ -407,7 +475,7 @@ static inline BOOL wine_package_v5_validate_extensions( const struct wine_packag
     const struct wine_package_extension_entry *entries;
     const struct wine_package_v5_node *cursor, *end;
     UINT32 count, i;
-    BOOL com = FALSE;
+    BOOL com = FALSE, registry_write_virtualization = FALSE;
 
     /* The shared record validator has already checked all payload extents
      * and positioned the string cursor after the directory and payloads. */
@@ -420,6 +488,11 @@ static inline BOOL wine_package_v5_validate_extensions( const struct wine_packag
         {
             if (com || data->architecture != PROCESSOR_ARCHITECTURE_AMD64) return FALSE;
             com = TRUE;
+        }
+        if (entries[i].type == WINE_V5_REGISTRY_WRITE_VIRTUALIZATION)
+        {
+            if (registry_write_virtualization) return FALSE;
+            registry_write_virtualization = TRUE;
         }
         cursor = (const struct wine_package_v5_node *)((const BYTE *)data + entries[i].payload_offset);
         end = cursor + entries[i].payload_size / sizeof(*cursor);
