@@ -61,7 +61,7 @@ struct appx_loose_members
 static inline void appx_loose_collect_members( const struct wine_package_data *data,
                                                struct appx_loose_members *members )
 {
-    struct wine_package_extension com;
+    struct wine_package_extension com = {0};
     unsigned int i, j, offset;
     BOOL has_com = wine_package_get_com_extension( data, &com );
     const WCHAR *path, *existing;

@@ -223,6 +223,7 @@ enum appx_hive_state
     APPX_HIVE_LEGACY,
     APPX_HIVE_ADOPTED,
     APPX_HIVE_MALFORMED,
+    APPX_HIVE_QUARANTINED, /* Framed loose data preserved without receipt authority. */
 };
 
 /* Only the registered user hive can load this record. It is never a key or
@@ -1864,7 +1865,8 @@ static void save_checked_hive_record( FILE *file, const struct appx_hive_record 
     char line[APPX_HIVE_CHUNK * 2 + 1];
     data_size_t offset, count, i;
 
-    if (!record || record->state != APPX_HIVE_ADOPTED) return;
+    if (!record || (record->state != APPX_HIVE_ADOPTED &&
+                    (format != &loose_hive_format || record->state != APPX_HIVE_QUARANTINED))) return;
     fprintf( file, "%s%s%08x\n", format->comment,
              record->install_pending ? APPX_INSTALL_HEADER : APPX_HIVE_HEADER, record->size );
     for (offset = 0; offset < record->size && !ferror( file ); offset += count)
@@ -2126,8 +2128,10 @@ static bool load_keys( struct key *key, const char *filename, FILE *f, int prefi
             struct appx_loose_view view;
 
             info.line += 2 + (loose->size + APPX_HIVE_CHUNK - 1) / APPX_HIVE_CHUNK;
+            /* A complete, bounded envelope can be copied through an unrelated
+             * hive save without interpreting its contents as a receipt. */
             if (appx_record->state != APPX_HIVE_ADOPTED || !read_loose_receipt( loose->data, loose->size, &view ))
-                reject_hive_record( loose );
+                loose->state = APPX_HIVE_QUARANTINED;
         }
     }
     while ((ret = read_next_line( &info )) == 1)
@@ -2596,7 +2600,7 @@ static enum registry_publication save_branch_checked( const struct save_branch_i
                                              : ownership->state != APPX_HIVE_LEGACY || ownership->size) ||
         loose->size > loose_hive_format.limit || loose->install_pending || (!!loose->size != !!loose->data) ||
         (loose->state == APPX_HIVE_ADOPTED ? record->state != APPX_HIVE_ADOPTED || !loose->size
-                                         : loose->state != APPX_HIVE_LEGACY || loose->size))
+         : loose->state != APPX_HIVE_QUARANTINED && (loose->state != APPX_HIVE_LEGACY || loose->size)))
     {
         errno = EINVAL;
         return REGISTRY_UNPUBLISHED;
@@ -3559,7 +3563,8 @@ static NTSTATUS replace_appx_hive_records( struct save_branch_info *branch, cons
     if (!branch->checked_admitted || branch->load_incomplete ||
         branch != find_user_save_branch( branch->key ) ||
         (old.state != APPX_HIVE_LEGACY && old.state != APPX_HIVE_ADOPTED) ||
-        old_ownership.state == APPX_HIVE_MALFORMED || old_loose.state == APPX_HIVE_MALFORMED)
+        old_ownership.state == APPX_HIVE_MALFORMED || old_loose.state == APPX_HIVE_MALFORMED ||
+        (loose && old_loose.state == APPX_HIVE_QUARANTINED))
         return STATUS_NOT_SUPPORTED;
     if (next->state != APPX_HIVE_ADOPTED || next->size > APPX_RECOVERY_MAX_BYTES ||
         !!next->size != !!next->data || (count && !changes)) return STATUS_INVALID_PARAMETER;
@@ -5388,7 +5393,8 @@ static NTSTATUS execute_appx_loose_frame( obj_handle_t user, const unsigned char
     }
     if (!(branch = get_appx_file_branch( user ))) return get_error();
     if (!branch->checked_admitted || branch->load_incomplete || branch->appx_record.state == APPX_HIVE_MALFORMED ||
-        branch->loose_receipt.state == APPX_HIVE_MALFORMED) return STATUS_NOT_SUPPORTED;
+        (branch->loose_receipt.state != APPX_HIVE_LEGACY && branch->loose_receipt.state != APPX_HIVE_ADOPTED))
+        return STATUS_NOT_SUPPORTED;
     if ((status = find_appx_child( branch->key, appx_recovery_key_name, &legacy ))) return status;
     reply->cookie = APPX_LOOSE_REPLY_COOKIE;
     if (header.operation == APPX_LOOSE_QUERY)
@@ -5518,7 +5524,8 @@ static NTSTATUS read_appx_loose_intent( struct save_branch_info *branch, struct 
     if (header.version != APPX_LOOSE_INTENT_VERSION || header.had_receipt > 1 ||
         (header.operation != APPX_LOOSE_REGISTER && header.operation != APPX_LOOSE_REMOVE) ||
         header.receipt_size > APPX_LOOSE_RECEIPT_LIMIT || header.receipt_size > intent->size - sizeof(header) ||
-        !header.file_size || header.file_size % 4 || old->state == APPX_HIVE_MALFORMED)
+        !header.file_size || header.file_size % 4 ||
+        (old->state != APPX_HIVE_LEGACY && old->state != APPX_HIVE_ADOPTED))
         return STATUS_DATA_ERROR;
 
     offset = sizeof(header) + ((header.receipt_size + 3) & ~3u);
