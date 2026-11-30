@@ -1,0 +1,6 @@
+MODULE    = w4amregister.exe
+IMPORTS   = combase
+
+EXTRADLLFLAGS = -mconsole -municode
+
+SOURCES = main.c
