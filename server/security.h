@@ -23,6 +23,8 @@
 
 #include <sys/types.h>
 
+extern void allocate_luid( struct luid *luid );
+
 extern const struct luid SeIncreaseQuotaPrivilege;
 extern const struct luid SeSecurityPrivilege;
 extern const struct luid SeTakeOwnershipPrivilege;

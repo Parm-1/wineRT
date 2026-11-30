@@ -341,6 +341,8 @@ DECL_HANDLER(create_loose_package_token);
 DECL_HANDLER(dcomp_shared_resource_create);
 DECL_HANDLER(dcomp_shared_resource_attach);
 DECL_HANDLER(window_destroy_state);
+DECL_HANDLER(composition_input_sink_create);
+DECL_HANDLER(composition_input_sink_query_luid);
 
 typedef void (*req_handler)( const void *req, void *reply );
 static const req_handler req_handlers[REQ_NB_REQUESTS] =
@@ -679,6 +681,8 @@ static const req_handler req_handlers[REQ_NB_REQUESTS] =
     (req_handler)req_dcomp_shared_resource_create,
     (req_handler)req_dcomp_shared_resource_attach,
     (req_handler)req_window_destroy_state,
+    (req_handler)req_composition_input_sink_create,
+    (req_handler)req_composition_input_sink_query_luid,
 };
 
 C_ASSERT( sizeof(abstime_t) == 8 );
@@ -2635,3 +2639,10 @@ C_ASSERT( offsetof(struct window_destroy_state_request, mark) == 16 );
 C_ASSERT( sizeof(struct window_destroy_state_request) == 24 );
 C_ASSERT( offsetof(struct window_destroy_state_reply, destroying) == 8 );
 C_ASSERT( sizeof(struct window_destroy_state_reply) == 16 );
+C_ASSERT( sizeof(struct composition_input_sink_create_request) == 16 );
+C_ASSERT( offsetof(struct composition_input_sink_create_reply, handle) == 8 );
+C_ASSERT( sizeof(struct composition_input_sink_create_reply) == 16 );
+C_ASSERT( offsetof(struct composition_input_sink_query_luid_request, handle) == 12 );
+C_ASSERT( sizeof(struct composition_input_sink_query_luid_request) == 16 );
+C_ASSERT( offsetof(struct composition_input_sink_query_luid_reply, luid) == 8 );
+C_ASSERT( sizeof(struct composition_input_sink_query_luid_reply) == 16 );

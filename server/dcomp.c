@@ -4,6 +4,7 @@
 
 #include <assert.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "ntstatus.h"
 #include "windef.h"
@@ -12,7 +13,57 @@
 #include "object.h"
 #include "process.h"
 #include "request.h"
+#include "security.h"
+#include "thread.h"
 #include "wine/dcomp_shared.h"
+
+static const WCHAR composition_name[] = {'C','o','m','p','o','s','i','t','i','o','n'};
+
+static struct type_descr composition_type =
+{
+    { composition_name, sizeof(composition_name) },
+    STANDARD_RIGHTS_REQUIRED | 3,
+    { READ_CONTROL | 1, READ_CONTROL | 2, READ_CONTROL, STANDARD_RIGHTS_REQUIRED | 3 },
+};
+
+struct composition_input_sink
+{
+    struct object obj;
+    struct luid luid;
+    unsigned char records[4 * 0x38];
+};
+
+static const struct object_ops composition_input_sink_ops =
+{
+    .size = sizeof(struct composition_input_sink),
+    .type = &composition_type,
+};
+
+DECL_HANDLER(composition_input_sink_create)
+{
+    struct composition_input_sink *sink;
+
+    if (get_req_data_size() != sizeof(sink->records))
+    {
+        set_error( STATUS_INVALID_PARAMETER );
+        return;
+    }
+    if (!(sink = alloc_object( &composition_input_sink_ops ))) return;
+    allocate_luid( &sink->luid );
+    memcpy( sink->records, get_req_data(), sizeof(sink->records) );
+    reply->handle = alloc_handle( current->process, sink, READ_CONTROL | 3, 0 );
+    release_object( sink );
+}
+
+DECL_HANDLER(composition_input_sink_query_luid)
+{
+    struct composition_input_sink *sink;
+
+    if (!(sink = (struct composition_input_sink *)get_handle_obj( current->process,
+            req->handle, 1, &composition_input_sink_ops ))) return;
+    reply->luid = sink->luid;
+    release_object( sink );
+}
 
 struct dcomp_shared_resource;
 
