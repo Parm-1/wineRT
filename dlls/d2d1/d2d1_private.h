@@ -175,6 +175,9 @@ struct d2d_device_context
     ID2D1DeviceContext6 ID2D1DeviceContext6_iface;
     ID2D1GdiInteropRenderTarget ID2D1GdiInteropRenderTarget_iface;
     IDWriteTextRenderer IDWriteTextRenderer_iface;
+#ifdef __x86_64__
+    IUnknown IUnknown_partner_iface;
+#endif
     IUnknown IUnknown_iface;
     LONG refcount;
 
@@ -219,6 +222,13 @@ struct d2d_device_context
     D2D1_RENDER_TARGET_PROPERTIES desc;
     D2D1_SIZE_U pixel_size;
     struct d2d_clip_stack clip_stack;
+#ifdef __x86_64__
+    ID2D1Bitmap1 *partner_region_bitmap;
+    RECT partner_region;
+    D2D1_RECT_F partner_primitive_clip;
+    D2D1_ANTIALIAS_MODE partner_primitive_clip_antialias_mode;
+    BOOL partner_primitive_clip_set;
+#endif
 
     struct d2d_indexed_objects vertex_buffers;
 };
@@ -449,6 +459,9 @@ struct d2d_bitmap
     float dpi_x;
     float dpi_y;
     D2D1_BITMAP_OPTIONS options;
+#ifdef __x86_64__
+    BOOL partner_alias;
+#endif
 };
 
 HRESULT d2d_bitmap_create(struct d2d_device_context *context, D2D1_SIZE_U size, const void *src_data,
@@ -459,6 +472,9 @@ HRESULT d2d_bitmap_create_from_wic_bitmap(struct d2d_device_context *context, IW
         const D2D1_BITMAP_PROPERTIES1 *desc, struct d2d_bitmap **bitmap);
 unsigned int d2d_get_bitmap_options_for_surface(IDXGISurface *surface);
 struct d2d_bitmap *unsafe_impl_from_ID2D1Bitmap(ID2D1Bitmap *iface);
+#ifdef __x86_64__
+struct d2d_bitmap *d2d_bitmap_from_ID2D1Bitmap1(ID2D1Bitmap1 *iface);
+#endif
 
 struct d2d_sprite
 {
