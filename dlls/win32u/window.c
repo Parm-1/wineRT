@@ -297,6 +297,19 @@ static pthread_mutex_t surfaces_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct list client_surfaces = LIST_INIT( client_surfaces ); /* non-owning used client surfaces */
 static struct list unused_surfaces = LIST_INIT( unused_surfaces ); /* owning unused client surfaces */
 
+/* Every backend allocates through client_surface_create(). Keep submission
+ * state private and preserve malloc alignment for the derived driver object. */
+union client_surface_allocation
+{
+    max_align_t alignment;
+    pthread_mutex_t submission_lock;
+};
+
+static union client_surface_allocation *client_surface_allocation( struct client_surface *surface )
+{
+    return (union client_surface_allocation *)surface - 1;
+}
+
 static void client_surface_detach_locked( struct client_surface *surface )
 {
     if (!surface->hwnd) return;
@@ -315,10 +328,13 @@ static void client_surface_release_locked( struct client_surface *surface )
 
     if (!ref)
     {
+        union client_surface_allocation *allocation = client_surface_allocation( surface );
+
         client_surface_detach_locked( surface );
         surface->funcs->destroy( surface );
         if (surface->update_event) NtClose( surface->update_event );
-        free( surface );
+        pthread_mutex_destroy( &allocation->submission_lock );
+        free( allocation );
     }
 }
 
@@ -402,9 +418,18 @@ void update_client_surfaces( HWND hwnd )
 void *client_surface_create( const struct client_surface_funcs *funcs, HWND hwnd, int format, BOOL raw )
 {
     HWND toplevel = NtUserGetAncestor( hwnd, GA_ROOT );
+    union client_surface_allocation *allocation;
+    size_t size = funcs->size;
     struct client_surface *surface;
 
-    if (!(surface = calloc( 1, funcs->size ))) return NULL;
+    if (size > SIZE_MAX - sizeof(*allocation)) return NULL;
+    if (!(allocation = calloc( 1, sizeof(*allocation) + size ))) return NULL;
+    if (pthread_mutex_init( &allocation->submission_lock, NULL ))
+    {
+        free( allocation );
+        return NULL;
+    }
+    surface = (struct client_surface *)(allocation + 1);
     surface->funcs = funcs;
     surface->ref = 1;
     surface->hwnd = hwnd;
@@ -448,17 +473,26 @@ void client_surface_present( struct client_surface *surface )
     pthread_mutex_unlock( &surfaces_lock );
 }
 
-/* Prepare native presentation against the same surface state as update and detach. */
+/* Serialize a native submission with clear without holding surfaces_lock
+ * during the swap or while waiting for another swap on this surface. */
 BOOL client_surface_prepare_present( struct client_surface *surface,
                                      BOOL (*prepare)(struct client_surface *, void *), void *arg )
 {
+    union client_surface_allocation *allocation = client_surface_allocation( surface );
     BOOL ret = FALSE;
 
+    pthread_mutex_lock( &allocation->submission_lock );
     pthread_mutex_lock( &surfaces_lock );
     if (surface->hwnd) ret = prepare( surface, arg );
     else RtlSetLastWin32Error( ERROR_INVALID_WINDOW_HANDLE );
     pthread_mutex_unlock( &surfaces_lock );
+    if (!ret) pthread_mutex_unlock( &allocation->submission_lock );
     return ret;
+}
+
+void client_surface_end_present( struct client_surface *surface )
+{
+    pthread_mutex_unlock( &client_surface_allocation( surface )->submission_lock );
 }
 
 void client_surface_update( struct client_surface *surface )
@@ -634,8 +668,10 @@ HANDLE get_client_surface_update_event( struct client_surface *surface, HWND hwn
 
 BOOL clear_composition_client_surface( struct client_surface *surface, HWND hwnd )
 {
+    union client_surface_allocation *allocation = client_surface_allocation( surface );
     BOOL ret = FALSE;
 
+    pthread_mutex_lock( &allocation->submission_lock );
     pthread_mutex_lock( &surfaces_lock );
     if (!hwnd || surface->hwnd != hwnd)
         RtlSetLastWin32Error( ERROR_INVALID_WINDOW_HANDLE );
@@ -649,6 +685,7 @@ BOOL clear_composition_client_surface( struct client_surface *surface, HWND hwnd
         ret = set_ntstatus( NtResetEvent( surface->update_event, NULL ));
     }
     pthread_mutex_unlock( &surfaces_lock );
+    pthread_mutex_unlock( &allocation->submission_lock );
     return ret;
 }
 
