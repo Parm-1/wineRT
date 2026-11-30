@@ -429,7 +429,7 @@ static inline int is_equal_luid( struct luid luid1, struct luid luid2 )
     return (luid1.low_part == luid2.low_part && luid1.high_part == luid2.high_part);
 }
 
-static inline void allocate_luid( struct luid *luid )
+void allocate_luid( struct luid *luid )
 {
     prev_luid_value.low_part++;
     *luid = prev_luid_value;

@@ -4722,3 +4722,19 @@ struct appx_reopen_entry
 @REPLY
     unsigned int        destroying;
 @END
+
+
+/* Create a reference-counted explicit composition input sink. */
+@REQ(composition_input_sink_create)
+    VARARG(records,bytes);
+@REPLY
+    obj_handle_t        handle;
+@END
+
+
+/* Query identity through a sink handle with query access. */
+@REQ(composition_input_sink_query_luid)
+    obj_handle_t        handle;
+@REPLY
+    struct luid         luid;
+@END

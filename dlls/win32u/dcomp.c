@@ -6,11 +6,96 @@
 
 #include "config.h"
 
+#include <string.h>
+
 #include "ntstatus.h"
 #include "win32u_private.h"
+#include "ntuser_private.h"
 #include "wine/dcomp_shared.h"
 
 C_ASSERT( sizeof(struct wine_dcomp_shared_attach) == 48 );
+
+struct composition_input_record
+{
+    UINT type, reserved;
+    UINT64 hwnd;
+    BYTE opaque[0x28];
+};
+
+struct composition_input_descriptor
+{
+    UINT64 metadata;
+    struct composition_input_record records[4];
+};
+
+C_ASSERT( sizeof(struct composition_input_record) == 0x38 );
+C_ASSERT( sizeof(struct composition_input_descriptor) == 0xe8 );
+
+NTSTATUS WINAPI NtCreateCompositionInputSink( const void *info, HANDLE *sink )
+{
+    struct composition_input_descriptor descriptor;
+    unsigned int i, j;
+    NTSTATUS status;
+
+    if (!sink) return STATUS_INVALID_PARAMETER;
+    *sink = INVALID_HANDLE_VALUE;
+    if (!info) return STATUS_INVALID_PARAMETER;
+    memcpy( &descriptor, info, sizeof(descriptor) );
+    for (i = 0; i < ARRAY_SIZE(descriptor.records); ++i)
+    {
+        const struct composition_input_record *record = &descriptor.records[i];
+        HWND hwnd = (HWND)(UINT_PTR)record->hwnd;
+
+        /* Only the measured explicit same-process window record is supported. */
+        if (record->reserved) return STATUS_NOT_IMPLEMENTED;
+        for (j = 0; j < sizeof(record->opaque); ++j)
+            if (record->opaque[j]) return STATUS_NOT_IMPLEMENTED;
+        if (!record->type)
+        {
+            if (record->hwnd) return STATUS_NOT_IMPLEMENTED;
+            continue;
+        }
+        if (record->type != 2) return STATUS_NOT_IMPLEMENTED;
+        if (!is_window( hwnd )) return STATUS_INVALID_PARAMETER;
+        if (NtUserQueryWindow( hwnd, WindowProcess ) != NtCurrentTeb()->ClientId.UniqueProcess)
+            return STATUS_NOT_SUPPORTED;
+    }
+    SERVER_START_REQ( composition_input_sink_create )
+    {
+        wine_server_add_data( req, descriptor.records, sizeof(descriptor.records) );
+        status = wine_server_call( req );
+        if (!status) *sink = wine_server_ptr_handle( reply->handle );
+    }
+    SERVER_END_REQ;
+    return status;
+}
+
+NTSTATUS WINAPI NtQueryCompositionInputSinkLuid( HANDLE sink, LUID *luid )
+{
+    NTSTATUS status;
+
+    SERVER_START_REQ( composition_input_sink_query_luid )
+    {
+        req->handle = wine_server_obj_handle( sink );
+        status = wine_server_call( req );
+        if (!status)
+        {
+            if (!luid) status = STATUS_ACCESS_VIOLATION;
+            else
+            {
+                luid->LowPart = reply->luid.low_part;
+                luid->HighPart = reply->luid.high_part;
+            }
+        }
+    }
+    SERVER_END_REQ;
+    return status;
+}
+
+NTSTATUS WINAPI NtCloseCompositionInputSink( HANDLE sink )
+{
+    return NtClose( sink );
+}
 
 NTSTATUS WINAPI NtDCompositionCreateSharedResourceHandle( ULONG resource_type, HANDLE *handle )
 {

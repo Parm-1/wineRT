@@ -3887,6 +3887,26 @@ static void dump_window_destroy_state_reply( const struct window_destroy_state_r
     fprintf( stderr, " destroying=%08x", req->destroying );
 }
 
+static void dump_composition_input_sink_create_request( const struct composition_input_sink_create_request *req )
+{
+    dump_varargs_bytes( " records=", cur_size );
+}
+
+static void dump_composition_input_sink_create_reply( const struct composition_input_sink_create_reply *req )
+{
+    fprintf( stderr, " handle=%04x", req->handle );
+}
+
+static void dump_composition_input_sink_query_luid_request( const struct composition_input_sink_query_luid_request *req )
+{
+    fprintf( stderr, " handle=%04x", req->handle );
+}
+
+static void dump_composition_input_sink_query_luid_reply( const struct composition_input_sink_query_luid_reply *req )
+{
+    dump_luid( " luid=", &req->luid );
+}
+
 typedef void (*dump_func)( const void *req );
 
 static const dump_func req_dumpers[REQ_NB_REQUESTS] =
@@ -4225,6 +4245,8 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_dcomp_shared_resource_create_request,
     (dump_func)dump_dcomp_shared_resource_attach_request,
     (dump_func)dump_window_destroy_state_request,
+    (dump_func)dump_composition_input_sink_create_request,
+    (dump_func)dump_composition_input_sink_query_luid_request,
 };
 
 static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
@@ -4563,6 +4585,8 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_dcomp_shared_resource_create_reply,
     (dump_func)dump_dcomp_shared_resource_attach_reply,
     (dump_func)dump_window_destroy_state_reply,
+    (dump_func)dump_composition_input_sink_create_reply,
+    (dump_func)dump_composition_input_sink_query_luid_reply,
 };
 
 static const char * const req_names[REQ_NB_REQUESTS] =
@@ -4901,6 +4925,8 @@ static const char * const req_names[REQ_NB_REQUESTS] =
     "dcomp_shared_resource_create",
     "dcomp_shared_resource_attach",
     "window_destroy_state",
+    "composition_input_sink_create",
+    "composition_input_sink_query_luid",
 };
 
 static const struct

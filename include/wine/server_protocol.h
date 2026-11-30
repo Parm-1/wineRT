@@ -6791,6 +6791,34 @@ struct window_destroy_state_reply
 };
 
 
+
+struct composition_input_sink_create_request
+{
+    struct request_header __header;
+    /* VARARG(records,bytes); */
+    char __pad_12[4];
+};
+struct composition_input_sink_create_reply
+{
+    struct reply_header __header;
+    obj_handle_t        handle;
+    char __pad_12[4];
+};
+
+
+
+struct composition_input_sink_query_luid_request
+{
+    struct request_header __header;
+    obj_handle_t        handle;
+};
+struct composition_input_sink_query_luid_reply
+{
+    struct reply_header __header;
+    struct luid         luid;
+};
+
+
 enum request
 {
     REQ_new_process,
@@ -7127,6 +7155,8 @@ enum request
     REQ_dcomp_shared_resource_create,
     REQ_dcomp_shared_resource_attach,
     REQ_window_destroy_state,
+    REQ_composition_input_sink_create,
+    REQ_composition_input_sink_query_luid,
     REQ_NB_REQUESTS
 };
 
@@ -7468,6 +7498,8 @@ union generic_request
     struct dcomp_shared_resource_create_request dcomp_shared_resource_create_request;
     struct dcomp_shared_resource_attach_request dcomp_shared_resource_attach_request;
     struct window_destroy_state_request window_destroy_state_request;
+    struct composition_input_sink_create_request composition_input_sink_create_request;
+    struct composition_input_sink_query_luid_request composition_input_sink_query_luid_request;
 };
 union generic_reply
 {
@@ -7807,8 +7839,10 @@ union generic_reply
     struct dcomp_shared_resource_create_reply dcomp_shared_resource_create_reply;
     struct dcomp_shared_resource_attach_reply dcomp_shared_resource_attach_reply;
     struct window_destroy_state_reply window_destroy_state_reply;
+    struct composition_input_sink_create_reply composition_input_sink_create_reply;
+    struct composition_input_sink_query_luid_reply composition_input_sink_query_luid_reply;
 };
 
-#define SERVER_PROTOCOL_VERSION 999
+#define SERVER_PROTOCOL_VERSION 1000
 
 #endif /* __WINE_WINE_SERVER_PROTOCOL_H */
