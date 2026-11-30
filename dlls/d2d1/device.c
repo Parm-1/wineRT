@@ -18,6 +18,7 @@
 
 #include "d2d1_private.h"
 #include <d3dcompiler.h>
+#include "wine/d3d11_guard.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(d2d);
 
@@ -193,6 +194,23 @@ static void d2d_device_context_draw(struct d2d_device_context *render_target, en
         scissor_rect = clipped;
     }
 #endif
+    if (!brush)
+    {
+        ID3D11Resource *resource;
+        RECT guard, clipped;
+        UINT size = sizeof(guard);
+        HRESULT hr;
+
+        /* Clear draws a quad instead of calling D3D11 ClearRenderTargetView. */
+        ID3D11RenderTargetView_GetResource(render_target->target.bitmap->rtv, &resource);
+        hr = ID3D11Resource_GetPrivateData(resource, &d3d11_guard_rect_key, &size, &guard);
+        ID3D11Resource_Release(resource);
+        if (SUCCEEDED(hr) && size == sizeof(guard))
+        {
+            IntersectRect(&clipped, &scissor_rect, &guard);
+            scissor_rect = clipped;
+        }
+    }
     ID3D11DeviceContext1_RSSetScissorRects(context, 1, &scissor_rect);
     ID3D11DeviceContext1_RSSetState(context, render_target->rs);
     ID3D11DeviceContext1_OMSetRenderTargets(context, 1, &render_target->target.bitmap->rtv, NULL);
