@@ -3876,6 +3876,17 @@ static void dump_dcomp_shared_resource_attach_reply( const struct dcomp_shared_r
     fprintf( stderr, ", first_binding=%08x", req->first_binding );
 }
 
+static void dump_window_destroy_state_request( const struct window_destroy_state_request *req )
+{
+    fprintf( stderr, " handle=%08x", req->handle );
+    fprintf( stderr, ", mark=%08x", req->mark );
+}
+
+static void dump_window_destroy_state_reply( const struct window_destroy_state_reply *req )
+{
+    fprintf( stderr, " destroying=%08x", req->destroying );
+}
+
 typedef void (*dump_func)( const void *req );
 
 static const dump_func req_dumpers[REQ_NB_REQUESTS] =
@@ -4213,6 +4224,7 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_create_loose_package_token_request,
     (dump_func)dump_dcomp_shared_resource_create_request,
     (dump_func)dump_dcomp_shared_resource_attach_request,
+    (dump_func)dump_window_destroy_state_request,
 };
 
 static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
@@ -4550,6 +4562,7 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_create_loose_package_token_reply,
     (dump_func)dump_dcomp_shared_resource_create_reply,
     (dump_func)dump_dcomp_shared_resource_attach_reply,
+    (dump_func)dump_window_destroy_state_reply,
 };
 
 static const char * const req_names[REQ_NB_REQUESTS] =
@@ -4887,6 +4900,7 @@ static const char * const req_names[REQ_NB_REQUESTS] =
     "create_loose_package_token",
     "dcomp_shared_resource_create",
     "dcomp_shared_resource_attach",
+    "window_destroy_state",
 };
 
 static const struct

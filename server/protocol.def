@@ -4713,3 +4713,12 @@ struct appx_reopen_entry
     obj_handle_t        retained;       /* endpoint lease */
     unsigned int        first_binding;
 @END
+
+
+/* Query destruction state, or mark destruction on the owning thread. */
+@REQ(window_destroy_state)
+    user_handle_t       handle;
+    unsigned int        mark;
+@REPLY
+    unsigned int        destroying;
+@END

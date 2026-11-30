@@ -1184,6 +1184,11 @@ BOOL WINAPI IsWindow( HWND hwnd )
     return NtUserIsWindow( hwnd );
 }
 
+BOOL WINAPI IsWindowInDestroy( HWND hwnd )
+{
+    return NtUserCallHwnd( hwnd, NtUserCallHwnd_IsWindowInDestroy );
+}
+
 BOOL WINAPI IsShellManagedWindow( HWND hwnd )
 {
     HWND shell = GetShellWindow();

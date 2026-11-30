@@ -5571,6 +5571,20 @@ HICON WINAPI NtUserInternalGetWindowIcon( HWND hwnd, UINT type )
 /***********************************************************************
  *           send_destroy_message
  */
+static BOOL window_destroy_state( HWND hwnd, BOOL mark )
+{
+    BOOL result = FALSE;
+
+    SERVER_START_REQ( window_destroy_state )
+    {
+        req->handle = wine_server_user_handle( hwnd );
+        req->mark = mark;
+        if (!wine_server_call_err( req )) result = reply->destroying;
+    }
+    SERVER_END_REQ;
+    return result;
+}
+
 static void send_destroy_message( HWND hwnd, BOOL winevent )
 {
     GUITHREADINFO info;
@@ -5650,6 +5664,8 @@ LRESULT destroy_window( HWND hwnd )
     struct list swapchains = LIST_INIT(swapchains);
 
     TRACE( "%p\n", hwnd );
+
+    if (!window_destroy_state( hwnd, TRUE )) return 0;
 
     unregister_imm_window( hwnd );
 
@@ -5736,6 +5752,8 @@ static BOOL user_destroy_window( HWND hwnd, BOOL winevent )
     TRACE( "(%p)\n", hwnd );
 
     if (call_hooks( WH_CBT, HCBT_DESTROYWND, (WPARAM)hwnd, 0, 0 )) return FALSE;
+
+    if (!window_destroy_state( hwnd, TRUE )) return FALSE;
 
     if (is_menu_active() == hwnd) NtUserEndMenu();
 
@@ -6495,6 +6513,9 @@ ULONG_PTR WINAPI NtUserCallHwnd( HWND hwnd, DWORD code )
 
     case NtUserCallHwnd_IsWindow:
         return is_window( hwnd );
+
+    case NtUserCallHwnd_IsWindowInDestroy:
+        return window_destroy_state( hwnd, FALSE );
 
     case NtUserCallHwnd_IsWindowEnabled:
         return is_window_enabled( hwnd );

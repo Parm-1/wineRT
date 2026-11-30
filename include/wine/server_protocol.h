@@ -6775,6 +6775,22 @@ struct dcomp_shared_resource_attach_reply
 };
 
 
+
+struct window_destroy_state_request
+{
+    struct request_header __header;
+    user_handle_t       handle;
+    unsigned int        mark;
+    char __pad_20[4];
+};
+struct window_destroy_state_reply
+{
+    struct reply_header __header;
+    unsigned int        destroying;
+    char __pad_12[4];
+};
+
+
 enum request
 {
     REQ_new_process,
@@ -7110,6 +7126,7 @@ enum request
     REQ_create_loose_package_token,
     REQ_dcomp_shared_resource_create,
     REQ_dcomp_shared_resource_attach,
+    REQ_window_destroy_state,
     REQ_NB_REQUESTS
 };
 
@@ -7450,6 +7467,7 @@ union generic_request
     struct create_loose_package_token_request create_loose_package_token_request;
     struct dcomp_shared_resource_create_request dcomp_shared_resource_create_request;
     struct dcomp_shared_resource_attach_request dcomp_shared_resource_attach_request;
+    struct window_destroy_state_request window_destroy_state_request;
 };
 union generic_reply
 {
@@ -7788,8 +7806,9 @@ union generic_reply
     struct create_loose_package_token_reply create_loose_package_token_reply;
     struct dcomp_shared_resource_create_reply dcomp_shared_resource_create_reply;
     struct dcomp_shared_resource_attach_reply dcomp_shared_resource_attach_reply;
+    struct window_destroy_state_reply window_destroy_state_reply;
 };
 
-#define SERVER_PROTOCOL_VERSION 998
+#define SERVER_PROTOCOL_VERSION 999
 
 #endif /* __WINE_WINE_SERVER_PROTOCOL_H */
