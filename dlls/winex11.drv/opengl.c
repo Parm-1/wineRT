@@ -182,6 +182,20 @@ static const char *glxExtensions;
 static int glxVersion[2];
 static int glx_opcode;
 
+#define X_GLXSwapBuffers 11
+
+struct glx_swap_error
+{
+    struct list entry;
+    GLXDrawable drawable;
+    int opcode;
+    unsigned long first_serial, end_serial;
+    BOOL bounded, failed;
+};
+
+static struct list glx_swap_errors = LIST_INIT( glx_swap_errors );
+static pthread_mutex_t glx_swap_error_mutex = PTHREAD_MUTEX_INITIALIZER;
+
 struct glx_pixel_format
 {
     GLXFBConfig fbconfig;
@@ -1439,9 +1453,62 @@ static void x11drv_init_extensions( struct opengl_funcs *funcs, BOOLEAN extensio
     }
 }
 
-static int composition_swap_error_handler( Display *display, XErrorEvent *event, void *arg )
+BOOL glx_handle_swap_error( Display *display, const XErrorEvent *event )
 {
-    return TRUE;
+    struct glx_swap_error *swap;
+    BOOL handled = FALSE;
+
+    if (display != gdi_display || event->minor_code != X_GLXSwapBuffers || !event->resourceid)
+        return FALSE;
+
+    pthread_mutex_lock( &glx_swap_error_mutex );
+    LIST_FOR_EACH_ENTRY( swap, &glx_swap_errors, struct glx_swap_error, entry )
+    {
+        if (event->request_code != swap->opcode || event->resourceid != swap->drawable) continue;
+        if ((long)(event->serial - swap->first_serial) < 0) continue;
+        if (swap->bounded && event->serial - swap->first_serial >= swap->end_serial - swap->first_serial)
+            continue;
+        handled = swap->failed = TRUE;
+        break;
+    }
+    pthread_mutex_unlock( &glx_swap_error_mutex );
+    return handled;
+}
+
+static BOOL glx_swap_buffers_checked( GLXDrawable drawable )
+{
+    struct glx_swap_error swap = {.drawable = drawable, .opcode = glx_opcode};
+
+    /* XFlush refreshes Xlib's sequence after a vendor uses the XCB socket.
+     * Hold neither lock across the vendor call: it can wait for a worker
+     * using this same Display. The client surface serializes swaps of the
+     * watched drawable. */
+    XLockDisplay( gdi_display );
+    XFlush( gdi_display );
+    swap.first_serial = NextRequest( gdi_display );
+    pthread_mutex_lock( &glx_swap_error_mutex );
+    list_add_tail( &glx_swap_errors, &swap.entry );
+    pthread_mutex_unlock( &glx_swap_error_mutex );
+    XUnlockDisplay( gdi_display );
+
+    pglXSwapBuffers( gdi_display, drawable );
+
+    XLockDisplay( gdi_display );
+    XFlush( gdi_display );
+    pthread_mutex_lock( &glx_swap_error_mutex );
+    swap.end_serial = NextRequest( gdi_display );
+    swap.bounded = TRUE;
+    pthread_mutex_unlock( &glx_swap_error_mutex );
+    XUnlockDisplay( gdi_display );
+
+    /* Drain server errors from the submission interval. A successful check
+     * only excludes an observed error carrying this drawable and request
+     * opcode; some direct rendering paths return no such result. */
+    XSync( gdi_display, False );
+    pthread_mutex_lock( &glx_swap_error_mutex );
+    list_remove( &swap.entry );
+    pthread_mutex_unlock( &glx_swap_error_mutex );
+    return !swap.failed;
 }
 
 static BOOL x11drv_surface_swap( struct opengl_drawable *base )
@@ -1457,11 +1524,12 @@ static BOOL x11drv_surface_swap( struct opengl_drawable *base )
     if (composition && !client_surface_prepare_present( base->client, prepare_composition_present, &generation ))
         return FALSE;
 
-    /* glXSwapBuffers has no return value. Check a provisional submission before
-     * retaining its placement; steady presentation keeps the normal async path. */
-    if (generation) X11DRV_expect_error( gdi_display, composition_swap_error_handler, NULL );
     if (!(offscreen = InterlockedCompareExchange( &base->client->offscreen, 0, 0 )) ||
-        !ctx || !pglXSwapBuffersMscOML) pglXSwapBuffers( gdi_display, gl->drawable );
+        !ctx || !pglXSwapBuffersMscOML)
+    {
+        if (generation) ret = glx_swap_buffers_checked( gl->drawable );
+        else pglXSwapBuffers( gdi_display, gl->drawable );
+    }
     else
     {
         funcs->p_glFlush();
@@ -1472,12 +1540,6 @@ static BOOL x11drv_surface_swap( struct opengl_drawable *base )
     }
 
     if (offscreen && !pglXWaitForSbcOML) XFlush( gdi_display );
-
-    if (generation)
-    {
-        XSync( gdi_display, False );
-        if (X11DRV_check_error()) ret = FALSE;
-    }
 
     if (composition)
     {
