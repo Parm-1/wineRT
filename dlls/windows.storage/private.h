@@ -67,6 +67,7 @@ HRESULT storage_utf8_to_hstring( const BYTE *data, UINT32 count, HSTRING *value 
 HRESULT storage_utf16_to_hstring( const BYTE *data, UINT32 count, UnicodeEncoding encoding, HSTRING *value );
 
 HRESULT storage_check_thread_token(void);
+BOOL storage_is_absolute_path( const WCHAR *path, UINT32 len );
 HRESULT storage_file_create( HSTRING path, IStorageFile **out );
 HRESULT storage_file_create_from_package( HANDLE root, HSTRING path, UINT32 relative_offset, IStorageFile **out );
 HRESULT storage_file_open_package_path( HANDLE root, const WCHAR *path, DWORD access, HANDLE *out );
