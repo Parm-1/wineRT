@@ -1437,6 +1437,43 @@ static void test_barrier(void)
     }
 }
 
+#ifdef __x86_64__
+typedef NTSTATUS (CALLBACK *wnf_callback)(ULONG64, ULONG, const GUID *, void *, const void *, ULONG);
+
+static NTSTATUS CALLBACK unexpected_wnf_callback( ULONG64 name, ULONG stamp, const GUID *type,
+                                                  void *context, const void *data, ULONG size )
+{
+    ok( 0, "Unexpected WNF callback.\n" );
+    return STATUS_SUCCESS;
+}
+
+static void test_wnf_subscription(void)
+{
+    NTSTATUS (WINAPI *subscribe)(void **, ULONG64, ULONG, wnf_callback, void *, const GUID *, ULONG, ULONG);
+    const ULONG64 standby_notification_state = 0x41c6013da3bcb875;
+    void *subscription = &subscription;
+    NTSTATUS status;
+
+    /* Native results depend on which states exist and on the caller's token. */
+    if (strcmp( winetest_platform, "wine" )) return;
+
+    subscribe = (void *)GetProcAddress( GetModuleHandleA( "ntdll.dll" ),
+                                        "RtlSubscribeWnfStateChangeNotification" );
+    ok( !!subscribe, "RtlSubscribeWnfStateChangeNotification is missing.\n" );
+    if (!subscribe) return;
+
+    status = subscribe( &subscription, standby_notification_state, 0, unexpected_wnf_callback,
+                        NULL, NULL, 0, 0 );
+    ok( status == STATUS_ACCESS_DENIED, "Got status %#lx.\n", status );
+    ok( subscription == &subscription, "Got subscription %p.\n", subscription );
+
+    status = subscribe( &subscription, standby_notification_state, 1, unexpected_wnf_callback,
+                        NULL, NULL, 0, 0 );
+    ok( status == STATUS_NOT_IMPLEMENTED, "Got status %#lx.\n", status );
+    ok( subscription == &subscription, "Got subscription %p.\n", subscription );
+}
+#endif
+
 START_TEST(sync)
 {
     HMODULE module = GetModuleHandleA("ntdll.dll");
@@ -1493,4 +1530,7 @@ START_TEST(sync)
     test_completion_port_scheduling();
     test_delayexecution();
     test_barrier();
+#ifdef __x86_64__
+    test_wnf_subscription();
+#endif
 }
