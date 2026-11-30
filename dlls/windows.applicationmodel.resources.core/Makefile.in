@@ -1,0 +1,7 @@
+MODULE    = windows.applicationmodel.resources.core.dll
+IMPORTS   = combase uuid user32 gdi32
+
+SOURCES = \
+	classes.idl \
+	main.c \
+	manager.c

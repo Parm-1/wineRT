@@ -1,0 +1,9 @@
+#pragma makedep register
+#pragma winrt ns_prefix
+
+import "windows.applicationmodel.resources.core.idl";
+
+namespace Windows.ApplicationModel.Resources.Core {
+    runtimeclass ResourceContext;
+    runtimeclass ResourceManager;
+}
