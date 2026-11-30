@@ -4063,3 +4063,17 @@ HRESULT WINAPI ScriptGetFontAlternateGlyphs( HDC hdc, SCRIPT_CACHE *sc, SCRIPT_A
 
     return E_NOTIMPL;
 }
+
+HRESULT WINAPI ScriptSubstituteSingleGlyph( HDC hdc, SCRIPT_CACHE *sc, SCRIPT_ANALYSIS *sa,
+        OPENTYPE_TAG tag_script, OPENTYPE_TAG tag_langsys, OPENTYPE_TAG tag_feature,
+        LONG parameter, WORD glyph, WORD *out_glyph )
+{
+    FIXME("(%p, %p, %p, %s, %s, %s, %ld, 0x%04x, %p): returning the original glyph.\n",
+            hdc, sc, sa, debugstr_an((char *)&tag_script, 4),
+            debugstr_an((char *)&tag_langsys, 4), debugstr_an((char *)&tag_feature, 4),
+            parameter, glyph, out_glyph);
+
+    if (!out_glyph) return E_INVALIDARG;
+    *out_glyph = glyph;
+    return S_OK;
+}
