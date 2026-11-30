@@ -579,6 +579,149 @@ done:
     return hr;
 }
 
+struct file_io_write_params
+{
+    IUnknown IUnknown_iface;
+    LONG ref;
+    HSTRING contents;
+    HANDLE file;
+    HRESULT open_status;
+};
+
+static void file_io_write_params_destroy( struct file_io_write_params *params )
+{
+    if (params->file) CloseHandle( params->file );
+    WindowsDeleteString( params->contents );
+    free( params );
+}
+
+DEFINE_ASYNC_PARAMS( file_io_write_params )
+
+static HRESULT file_io_write_text_callback( IUnknown *invoker, IUnknown *param, PROPVARIANT *result, BOOL called_async )
+{
+    struct file_io_write_params *params = file_io_write_params_from_IUnknown( param );
+    const WCHAR *text;
+    const BYTE *payload;
+    UINT32 length, i;
+    DWORD read, written, offset = 0, size = 0;
+    BOOL utf16le, utf16be;
+    LARGE_INTEGER pos;
+    BYTE bom[3], *buffer = NULL;
+    HANDLE file;
+    HRESULT hr;
+    int converted;
+
+    if (!called_async) return STATUS_PENDING;
+    text = WindowsGetStringRawBuffer( params->contents, &length );
+    if (length > INT_MAX) return HRESULT_FROM_WIN32( ERROR_FILE_TOO_LARGE );
+
+    if (FAILED(params->open_status)) return params->open_status;
+    file = params->file;
+
+    if (!ReadFile( file, bom, sizeof(bom), &read, NULL ))
+    {
+        hr = HRESULT_FROM_WIN32( GetLastError() );
+        goto done;
+    }
+    utf16le = read >= 2 && bom[0] == 0xff && bom[1] == 0xfe;
+    utf16be = read >= 2 && bom[0] == 0xfe && bom[1] == 0xff;
+    payload = (const BYTE *)text;
+    if (utf16le || utf16be)
+    {
+        offset = 2;
+        size = length * sizeof(*text);
+        if (size && utf16be)
+        {
+            if (!(buffer = malloc( size )))
+            {
+                hr = E_OUTOFMEMORY;
+                goto done;
+            }
+            for (i = 0; i < length; ++i)
+            {
+                buffer[2 * i] = text[i] >> 8;
+                buffer[2 * i + 1] = text[i];
+            }
+            payload = buffer;
+        }
+    }
+    else
+    {
+        if (read == 3 && bom[0] == 0xef && bom[1] == 0xbb && bom[2] == 0xbf) offset = 3;
+        if (length)
+        {
+            if (!(converted = WideCharToMultiByte( CP_UTF8, WC_ERR_INVALID_CHARS, text, length, NULL, 0, NULL, NULL )))
+            {
+                hr = HRESULT_FROM_WIN32( GetLastError() );
+                goto done;
+            }
+            size = converted;
+            if (!(buffer = malloc( size )))
+            {
+                hr = E_OUTOFMEMORY;
+                goto done;
+            }
+            if (!WideCharToMultiByte( CP_UTF8, WC_ERR_INVALID_CHARS, text, length, (char *)buffer, size, NULL, NULL ))
+            {
+                hr = HRESULT_FROM_WIN32( GetLastError() );
+                goto done;
+            }
+            payload = buffer;
+        }
+    }
+
+    pos.QuadPart = offset;
+    if (!SetFilePointerEx( file, pos, NULL, FILE_BEGIN ))
+    {
+        hr = HRESULT_FROM_WIN32( GetLastError() );
+        goto done;
+    }
+    while (size)
+    {
+        if (!WriteFile( file, payload, min( size, 1024 * 1024 ), &written, NULL ))
+        {
+            hr = HRESULT_FROM_WIN32( GetLastError() );
+            goto done;
+        }
+        if (!written)
+        {
+            hr = HRESULT_FROM_WIN32( ERROR_WRITE_FAULT );
+            goto done;
+        }
+        payload += written;
+        size -= written;
+    }
+    hr = SetEndOfFile( file ) ? S_OK : HRESULT_FROM_WIN32( GetLastError() );
+
+done:
+    free( buffer );
+    CloseHandle( file );
+    params->file = NULL;
+    return hr;
+}
+
+static HRESULT WINAPI statics_WriteTextAsync( IFileIOStatics *iface, IStorageFile *file, HSTRING contents,
+        IAsyncAction **out )
+{
+    struct file_io_write_params *params;
+    HRESULT hr;
+
+    TRACE( "iface %p, file %p, out %p.\n", iface, file, out );
+    if (!out) return E_POINTER;
+    *out = NULL;
+    if (!file) return E_INVALIDARG;
+    if (FAILED(hr = storage_check_thread_token())) return hr;
+    if (!(params = file_io_write_params_alloc())) return E_OUTOFMEMORY;
+
+    if (SUCCEEDED(hr = WindowsDuplicateString( contents, &params->contents )))
+    {
+        params->open_status = storage_file_open_for_write( file, &params->file );
+        hr = async_write_action_create( &params->IUnknown_iface, file_io_write_text_callback, out );
+    }
+    IUnknown_Release( &params->IUnknown_iface );
+    return hr;
+}
+
 #define FILE_IO_STUB( name, args )                         \
 static HRESULT WINAPI statics_##name args                   \
 {                                                          \
@@ -589,7 +732,6 @@ static HRESULT WINAPI statics_##name args                   \
 
 FILE_IO_STUB( ReadTextWithEncodingAsync, (IFileIOStatics *iface, IStorageFile *file, UnicodeEncoding encoding,
         IAsyncOperation_HSTRING **out) )
-FILE_IO_STUB( WriteTextAsync, (IFileIOStatics *iface, IStorageFile *file, HSTRING text, IAsyncAction **out) )
 FILE_IO_STUB( WriteTextWithEncodingAsync, (IFileIOStatics *iface, IStorageFile *file, HSTRING text,
         UnicodeEncoding encoding, IAsyncAction **out) )
 FILE_IO_STUB( AppendTextAsync, (IFileIOStatics *iface, IStorageFile *file, HSTRING text, IAsyncAction **out) )
