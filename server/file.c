@@ -53,6 +53,7 @@
 #include "winternl.h"
 #include "wine/appx_file_plan.h"
 #include "wine/confined_file.h"
+#include "wine/openat2.h"
 
 #include "file.h"
 #include "handle.h"
@@ -1328,15 +1329,51 @@ static bool verify_package_no_reparse( int fd )
     return false;
 }
 
+static bool verify_package_component_spelling( int parent, const char *name, int opened )
+{
+    struct dirent *entry;
+    struct stat st;
+    DIR *dir;
+    int fd, error;
+    bool found;
+
+    if (fstat( opened, &st ) == -1 ||
+        (fd = openat( parent, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC )) == -1)
+    {
+        file_set_error();
+        return false;
+    }
+    if (!(dir = fdopendir( fd )))
+    {
+        file_set_error();
+        close( fd );
+        return false;
+    }
+    errno = 0;
+    while ((entry = readdir( dir )))
+        if (entry->d_ino == st.st_ino && !strcmp( entry->d_name, name )) break;
+    found = !!entry;
+    error = errno;
+    closedir( dir );
+    if (found) return true;
+    if (error)
+    {
+        errno = error;
+        file_set_error();
+    }
+    else set_error( STATUS_FILE_LOCK_CONFLICT );
+    return false;
+}
+
 #endif
 
 /* Verify the current physical directory entry for a rights-checked file.
  * root is an admitted, live directory image. Resolve every component from
  * the held root, never from a cached pathname or the process directory.
  * This does not prove that the root itself still occupies its absolute path. */
-static bool verify_package_file_locator( int root_fd, const struct package_file_image *root,
-                                         int file_fd, const struct package_file_image *file,
-                                         const char *relative, size_t length )
+static bool verify_package_file_locator_mode( int root_fd, const struct package_file_image *root,
+                                              int file_fd, const struct package_file_image *file,
+                                              const char *relative, size_t length, bool literal )
 {
 #if defined(__linux__) && defined(SYS_name_to_handle_at) && defined(AT_EMPTY_PATH) && defined(O_PATH) && \
     defined(HAVE_SYS_VFS_H) && defined(HAVE_FSTATFS) && defined(HAVE_SYS_XATTR_H) && defined(HAVE_STRUCT_STAT_ST_CTIM)
@@ -1392,6 +1429,11 @@ static bool verify_package_file_locator( int root_fd, const struct package_file_
             else file_set_error();
             break;
         }
+        if (literal && !verify_package_component_spelling( parent, component, opened ))
+        {
+            close( opened );
+            break;
+        }
         if (parent != root_fd) close( parent );
         parent = opened;
         if (!verify_package_locator_image( parent, root, slash ? NULL : file )) break;
@@ -1409,6 +1451,13 @@ static bool verify_package_file_locator( int root_fd, const struct package_file_
     set_error( STATUS_NOT_SUPPORTED );
     return false;
 #endif
+}
+
+static bool verify_package_file_locator( int root_fd, const struct package_file_image *root,
+                                         int file_fd, const struct package_file_image *file,
+                                         const char *relative, size_t length )
+{
+    return verify_package_file_locator_mode( root_fd, root, file_fd, file, relative, length, false );
 }
 
 static bool package_file_owner_matches( const struct stat *left, const struct stat *right )
@@ -1874,39 +1923,46 @@ static bool package_dos_device_component( const char *name, unsigned int size )
 
 /* This branch can independently resolve exact local-drive ASCII spellings.
  * DOS normalization, 8.3 aliases and codepage lookup are client operations. */
-static bool set_package_drive_path( struct package_drive_binding *drive, const WCHAR *path, size_t length )
+static bool set_package_relative_path( char *out, size_t capacity, const WCHAR *path, size_t length,
+                                       unsigned int *parent_length )
 {
     size_t i, start = 0, parent = 0, depth = 0;
-    char letter;
     WCHAR ch;
 
-    if (!path || length < 4 || length - 3 > sizeof(drive->path) ||
-        path[0] > 0x7f || path[1] != ':' || path[2] != '\\') goto unsupported;
-    letter = package_ascii_lower( path[0] );
-    if (letter < 'a' || letter > 'z') goto unsupported;
-    length -= 3;
-    path += 3;
+    if (!length || length > capacity) return false;
     for (i = 0; i <= length; ++i)
     {
         ch = i == length ? '\\' : path[i];
         if (ch == '\\')
         {
             if (i == start || i - start > PACKAGE_LOCATOR_COMPONENT_MAX || ++depth > PACKAGE_LOCATOR_MAX_DEPTH ||
-                drive->path[i - 1] == '.' || drive->path[i - 1] == ' ' ||
-                package_dos_device_component( drive->path + start, i - start )) goto unsupported;
+                out[i - 1] == '.' || out[i - 1] == ' ' ||
+                package_dos_device_component( out + start, i - start )) return false;
             if (i == length) break;
             parent = i;
             start = i + 1;
-            drive->path[i] = '/';
+            out[i] = '/';
         }
         else
         {
-            if (ch < ' ' || ch > '~' || strchr( "\"*/:<>?|", ch )) goto unsupported;
-            drive->path[i] = ch;
+            if (ch < ' ' || ch > '~' || strchr( "\"*/:<>?|", ch )) return false;
+            out[i] = ch;
         }
     }
-    drive->length = length;
-    drive->parent_length = parent;
+    if (parent_length) *parent_length = parent;
+    return true;
+}
+
+static bool set_package_drive_path( struct package_drive_binding *drive, const WCHAR *path, size_t length )
+{
+    char letter;
+
+    if (!path || length < 4 || path[0] > 0x7f || path[1] != ':' || path[2] != '\\') goto unsupported;
+    letter = package_ascii_lower( path[0] );
+    if (letter < 'a' || letter > 'z' ||
+        !set_package_relative_path( drive->path, sizeof(drive->path), path + 3, length - 3, &drive->parent_length ))
+        goto unsupported;
+    drive->length = length - 3;
     drive->drive[0] = letter;
     drive->drive[1] = ':';
     drive->drive[2] = 0;
@@ -1917,11 +1973,11 @@ unsupported:
     return false;
 }
 
-static bool verify_package_drive_locator( const struct package_drive_binding *drive,
-                                          const struct package_file_preparation *leaf,
-                                          const struct package_file_preparation *parent,
-                                          const struct package_file_identity *saved_anchor,
-                                          struct package_file_identity *captured_anchor )
+static bool verify_package_drive_locator_mode( const struct package_drive_binding *drive,
+                                               const struct package_file_preparation *leaf,
+                                               const struct package_file_preparation *parent,
+                                               const struct package_file_identity *saved_anchor,
+                                               struct package_file_identity *captured_anchor, bool literal )
 {
 #if defined(__linux__) && defined(SYS_name_to_handle_at) && defined(AT_EMPTY_PATH) && defined(O_PATH) && \
     defined(HAVE_SYS_VFS_H) && defined(HAVE_FSTATFS) && defined(HAVE_SYS_XATTR_H) && defined(HAVE_STRUCT_STAT_ST_CTIM)
@@ -1957,8 +2013,8 @@ static bool verify_package_drive_locator( const struct package_drive_binding *dr
         set_error( STATUS_FILE_LOCK_CONFLICT );
         goto done;
     }
-    if (!verify_package_file_locator( fd, &anchor, leaf->unix_fd, &leaf->before,
-                                      drive->path, drive->length )) goto done;
+    if (!verify_package_file_locator_mode( fd, &anchor, leaf->unix_fd, &leaf->before,
+                                           drive->path, drive->length, literal )) goto done;
     if (parent &&
         !verify_package_file_locator( fd, &anchor, parent->unix_fd, &parent->before,
                                       drive->path, drive->parent_length )) goto done;
@@ -1972,6 +2028,15 @@ done:
     set_error( STATUS_NOT_SUPPORTED );
     return false;
 #endif
+}
+
+static bool verify_package_drive_locator( const struct package_drive_binding *drive,
+                                          const struct package_file_preparation *leaf,
+                                          const struct package_file_preparation *parent,
+                                          const struct package_file_identity *saved_anchor,
+                                          struct package_file_identity *captured_anchor )
+{
+    return verify_package_drive_locator_mode( drive, leaf, parent, saved_anchor, captured_anchor, false );
 }
 
 static bool verify_package_tree_drive( struct package_file_tree *tree, bool initial )
@@ -2535,6 +2600,119 @@ struct package_file_tree *prepare_package_file_tree( const void *data, data_size
     return prepare_package_file_tree_limited( data, size, catalog_path, path_length, &entries, &images, false );
 }
 
+bool get_package_file_tree_identity( struct package_file_tree *tree, struct package_file_identity *drive,
+                                     struct package_file_identity *root )
+{
+    const struct package_file_preparation *parent = tree->outside.object ? &tree->outside : NULL;
+
+    if (!verify_package_drive_locator_mode( &tree->drive, &tree->entries[0].file, parent, &tree->drive.identity,
+                                            NULL, true )) return false;
+    *drive = tree->drive.identity;
+    *root = tree->entries[0].file.before.identity;
+    return true;
+}
+
+#if defined(__linux__) && defined(SYS_name_to_handle_at) && defined(AT_EMPTY_PATH) && defined(O_PATH) && \
+    defined(HAVE_SYS_VFS_H) && defined(HAVE_FSTATFS) && defined(HAVE_SYS_XATTR_H) && defined(HAVE_STRUCT_STAT_ST_CTIM)
+static bool read_package_image_header( int fd, void *data, size_t size, off_t offset )
+{
+    ssize_t ret;
+
+    do ret = pread( fd, data, size, offset );
+    while (ret == -1 && errno == EINTR);
+    if (ret == (ssize_t)size) return true;
+    if (ret == -1) file_set_error();
+    else set_error( STATUS_INVALID_IMAGE_FORMAT );
+    return false;
+}
+
+static bool verify_package_member_image( int fd, off_t size )
+{
+    const size_t fixed = offsetof( IMAGE_NT_HEADERS64, OptionalHeader.DataDirectory );
+    IMAGE_DOS_HEADER dos;
+    IMAGE_NT_HEADERS64 nt;
+    off_t offset;
+
+    if (!read_package_image_header( fd, &dos, sizeof(dos), 0 )) return false;
+    offset = dos.e_lfanew;
+    if (dos.e_magic != IMAGE_DOS_SIGNATURE || offset < (off_t)sizeof(dos) || offset >= RTL_IMAGE_MAX_DOS_HEADER ||
+        offset > size || size - offset < (off_t)fixed) goto invalid;
+    if (!read_package_image_header( fd, &nt, fixed, offset )) return false;
+    if (nt.Signature != IMAGE_NT_SIGNATURE || nt.FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64 ||
+        nt.OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC || !nt.FileHeader.NumberOfSections ||
+        !(nt.FileHeader.Characteristics & IMAGE_FILE_EXECUTABLE_IMAGE) ||
+        (nt.FileHeader.Characteristics & IMAGE_FILE_DLL) ||
+        nt.FileHeader.SizeOfOptionalHeader < fixed - offsetof( IMAGE_NT_HEADERS64, OptionalHeader ) ||
+        nt.OptionalHeader.NumberOfRvaAndSizes >
+        (nt.FileHeader.SizeOfOptionalHeader - (fixed - offsetof( IMAGE_NT_HEADERS64, OptionalHeader ))) /
+        sizeof(IMAGE_DATA_DIRECTORY)) goto invalid;
+    offset += offsetof( IMAGE_NT_HEADERS64, OptionalHeader ) + nt.FileHeader.SizeOfOptionalHeader;
+    if (offset > size || nt.FileHeader.NumberOfSections > (size - offset) / sizeof(IMAGE_SECTION_HEADER)) goto invalid;
+    return true;
+
+invalid:
+    set_error( STATUS_INVALID_IMAGE_FORMAT );
+    return false;
+}
+#endif
+
+bool verify_package_executable_member( const struct package_file_tree *tree, obj_handle_t handle,
+                                       const WCHAR *path, size_t length, struct package_file_identity *identity )
+{
+#if defined(__linux__) && defined(SYS_name_to_handle_at) && defined(AT_EMPTY_PATH) && defined(O_PATH) && \
+    defined(HAVE_SYS_VFS_H) && defined(HAVE_FSTATFS) && defined(HAVE_SYS_XATTR_H) && defined(HAVE_STRUCT_STAT_ST_CTIM) && \
+    !defined(WORDS_BIGENDIAN)
+    const struct package_file_preparation *root = &tree->entries[0].file;
+    struct package_file_image image = {0};
+    char relative[APPX_FILE_PLAN_MAX_PATH + 1];
+    struct file *file;
+    int fd, named;
+    bool valid = false;
+
+    if (!set_package_relative_path( relative, sizeof(relative) - 1, path, length, NULL ))
+    {
+        set_error( STATUS_NOT_SUPPORTED );
+        return false;
+    }
+    relative[length] = 0;
+    if (!(file = get_file_obj( current->process, handle, FILE_READ_DATA | FILE_READ_ATTRIBUTES | FILE_EXECUTE )))
+        return false;
+    if ((fd = get_file_unix_fd( file )) == -1) goto done;
+    if (fstat( fd, &image.stat ) == -1)
+    {
+        file_set_error();
+        goto done;
+    }
+    if (!S_ISREG(image.stat.st_mode) || image.stat.st_nlink != 1)
+    {
+        set_error( STATUS_NOT_SUPPORTED );
+        goto done;
+    }
+    if (!capture_package_file_identity( fd, &image ) ||
+        !verify_package_file_locator_mode( root->unix_fd, &root->before, fd, &image, relative, length, true ) ||
+        !verify_package_member_image( fd, image.stat.st_size )) goto done;
+    /* Check the whole lookup with the kernel as well: walking one component
+     * at a time alone cannot detect a concurrent rename out of the root. */
+    do named = open_confined_path( root->unix_fd, relative, O_PATH | O_CLOEXEC );
+    while (named == -1 && errno == EINTR);
+    if (named == -1)
+    {
+        if (errno == ENOSYS) set_error( STATUS_NOT_SUPPORTED );
+        else file_set_error();
+        goto done;
+    }
+    valid = verify_package_locator_image( named, &root->before, &image );
+    close( named );
+    if (valid) *identity = image.identity;
+done:
+    release_object( file );
+    return valid;
+#else
+    set_error( STATUS_NOT_SUPPORTED );
+    return false;
+#endif
+}
+
 static bool verify_package_file_image( int fd, const struct package_file_image *expected, bool present,
                                        const unsigned char *xattr, size_t size )
 {
@@ -2791,6 +2969,20 @@ static bool read_package_file_record( const void *data, data_size_t size, struct
     if (cursor.remaining) return false;
     *view = decoded;
     return true;
+}
+
+bool match_package_file_record_identity( const void *record, data_size_t size,
+                                         const struct package_file_identity *drive,
+                                         const struct package_file_identity *root )
+{
+    struct package_file_record_view view;
+    struct package_file_record_entry_view entry;
+
+    if (read_package_file_record( record, size, &view ) && read_package_record_entry( &view.entries, &entry ) &&
+        !memcmp( &view.header.anchor, drive, sizeof(*drive) ) &&
+        !memcmp( &entry.entry.identity, root, sizeof(*root) )) return true;
+    set_error( STATUS_DATA_ERROR );
+    return false;
 }
 
 /* The install commit keeps names and persistent identities without the

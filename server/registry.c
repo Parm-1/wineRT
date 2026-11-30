@@ -55,6 +55,7 @@
 #undef PACKAGE_VERSION
 #include "wine/appmodel.h"
 #include "wine/appx_file_plan.h"
+#include "wine/appx_loose.h"
 #include "wine/appx_recovery.h"
 
 struct notify
@@ -150,6 +151,8 @@ static struct key_value *find_value( const struct key *key, struct unicode_str n
 #define OWNERSHIP_HIVE_COMMENT OWNERSHIP_HIVE_PREFIX "Install"
 #define LOCALSTATE_HIVE_PREFIX ";; Wine-LocalState-"
 #define LOCALSTATE_HIVE_COMMENT LOCALSTATE_HIVE_PREFIX "Provenance"
+#define LOOSE_HIVE_PREFIX ";; Wine-AppXLoose-"
+#define LOOSE_HIVE_COMMENT LOOSE_HIVE_PREFIX "Receipt"
 #define LOCALSTATE_MAX_RECORDS 256
 
 /* Provenance describes an exclusive creation in the checked transaction
@@ -176,6 +179,44 @@ static const struct checked_hive_format ownership_hive_format =
     {OWNERSHIP_HIVE_PREFIX, OWNERSHIP_HIVE_COMMENT, APPX_RECOVERY_MAX_BYTES};
 static const struct checked_hive_format localstate_hive_format =
     {LOCALSTATE_HIVE_PREFIX, LOCALSTATE_HIVE_COMMENT, LOCALSTATE_MAX_RECORDS * sizeof(struct localstate_record)};
+
+#define APPX_LOOSE_RECEIPT_TAG 0x434c4641u /* AFLC */
+#define APPX_LOOSE_INTENT_TAG  0x494c4641u /* AFLI */
+#define APPX_LOOSE_RECEIPT_VERSION 1u
+#define APPX_LOOSE_INTENT_VERSION 1u
+
+/* An empty receipt preserves the last generation across unregister/re-register.
+ * The live receipt follows the header with scope, members, selectors and V5
+ * metadata in that order. No client handles or traversal-local IDs persist. */
+struct appx_loose_receipt
+{
+    UINT32 tag, version, size, record_size, member_count, selector_count;
+    UINT64 generation;
+    UINT32 reserved[2];
+};
+
+struct appx_loose_scope
+{
+    WCHAR name[PACKAGE_FULL_NAME_MAX_LENGTH + 1];
+    struct package_file_identity drive, root;
+};
+
+struct appx_loose_member
+{
+    UINT32 path;
+    struct package_file_identity identity;
+};
+
+C_ASSERT( sizeof(struct appx_loose_receipt) == 40 );
+C_ASSERT( sizeof(struct appx_loose_scope) == 552 );
+C_ASSERT( sizeof(struct appx_loose_member) == 152 );
+
+#define APPX_LOOSE_RECEIPT_LIMIT (sizeof(struct appx_loose_receipt) + sizeof(struct appx_loose_scope) + \
+        APPX_LOOSE_MAX_MEMBERS * (sizeof(struct appx_loose_member) + sizeof(struct appx_loose_selector)) + \
+        WINE_PACKAGE_V5_MAX_SIZE)
+
+static const struct checked_hive_format loose_hive_format =
+    {LOOSE_HIVE_PREFIX, LOOSE_HIVE_COMMENT, APPX_LOOSE_RECEIPT_LIMIT};
 
 enum appx_hive_state
 {
@@ -206,6 +247,7 @@ struct save_branch_info
     struct appx_hive_record appx_record;
     struct appx_hive_record localstate_record;
     struct appx_hive_record ownership_record;
+    struct appx_hive_record loose_receipt;
 };
 
 #define MAX_SAVE_BRANCH_INFO 3
@@ -1916,11 +1958,100 @@ static void reject_hive_record( struct appx_hive_record *record )
     *record = (struct appx_hive_record){.state = APPX_HIVE_MALFORMED};
 }
 
+struct appx_loose_view
+{
+    const struct appx_loose_receipt *header;
+    const struct appx_loose_scope *scope;
+    const struct appx_loose_member *members;
+    const struct appx_loose_selector *selectors;
+    const struct wine_package_data *data;
+};
+
+static bool get_loose_package_name( const struct wine_package_data *data, WCHAR *name )
+{
+    const WCHAR *package = wine_package_string( data, data->name );
+    const WCHAR *resource = wine_package_string( data, data->resource_id );
+    const WCHAR *publisher = wine_package_string( data, data->publisher_id );
+    unsigned int package_len = wine_package_strlen( package ), resource_len = wine_package_strlen( resource );
+    unsigned int publisher_len = wine_package_strlen( publisher ), i;
+    char version[48];
+    int len;
+
+    len = snprintf( version, sizeof(version), "_%u.%u.%u.%u_x64_", (UINT)(data->version >> 48),
+                    (UINT)(data->version >> 32 & 0xffff), (UINT)(data->version >> 16 & 0xffff),
+                    (UINT)(data->version & 0xffff) );
+    if (len < 0 || len >= sizeof(version) ||
+        package_len + len + resource_len + 1 + publisher_len > PACKAGE_FULL_NAME_MAX_LENGTH) return false;
+
+    memcpy( name, package, package_len * sizeof(WCHAR) );
+    name += package_len;
+    for (i = 0; i < len; ++i) *name++ = version[i];
+    memcpy( name, resource, resource_len * sizeof(WCHAR) );
+    name += resource_len;
+    *name++ = '_';
+    memcpy( name, publisher, (publisher_len + 1) * sizeof(WCHAR) );
+    return true;
+}
+
+static bool loose_same_filesystem( const struct package_file_identity *a, const struct package_file_identity *b )
+{
+    return a->fs_type == b->fs_type && !memcmp( a->fsid, b->fsid, sizeof(a->fsid) );
+}
+
+static bool read_loose_receipt( const void *data, data_size_t size, struct appx_loose_view *view )
+{
+    WCHAR name[PACKAGE_FULL_NAME_MAX_LENGTH + 1] = {0};
+    const struct appx_loose_receipt *header = data;
+    struct appx_loose_members derived;
+    data_size_t offset;
+    unsigned int i, j;
+
+    *view = (struct appx_loose_view){0};
+#ifdef WORDS_BIGENDIAN
+    return false;
+#endif
+    if (size < sizeof(*header) || size > loose_hive_format.limit ||
+        header->tag != APPX_LOOSE_RECEIPT_TAG || header->version != APPX_LOOSE_RECEIPT_VERSION ||
+        header->size != size || !header->generation || header->reserved[0] || header->reserved[1] ||
+        header->member_count > APPX_LOOSE_MAX_MEMBERS || header->selector_count > APPX_LOOSE_MAX_MEMBERS)
+        return false;
+    view->header = header;
+    if (!header->record_size) return size == sizeof(*header) && !header->member_count && !header->selector_count;
+    offset = sizeof(*header) + sizeof(*view->scope) + header->member_count * sizeof(*view->members) +
+             header->selector_count * sizeof(*view->selectors);
+    if (offset > size || size - offset != header->record_size) return false;
+
+    view->scope = (const struct appx_loose_scope *)(header + 1);
+    view->members = (const struct appx_loose_member *)(view->scope + 1);
+    view->selectors = (const struct appx_loose_selector *)(view->members + header->member_count);
+    view->data = (const struct wine_package_data *)(view->selectors + header->selector_count);
+    if (!wine_package_validate_record( view->data, header->record_size ) ||
+        view->data->format != WINE_PACKAGE_DATA_VERSION_5 || view->data->architecture != PROCESSOR_ARCHITECTURE_AMD64 ||
+        !get_loose_package_name( view->data, name ) || memcmp( name, view->scope->name, sizeof(name) ) ||
+        !valid_package_file_drive_anchor( &view->scope->drive ) ||
+        !valid_package_file_drive_anchor( &view->scope->root ) ||
+        !loose_same_filesystem( &view->scope->root, &view->scope->drive )) return false;
+    appx_loose_collect_members( view->data, &derived );
+    if (header->member_count != derived.member_count || header->selector_count != derived.selector_count ||
+        memcmp( view->selectors, derived.selectors, header->selector_count * sizeof(*view->selectors) )) return false;
+    for (i = 0; i < header->member_count; ++i)
+    {
+        const struct appx_loose_member *member = &view->members[i];
+
+        if (member->path != derived.paths[i] || !valid_package_file_drive_anchor( &member->identity ) ||
+            !loose_same_filesystem( &member->identity, &view->scope->root ) ||
+            !memcmp( &member->identity, &view->scope->root, sizeof(member->identity) )) return false;
+        for (j = 0; j < i; ++j)
+            if (!memcmp( &member->identity, &view->members[j].identity, sizeof(member->identity) )) return false;
+    }
+    return true;
+}
+
 /* load all the keys from the input file */
 /* prefix_len is the number of key name prefixes to skip, or -1 for autodetection */
 static bool load_keys( struct key *key, const char *filename, FILE *f, int prefix_len,
                        struct appx_hive_record *appx_record, struct appx_hive_record *localstate,
-                       struct appx_hive_record *ownership )
+                       struct appx_hive_record *ownership, struct appx_hive_record *loose )
 {
     struct key *subkey = NULL;
     struct file_load_info info;
@@ -1983,6 +2114,21 @@ static bool load_keys( struct key *key, const char *filename, FILE *f, int prefi
             info.line += 2 + (ownership->size + APPX_HIVE_CHUNK - 1) / APPX_HIVE_CHUNK;
             if (appx_record->state != APPX_HIVE_ADOPTED || !ownership->size) reject_hive_record( ownership );
         }
+        if (fgetpos( f, &record_pos )) goto done;
+        if (!load_checked_hive_record( f, loose, &loose_hive_format ))
+        {
+            if (ferror( f ) || fsetpos( f, &record_pos )) goto done;
+            reject_hive_record( loose );
+            set_error( saved_error );
+        }
+        else if (loose->state == APPX_HIVE_ADOPTED)
+        {
+            struct appx_loose_view view;
+
+            info.line += 2 + (loose->size + APPX_HIVE_CHUNK - 1) / APPX_HIVE_CHUNK;
+            if (appx_record->state != APPX_HIVE_ADOPTED || !read_loose_receipt( loose->data, loose->size, &view ))
+                reject_hive_record( loose );
+        }
     }
     while ((ret = read_next_line( &info )) == 1)
     {
@@ -2032,6 +2178,8 @@ static bool load_keys( struct key *key, const char *filename, FILE *f, int prefi
                 reject_hive_record( localstate );
             if (ownership && !strncmp( p, OWNERSHIP_HIVE_PREFIX, sizeof(OWNERSHIP_HIVE_PREFIX) - 1 ))
                 reject_hive_record( ownership );
+            if (loose && !strncmp( p, LOOSE_HIVE_PREFIX, sizeof(LOOSE_HIVE_PREFIX) - 1 ))
+                reject_hive_record( loose );
             break;
         case 0:     /* empty line */
             break;
@@ -2061,6 +2209,7 @@ static bool load_keys( struct key *key, const char *filename, FILE *f, int prefi
         reject_hive_record( localstate );
     if (ownership && !(valid && complete) && ownership->state != APPX_HIVE_LEGACY)
         reject_hive_record( ownership );
+    if (loose && !(valid && complete) && loose->state != APPX_HIVE_LEGACY) reject_hive_record( loose );
     return valid && complete;
 }
 
@@ -2078,7 +2227,7 @@ static void load_registry( struct key *key, obj_handle_t handle )
         FILE *f = fdopen( fd, "r" );
         if (f)
         {
-            load_keys( key, NULL, f, -1, NULL, NULL, NULL );
+            load_keys( key, NULL, f, -1, NULL, NULL, NULL, NULL );
             fclose( f );
         }
         else file_set_error();
@@ -2091,7 +2240,7 @@ static int load_init_registry_from_file( const char *filename, struct key *key )
     bool user_hive = !strcmp( filename, "user.reg" ), admitted = false, loaded = false;
     struct save_branch_info *branch;
     struct appx_hive_record appx_record = {0};
-    struct appx_hive_record localstate = {0}, ownership = {0};
+    struct appx_hive_record localstate = {0}, ownership = {0}, loose = {0};
     struct stat before, opened, after;
     struct key *recovery;
     int target = -1, index;
@@ -2103,7 +2252,7 @@ static int load_init_registry_from_file( const char *filename, struct key *key )
         bool ordinary = target == 1 && !fstat( fileno(f), &opened ) && S_ISREG(opened.st_mode) &&
                         opened.st_nlink == 1 && before.st_dev == opened.st_dev && before.st_ino == opened.st_ino;
         bool valid = load_keys( key, filename, f, 0, user_hive ? &appx_record : NULL,
-                                user_hive ? &localstate : NULL, user_hive ? &ownership : NULL );
+                                user_hive ? &localstate : NULL, user_hive ? &ownership : NULL, user_hive ? &loose : NULL );
 
         if (fclose( f )) valid = false;
         if (get_error() == STATUS_NOT_REGISTRY_FILE)
@@ -2112,6 +2261,7 @@ static int load_init_registry_from_file( const char *filename, struct key *key )
             free( appx_record.data );
             free( localstate.data );
             free( ownership.data );
+            free( loose.data );
             return 1;
         }
         loaded = valid;
@@ -2146,10 +2296,13 @@ static int load_init_registry_from_file( const char *filename, struct key *key )
             reject_hive_record( &localstate );
         if (!admitted && ownership.state != APPX_HIVE_LEGACY)
             reject_hive_record( &ownership );
+        if (!admitted && loose.state != APPX_HIVE_LEGACY) reject_hive_record( &loose );
         branch->appx_record = appx_record;
         branch->localstate_record = localstate;
         branch->ownership_record = ownership;
-        branch->checked_adopted = recovery || appx_record.state != APPX_HIVE_LEGACY || ownership.state != APPX_HIVE_LEGACY;
+        branch->loose_receipt = loose;
+        branch->checked_adopted = recovery || appx_record.state != APPX_HIVE_LEGACY ||
+                                  ownership.state != APPX_HIVE_LEGACY || loose.state != APPX_HIVE_LEGACY;
         branch->checked_admitted = admitted && (appx_record.state == APPX_HIVE_ADOPTED ||
             (!recovery || !(recovery->flags & (KEY_VOLATILE | KEY_DELETED | KEY_SYMLINK | KEY_PREDEF))));
     }
@@ -2363,6 +2516,7 @@ static void save_all_subkeys( struct key *key, FILE *f, bool exact_keys,
         save_checked_hive_record( f, &branch->appx_record, &appx_hive_format );
         save_checked_hive_record( f, &branch->localstate_record, &localstate_hive_format );
         save_checked_hive_record( f, &branch->ownership_record, &ownership_hive_format );
+        save_checked_hive_record( f, &branch->loose_receipt, &loose_hive_format );
     }
     fprintf( f, ";; All keys relative to " );
     dump_path( key, NULL, f );
@@ -2421,6 +2575,7 @@ static enum registry_publication save_branch_checked( const struct save_branch_i
     const struct appx_hive_record *record = &branch->appx_record;
     const struct appx_hive_record *localstate = &branch->localstate_record;
     const struct appx_hive_record *ownership = &branch->ownership_record;
+    const struct appx_hive_record *loose = &branch->loose_receipt;
     const char *name = branch->filename;
     unsigned int count;
     char tmp[48];
@@ -2438,7 +2593,10 @@ static enum registry_publication save_branch_checked( const struct save_branch_i
         ownership->size > ownership_hive_format.limit || ownership->install_pending ||
         (!!ownership->size != !!ownership->data) ||
         (ownership->state == APPX_HIVE_ADOPTED ? record->state != APPX_HIVE_ADOPTED || !ownership->size
-                                             : ownership->state != APPX_HIVE_LEGACY || ownership->size))
+                                             : ownership->state != APPX_HIVE_LEGACY || ownership->size) ||
+        loose->size > loose_hive_format.limit || loose->install_pending || (!!loose->size != !!loose->data) ||
+        (loose->state == APPX_HIVE_ADOPTED ? record->state != APPX_HIVE_ADOPTED || !loose->size
+                                         : loose->state != APPX_HIVE_LEGACY || loose->size))
     {
         errno = EINVAL;
         return REGISTRY_UNPUBLISHED;
@@ -3384,11 +3542,13 @@ static void finish_appx_keys( struct appx_created_keys *created, enum registry_p
 static NTSTATUS replace_appx_hive_records( struct save_branch_info *branch, const struct registry_value_change *changes,
                                            unsigned int count, struct appx_hive_record *next,
                                            struct appx_hive_record *localstate, struct appx_hive_record *ownership,
+                                           struct appx_hive_record *loose,
                                            enum registry_publication *publication )
 {
     struct appx_hive_record old = branch->appx_record;
     struct appx_hive_record old_localstate = branch->localstate_record;
     struct appx_hive_record old_ownership = branch->ownership_record;
+    struct appx_hive_record old_loose = branch->loose_receipt;
     struct staged_value_change staged = {0};
     struct staged_catalog_entry *entries = NULL;
     struct key *legacy;
@@ -3399,7 +3559,8 @@ static NTSTATUS replace_appx_hive_records( struct save_branch_info *branch, cons
     if (!branch->checked_admitted || branch->load_incomplete ||
         branch != find_user_save_branch( branch->key ) ||
         (old.state != APPX_HIVE_LEGACY && old.state != APPX_HIVE_ADOPTED) ||
-        old_ownership.state == APPX_HIVE_MALFORMED) return STATUS_NOT_SUPPORTED;
+        old_ownership.state == APPX_HIVE_MALFORMED || old_loose.state == APPX_HIVE_MALFORMED)
+        return STATUS_NOT_SUPPORTED;
     if (next->state != APPX_HIVE_ADOPTED || next->size > APPX_RECOVERY_MAX_BYTES ||
         !!next->size != !!next->data || (count && !changes)) return STATUS_INVALID_PARAMETER;
     if ((status = find_appx_child( branch->key, appx_recovery_key_name, &legacy ))) return status;
@@ -3418,6 +3579,7 @@ static NTSTATUS replace_appx_hive_records( struct save_branch_info *branch, cons
 
     if (localstate) branch->localstate_record = *localstate;
     if (ownership) branch->ownership_record = *ownership;
+    if (loose) branch->loose_receipt = *loose;
     branch->appx_record = *next;
     swap_staged_value( &staged );
     *publication = publish_checked_branch( branch );
@@ -3426,6 +3588,7 @@ static NTSTATUS replace_appx_hive_records( struct save_branch_info *branch, cons
     {
         branch->localstate_record = old_localstate;
         branch->ownership_record = old_ownership;
+        branch->loose_receipt = old_loose;
         branch->appx_record = old;
         swap_staged_value( &staged );
     }
@@ -3440,6 +3603,11 @@ static NTSTATUS replace_appx_hive_records( struct save_branch_info *branch, cons
         {
             *ownership = (struct appx_hive_record){0};
             free( old_ownership.data );
+        }
+        if (loose)
+        {
+            *loose = (struct appx_hive_record){0};
+            free( old_loose.data );
         }
         *next = (struct appx_hive_record){0};
         free( old.data );
@@ -3470,7 +3638,7 @@ static NTSTATUS publish_appx_hive_record( struct save_branch_info *branch, const
     if (branch->ownership_record.state != APPX_HIVE_LEGACY) return STATUS_TRANSACTIONAL_CONFLICT;
     if (count && next->size) return STATUS_INVALID_PARAMETER;
     if (!!branch->appx_record.size == !!next->size) return STATUS_TRANSACTIONAL_CONFLICT;
-    return replace_appx_hive_records( branch, changes, count, next, localstate, NULL, publication );
+    return replace_appx_hive_records( branch, changes, count, next, localstate, NULL, NULL, publication );
 }
 
 static NTSTATUS validate_appx_catalog_image( const struct wine_appx_recovery_view *view )
@@ -4218,7 +4386,7 @@ static NTSTATUS commit_appx_install( struct save_branch_info *branch, enum regis
     catalog.key = parent;
     if (!move_package_install( view.leaf, &view.intent.location, view.file,
                                view.intent.file_size, false, &moved )) status = get_error();
-    else status = replace_appx_hive_records( branch, &catalog, 1, &clear, NULL, &ownership, publication );
+    else status = replace_appx_hive_records( branch, &catalog, 1, &clear, NULL, &ownership, NULL, publication );
     free( ownership.data );
     finish_appx_keys( &created, *publication );
     if (*publication == REGISTRY_PUBLISHED_SYNCED) make_clean( branch->key );
@@ -4316,7 +4484,7 @@ static NTSTATUS clear_appx_remove( struct save_branch_info *branch )
 {
     struct appx_hive_record clear = {.state = APPX_HIVE_ADOPTED};
     enum registry_publication publication;
-    NTSTATUS status = replace_appx_hive_records( branch, NULL, 0, &clear, NULL, NULL, &publication );
+    NTSTATUS status = replace_appx_hive_records( branch, NULL, 0, &clear, NULL, NULL, NULL, &publication );
 
     if (publication == REGISTRY_PUBLISHED_UNSYNCED && sync_registered_branch( branch )) return STATUS_SUCCESS;
     return status;
@@ -4396,7 +4564,7 @@ static NTSTATUS retain_appx_install( struct save_branch_info *branch, const stru
 
     if (!(retained.data = memdup( retained.data, retained.size ))) return get_error();
     memcpy( retained.data, &tag, sizeof(tag) );
-    status = replace_appx_hive_records( branch, catalog, 1, &clear, NULL, &retained, publication );
+    status = replace_appx_hive_records( branch, catalog, 1, &clear, NULL, &retained, NULL, publication );
     free( retained.data );
     return status;
 }
@@ -4446,7 +4614,7 @@ static NTSTATUS execute_appx_remove( struct save_branch_info *branch, const stru
     intent.phase = APPX_REMOVE_CLEANUP;
     memcpy( cleanup.data, &intent, sizeof(intent) );
 
-    status = replace_appx_hive_records( branch, NULL, 0, &pending, NULL, NULL, &prepared );
+    status = replace_appx_hive_records( branch, NULL, 0, &pending, NULL, NULL, NULL, &prepared );
     if (status) goto done;
     if (prepared != REGISTRY_PUBLISHED_SYNCED)
     {
@@ -4455,7 +4623,7 @@ static NTSTATUS execute_appx_remove( struct save_branch_info *branch, const stru
     }
     if (!move_package_retirement( retirement, false, movement )) status = get_error();
     else status = replace_appx_hive_records( branch, reclaim ? NULL : &catalog, reclaim ? 0 : 1,
-                                             &cleanup, NULL, &clear_ownership, publication );
+                                             &cleanup, NULL, &clear_ownership, NULL, publication );
 
     if (*publication == REGISTRY_UNPUBLISHED)
     {
@@ -4959,6 +5127,294 @@ done:
     return status;
 }
 
+struct appx_loose_intent
+{
+    UINT32 tag, version, receipt_size, file_size, operation, had_receipt;
+    UINT64 previous_generation;
+};
+C_ASSERT( sizeof(struct appx_loose_intent) == 32 );
+
+static NTSTATUS build_loose_receipt( const struct wine_package_data *data, const struct appx_loose_members *derived,
+                                     const obj_handle_t *handles, struct package_file_tree *tree, UINT64 generation,
+                                     struct appx_hive_record *receipt )
+{
+    struct appx_loose_receipt *header;
+    struct appx_loose_scope *scope;
+    struct appx_loose_member *members;
+    struct appx_loose_selector *selectors;
+    data_size_t size;
+    unsigned int i;
+    const WCHAR *path;
+    NTSTATUS status;
+
+    size = sizeof(*header) + sizeof(*scope) + derived->member_count * sizeof(*members) +
+           derived->selector_count * sizeof(*selectors) + data->size;
+    if (!(header = calloc( 1, size ))) return STATUS_NO_MEMORY;
+    *header = (struct appx_loose_receipt){.tag = APPX_LOOSE_RECEIPT_TAG, .version = APPX_LOOSE_RECEIPT_VERSION,
+                 .size = size, .record_size = data->size, .member_count = derived->member_count,
+                 .selector_count = derived->selector_count, .generation = generation};
+    scope = (struct appx_loose_scope *)(header + 1);
+    members = (struct appx_loose_member *)(scope + 1);
+    selectors = (struct appx_loose_selector *)(members + derived->member_count);
+    if (!get_loose_package_name( data, scope->name ))
+    {
+        status = STATUS_INVALID_PARAMETER;
+        goto failed;
+    }
+    if (!get_package_file_tree_identity( tree, &scope->drive, &scope->root ))
+    {
+        status = get_error();
+        goto failed;
+    }
+    for (i = 0; i < derived->member_count; ++i)
+    {
+        members[i].path = derived->paths[i];
+        path = wine_package_string( data, members[i].path );
+        if (!verify_package_executable_member( tree, handles[i], path, wine_package_strlen( path ),
+                                               &members[i].identity ))
+        {
+            status = get_error();
+            goto failed;
+        }
+    }
+    memcpy( selectors, derived->selectors, derived->selector_count * sizeof(*selectors) );
+    memcpy( selectors + derived->selector_count, data, data->size );
+    *receipt = (struct appx_hive_record){APPX_HIVE_ADOPTED, size, (unsigned char *)header};
+    return STATUS_SUCCESS;
+
+failed:
+    free( header );
+    return status;
+}
+
+static NTSTATUS create_loose_intent( const struct package_file_tree *tree, const struct appx_hive_record *receipt,
+                                     unsigned int op, UINT64 previous_generation, bool had_receipt,
+                                     struct appx_hive_record *intent )
+{
+    struct appx_loose_intent header = {.tag = APPX_LOOSE_INTENT_TAG, .version = APPX_LOOSE_INTENT_VERSION,
+                 .receipt_size = receipt->size, .operation = op, .had_receipt = had_receipt,
+                 .previous_generation = previous_generation};
+    data_size_t file_offset = sizeof(header) + ((receipt->size + 3) & ~3u), size;
+    unsigned char *file, *data;
+
+    if (!(file = serialize_package_file_tree( tree, APPX_RECOVERY_MAX_BYTES - file_offset, &header.file_size )))
+        return get_error();
+    size = file_offset + header.file_size;
+    if ((data = calloc( 1, size )))
+    {
+        memcpy( data, &header, sizeof(header) );
+        memcpy( data + sizeof(header), receipt->data, receipt->size );
+        memcpy( data + file_offset, file, header.file_size );
+        *intent = (struct appx_hive_record){APPX_HIVE_ADOPTED, size, data};
+    }
+    free( file );
+    return data ? STATUS_SUCCESS : STATUS_NO_MEMORY;
+}
+
+static NTSTATUS verify_loose_tree( struct package_file_tree *tree, const struct appx_loose_view *view,
+                                   const obj_handle_t *handles )
+{
+    struct package_file_identity drive, root, member;
+    unsigned int i;
+    const WCHAR *path;
+
+    if (!get_package_file_tree_identity( tree, &drive, &root )) return get_error();
+    if (memcmp( &drive, &view->scope->drive, sizeof(drive) ) ||
+        memcmp( &root, &view->scope->root, sizeof(root) )) return STATUS_FILE_LOCK_CONFLICT;
+    if (handles)
+    {
+        for (i = 0; i < view->header->member_count; ++i)
+        {
+            path = wine_package_string( view->data, view->members[i].path );
+            if (!verify_package_executable_member( tree, handles[i], path, wine_package_strlen( path ), &member ))
+                return get_error();
+            if (memcmp( &member, &view->members[i].identity, sizeof(member) )) return STATUS_FILE_LOCK_CONFLICT;
+        }
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS transact_appx_loose_receipt( struct save_branch_info *branch, const struct appx_loose_request *header,
+                                            const obj_handle_t *handles, const void *plan, data_size_t plan_size,
+                                            const void *data, enum registry_publication *publication )
+{
+    const struct appx_hive_record *old = &branch->loose_receipt;
+    struct appx_hive_record intent = {0}, receipt = {0}, clear = {.state = APPX_HIVE_ADOPTED};
+    bool reg = header->operation == APPX_LOOSE_REGISTER;
+    struct appx_loose_view previous = {0}, next;
+    struct appx_loose_receipt *empty;
+    struct appx_loose_members members;
+    struct wine_package_data *target = NULL;
+    struct package_file_tree *tree = NULL;
+    enum registry_publication prepared;
+    UINT64 previous_generation, generation = 0;
+    const WCHAR *path;
+    NTSTATUS status;
+
+    if (old->size && !read_loose_receipt( old->data, old->size, &previous )) return STATUS_DATA_ERROR;
+    previous_generation = previous.header ? previous.header->generation : 0;
+    if (reg)
+    {
+        if (header->data_size > WINE_PACKAGE_V5_MAX_SIZE) return STATUS_INVALID_PARAMETER;
+        if (!(target = memdup( data, header->data_size ))) return STATUS_NO_MEMORY;
+        if (!wine_package_validate_record( target, header->data_size ) ||
+            target->format != WINE_PACKAGE_DATA_VERSION_5 || target->architecture != PROCESSOR_ARCHITECTURE_AMD64)
+        {
+            status = STATUS_INVALID_PARAMETER;
+            goto done;
+        }
+        appx_loose_collect_members( target, &members );
+        if (header->member_count != members.member_count)
+        {
+            status = STATUS_INVALID_PARAMETER;
+            goto done;
+        }
+        if (previous.data && (previous.data->size != target->size || memcmp( previous.data, target, target->size )))
+        {
+            status = STATUS_TRANSACTIONAL_CONFLICT;
+            goto done;
+        }
+        generation = previous_generation + !previous.data;
+        if (!generation)
+        {
+            status = STATUS_INTEGER_OVERFLOW;
+            goto done;
+        }
+    }
+    else if (!previous.data || header->data_size != old->size || memcmp( old->data, data, old->size ))
+        return STATUS_TRANSACTIONAL_CONFLICT;
+
+    if (plan_size)
+    {
+        const struct wine_package_data *package = reg ? target : previous.data;
+
+        path = wine_package_string( package, package->path );
+        if (!(tree = prepare_package_file_tree( plan, plan_size, path, wine_package_strlen( path ) )))
+        {
+            status = get_error();
+            goto done;
+        }
+    }
+    if (reg)
+    {
+        if ((status = build_loose_receipt( target, &members, handles, tree, generation, &receipt ))) goto done;
+        if (previous.data && (old->size != receipt.size || memcmp( old->data, receipt.data, receipt.size )))
+        {
+            status = STATUS_TRANSACTIONAL_CONFLICT;
+            goto done;
+        }
+        if (!read_loose_receipt( receipt.data, receipt.size, &next ))
+        {
+            status = STATUS_INVALID_PARAMETER;
+            goto done;
+        }
+    }
+    else
+    {
+        next = previous;
+        if (tree && (status = verify_loose_tree( tree, &previous, NULL ))) goto done;
+        if (!(empty = calloc( 1, sizeof(*empty) )))
+        {
+            status = STATUS_NO_MEMORY;
+            goto done;
+        }
+        *empty = (struct appx_loose_receipt){.tag = APPX_LOOSE_RECEIPT_TAG, .version = APPX_LOOSE_RECEIPT_VERSION,
+                    .size = sizeof(*empty), .generation = previous_generation};
+        receipt = (struct appx_hive_record){APPX_HIVE_ADOPTED, sizeof(*empty), (unsigned char *)empty};
+    }
+    if (tree)
+    {
+        status = create_loose_intent( tree, reg ? &receipt : old, header->operation, previous_generation,
+                                      !!previous.data, &intent );
+        if (status) goto done;
+        status = replace_appx_hive_records( branch, NULL, 0, &intent, NULL, NULL, NULL, &prepared );
+        if (status) goto done;
+        if (!apply_package_file_tree( tree ))
+        {
+            status = get_error();
+            goto done;
+        }
+        if ((status = verify_loose_tree( tree, &next, reg ? handles : NULL ))) goto done;
+    }
+    status = replace_appx_hive_records( branch, NULL, 0, &clear, NULL, NULL, &receipt, publication );
+
+done:
+    if (tree) release_package_file_tree( tree );
+    free( intent.data );
+    free( receipt.data );
+    free( target );
+    return status;
+}
+
+static NTSTATUS execute_appx_loose_frame( obj_handle_t user, const unsigned char *data, data_size_t size,
+                                          data_size_t plan_size, struct execute_appx_file_transaction_reply *reply )
+{
+    enum registry_publication publication = REGISTRY_UNPUBLISHED;
+    const obj_handle_t *members = NULL;
+    struct appx_loose_request header;
+    struct save_branch_info *branch;
+    struct appx_loose_view view;
+    data_size_t prefix;
+    struct key *legacy;
+    NTSTATUS status;
+    int index;
+
+    if (size < sizeof(header) || size > APPX_RECOVERY_MAX_BYTES) return STATUS_INVALID_PARAMETER;
+    memcpy( &header, data, sizeof(header) );
+    if (header.version != APPX_LOOSE_VERSION) return STATUS_NOT_SUPPORTED;
+    if (header.reserved || header.member_count > APPX_LOOSE_MAX_MEMBERS) return STATUS_INVALID_PARAMETER;
+    prefix = sizeof(header) + header.member_count * sizeof(obj_handle_t);
+    switch (header.operation)
+    {
+    case APPX_LOOSE_QUERY:
+    case APPX_LOOSE_READ:
+        if (plan_size || header.member_count || header.data_size || size != sizeof(header) ||
+            (header.operation == APPX_LOOSE_QUERY && get_reply_max_size()))
+            return STATUS_INVALID_PARAMETER;
+        break;
+    case APPX_LOOSE_REGISTER:
+    case APPX_LOOSE_REMOVE:
+        if (plan_size < prefix || plan_size > size || plan_size % 4 || get_reply_max_size() ||
+            !header.data_size || header.data_size != size - plan_size) return STATUS_INVALID_PARAMETER;
+        if (header.operation == APPX_LOOSE_REGISTER)
+        {
+            if (!header.member_count || plan_size == prefix) return STATUS_INVALID_PARAMETER;
+            members = (const obj_handle_t *)(data + sizeof(header));
+        }
+        else if (header.member_count) return STATUS_INVALID_PARAMETER;
+        break;
+    default:
+        return STATUS_NOT_SUPPORTED;
+    }
+    if (!(branch = get_appx_file_branch( user ))) return get_error();
+    if (!branch->checked_admitted || branch->load_incomplete || branch->appx_record.state == APPX_HIVE_MALFORMED ||
+        branch->loose_receipt.state == APPX_HIVE_MALFORMED) return STATUS_NOT_SUPPORTED;
+    if ((status = find_appx_child( branch->key, appx_recovery_key_name, &legacy ))) return status;
+    reply->cookie = APPX_LOOSE_REPLY_COOKIE;
+    if (header.operation == APPX_LOOSE_QUERY)
+    {
+        reply->state = APPX_LOOSE_AVAILABLE;
+        return STATUS_SUCCESS;
+    }
+    if (legacy && find_value( legacy, appx_prepared, &index )) reply->state |= APPX_REGISTRY_HAS_INTENT;
+    if (reply->state || branch->appx_record.size || branch->sync_pending) status = STATUS_RETRY;
+    else if (header.operation == APPX_LOOSE_READ)
+    {
+        const struct appx_hive_record *record = &branch->loose_receipt;
+
+        if (!record->size) status = STATUS_OBJECT_NAME_NOT_FOUND;
+        else if (!read_loose_receipt( record->data, record->size, &view )) status = STATUS_DATA_ERROR;
+        else if (!view.data) status = STATUS_OBJECT_NAME_NOT_FOUND;
+        else if (get_reply_max_size() < record->size) status = STATUS_BUFFER_TOO_SMALL;
+        else if (!set_reply_data( record->data, record->size )) status = STATUS_NO_MEMORY;
+        else status = STATUS_SUCCESS;
+    }
+    else status = transact_appx_loose_receipt( branch, &header, members, data + prefix, plan_size - prefix,
+                                               data + plan_size, &publication );
+    appx_file_reply_state( branch, publication, &reply->publication, &reply->state );
+    return status;
+}
+
 DECL_HANDLER(execute_appx_file_transaction)
 {
     enum registry_publication publication;
@@ -4974,6 +5430,15 @@ DECL_HANDLER(execute_appx_file_transaction)
     reply->cookie = APPX_REGISTRY_REPLY_COOKIE;
     reply->publication = APPX_REGISTRY_UNPUBLISHED;
     reply->state = 0;
+    if (size >= sizeof(version))
+    {
+        memcpy( &version, data, sizeof(version) );
+        if (version == APPX_LOOSE_REQUEST_TAG)
+        {
+            set_error( execute_appx_loose_frame( req->user, data, size, plan_size, reply ) );
+            return;
+        }
+    }
     if (!get_reply_max_size() && !size && plan_size == APPX_LOCALSTATE_QUERY)
     {
         reply->state = APPX_LOCALSTATE_AVAILABLE;
@@ -5036,6 +5501,57 @@ static void release_appx_file_intent( struct appx_file_recovery_tree *trees, uns
     free( trees );
 }
 
+/* A prepared loose operation left the old receipt visible. Validate that
+ * preimage and the complete undo record before offering any restore. */
+static NTSTATUS read_appx_loose_intent( struct save_branch_info *branch, struct appx_file_recovery_tree **out,
+                                        unsigned int *tree_count )
+{
+    const struct appx_hive_record *intent = &branch->appx_record, *old = &branch->loose_receipt;
+    struct appx_loose_view previous = {0}, view;
+    struct appx_file_recovery_tree *tree;
+    const unsigned char *receipt, *file;
+    struct appx_loose_intent header;
+    data_size_t offset, i;
+
+    if (intent->size < sizeof(header) || intent->size > APPX_RECOVERY_MAX_BYTES) return STATUS_DATA_ERROR;
+    memcpy( &header, intent->data, sizeof(header) );
+    if (header.version != APPX_LOOSE_INTENT_VERSION || header.had_receipt > 1 ||
+        (header.operation != APPX_LOOSE_REGISTER && header.operation != APPX_LOOSE_REMOVE) ||
+        header.receipt_size > APPX_LOOSE_RECEIPT_LIMIT || header.receipt_size > intent->size - sizeof(header) ||
+        !header.file_size || header.file_size % 4 || old->state == APPX_HIVE_MALFORMED)
+        return STATUS_DATA_ERROR;
+
+    offset = sizeof(header) + ((header.receipt_size + 3) & ~3u);
+    if (offset > intent->size || header.file_size != intent->size - offset) return STATUS_DATA_ERROR;
+    for (i = sizeof(header) + header.receipt_size; i < offset; ++i)
+        if (intent->data[i]) return STATUS_DATA_ERROR;
+    receipt = intent->data + sizeof(header);
+    file = intent->data + offset;
+    if (!read_loose_receipt( receipt, header.receipt_size, &view ) || !view.data ||
+        (old->size && !read_loose_receipt( old->data, old->size, &previous )) ||
+        header.had_receipt != !!previous.data ||
+        header.previous_generation != (previous.header ? previous.header->generation : 0)) return STATUS_DATA_ERROR;
+    if (header.had_receipt)
+    {
+        if (old->size != header.receipt_size || memcmp( receipt, old->data, old->size )) return STATUS_DATA_ERROR;
+    }
+    else if (header.operation != APPX_LOOSE_REGISTER || view.header->generation != header.previous_generation + 1)
+        return STATUS_DATA_ERROR;
+
+    if (!match_package_file_record_identity( file, header.file_size, &view.scope->drive, &view.scope->root ))
+        return get_error();
+    if (!(tree = mem_alloc( sizeof(*tree) ))) return STATUS_NO_MEMORY;
+    *tree = (struct appx_file_recovery_tree){.file = file, .file_size = header.file_size};
+    if (!(tree->target = memdup( view.data, view.data->size )))
+    {
+        free( tree );
+        return STATUS_NO_MEMORY;
+    }
+    *out = tree;
+    *tree_count = 1;
+    return STATUS_SUCCESS;
+}
+
 /* The singleton has no trailing alignment. In a batch, every frame starts
  * at a DWORD boundary and the catalog record is followed by zero padding. */
 static NTSTATUS read_appx_file_intent( struct save_branch_info *branch, struct appx_file_recovery_tree **out,
@@ -5052,6 +5568,7 @@ static NTSTATUS read_appx_file_intent( struct save_branch_info *branch, struct a
     NTSTATUS status;
     bool batch;
 
+    if (appx_record_tag( intent, APPX_LOOSE_INTENT_TAG )) return read_appx_loose_intent( branch, out, tree_count );
     if (!intent->data || intent->size < sizeof(header) || intent->size > APPX_RECOVERY_MAX_BYTES)
         return STATUS_DATA_ERROR;
     memcpy( &header, intent->data, sizeof(header) );
@@ -5384,6 +5901,8 @@ static NTSTATUS rollback_appx_file_plan( struct save_branch_info *branch, const 
     }
     else if (!(contained ? restore_contained_package_file_trees( parcels, count, bindings.entries, bindings.count ) :
                            restore_package_file_trees( parcels, count ))) status = get_error();
+    else if (appx_record_tag( intent, APPX_LOOSE_INTENT_TAG ))
+        status = replace_appx_hive_records( branch, NULL, 0, &clear, NULL, NULL, NULL, publication );
     else status = publish_appx_hive_record( branch, NULL, 0, &clear, NULL, publication );
 
 done:
