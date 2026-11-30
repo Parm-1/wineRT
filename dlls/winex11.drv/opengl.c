@@ -1444,9 +1444,13 @@ static BOOL x11drv_surface_swap( struct opengl_drawable *base )
     struct opengl_context *ctx = NtCurrentTeb()->glReserved2;
     struct gl_drawable *gl = impl_from_opengl_drawable( base );
     INT64 ust, msc, sbc, target_sbc = 0;
-    BOOL offscreen;
+    BOOL composition = base->client->layer != CLIENT_SURFACE_DIRECT, offscreen;
+    UINT64 generation = 0;
 
     TRACE( "drawable %s\n", debugstr_opengl_drawable( base ) );
+
+    if (composition && !client_surface_prepare_present( base->client, prepare_composition_present, &generation ))
+        return FALSE;
 
     if (!(offscreen = InterlockedCompareExchange( &base->client->offscreen, 0, 0 )) ||
         !ctx || !pglXSwapBuffersMscOML) pglXSwapBuffers( gdi_display, gl->drawable );
@@ -1459,7 +1463,8 @@ static BOOL x11drv_surface_swap( struct opengl_drawable *base )
 
     if (offscreen && !pglXWaitForSbcOML) XFlush( gdi_display );
 
-    client_surface_present( base->client );
+    if (composition) finish_composition_present( impl_from_client_surface( base->client ), generation, TRUE );
+    else client_surface_present( base->client );
     return TRUE;
 }
 
@@ -1487,10 +1492,21 @@ static void x11drv_egl_surface_flush( struct opengl_drawable *base, UINT flags )
 static BOOL x11drv_egl_surface_swap( struct opengl_drawable *base )
 {
     struct gl_drawable *gl = impl_from_opengl_drawable( base );
+    BOOL composition = base->client->layer != CLIENT_SURFACE_DIRECT, ret;
+    UINT64 generation = 0;
 
     TRACE( "%s\n", debugstr_opengl_drawable( base ) );
 
-    funcs->p_eglSwapBuffers( egl->display, gl->base.surface );
+    if (composition && !client_surface_prepare_present( base->client, prepare_composition_present, &generation ))
+        return FALSE;
+
+    ret = funcs->p_eglSwapBuffers( egl->display, gl->base.surface );
+    if (composition)
+    {
+        finish_composition_present( impl_from_client_surface( base->client ), generation, ret );
+        if (!ret) RtlSetLastWin32Error( ERROR_GEN_FAILURE );
+        return ret;
+    }
 
     if (InterlockedCompareExchange( &base->client->offscreen, 0, 0 ))
         XFlush( gdi_display );
