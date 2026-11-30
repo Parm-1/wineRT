@@ -84,6 +84,9 @@ struct package_file_edit
  * increasing case-insensitive registry value-name order. */
 extern HRESULT execute_package_file_batch( HKEY user, const struct package_file_edit *edits, unsigned int count );
 extern HRESULT recover_package_files( HKEY user );
+extern HRESULT register_loose_package_receipt( HKEY user, const struct wine_package_data *data, HANDLE directory );
+extern HRESULT remove_loose_package_receipt( HKEY user, const void *receipt, UINT32 size,
+                                             const struct wine_package_data *acl_data, HANDLE directory );
 
 #define PACKAGE_INSTALL_ROOT L"C:\\Program Files\\WindowsApps"
 

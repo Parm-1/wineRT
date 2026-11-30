@@ -226,6 +226,14 @@ struct package_file_identity
     unsigned char fsid[8], handle[PACKAGE_FILE_HANDLE_MAX];
 };
 
+extern bool get_package_file_tree_identity( struct package_file_tree *tree, struct package_file_identity *drive,
+                                            struct package_file_identity *root );
+extern bool verify_package_executable_member( const struct package_file_tree *tree, obj_handle_t handle,
+                                              const WCHAR *path, size_t length, struct package_file_identity *identity );
+extern bool match_package_file_record_identity( const void *record, data_size_t size,
+                                                const struct package_file_identity *drive,
+                                                const struct package_file_identity *root );
+
 #define APPX_INSTALL_LEAF_MAX 127
 
 struct package_install_location
