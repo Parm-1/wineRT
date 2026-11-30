@@ -1524,6 +1524,28 @@ ntuser_callback user_callbacks[NtUserCallCount] =
 #undef USER32_CALLBACK_ENTRY
 };
 
+NTSTATUS WINAPI wow64_NtDCompositionCreateSharedResourceHandle( UINT *args )
+{
+    ULONG resource_type = get_ulong( &args );
+    ULONG *handle32 = get_ptr( &args );
+    HANDLE handle;
+    NTSTATUS status;
+
+    if (!handle32) return STATUS_INVALID_PARAMETER;
+    *handle32 = 0;
+    status = NtDCompositionCreateSharedResourceHandle( resource_type, &handle );
+    if (!status) *handle32 = HandleToUlong( handle );
+    return status;
+}
+
+NTSTATUS WINAPI wow64_NtWineDCompAttach( UINT *args )
+{
+    void *buffer = get_ptr( &args );
+    UINT size = get_ulong( &args );
+
+    return NtWineDCompAttach( buffer, size );
+}
+
 NTSTATUS WINAPI wow64_NtUserActivateKeyboardLayout( UINT *args )
 {
     HKL layout = get_handle( &args );
