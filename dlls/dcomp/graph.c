@@ -138,6 +138,7 @@ struct visual_state
     BOOL sprite_layout;
     enum DCOMPOSITION_BORDER_MODE border;
     enum DCOMPOSITION_COMPOSITE_MODE composite;
+    enum DCOMPOSITION_BACKFACE_VISIBILITY backface_visibility;
     struct content *content;
     struct dcomp_object *transform, *clip;
     struct dcomp_input_sink *input;
@@ -447,6 +448,7 @@ static struct visual_state *state_clone(struct visual_state *state)
     memcpy(copy->relative_size, state->relative_size, sizeof(copy->relative_size));
     copy->border = state->border;
     copy->composite = state->composite;
+    copy->backface_visibility = state->backface_visibility;
     copy->child_count = state->child_count;
     if (copy->child_count) memcpy(copy->children, state->children, copy->child_count * sizeof(*copy->children));
     if ((copy->content = state->content)) InterlockedIncrement(&copy->content->refs);
@@ -1031,8 +1033,10 @@ static HRESULT WINAPI visual_SetBorderMode(IDCompositionVisual *iface, enum DCOM
     struct visual_state *state;
     struct garbage garbage;
 
-    if (mode == DCOMPOSITION_BORDER_MODE_SOFT) return E_NOTIMPL;
-    if (mode != DCOMPOSITION_BORDER_MODE_HARD && mode != DCOMPOSITION_BORDER_MODE_INHERIT) return E_INVALIDARG;
+    TRACE("iface %p, mode %#x.\n", iface, mode);
+
+    if (mode != DCOMPOSITION_BORDER_MODE_SOFT && mode != DCOMPOSITION_BORDER_MODE_HARD
+            && mode != DCOMPOSITION_BORDER_MODE_INHERIT) return E_INVALIDARG;
     if (!(state = lock_state(visual_from_iface(iface), &garbage))) return E_OUTOFMEMORY;
     state->border = mode;
     unlock_state(&garbage);
@@ -1381,9 +1385,17 @@ static HRESULT WINAPI visual2_SetOpacityMode(IDCompositionVisual2 *iface, enum D
 
 static HRESULT WINAPI visual2_SetBackFaceVisibility(IDCompositionVisual2 *iface, enum DCOMPOSITION_BACKFACE_VISIBILITY visibility)
 {
+    struct visual_state *state;
+    struct garbage garbage;
+
+    TRACE("iface %p, visibility %#x.\n", iface, visibility);
+
     if (visibility != DCOMPOSITION_BACKFACE_VISIBILITY_VISIBLE && visibility != DCOMPOSITION_BACKFACE_VISIBILITY_HIDDEN
             && visibility != DCOMPOSITION_BACKFACE_VISIBILITY_INHERIT) return E_INVALIDARG;
-    return E_NOTIMPL;
+    if (!(state = lock_state(visual2_from_iface(iface), &garbage))) return E_OUTOFMEMORY;
+    state->backface_visibility = visibility;
+    unlock_state(&garbage);
+    return S_OK;
 }
 
 static const IDCompositionVisual2Vtbl visual2_vtbl =
@@ -1550,6 +1562,7 @@ static HRESULT WINAPI device_CreateVisual(IDCompositionDevice *iface, IDComposit
     state->geometry.filter = DCOMP_FILTER_INHERIT;
     state->border = DCOMPOSITION_BORDER_MODE_INHERIT;
     state->composite = DCOMPOSITION_COMPOSITE_MODE_INHERIT;
+    state->backface_visibility = DCOMPOSITION_BACKFACE_VISIBILITY_INHERIT;
     visual->pending = visual->committed = state;
     AcquireSRWLockExclusive(&dcomp_graph_lock);
     list_add_tail(&visuals, &visual->entry);
