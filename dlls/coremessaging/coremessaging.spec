@@ -16,11 +16,11 @@
 @ stub CoreUIRouteToTestRegistrar
 @ stub CoreUIUninitializeTestService
 @ stdcall CreateDispatcherQueueController(long long long ptr)
-@ stub CreateDispatcherQueueForCurrentThread
+@ stdcall CreateDispatcherQueueForCurrentThread(ptr)
 @ stdcall -private DllCanUnloadNow()
 @ stdcall -private DllGetActivationFactory(ptr ptr)
 @ stub DllGetClassObject
-@ stub GetDispatcherQueueForCurrentThread
+@ stdcall GetDispatcherQueueForCurrentThread(ptr)
 @ stub MsgBlobCreateShared
 @ stub MsgBlobCreateStack
 @ stub MsgBufferShare
