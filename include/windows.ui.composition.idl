@@ -34,6 +34,8 @@ import "windows.ui.idl";
 import "windows.ui.core.idl";
 
 namespace Windows.UI.Composition {
+    typedef enum AnimationIterationBehavior AnimationIterationBehavior;
+    typedef enum AnimationStopBehavior AnimationStopBehavior;
     typedef enum CompositionBackfaceVisibility CompositionBackfaceVisibility;
     typedef enum CompositionBatchTypes CompositionBatchTypes;
     typedef enum CompositionBitmapInterpolationMode CompositionBitmapInterpolationMode;
@@ -53,6 +55,8 @@ namespace Windows.UI.Composition {
     interface ICompositionAnimationBase;
     interface ICompositionAnimationFactory;
     interface ICompositionBatchCompletedEventArgs;
+    interface ICompositionCapabilities;
+    interface ICompositionCapabilitiesStatics;
     interface ICompositionBrush;
     interface ICompositionBrushFactory;
     interface ICompositionClip;
@@ -105,6 +109,7 @@ namespace Windows.UI.Composition {
     interface IExpressionAnimation;
     interface IInsetClip;
     interface ILinearEasingFunction;
+    interface IKeyFrameAnimation;
     interface IQuaternionKeyFrameAnimation;
     interface IRenderingDeviceReplacedEventArgs;
     interface IScalarKeyFrameAnimation;
@@ -123,6 +128,7 @@ namespace Windows.UI.Composition {
     runtimeclass ColorKeyFrameAnimation;
     runtimeclass CompositionAnimation;
     runtimeclass CompositionBatchCompletedEventArgs;
+    runtimeclass CompositionCapabilities;
     runtimeclass CompositionBrush;
     runtimeclass CompositionClip;
     runtimeclass CompositionColorBrush;
@@ -162,12 +168,28 @@ namespace Windows.UI.Composition {
         interface Windows.Foundation.Collections.IIterator<Windows.UI.Composition.CompositionAnimation *>;
         interface Windows.Foundation.Collections.IIterator<Windows.UI.Composition.Visual *>;
         interface Windows.Foundation.TypedEventHandler<IInspectable *, Windows.UI.Composition.CompositionBatchCompletedEventArgs *>;
+        interface Windows.Foundation.TypedEventHandler<Windows.UI.Composition.CompositionCapabilities *, IInspectable *>;
         interface Windows.Foundation.TypedEventHandler<Windows.UI.Composition.CompositionGraphicsDevice *, Windows.UI.Composition.RenderingDeviceReplacedEventArgs *>;
     }
 
     [
         contract(Windows.Foundation.UniversalApiContract, 2.0)
     ]
+    enum AnimationIterationBehavior
+    {
+        Count = 0,
+        Forever = 1,
+    };
+
+    [contract(Windows.Foundation.UniversalApiContract, 2.0)]
+    enum AnimationStopBehavior
+    {
+        LeaveCurrentValue = 0,
+        SetToInitialValue = 1,
+        SetToFinalValue = 2,
+    };
+
+    [contract(Windows.Foundation.UniversalApiContract, 2.0)]
     enum CompositionBackfaceVisibility
     {
         Inherit = 0,
@@ -366,6 +388,27 @@ namespace Windows.UI.Composition {
     ]
     interface ICompositionBatchCompletedEventArgs : IInspectable
     {
+    }
+
+    [contract(Windows.Foundation.UniversalApiContract, 4.0),
+     exclusiveto(Windows.UI.Composition.CompositionCapabilities),
+     uuid(8253353e-b517-48bc-b1e8-4b3561a2e181)]
+    interface ICompositionCapabilities : IInspectable
+    {
+        HRESULT AreEffectsSupported([out, retval] boolean *result);
+        HRESULT AreEffectsFast([out, retval] boolean *result);
+        [eventadd] HRESULT Changed(
+            [in] Windows.Foundation.TypedEventHandler<Windows.UI.Composition.CompositionCapabilities *, IInspectable *> *handler,
+            [out, retval] EventRegistrationToken *token);
+        [eventremove] HRESULT Changed([in] EventRegistrationToken token);
+    }
+
+    [contract(Windows.Foundation.UniversalApiContract, 4.0),
+     exclusiveto(Windows.UI.Composition.CompositionCapabilities),
+     uuid(f7b7a86e-6416-49e5-8ddf-afe949e20562)]
+    interface ICompositionCapabilitiesStatics : IInspectable
+    {
+        HRESULT GetForCurrentView([out, retval] Windows.UI.Composition.CompositionCapabilities **result);
     }
 
     [
@@ -781,6 +824,29 @@ namespace Windows.UI.Composition {
 
     [
         contract(Windows.Foundation.UniversalApiContract, 2.0),
+        exclusiveto(Windows.UI.Composition.KeyFrameAnimation),
+        uuid(126e7f22-3ae9-4540-9a8a-deae8a4a4a84)
+    ]
+    interface IKeyFrameAnimation : IInspectable
+    {
+        [propget] HRESULT DelayTime([out, retval] Windows.Foundation.TimeSpan *value);
+        [propput] HRESULT DelayTime([in] Windows.Foundation.TimeSpan value);
+        [propget] HRESULT Duration([out, retval] Windows.Foundation.TimeSpan *value);
+        [propput] HRESULT Duration([in] Windows.Foundation.TimeSpan value);
+        [propget] HRESULT IterationBehavior([out, retval] Windows.UI.Composition.AnimationIterationBehavior *value);
+        [propput] HRESULT IterationBehavior([in] Windows.UI.Composition.AnimationIterationBehavior value);
+        [propget] HRESULT IterationCount([out, retval] INT32 *value);
+        [propput] HRESULT IterationCount([in] INT32 value);
+        [propget] HRESULT KeyFrameCount([out, retval] INT32 *value);
+        [propget] HRESULT StopBehavior([out, retval] Windows.UI.Composition.AnimationStopBehavior *value);
+        [propput] HRESULT StopBehavior([in] Windows.UI.Composition.AnimationStopBehavior value);
+        [overload("InsertExpressionKeyFrame")] HRESULT InsertExpressionKeyFrame([in] FLOAT key, [in] HSTRING value);
+        [overload("InsertExpressionKeyFrame")] HRESULT InsertExpressionKeyFrameWithEasingFunction(
+            [in] FLOAT key, [in] HSTRING value, [in] Windows.UI.Composition.CompositionEasingFunction *function);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 2.0),
         exclusiveto(Windows.UI.Composition.SpriteVisual),
         uuid(08e05581-1ad1-4f97-9757-402d76e4233b)
     ]
@@ -872,6 +938,21 @@ namespace Windows.UI.Composition {
         [propput] HRESULT Size([in] Windows.Foundation.Numerics.Vector2 value);
         [propget] HRESULT TransformMatrix([out, retval] Windows.Foundation.Numerics.Matrix4x4 *value);
         [propput] HRESULT TransformMatrix([in] Windows.Foundation.Numerics.Matrix4x4 value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 4.0),
+        exclusiveto(Windows.UI.Composition.Visual),
+        uuid(3052b611-56c3-4c3e-8bf3-f6e1ad473f06)
+    ]
+    interface IVisual2 : IInspectable
+    {
+        [propget] HRESULT ParentForTransform([out, retval] Windows.UI.Composition.Visual **value);
+        [propput] HRESULT ParentForTransform([in] Windows.UI.Composition.Visual *value);
+        [propget] HRESULT RelativeOffsetAdjustment([out, retval] Windows.Foundation.Numerics.Vector3 *value);
+        [propput] HRESULT RelativeOffsetAdjustment([in] Windows.Foundation.Numerics.Vector3 value);
+        [propget] HRESULT RelativeSizeAdjustment([out, retval] Windows.Foundation.Numerics.Vector2 *value);
+        [propput] HRESULT RelativeSizeAdjustment([in] Windows.Foundation.Numerics.Vector2 value);
     }
 
     [
@@ -1119,6 +1200,14 @@ namespace Windows.UI.Composition {
         interface Windows.Foundation.IClosable;
     }
 
+    [contract(Windows.Foundation.UniversalApiContract, 4.0),
+     marshaling_behavior(agile), threading(both),
+     static(Windows.UI.Composition.ICompositionCapabilitiesStatics, Windows.Foundation.UniversalApiContract, 4.0)]
+    runtimeclass CompositionCapabilities
+    {
+        [default] interface Windows.UI.Composition.ICompositionCapabilities;
+    }
+
     [
         composable(Windows.UI.Composition.IContainerVisualFactory, public, Windows.Foundation.UniversalApiContract, 2.0),
         contract(Windows.Foundation.UniversalApiContract, 2.0),
@@ -1250,7 +1339,7 @@ namespace Windows.UI.Composition {
     runtimeclass Visual : Windows.UI.Composition.CompositionObject
     {
         [default] interface Windows.UI.Composition.IVisual;
-        /* [contract(Windows.Foundation.UniversalApiContract, 4.0)] interface Windows.UI.Composition.IVisual2; */
+        [contract(Windows.Foundation.UniversalApiContract, 4.0)] interface Windows.UI.Composition.IVisual2;
         /* [contract(Windows.Foundation.UniversalApiContract, 11.0)] interface Windows.UI.Composition.IVisual3; */
         /* [contract(Windows.Foundation.UniversalApiContract, 12.0)] interface Windows.UI.Composition.IVisual4; */
     }

@@ -24,7 +24,7 @@
     SYSCALL_ENTRY( 0x1014, NtDCompositionCreateChannel, 0 ) \
     SYSCALL_ENTRY( 0x1015, NtDCompositionCreateConnection, 0 ) \
     SYSCALL_ENTRY( 0x1016, NtDCompositionCreateDwmChannel, 0 ) \
-    SYSCALL_ENTRY( 0x1017, NtDCompositionCreateSharedResourceHandle, 0 ) \
+    SYSCALL_ENTRY( 0x1017, NtDCompositionCreateSharedResourceHandle, 8 ) \
     SYSCALL_ENTRY( 0x1018, NtDCompositionCreateSynchronizationObject, 0 ) \
     SYSCALL_ENTRY( 0x1019, NtDCompositionDestroyChannel, 0 ) \
     SYSCALL_ENTRY( 0x101a, NtDCompositionDestroyConnection, 0 ) \
@@ -1540,7 +1540,8 @@
     SYSCALL_ENTRY( 0x1600, NtUserYieldTask, 0 ) \
     SYSCALL_ENTRY( 0x1601, NtUserZapActiveAndFocus, 0 ) \
     SYSCALL_ENTRY( 0x1602, NtValidateCompositionSurfaceHandle, 0 ) \
-    SYSCALL_ENTRY( 0x1603, NtVisualCaptureBits, 0 )
+    SYSCALL_ENTRY( 0x1603, NtVisualCaptureBits, 0 ) \
+    SYSCALL_ENTRY( 0x1604, NtWineDCompAttach, 8 )
 #ifdef _WIN64
 #define ALL_SYSCALLS \
     SYSCALL_ENTRY( 0x1000, NtBindCompositionSurface, 0 ) \
@@ -1566,7 +1567,7 @@
     SYSCALL_ENTRY( 0x1014, NtDCompositionCreateChannel, 0 ) \
     SYSCALL_ENTRY( 0x1015, NtDCompositionCreateConnection, 0 ) \
     SYSCALL_ENTRY( 0x1016, NtDCompositionCreateDwmChannel, 0 ) \
-    SYSCALL_ENTRY( 0x1017, NtDCompositionCreateSharedResourceHandle, 0 ) \
+    SYSCALL_ENTRY( 0x1017, NtDCompositionCreateSharedResourceHandle, 16 ) \
     SYSCALL_ENTRY( 0x1018, NtDCompositionCreateSynchronizationObject, 0 ) \
     SYSCALL_ENTRY( 0x1019, NtDCompositionDestroyChannel, 0 ) \
     SYSCALL_ENTRY( 0x101a, NtDCompositionDestroyConnection, 0 ) \
@@ -3082,7 +3083,8 @@
     SYSCALL_ENTRY( 0x1600, NtUserYieldTask, 0 ) \
     SYSCALL_ENTRY( 0x1601, NtUserZapActiveAndFocus, 0 ) \
     SYSCALL_ENTRY( 0x1602, NtValidateCompositionSurfaceHandle, 0 ) \
-    SYSCALL_ENTRY( 0x1603, NtVisualCaptureBits, 0 )
+    SYSCALL_ENTRY( 0x1603, NtVisualCaptureBits, 0 ) \
+    SYSCALL_ENTRY( 0x1604, NtWineDCompAttach, 16 )
 #else
 #define ALL_SYSCALLS ALL_SYSCALLS32
 #endif
@@ -3110,7 +3112,6 @@
     SYSCALL_STUB( NtDCompositionCreateChannel ) \
     SYSCALL_STUB( NtDCompositionCreateConnection ) \
     SYSCALL_STUB( NtDCompositionCreateDwmChannel ) \
-    SYSCALL_STUB( NtDCompositionCreateSharedResourceHandle ) \
     SYSCALL_STUB( NtDCompositionCreateSynchronizationObject ) \
     SYSCALL_STUB( NtDCompositionDestroyChannel ) \
     SYSCALL_STUB( NtDCompositionDestroyConnection ) \

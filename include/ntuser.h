@@ -1739,4 +1739,7 @@ static inline LONG_PTR NtUserSetPrivateData( HWND hwnd, UINT offset, UINT size, 
     return NtUserCallHwndParam( hwnd, (UINT_PTR)&params, NtUserCallHwndParam_SetPrivateData );
 }
 
+W32KAPI NTSTATUS WINAPI NtDCompositionCreateSharedResourceHandle( ULONG resource_type, HANDLE *handle );
+W32KAPI NTSTATUS WINAPI NtWineDCompAttach( void *buffer, UINT size );
+
 #endif /* _NTUSER_ */

@@ -35,9 +35,10 @@ struct scene_clip
 struct scene_node
 {
     double matrix[6];
+    double layout_size[2];
     struct scene_clip *clip;
     unsigned int source;
-    BOOL linear;
+    BOOL linear, scale_content;
 };
 struct dcomp_scene
 {
@@ -220,6 +221,11 @@ HRESULT dcomp_scene_create(const struct dcomp_scene_node *nodes, unsigned int co
         if (nodes[i].source != DCOMP_SCENE_NONE && nodes[i].source >= source_count) goto fail;
         parent = nodes[i].parent == DCOMP_SCENE_NONE ? NULL : &scene->nodes[nodes[i].parent];
         if (!compose_matrix(node->matrix, &nodes[i], parent ? parent->matrix : NULL)) goto fail;
+        if (!isfinite(nodes[i].layout_size[0]) || !isfinite(nodes[i].layout_size[1])
+                || nodes[i].layout_size[0] < 0.0f || nodes[i].layout_size[1] < 0.0f) goto fail;
+        node->layout_size[0] = nodes[i].layout_size[0];
+        node->layout_size[1] = nodes[i].layout_size[1];
+        node->scale_content = nodes[i].scale_content;
         node->source = nodes[i].source == DCOMP_SCENE_NONE ? DCOMP_SCENE_NONE : source_map[nodes[i].source];
         switch (nodes[i].filter)
         {
@@ -259,6 +265,7 @@ HRESULT dcomp_scene_draw(struct dcomp_scene *scene, IWineDXGICompositionTarget4 
     const struct scene_node *node;
     struct scene_vertex *polygon, *scratch, *vertex;
     wine_dxgi_composition_primitive *primitive;
+    double width, height;
     float *out;
 
     for (i = 0; i < scene->count; ++i)
@@ -267,11 +274,18 @@ HRESULT dcomp_scene_draw(struct dcomp_scene *scene, IWineDXGICompositionTarget4 
         if (node->source == DCOMP_SCENE_NONE || (node->clip && !node->clip->count)) continue;
         frame = &frames[node->source];
         if (!frame->image) continue;
+        width = frame->width;
+        height = frame->height;
+        if (node->scale_content && node->layout_size[0] > 0.0 && node->layout_size[1] > 0.0)
+        {
+            width = node->layout_size[0];
+            height = node->layout_size[1];
+        }
         polygon = scene->scratch[0]; scratch = scene->scratch[1];
         if (!transform_vertex(&polygon[0], node->matrix, 0, 0, 0, 0)
-                || !transform_vertex(&polygon[1], node->matrix, frame->width, 0, 1, 0)
-                || !transform_vertex(&polygon[2], node->matrix, frame->width, frame->height, 1, 1)
-                || !transform_vertex(&polygon[3], node->matrix, 0, frame->height, 0, 1)) return E_INVALIDARG;
+                || !transform_vertex(&polygon[1], node->matrix, width, 0, 1, 0)
+                || !transform_vertex(&polygon[2], node->matrix, width, height, 1, 1)
+                || !transform_vertex(&polygon[3], node->matrix, 0, height, 0, 1)) return E_INVALIDARG;
         count = node->clip ? clip_polygon(&polygon, &scratch, 4, node->clip->vertices, node->clip->count) : 4;
         if (count < 3) continue;
         primitive = &scene->primitives[primitive_count++];

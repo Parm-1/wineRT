@@ -856,8 +856,13 @@ static const struct IActivationFactoryVtbl factory_vtbl =
 struct dispatcher_queue_controller
 {
     IDispatcherQueueController IDispatcherQueueController_iface;
+    IDispatcherQueue *queue;
     LONG ref;
 };
+
+HRESULT dispatcher_queue_create(BOOL dedicated, UINT apartment, IDispatcherQueue **out);
+HRESULT dispatcher_queue_shutdown(IDispatcherQueue *queue, IAsyncAction **out);
+HRESULT dispatcher_queue_get_factory(IActivationFactory **out);
 
 static inline struct dispatcher_queue_controller *impl_from_IDispatcherQueueController( IDispatcherQueueController *iface )
 {
@@ -900,7 +905,11 @@ static ULONG WINAPI dispatcher_queue_controller_Release( IDispatcherQueueControl
 
     TRACE( "iface %p decreasing ref to %lu.\n", iface, ref );
 
-    if (!ref) free( impl );
+    if (!ref)
+    {
+        IDispatcherQueue_Release( impl->queue );
+        free( impl );
+    }
     return ref;
 }
 
@@ -924,24 +933,19 @@ static HRESULT WINAPI dispatcher_queue_controller_GetTrustLevel( IDispatcherQueu
 
 static HRESULT WINAPI dispatcher_queue_controller_get_DispatcherQueue( IDispatcherQueueController *iface, IDispatcherQueue **value )
 {
-    FIXME( "iface %p, value %p stub!\n", iface, value );
-    return E_NOTIMPL;
-}
+    struct dispatcher_queue_controller *impl = impl_from_IDispatcherQueueController( iface );
 
-static HRESULT shutdown_queue_async( IUnknown *invoker, IUnknown *param, PROPVARIANT *result, BOOL called_async )
-{
-    if (!called_async) return STATUS_PENDING;
+    if (!value) return E_POINTER;
+    *value = impl->queue;
+    IDispatcherQueue_AddRef( *value );
     return S_OK;
 }
 
 static HRESULT WINAPI dispatcher_queue_controller_ShutdownQueueAsync( IDispatcherQueueController *iface, IAsyncAction **operation )
 {
-    FIXME( "iface %p, operation %p stub!\n", iface, operation );
+    struct dispatcher_queue_controller *impl = impl_from_IDispatcherQueueController( iface );
 
-    if (!operation) return E_POINTER;
-    *operation = NULL;
-
-    return async_action_create( NULL, shutdown_queue_async, operation );
+    return dispatcher_queue_shutdown( impl->queue, operation );
 }
 
 static const struct IDispatcherQueueControllerVtbl dispatcher_queue_controller_vtbl =
@@ -962,8 +966,10 @@ DEFINE_IINSPECTABLE( dispatcher_queue_controller_statics, IDispatcherQueueContro
 
 static HRESULT WINAPI dispatcher_queue_controller_statics_CreateOnDedicatedThread( IDispatcherQueueControllerStatics *iface, IDispatcherQueueController **result )
 {
-    FIXME( "iface %p, result %p stub!\n", iface, result );
-    return E_NOTIMPL;
+    DispatcherQueueOptions options = {sizeof(options), DQTYPE_THREAD_DEDICATED, DQTAT_COM_STA};
+
+    TRACE( "iface %p, result %p.\n", iface, result );
+    return CreateDispatcherQueueController( options, result );
 }
 
 static const struct IDispatcherQueueControllerStaticsVtbl dispatcher_queue_controller_statics_vtbl =
@@ -994,7 +1000,11 @@ HRESULT WINAPI DllGetActivationFactory( HSTRING classid, IActivationFactory **fa
 
     TRACE( "classid %s, factory %p.\n", debugstr_hstring( classid ), factory );
 
+    if (!factory) return E_POINTER;
     *factory = NULL;
+
+    if (!wcscmp( name, RuntimeClass_Windows_System_DispatcherQueue ))
+        return dispatcher_queue_get_factory( factory );
 
     if (!wcscmp( name, RuntimeClass_Windows_System_DispatcherQueueController ))
         IActivationFactory_QueryInterface( dispatcher_queue_controller_factory, &IID_IActivationFactory, (void **)factory );
@@ -1006,6 +1016,7 @@ HRESULT WINAPI DllGetActivationFactory( HSTRING classid, IActivationFactory **fa
 HRESULT WINAPI CreateDispatcherQueueController( DispatcherQueueOptions options, PDISPATCHERQUEUECONTROLLER *queue_controller )
 {
     struct dispatcher_queue_controller *impl;
+    HRESULT hr;
 
     FIXME( "options.dwSize = %lu, options.threadType = %d, options.apartmentType = %d, queue_controller %p semi-stub!\n",
             options.dwSize, options.threadType, options.apartmentType, queue_controller );
@@ -1013,7 +1024,16 @@ HRESULT WINAPI CreateDispatcherQueueController( DispatcherQueueOptions options, 
     if (!queue_controller) return E_POINTER;
     if (options.dwSize != sizeof( DispatcherQueueOptions )) return E_INVALIDARG;
     if (options.threadType != DQTYPE_THREAD_DEDICATED && options.threadType != DQTYPE_THREAD_CURRENT) return E_INVALIDARG;
+    *queue_controller = NULL;
     if (!(impl = calloc( 1, sizeof( *impl ) ))) return E_OUTOFMEMORY;
+
+    hr = dispatcher_queue_create( options.threadType == DQTYPE_THREAD_DEDICATED,
+            options.apartmentType, &impl->queue );
+    if (FAILED( hr ))
+    {
+        free( impl );
+        return hr;
+    }
 
     impl->IDispatcherQueueController_iface.lpVtbl = &dispatcher_queue_controller_vtbl;
     impl->ref = 1;

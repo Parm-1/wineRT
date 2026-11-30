@@ -338,6 +338,8 @@ DECL_HANDLER(move_appx_stage);
 DECL_HANDLER(execute_appx_remove_transaction);
 DECL_HANDLER(query_loose_package);
 DECL_HANDLER(create_loose_package_token);
+DECL_HANDLER(dcomp_shared_resource_create);
+DECL_HANDLER(dcomp_shared_resource_attach);
 
 typedef void (*req_handler)( const void *req, void *reply );
 static const req_handler req_handlers[REQ_NB_REQUESTS] =
@@ -673,6 +675,8 @@ static const req_handler req_handlers[REQ_NB_REQUESTS] =
     (req_handler)req_execute_appx_remove_transaction,
     (req_handler)req_query_loose_package,
     (req_handler)req_create_loose_package_token,
+    (req_handler)req_dcomp_shared_resource_create,
+    (req_handler)req_dcomp_shared_resource_attach,
 };
 
 C_ASSERT( sizeof(abstime_t) == 8 );
@@ -2612,3 +2616,15 @@ C_ASSERT( offsetof(struct create_loose_package_token_request, name_size) == 40 )
 C_ASSERT( sizeof(struct create_loose_package_token_request) == 48 );
 C_ASSERT( offsetof(struct create_loose_package_token_reply, handle) == 8 );
 C_ASSERT( sizeof(struct create_loose_package_token_reply) == 16 );
+C_ASSERT( offsetof(struct dcomp_shared_resource_create_request, resource_type) == 12 );
+C_ASSERT( sizeof(struct dcomp_shared_resource_create_request) == 16 );
+C_ASSERT( offsetof(struct dcomp_shared_resource_create_reply, handle) == 8 );
+C_ASSERT( sizeof(struct dcomp_shared_resource_create_reply) == 16 );
+C_ASSERT( offsetof(struct dcomp_shared_resource_attach_request, handle) == 12 );
+C_ASSERT( offsetof(struct dcomp_shared_resource_attach_request, destroyed) == 16 );
+C_ASSERT( offsetof(struct dcomp_shared_resource_attach_request, role) == 20 );
+C_ASSERT( sizeof(struct dcomp_shared_resource_attach_request) == 24 );
+C_ASSERT( offsetof(struct dcomp_shared_resource_attach_reply, resource_id) == 8 );
+C_ASSERT( offsetof(struct dcomp_shared_resource_attach_reply, retained) == 16 );
+C_ASSERT( offsetof(struct dcomp_shared_resource_attach_reply, first_binding) == 20 );
+C_ASSERT( sizeof(struct dcomp_shared_resource_attach_reply) == 24 );
