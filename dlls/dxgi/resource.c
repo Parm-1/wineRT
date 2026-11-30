@@ -18,6 +18,9 @@
  */
 
 #include "dxgi_private.h"
+#include "ntgdi.h"
+#include "ntstatus.h"
+#include "wine/shared_texture.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(dxgi);
 
@@ -478,10 +481,53 @@ static HRESULT STDMETHODCALLTYPE dxgi_resource_CreateSubresourceSurface(IDXGIRes
 static HRESULT STDMETHODCALLTYPE dxgi_resource_CreateSharedHandle(IDXGIResource1 *iface,
         const SECURITY_ATTRIBUTES *attributes, DWORD access, const WCHAR *name, HANDLE *handle)
 {
-    FIXME("iface %p, attributes %p, access %#lx, name %s, handle %p stub!\n", iface, attributes,
-            access, wine_dbgstr_w(name), handle);
+    struct dxgi_resource *resource = impl_from_IDXGIResource1(iface);
+    struct wine_shared_texture_desc shared_desc;
+    D3D11_TEXTURE2D_DESC desc;
+    ID3D11Texture2D *texture;
+    OBJECT_ATTRIBUTES attr;
+    unsigned int local;
+    NTSTATUS status;
+    HRESULT hr;
 
-    return E_NOTIMPL;
+    TRACE("iface %p, attributes %p, access %#lx, name %s, handle %p.\n",
+            iface, attributes, access, wine_dbgstr_w(name), handle);
+    if (!handle) return DXGI_ERROR_INVALID_CALL;
+    *handle = NULL;
+    if (attributes && attributes->nLength != sizeof(*attributes)) return DXGI_ERROR_INVALID_CALL;
+    if (attributes && attributes->lpSecurityDescriptor) return E_NOTIMPL;
+    if (name) return E_NOTIMPL;
+    if (FAILED(IUnknown_QueryInterface(resource->outer_unknown, &IID_ID3D11Texture2D, (void **)&texture)))
+        return E_NOTIMPL;
+    ID3D11Texture2D_GetDesc(texture, &desc);
+    ID3D11Texture2D_Release(texture);
+    TRACE("desc %ux%u fmt %#x mips %u array %u samples %u/%u usage %#x bind %#x cpu %#x misc %#x.\n",
+            desc.Width, desc.Height, desc.Format, desc.MipLevels, desc.ArraySize, desc.SampleDesc.Count,
+            desc.SampleDesc.Quality, desc.Usage, desc.BindFlags, desc.CPUAccessFlags, desc.MiscFlags);
+    if (!(desc.MiscFlags & D3D11_RESOURCE_MISC_SHARED_NTHANDLE)) return DXGI_ERROR_INVALID_CALL;
+    if (desc.MipLevels != 1 || desc.ArraySize != 1 || desc.SampleDesc.Count != 1
+            || desc.SampleDesc.Quality || desc.Usage != D3D11_USAGE_DEFAULT || desc.CPUAccessFlags)
+        return E_NOTIMPL;
+    shared_desc.width = desc.Width;
+    shared_desc.height = desc.Height;
+    shared_desc.format = desc.Format;
+    shared_desc.bind_flags = desc.BindFlags;
+    shared_desc.misc_flags = desc.MiscFlags;
+    InitializeObjectAttributes(&attr, NULL, attributes && attributes->bInheritHandle ? OBJ_INHERIT : 0,
+            NULL, attributes ? attributes->lpSecurityDescriptor : NULL);
+
+    wined3d_mutex_lock();
+    if (SUCCEEDED(hr = wined3d_resource_get_shared_resource(resource->wined3d_resource, &shared_desc, &local)))
+    {
+        status = NtGdiDdDDIShareObjects(1, &local, &attr, access, handle);
+        if (status) WARN("NtGdiDdDDIShareObjects failed, status %#lx.\n", status);
+        if (status == STATUS_ACCESS_DENIED) hr = E_ACCESSDENIED;
+        else if (status == STATUS_NO_MEMORY || status == STATUS_INSUFFICIENT_RESOURCES) hr = E_OUTOFMEMORY;
+        else if (status) hr = DXGI_ERROR_INVALID_CALL;
+    }
+    else WARN("wined3d_resource_get_shared_resource failed, hr %#lx.\n", hr);
+    wined3d_mutex_unlock();
+    return hr;
 }
 
 static const struct IDXGIResource1Vtbl dxgi_resource_vtbl =

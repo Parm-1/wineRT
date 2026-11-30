@@ -18,6 +18,8 @@
  */
 
 #include "d3d11_private.h"
+#include "winternl.h"
+#include "wine/shared_texture.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(d3d11);
 
@@ -5270,9 +5272,40 @@ fail:
 static HRESULT STDMETHODCALLTYPE d3d11_device_OpenSharedResource1(ID3D11Device5 *iface, HANDLE handle,
         REFIID iid, void **resource)
 {
-    FIXME("iface %p, handle %p, iid %s, resource %p stub!\n", iface, handle, debugstr_guid(iid), resource);
+    struct d3d_device *device = impl_from_ID3D11Device5(iface);
+    struct wine_shared_texture_desc shared_desc;
+    struct d3d_texture2d *texture;
+    D3D11_TEXTURE2D_DESC desc = {0};
+    HANDLE retained;
+    HRESULT hr;
 
-    return E_NOTIMPL;
+    TRACE("iface %p, handle %p, iid %s, resource %p.\n", iface, handle, debugstr_guid(iid), resource);
+    if (!resource) return E_INVALIDARG;
+    *resource = NULL;
+    if (!iid) return E_INVALIDARG;
+    if (!DuplicateHandle(GetCurrentProcess(), handle, GetCurrentProcess(), &retained, 0, FALSE,
+            DUPLICATE_SAME_ACCESS))
+    {
+        DWORD error = GetLastError();
+        return error == ERROR_INVALID_HANDLE ? E_INVALIDARG : HRESULT_FROM_WIN32(error);
+    }
+    if (FAILED(hr = wined3d_shared_texture_get_desc(retained, &shared_desc))) goto done;
+    desc.Width = shared_desc.width;
+    desc.Height = shared_desc.height;
+    desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
+    desc.Format = shared_desc.format;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = shared_desc.bind_flags;
+    desc.MiscFlags = shared_desc.misc_flags;
+    if (FAILED(hr = d3d_texture2d_create(device, &desc, NULL, NULL, &texture))) goto done;
+    wined3d_mutex_lock();
+    hr = wined3d_resource_open_shared(wined3d_texture_get_resource(texture->wined3d_texture), retained);
+    wined3d_mutex_unlock();
+    if (SUCCEEDED(hr)) hr = ID3D11Texture2D_QueryInterface(&texture->ID3D11Texture2D_iface, iid, resource);
+    ID3D11Texture2D_Release(&texture->ID3D11Texture2D_iface);
+done:
+    CloseHandle(retained);
+    return hr;
 }
 
 static HRESULT STDMETHODCALLTYPE d3d11_device_OpenSharedResourceByName(ID3D11Device5 *iface, const WCHAR *name,
