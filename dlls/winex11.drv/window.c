@@ -2500,24 +2500,34 @@ static void park_composition_window( struct x11drv_client_surface *surface )
     XReparentWindow( gdi_display, surface->window, get_dummy_parent(), 0, 0 );
 }
 
+struct composition_tree_query
+{
+    Window window;
+    BOOL bad_window;
+};
+
 static int query_composition_window_error( Display *display, XErrorEvent *event, void *arg )
 {
-    if (event->error_code == BadWindow) *(BOOL *)arg = TRUE;
-    return TRUE;
+    struct composition_tree_query *query = arg;
+
+    if (event->request_code != X_QueryTree || event->resourceid != query->window ||
+        event->error_code != BadWindow) return FALSE;
+    return query->bad_window = TRUE;
 }
 
 /* XQueryTree returns children in bottom-to-top order. */
 static BOOL query_composition_children( Window window, Window **children, unsigned int *count, BOOL *destroyed )
 {
+    struct composition_tree_query query = {.window = window};
     Window root, parent;
     BOOL ret;
 
     *children = NULL;
     *count = 0;
-    *destroyed = FALSE;
-    X11DRV_expect_error( gdi_display, query_composition_window_error, destroyed );
+    X11DRV_expect_error( gdi_display, query_composition_window_error, &query );
     ret = XQueryTree( gdi_display, window, &root, &parent, children, count );
-    if (X11DRV_check_error()) ret = FALSE;
+    X11DRV_check_error();
+    *destroyed = !ret && query.bad_window;
     return ret;
 }
 
@@ -2558,19 +2568,11 @@ static void forget_destroyed_composition_parent( struct x11drv_win_data *data )
 
 static void restore_composition_order( struct x11drv_win_data *data, Window *previous, unsigned int count )
 {
-    unsigned int child_count, i, j, kept = 0;
-    Window *children;
-    BOOL destroyed;
+    unsigned int i, attempt;
 
-    if (!query_composition_children( data->whole_window, &children, &child_count, &destroyed ))
-    {
-        XFree( children );
-        if (destroyed) forget_destroyed_composition_parent( data );
-        return;
-    }
-
-    /* Restore the previous relative order using only siblings that still
-     * belong to this parent. A concurrent insertion has no saved position. */
+    /* Restore saved siblings in top-to-bottom order. Retry a failed native
+     * restack with freshly queried survivors. The group stays dirty if a
+     * concurrent native change defeats both attempts. */
     for (i = 0; i < count / 2; ++i)
     {
         Window window = previous[i];
@@ -2578,24 +2580,38 @@ static void restore_composition_order( struct x11drv_win_data *data, Window *pre
         previous[i] = previous[count - i - 1];
         previous[count - i - 1] = window;
     }
-    for (i = 0; i < count; ++i)
+    for (attempt = 0; ; ++attempt)
     {
-        for (j = 0; j < child_count; ++j)
-            if (previous[i] == children[j]) break;
-        if (j != child_count) previous[kept++] = previous[i];
-    }
-    XFree( children );
-    if (kept > 1)
-    {
-        X11DRV_expect_error( gdi_display, client_window_error_handler, NULL );
-        XRestackWindows( gdi_display, previous, kept );
-        XSync( gdi_display, False );
-        if (X11DRV_check_error())
+        unsigned int child_count, j, kept = 0;
+        Window *children;
+        BOOL destroyed;
+
+        if (!query_composition_children( data->whole_window, &children, &child_count, &destroyed ))
         {
-            query_composition_children( data->whole_window, &children, &child_count, &destroyed );
             XFree( children );
             if (destroyed) forget_destroyed_composition_parent( data );
+            return;
         }
+        if (attempt == 2)
+        {
+            XFree( children );
+            return;
+        }
+
+        for (i = 0; i < count; ++i)
+        {
+            for (j = 0; j < child_count; ++j)
+                if (previous[i] == children[j]) break;
+            if (j != child_count) previous[kept++] = previous[i];
+        }
+        XFree( children );
+        count = kept;
+        if (count < 2) return;
+
+        X11DRV_expect_error( gdi_display, client_window_error_handler, NULL );
+        XRestackWindows( gdi_display, previous, count );
+        XSync( gdi_display, False );
+        if (!X11DRV_check_error()) return;
     }
 }
 
