@@ -51,6 +51,11 @@ HRESULT async_operation_storage_folder_create( IUnknown *invoker, IUnknown *para
         IAsyncOperation_StorageFolder **out );
 HRESULT async_operation_storage_file_create( IUnknown *invoker, IUnknown *param, async_operation_callback callback,
         IAsyncOperation_StorageFile **out );
+typedef HRESULT (*picker_commit_callback)( const PROPVARIANT *selection, PROPVARIANT *file );
+HRESULT async_operation_picker_create( IUnknown *param, async_operation_callback callback, HANDLE cancel,
+        picker_commit_callback commit, IAsyncOperation_StorageFile **out );
+struct picker_dialog_request;
+HRESULT picker_operation_create( const struct picker_dialog_request *request, IAsyncOperation_StorageFile **out );
 HRESULT async_operation_input_stream_create( IUnknown *invoker, IUnknown *param, async_operation_callback callback,
         IAsyncOperation_IInputStream **out );
 HRESULT async_operation_file_read_create( IUnknown *invoker, IUnknown *param, async_operation_callback callback,
@@ -71,6 +76,7 @@ HRESULT storage_buffer_create( UINT32 capacity, IBuffer **out );
 
 extern IActivationFactory *storage_folder_activation_factory;
 extern IActivationFactory *storage_file_activation_factory;
+extern IActivationFactory *file_save_picker_activation_factory;
 extern IActivationFactory *file_io_activation_factory;
 extern IActivationFactory *random_access_stream_reference_factory;
 extern IActivationFactory *memory_stream_activation_factory;

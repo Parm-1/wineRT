@@ -19,6 +19,8 @@
 
 #include "initguid.h"
 #include "private.h"
+#include "picker_private.h"
+#include "knownfolders.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(storage);
 
@@ -51,6 +53,9 @@ HRESULT WINAPI DllGetActivationFactory( HSTRING classid, IActivationFactory **fa
 
     if (!wcscmp( buffer, RuntimeClass_Windows_Storage_FileIO ))
         IActivationFactory_QueryInterface( file_io_activation_factory, &IID_IActivationFactory, (void **)factory );
+
+    if (!wcscmp( buffer, RuntimeClass_Windows_Storage_Pickers_FileSavePicker ))
+        IActivationFactory_QueryInterface( file_save_picker_activation_factory, &IID_IActivationFactory, (void **)factory );
 
     if (*factory) return S_OK;
     return CLASS_E_CLASSNOTAVAILABLE;

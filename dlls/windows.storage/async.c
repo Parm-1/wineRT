@@ -40,6 +40,9 @@ struct async_info
     async_operation_callback callback;
     TP_WORK *async_run_work;
     HANDLE cancel_event;
+    HANDLE picker_cancel;
+    picker_commit_callback picker_commit;
+    BOOL picker_committing;
     IUnknown *invoker;
     IUnknown *param;
 
@@ -101,6 +104,7 @@ static ULONG WINAPI async_impl_Release( IAsyncInfoImpl *iface )
         if (impl->handler && impl->handler != HANDLER_NOT_SET) IAsyncOperationCompletedHandlerImpl_Release( impl->handler );
         if (impl->param) IUnknown_Release( impl->param );
         if (impl->invoker) IUnknown_Release( impl->invoker );
+        if (impl->picker_cancel) CloseHandle( impl->picker_cancel );
         PropVariantClear( &impl->result );
         impl->cs.DebugInfo->Spare[0] = 0;
         DeleteCriticalSection( &impl->cs );
@@ -166,7 +170,8 @@ static HRESULT WINAPI async_impl_get_Result( IAsyncInfoImpl *iface, PROPVARIANT 
     TRACE( "iface %p, result %p.\n", iface, result );
 
     EnterCriticalSection( &impl->cs );
-    if (impl->status == Completed || impl->status == Error)
+    if (impl->picker_cancel && impl->status == Canceled) hr = impl->hr;
+    else if (impl->status == Completed || impl->status == Error)
     {
         PropVariantCopy( result, &impl->result );
         hr = impl->hr;
@@ -186,6 +191,7 @@ static BOOL async_info_complete( struct async_info *impl, BOOL called_async )
     AsyncStatus status;
     HRESULT hr;
 
+    if (impl->picker_cancel && !called_async) return FALSE;
     hr = impl->callback( impl->invoker, impl->param, &result, called_async );
     if (!called_async && hr == STATUS_PENDING) return FALSE;
 
@@ -199,8 +205,24 @@ static BOOL async_info_complete( struct async_info *impl, BOOL called_async )
         work = impl->async_run_work;
         impl->async_run_work = NULL;
     }
+    if (impl->picker_cancel && WaitForSingleObject( impl->picker_cancel, 0 ) == WAIT_OBJECT_0)
+    {
+        impl->status = Canceled;
+        impl->hr = E_ABORT;
+    }
     if (impl->status == Started)
     {
+        if (impl->picker_commit && SUCCEEDED(hr))
+        {
+            PROPVARIANT file = {0};
+            /* Cancellation no longer wins once the selected path can be created. */
+            impl->picker_committing = TRUE;
+            LeaveCriticalSection( &impl->cs );
+            hr = impl->picker_commit( &result, &file );
+            PropVariantClear( &result );
+            result = file;
+            EnterCriticalSection( &impl->cs );
+        }
         impl->status = FAILED(hr) ? Error : Completed;
         impl->result = result;
         PropVariantInit( &result );
@@ -311,8 +333,16 @@ static HRESULT WINAPI async_info_Cancel( IAsyncInfo *iface )
     if (impl->status == Closed) hr = E_ILLEGAL_METHOD_CALL;
     else if (impl->status == Started)
     {
-        impl->status = Canceled;
-        if (impl->cancel_event) SetEvent( impl->cancel_event );
+        if (impl->picker_cancel)
+        {
+            if (!impl->picker_committing && !SetEvent( impl->picker_cancel ))
+                hr = HRESULT_FROM_WIN32( GetLastError() );
+        }
+        else
+        {
+            impl->status = Canceled;
+            if (impl->cancel_event) SetEvent( impl->cancel_event );
+        }
     }
     LeaveCriticalSection( &impl->cs );
 
@@ -749,8 +779,10 @@ static HRESULT object_async_get_results( struct object_async *impl, REFIID iid, 
     if (!out) return E_POINTER;
     *out = NULL;
     if (SUCCEEDED(hr = IAsyncInfoImpl_get_Result( impl->inner, &result )))
-        hr = result.vt == VT_UNKNOWN && result.punkVal ? IUnknown_QueryInterface( result.punkVal, iid, out )
-                                                       : E_UNEXPECTED;
+    {
+        if (result.vt == VT_UNKNOWN && result.punkVal) hr = IUnknown_QueryInterface( result.punkVal, iid, out );
+        else if (result.vt != VT_EMPTY || !impl_from_IAsyncInfoImpl( impl->inner )->picker_cancel) hr = E_UNEXPECTED;
+    }
     PropVariantClear( &result );
     return hr;
 }
@@ -971,6 +1003,42 @@ DEFINE_OBJECT_ASYNC( async_operation_storage_folder, IAsyncOperation_StorageFold
 DEFINE_OBJECT_ASYNC( async_operation_storage_file, IAsyncOperation_StorageFile,
         IAsyncOperationCompletedHandler_StorageFile, IStorageFile,
         L"Windows.Foundation.IAsyncOperation`1<Windows.Storage.StorageFile>", )
+
+HRESULT async_operation_picker_create( IUnknown *param, async_operation_callback callback, HANDLE cancel,
+        picker_commit_callback commit, IAsyncOperation_StorageFile **out )
+{
+    struct async_operation_storage_file *impl;
+    struct async_info *inner;
+    HANDLE event;
+    HRESULT hr;
+
+    if (!out) return E_POINTER;
+    *out = NULL;
+    if (!param || !callback || !cancel || !commit) return E_INVALIDARG;
+    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
+    if (!DuplicateHandle( GetCurrentProcess(), cancel, GetCurrentProcess(), &event, 0, FALSE, DUPLICATE_SAME_ACCESS ))
+    {
+        hr = HRESULT_FROM_WIN32( GetLastError() );
+        free( impl );
+        return hr;
+    }
+
+    impl->iface.lpVtbl = &async_operation_storage_file_vtbl;
+    impl->async.ref = 1;
+    hr = async_info_create( NULL, param, callback, (IInspectable *)&impl->iface, NULL, NULL, &impl->async.inner );
+    if (FAILED(hr))
+    {
+        CloseHandle( event );
+        free( impl );
+        return hr;
+    }
+    inner = impl_from_IAsyncInfoImpl( impl->async.inner );
+    inner->picker_cancel = event;
+    inner->picker_commit = commit;
+    if (FAILED(hr = IAsyncInfoImpl_Start( impl->async.inner ))) async_operation_storage_file_Release( &impl->iface );
+    else *out = &impl->iface;
+    return hr;
+}
 
 DEFINE_OBJECT_ASYNC( async_operation_input_stream, IAsyncOperation_IInputStream,
         IAsyncOperationCompletedHandler_IInputStream, IInputStream,
