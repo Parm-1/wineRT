@@ -454,7 +454,8 @@ static inline BOOL wine_package_validate_extension( const struct wine_package_da
 static inline BOOL wine_package_read_manifest_trailer( const struct wine_package_data *data,
                                                       struct wine_package_manifest_trailer *trailer )
 {
-    if ((data->format != WINE_PACKAGE_DATA_VERSION && data->format != WINE_PACKAGE_DATA_VERSION_3) ||
+    if ((data->format != WINE_PACKAGE_DATA_VERSION && data->format != WINE_PACKAGE_DATA_VERSION_3 &&
+         data->format != WINE_PACKAGE_DATA_VERSION_4) ||
         data->size < offsetof(struct wine_package_data, applications) + sizeof(*trailer)) return FALSE;
     memcpy( trailer, (const BYTE *)data + data->size - sizeof(*trailer), sizeof(*trailer) );
     return trailer->tag == WINE_PACKAGE_MANIFEST_TRAILER_TAG && trailer->end == WINE_PACKAGE_MANIFEST_TRAILER_END;
@@ -489,16 +490,19 @@ static inline BOOL wine_package_validate_manifest_trailer( const struct wine_pac
                                                           const struct wine_package_dependency *dependencies,
                                                           UINT32 dependency_count )
 {
+    const struct wine_package_extension *extension;
     struct wine_package_manifest_trailer trailer;
+    BOOL has_trailer;
     SIZE_T offset, limit, end;
     UINT32 i;
 
-    if (!wine_package_read_manifest_trailer( data, &trailer )) return TRUE;
+    has_trailer = wine_package_read_manifest_trailer( data, &trailer );
+    if (!has_trailer && data->format != WINE_PACKAGE_DATA_VERSION_4) return TRUE;
     offset = wine_package_strings_start( data );
-    limit = trailer.offset;
-    end = data->size - sizeof(trailer);
-    if (trailer.version != WINE_PACKAGE_MANIFEST_TRAILER_VERSION || !offset ||
-        limit % sizeof(WCHAR) || end % sizeof(WCHAR) || limit <= offset || limit >= end ||
+    limit = has_trailer ? trailer.offset : data->size;
+    end = has_trailer ? data->size - sizeof(trailer) : data->size;
+    if (!offset || limit % sizeof(WCHAR) || end % sizeof(WCHAR) || limit <= offset ||
+        (has_trailer && (trailer.version != WINE_PACKAGE_MANIFEST_TRAILER_VERSION || limit >= end)) ||
         !wine_package_read_packed_string( data, data->name, limit, &offset ) ||
         !wine_package_read_packed_string( data, data->publisher, limit, &offset ) ||
         !wine_package_read_packed_string( data, data->publisher_id, limit, &offset ) ||
@@ -511,6 +515,18 @@ static inline BOOL wine_package_validate_manifest_trailer( const struct wine_pac
     for (i = 0; i < dependency_count; ++i)
         if (!wine_package_read_packed_string( data, dependencies[i].name, limit, &offset ) ||
             !wine_package_read_packed_string( data, dependencies[i].publisher, limit, &offset )) return FALSE;
+    if (data->format == WINE_PACKAGE_DATA_VERSION_4)
+    {
+        if (!(extension = wine_package_extension( data )) ||
+            !wine_package_read_packed_string( data, extension->executable, limit, &offset ) ||
+            (extension->arguments &&
+             !wine_package_read_packed_string( data, extension->arguments, limit, &offset )) ||
+            (extension->server_display_name &&
+             !wine_package_read_packed_string( data, extension->server_display_name, limit, &offset )) ||
+            (extension->class_display_name &&
+             !wine_package_read_packed_string( data, extension->class_display_name, limit, &offset ))) return FALSE;
+    }
+    if (!has_trailer) return offset == limit;
     return wine_package_read_packed_string( data, trailer.offset, end, &offset ) && offset == end &&
            wine_package_valid_manifest_filename( (const WCHAR *)((const BYTE *)data + limit) );
 }
