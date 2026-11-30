@@ -725,6 +725,11 @@ static NTSTATUS submit_loose_package_plan( HKEY user, unsigned int operation, co
     return status;
 }
 
+static int compare_loose_member_paths( const WCHAR *left, const WCHAR *right, data_size_t bytes )
+{
+    return RtlCompareUnicodeStrings( left, bytes / sizeof(WCHAR), right, bytes / sizeof(WCHAR), TRUE );
+}
+
 HRESULT register_loose_package_receipt_locked( HKEY user, const struct wine_package_data *data, HANDLE directory )
 {
     struct package_plan plan = {.max_entries = APPX_FILE_PLAN_MAX_ENTRIES,
@@ -749,7 +754,7 @@ HRESULT register_loose_package_receipt_locked( HKEY user, const struct wine_pack
     if (status == STATUS_OBJECT_NAME_NOT_FOUND || status == STATUS_DUPLICATE_NAME)
         return HRESULT_FROM_WIN32( ERROR_INSTALL_RESOLVE_DEPENDENCY_FAILED );
     if (status) return HRESULT_FROM_WIN32( RtlNtStatusToDosError( status ) );
-    appx_loose_collect_members( data, &members );
+    appx_loose_collect_members( data, &members, compare_loose_member_paths );
     if (FAILED(hr = collect_package_plan( data, directory, PACKAGE_FILE_ACL_ADD, &plan ))) goto done;
     if ((status = write_package_plan( &plan, &buffer ))) goto failed;
     for (i = 0; i < members.member_count; ++i)

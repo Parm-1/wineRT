@@ -39,6 +39,8 @@ Administrative queries across all users remain unavailable.
 Removing one of these development packages retires its registration.
 Wine leaves the caller's layout, its ACLs, and LocalState in place.
 Processes already running retain the package graph selected at startup.
+Ordinary child processes started without a separate activation use the
+parent's credentials and have no V5 package identity.
 
 ## RFC 3161 timestamp verification repair
 

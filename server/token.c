@@ -854,6 +854,13 @@ int token_has_package( struct token *token )
     return !!token->package;
 }
 
+static void clear_token_package( struct token *token )
+{
+    release_package( token->package );
+    token->package = NULL;
+    allocate_luid( &token->modified_id );
+}
+
 /* Apply the image's association to a new process token. Ordinary token
  * duplication retains the immutable package snapshot and does not call this. */
 int token_filter_package( struct token *token, const struct security_descriptor *sd )
@@ -900,9 +907,7 @@ int token_filter_package( struct token *token, const struct security_descriptor 
             if (status == CONDITION_SUCCESS && result == CONDITION_TRUE) return 1;
         }
     }
-    release_package( token->package );
-    token->package = NULL;
-    allocate_luid( &token->modified_id );
+    clear_token_package( token );
     return 1;
 }
 
@@ -1072,6 +1077,15 @@ done:
 bool token_is_loose_package( const struct token *token )
 {
     return token && token->package && token->package->checked_loose;
+}
+
+void strip_inherited_loose_package( struct token *token )
+{
+    if (!token_is_loose_package( token )) return;
+    /* The duplicate carries credentials only. Startup authorization belongs
+     * to an explicit launch token and token_duplicate does not copy it. */
+    assert( !token->launch_root && !token->launch_image && !token->launch_generation );
+    clear_token_package( token );
 }
 
 bool token_has_reserved_legacy_package( const struct token *token )

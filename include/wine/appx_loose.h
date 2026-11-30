@@ -57,15 +57,17 @@ struct appx_loose_members
     struct appx_loose_selector selectors[APPX_LOOSE_MAX_MEMBERS];
 };
 
-/* Both sides derive the order from the validated record. Keep separate
- * logical routes even when two selectors name the same literal path. */
+/* Both sides use the upcase table from the invariant Wine NLS data. Keep
+ * separate logical routes when Windows compares two member paths equal. */
 static inline void appx_loose_collect_members( const struct wine_package_data *data,
-                                               struct appx_loose_members *members )
+                                               struct appx_loose_members *members,
+                                               int (*compare)(const WCHAR *, const WCHAR *, data_size_t) )
 {
     struct wine_package_extension com = {0};
     unsigned int i, j, offset;
     BOOL has_com = wine_package_get_com_extension( data, &com );
     const WCHAR *path, *existing;
+    data_size_t length;
 
     members->member_count = 0;
     members->selector_count = data->application_count + has_com;
@@ -78,12 +80,12 @@ static inline void appx_loose_collect_members( const struct wine_package_data *d
             selector = (struct appx_loose_selector){APPX_LOOSE_COM, com.application_index, 0, 0, com.clsid};
         offset = is_com ? com.executable : data->applications[i].executable;
         path = wine_package_string( data, offset );
+        length = wine_package_strlen( path ) * sizeof(WCHAR);
         for (j = 0; j < members->member_count; ++j)
         {
             existing = wine_package_string( data, members->paths[j] );
-            for (; *path && *path == *existing; ++path, ++existing) {}
-            if (*path == *existing) break;
-            path = wine_package_string( data, offset );
+            if (wine_package_strlen( existing ) * sizeof(WCHAR) == length && !compare( path, existing, length ))
+                break;
         }
         if (j == members->member_count) members->paths[members->member_count++] = offset;
         selector.member = j;
