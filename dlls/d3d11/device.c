@@ -19,6 +19,7 @@
 
 #include "d3d11_private.h"
 #include "winternl.h"
+#include "wine/d3d11_guard.h"
 #include "wine/shared_texture.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(d3d11);
@@ -1426,6 +1427,10 @@ static void STDMETHODCALLTYPE d3d11_device_context_ClearRenderTargetView(ID3D11D
     struct d3d11_device_context *context = impl_from_ID3D11DeviceContext4(iface);
     struct d3d_rendertarget_view *view = unsafe_impl_from_ID3D11RenderTargetView(render_target_view);
     const struct wined3d_color color = {color_rgba[0], color_rgba[1], color_rgba[2], color_rgba[3]};
+    ID3D11Resource *resource;
+    const RECT *clear_rect = NULL;
+    RECT guard_rect;
+    UINT size = sizeof(guard_rect);
     HRESULT hr;
 
     TRACE("iface %p, render_target_view %p, color_rgba %s.\n",
@@ -1434,7 +1439,18 @@ static void STDMETHODCALLTYPE d3d11_device_context_ClearRenderTargetView(ID3D11D
     if (!view)
         return;
 
-    if (FAILED(hr = wined3d_device_context_clear_rendertarget_view(context->wined3d_context, view->wined3d_view, NULL,
+    ID3D11RenderTargetView_GetResource(render_target_view, &resource);
+    hr = ID3D11Resource_GetPrivateData(resource, &d3d11_guard_rect_key, &size, &guard_rect);
+    ID3D11Resource_Release(resource);
+    if (SUCCEEDED(hr) && size == sizeof(guard_rect))
+    {
+        if (IsRectEmpty(&guard_rect))
+            return;
+        clear_rect = &guard_rect;
+    }
+
+    if (FAILED(hr = wined3d_device_context_clear_rendertarget_view(context->wined3d_context, view->wined3d_view,
+            clear_rect,
             WINED3DCLEAR_TARGET, &color, 0.0f, 0)))
         ERR("Failed to clear view, hr %#lx.\n", hr);
 }
@@ -5639,19 +5655,39 @@ static HRESULT STDMETHODCALLTYPE d3d11_partner_device3_CreateGuardableTexture2D(
 static void STDMETHODCALLTYPE d3d11_partner_device3_SetGuardRect(struct d3d11_partner_device3_iface *iface,
         ID3D11Texture2D *texture, RECT rect)
 {
-    FIXME("iface %p, texture %p, rect %s stub!\n", iface, texture, wine_dbgstr_rect(&rect));
+    HRESULT hr;
+
+    TRACE("iface %p, texture %p, rect %s.\n", iface, texture, wine_dbgstr_rect(&rect));
+
+    if (!texture)
+        return;
+
+    if (FAILED(hr = ID3D11Texture2D_SetPrivateData(texture, &d3d11_guard_rect_key, sizeof(rect), &rect)))
+        WARN("Failed to store guard rectangle, hr %#lx.\n", hr);
 }
 
 static void STDMETHODCALLTYPE d3d11_partner_device3_SetEmptyGuardRect(
         struct d3d11_partner_device3_iface *iface, ID3D11Texture2D *texture)
 {
-    FIXME("iface %p, texture %p stub!\n", iface, texture);
+    RECT rect = {0};
+
+    TRACE("iface %p, texture %p.\n", iface, texture);
+
+    d3d11_partner_device3_SetGuardRect(iface, texture, rect);
 }
 
 static void STDMETHODCALLTYPE d3d11_partner_device3_SetUnguarded(
         struct d3d11_partner_device3_iface *iface, ID3D11Texture2D *texture)
 {
-    FIXME("iface %p, texture %p stub!\n", iface, texture);
+    HRESULT hr;
+
+    TRACE("iface %p, texture %p.\n", iface, texture);
+
+    if (!texture)
+        return;
+
+    if (FAILED(hr = ID3D11Texture2D_SetPrivateData(texture, &d3d11_guard_rect_key, 0, NULL)))
+        WARN("Failed to remove guard rectangle, hr %#lx.\n", hr);
 }
 
 static HRESULT STDMETHODCALLTYPE d3d11_partner_device3_OfferResourcesInternal(
