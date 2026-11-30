@@ -755,7 +755,10 @@ struct d2d_factory
 {
     ID2D1Factory7 ID2D1Factory7_iface;
     ID2D1Multithread ID2D1Multithread_iface;
+    /* The unknown private slots are only ABI-qualified for x86-64. */
+#ifdef __x86_64__
     IUnknown ID2D1PrivateFactory_iface;
+#endif
     LONG refcount;
 
     ID3D10Device1 *device;
