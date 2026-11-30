@@ -16,6 +16,7 @@ import stat
 import subprocess
 import sys
 import time
+from urllib.parse import quote
 import uuid
 
 UNIT = "wine-w4am-managed.service"
@@ -271,9 +272,10 @@ def wine_env(generation, desktop):
     return env
 
 
-def run_wine(generation, env, args, *, readback=False):
+def run_wine(generation, env, args, *, readback=False, timeout=None):
     return subprocess.run([generation / "runtime/bin/wine", *args], cwd=generation,
-                          env=env, check=True, stdout=subprocess.PIPE if readback else None).stdout
+                          env=env, check=True, timeout=timeout,
+                          stdout=subprocess.PIPE if readback else None).stdout
 
 
 def verify_profile(generation):
@@ -794,7 +796,43 @@ def clone_profile(predecessor, stage):
         raise ManagedError("Retained profile changed during the copy")
 
 
-def prepare(root, raw, release, count):
+def loose_setup_request(args):
+    if not 2 <= len(args) <= 9:
+        raise ManagedError("--setup-loose requires LAYOUT and one to eight ordered manifests")
+    layout = Path(args[0])
+    manifests = tuple(args[1:])
+    if (not layout.is_absolute() or len(set(manifests)) != len(manifests)
+            or any(not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9._-]*/AppxManifest\.xml", path)
+                   for path in manifests)):
+        raise ManagedError("Expected an absolute layout and distinct DIRECTORY/AppxManifest.xml paths")
+    return layout, manifests
+
+
+def register_loose_layout(generation, count, setup):
+    layout, manifests = setup
+    uid = os.getuid()
+    require_directory(layout, uid, private=True)
+    expected = inventory(layout, uid=uid)
+    if (any(entry[0] == "link" for entry in expected.values())
+            or any(expected.get(path, [None])[0] != "file" for path in manifests)):
+        raise ManagedError("Loose layout contains links or is missing a requested manifest")
+
+    target = generation / "prefix/drive_c/w4am-layout"
+    shutil.copytree(layout, target, symlinks=True)
+    require_directory(target, uid, private=True)
+    if inventory(target, uid=uid) != expected:
+        raise ManagedError("Loose layout changed during staging")
+    env = wine_env(generation, {})
+    try:
+        for path in manifests:
+            uri = "file:///C:/w4am-layout/" + quote(path)
+            run_wine(generation, env, ("w4amregister.exe", "register", uri), timeout=45)
+    finally:
+        drain(generation / "runtime", generation / "prefix", env, count)
+    verify_profile(generation)
+
+
+def prepare(root, raw, release, count, *, setup=None):
     verify_runtime(INSTALLED, release, 0, installed=True)
     generation = root / f"generation-{uuid.uuid4().hex}"
     pending = root / "preparing-v1"
@@ -812,6 +850,8 @@ def prepare(root, raw, release, count):
         if installed_release()[0] != raw:
             raise ManagedError("Installed release changed during staging; retry after packaging is complete")
         prepare_profile(generation, count)
+        if setup is not None:
+            register_loose_layout(generation, count, setup)
         verify_runtime(INSTALLED, release, 0, installed=True)
         if installed_release()[0] != raw:
             raise ManagedError("Installed release changed during preparation; retry after packaging is complete")
@@ -1064,7 +1104,15 @@ def service(data, desktop, args):
         root.mkdir(mode=0o700)
     require_directory(root, os.getuid(), private=True)
     sync_directory(data)
+    setup = loose_setup_request(args[1:]) if args[:1] == ["--setup-loose"] else None
+    if setup is not None and os.path.lexists(root / "route.json"):
+        raise ManagedError("Loose setup requires a fresh managed profile")
     generation = select_generation(root, raw, release, count)
+    if setup is not None:
+        if generation is not None:
+            raise ManagedError("Loose setup requires a fresh managed profile")
+        prepare(root, raw, release, count, setup=setup)
+        return
     if generation is None:
         generation = prepare(root, raw, release, count)
     env = wine_env(generation, desktop)
@@ -1105,10 +1153,14 @@ def launch(args):
                "--property=TasksAccounting=yes", "--property=Restart=no",
                "--property=Delegate=no", "--property=UMask=0077",
                "--property=StandardInput=null",
-               "--property=StandardOutput=journal", "--property=StandardError=journal",
+               "--property=StandardOutput=journal", "--property=StandardError=journal"]
+    if args[:1] == ["--setup-loose"]:
+        # WinRT status/cancellation and Wine shutdown can block in another process.
+        command.extend(("--property=RuntimeMaxSec=300s", "--property=TimeoutStopSec=10s"))
+    command.extend([
                "--property=UnsetEnvironment=LD_PRELOAD LD_AUDIT LD_LIBRARY_PATH",
                "--", str(Path(__file__).resolve()), "--service", str(data),
-               encode(desktop).decode(), *(args or ["winecfg.exe"])]
+               encode(desktop).decode(), *(args or ["winecfg.exe"])])
     result = subprocess.run(command, env=manager_env)
     if result.returncode:
         print(f"Managed launch could not complete. If a session is already open, close it normally. "
@@ -1125,14 +1177,17 @@ def main():
             return 0
         if args == ["--help"]:
             print(__doc__ + "\nUsage: wine-w4am-managed [WINDOWS_PROGRAM [ARG ...]]"
-                  "\n       wine-w4am-managed --app-id AUMID")
+                  "\n       wine-w4am-managed --app-id AUMID"
+                  "\n       wine-w4am-managed --setup-loose LAYOUT MANIFEST [MANIFEST ...]")
             return 0
         if args[:1] == ["--app-id"]:
             if len(args) != 2 or not args[1]:
                 raise ManagedError("--app-id requires exactly one nonempty AUMID")
             args = ["w4amactivate.exe", args[1]]
+        if args[:1] == ["--setup-loose"]:
+            loose_setup_request(args[1:])
         return launch(args)
-    except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.CalledProcessError) as error:
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError) as error:
         print(f"Managed Wine: {error}", file=sys.stderr)
         return 1
 
