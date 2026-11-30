@@ -1123,6 +1123,7 @@ SOURCES = \
 	wine/acl_normalize.h \
 	wine/afd.h \
 	wine/appmodel.h \
+	wine/appmodel_v5.h \
 	wine/appx_file_plan.h \
 	wine/appx_recovery.h \
 	wine/appxpackaging.h \

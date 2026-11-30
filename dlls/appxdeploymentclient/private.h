@@ -109,6 +109,8 @@ extern HRESULT package_manifest_read_deployment_stream( IStream *stream, WCHAR *
         HRESULT *extended_error );
 extern HRESULT package_manifest_read( const WCHAR *filename, WCHAR **full_name, struct wine_package_data **data,
                                       HRESULT *extended_error );
+extern HRESULT package_manifest_read_loose_extensions( const WCHAR *filename, WCHAR **full_name,
+                                                       struct wine_package_data **data, HRESULT *extended_error );
 enum deployment_kind
 {
     DEPLOYMENT_ADD,
