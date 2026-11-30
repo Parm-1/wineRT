@@ -1308,6 +1308,92 @@ static HRESULT analyze_linebreaks(IDWriteTextAnalysisSource *source, UINT32 posi
     return S_OK;
 }
 
+/* XAML uses this private analyzer face to select the content direction. */
+static const GUID IID_IDWritePrivateTextAnalyzer =
+    {0xb7e6163e, 0x7f46, 0x43b4, {0x84, 0xb3, 0xe4, 0xe6, 0x24, 0x9c, 0x36, 0x5e}};
+
+struct private_text_analyzer;
+struct private_text_analyzer_vtbl
+{
+    HRESULT (WINAPI *QueryInterface)(struct private_text_analyzer *iface, REFIID riid, void **obj);
+    ULONG (WINAPI *AddRef)(struct private_text_analyzer *iface);
+    ULONG (WINAPI *Release)(struct private_text_analyzer *iface);
+    HRESULT (WINAPI *GetContentReadingDirection)(struct private_text_analyzer *iface,
+            IDWriteTextAnalysisSource *source, UINT32 position, UINT32 length,
+            DWRITE_READING_DIRECTION *direction, BOOL *is_ambiguous);
+};
+
+struct private_text_analyzer
+{
+    const struct private_text_analyzer_vtbl *lpVtbl;
+};
+
+static HRESULT WINAPI private_analyzer_QueryInterface(struct private_text_analyzer *iface, REFIID riid, void **obj)
+{
+    return IDWriteTextAnalyzer2_QueryInterface(get_text_analyzer(), riid, obj);
+}
+
+static ULONG WINAPI private_analyzer_AddRef(struct private_text_analyzer *iface)
+{
+    return 2;
+}
+
+static ULONG WINAPI private_analyzer_Release(struct private_text_analyzer *iface)
+{
+    return 1;
+}
+
+static HRESULT WINAPI private_analyzer_GetContentReadingDirection(struct private_text_analyzer *iface,
+        IDWriteTextAnalysisSource *source, UINT32 position, UINT32 length,
+        DWRITE_READING_DIRECTION *direction, BOOL *is_ambiguous)
+{
+    UINT32 end = position + length, chunk, i;
+    const WCHAR *text;
+    WORD type;
+    HRESULT hr;
+
+    TRACE("%p, %p, %u, %u, %p, %p.\n", iface, source, position, length, direction, is_ambiguous);
+
+    if (!source || !direction || !is_ambiguous)
+        return E_INVALIDARG;
+    *direction = DWRITE_READING_DIRECTION_LEFT_TO_RIGHT;
+    *is_ambiguous = TRUE;
+
+    while (position < end)
+    {
+        if (FAILED(hr = IDWriteTextAnalysisSource_GetTextAtPosition(source, position, &text, &chunk)))
+            return hr;
+        if (!text || !chunk)
+            break;
+        chunk = min(chunk, end - position);
+        for (i = 0; i < chunk; ++i)
+        {
+            if (!GetStringTypeW(CT_CTYPE2, &text[i], 1, &type))
+                continue;
+            if (type == C2_LEFTTORIGHT || type == C2_RIGHTTOLEFT)
+            {
+                *direction = type == C2_RIGHTTOLEFT ? DWRITE_READING_DIRECTION_RIGHT_TO_LEFT
+                        : DWRITE_READING_DIRECTION_LEFT_TO_RIGHT;
+                *is_ambiguous = FALSE;
+                return S_OK;
+            }
+        }
+        position += chunk;
+    }
+
+    return S_OK;
+}
+
+static const struct private_text_analyzer_vtbl private_text_analyzer_vtbl =
+{
+    private_analyzer_QueryInterface,
+    private_analyzer_AddRef,
+    private_analyzer_Release,
+    private_analyzer_GetContentReadingDirection,
+};
+
+static struct private_text_analyzer private_text_analyzer = {&private_text_analyzer_vtbl};
+
 static HRESULT WINAPI dwritetextanalyzer_QueryInterface(IDWriteTextAnalyzer2 *iface, REFIID riid, void **obj)
 {
     TRACE("%s, %p.\n", debugstr_guid(riid), obj);
@@ -1318,6 +1404,12 @@ static HRESULT WINAPI dwritetextanalyzer_QueryInterface(IDWriteTextAnalyzer2 *if
         IsEqualIID(riid, &IID_IUnknown))
     {
         *obj = iface;
+        return S_OK;
+    }
+
+    if (IsEqualIID(riid, &IID_IDWritePrivateTextAnalyzer))
+    {
+        *obj = &private_text_analyzer;
         return S_OK;
     }
 

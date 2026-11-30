@@ -738,8 +738,14 @@ static HRESULT factory_get_system_collection(struct dwritefactory *factory,
         return E_INVALIDARG;
     }
 
+    EnterCriticalSection(&factory->cs);
     if (factory->system_collections[family_model])
-        return IDWriteFontCollection_QueryInterface(factory->system_collections[family_model], riid, out);
+    {
+        hr = IDWriteFontCollection_QueryInterface(factory->system_collections[family_model], riid, out);
+        LeaveCriticalSection(&factory->cs);
+        return hr;
+    }
+    LeaveCriticalSection(&factory->cs);
 
     if (FAILED(hr = get_system_fontcollection(&factory->IDWriteFactory7_iface, family_model, &collection)))
     {
@@ -747,11 +753,12 @@ static HRESULT factory_get_system_collection(struct dwritefactory *factory,
         return hr;
     }
 
-    if (InterlockedCompareExchangePointer((void **)&factory->system_collections[family_model], collection, NULL))
-        IDWriteFontCollection_Release(collection);
-
+    EnterCriticalSection(&factory->cs);
+    if (!factory->system_collections[family_model])
+        factory->system_collections[family_model] = collection;
     hr = IDWriteFontCollection_QueryInterface(factory->system_collections[family_model], riid, out);
-    IDWriteFontCollection_Release(factory->system_collections[family_model]);
+    LeaveCriticalSection(&factory->cs);
+    IDWriteFontCollection_Release(collection);
     return hr;
 }
 
@@ -2254,7 +2261,6 @@ void factory_detach_fontcollection(IDWriteFactory7 *iface, IDWriteFontCollection
     for (i = 0; i < ARRAY_SIZE(factory->system_collections); ++i)
         InterlockedCompareExchangePointer((void **)&factory->system_collections[i], NULL, collection);
     InterlockedCompareExchangePointer((void **)&factory->eudc_collection, NULL, collection);
-    IDWriteFactory7_Release(iface);
 }
 
 void factory_detach_gdiinterop(IDWriteFactory7 *iface, IDWriteGdiInterop1 *interop)
