@@ -395,6 +395,8 @@ static HRESULT resampler_process_output(struct resampler *impl, DMO_OUTPUT_DATA_
         return DMO_E_TYPE_NOT_SET;
 
     hr = resampler_process_frame(impl, &impl->current_frame, output);
+    if (hr == MF_E_BUFFERTOOSMALL)
+        return hr;
     if (!is_packed_pcm24(&impl->input_format) && !impl->current_frame.opaque)
         av_frame_move_ref(&impl->input_frame, &impl->current_frame);
     else
@@ -973,9 +975,9 @@ static HRESULT check_dmo_media_type(const DMO_MEDIA_TYPE *type, UINT *block_alig
     wfx = (WAVEFORMATEX *)type->pbFormat;
     if (!wfx->wBitsPerSample || !wfx->nAvgBytesPerSec || !wfx->nChannels || !wfx->nSamplesPerSec || !wfx->nBlockAlign)
         return DMO_E_INVALIDTYPE;
-    if (wfx->wBitsPerSample == 24 && IsEqualGUID(&type->subtype, &MFAudioFormat_PCM))
+    if (wfx->wBitsPerSample == 24)
     {
-        if (wfx->nBlockAlign != 3 * wfx->nChannels)
+        if (!IsEqualGUID(&type->subtype, &MFAudioFormat_PCM) || wfx->nBlockAlign != 3 * wfx->nChannels)
             return DMO_E_INVALIDTYPE;
         if (wfx->wFormatTag == WAVE_FORMAT_EXTENSIBLE)
         {
