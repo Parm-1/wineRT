@@ -1976,8 +1976,17 @@ DECL_HANDLER(set_process_info)
 
             if ((token = get_token_obj( current->process, req->token, TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY )))
             {
-                release_object( process->token );
-                process->token = token;
+                if (token_is_loose_package( token ))
+                {
+                    /* Checked entry identity requires the new_process image binding. */
+                    release_object( token );
+                    set_error( STATUS_ACCESS_DENIED );
+                }
+                else
+                {
+                    release_object( process->token );
+                    process->token = token;
+                }
             }
         }
         release_object( process );
