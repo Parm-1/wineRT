@@ -30,6 +30,7 @@ DEFINE_GUID(IID_IExportMessageSessionPrivate, 0xbbba0bd0, 0x9e1a, 0x4ce1, 0x82, 
 DEFINE_GUID(IID_IExportMessageSessionPrivate2, 0x84b02fd3, 0xb2e6, 0x4824, 0xba, 0x70, 0x2d, 0xb6, 0x5a, 0x64, 0x22, 0xfe);
 DEFINE_GUID(IID_IExportMessageSession, 0x4b2edab9, 0x129b, 0x4733, 0xbe, 0x15, 0x35, 0x68, 0x53, 0xd5, 0x5a, 0xce);
 DEFINE_GUID(IID_IMessageLoopExtensions, 0x50e345cc, 0xb3ef, 0x4d17, 0x89, 0x2d, 0xd4, 0xcf, 0xbf, 0xcc, 0x69, 0xfe);
+DEFINE_GUID(IID_IMessageConversationHost, 0x6dfae6da, 0x7941, 0x4c1e, 0xa5, 0x65, 0xc1, 0x81, 0x61, 0xb3, 0x00, 0x18);
 DEFINE_GUID(IID_IUIExportDispatcherQueueInterop, 0x8dfddcea, 0x6bfd, 0x4323, 0x83, 0x2b, 0x17, 0x58, 0x1d, 0x16, 0xac, 0x52);
 DEFINE_GUID(IID_IExportMessageSessionFeatures, 0xda3f325f, 0xb84e, 0x456a, 0xab, 0x0a, 0x54, 0x8f, 0xf2, 0x73, 0xcb, 0xec);
 DEFINE_GUID(IID_IExportMessageSessionStable, 0x710a0204, 0x4683, 0x4f67, 0x9c, 0x69, 0x43, 0x2a, 0xf5, 0xba, 0x36, 0x83);
@@ -40,6 +41,11 @@ struct core_ui_interface;
 
 typedef HRESULT (WINAPI *core_ui_method)(struct core_ui_interface *iface);
 typedef HRESULT (WINAPI *core_ui_message_callback)(void *context, const void *message, int size);
+
+struct core_ui_scope_id
+{
+    ULONGLONG first, second;
+};
 
 struct core_ui_vtbl
 {
@@ -67,7 +73,17 @@ struct core_ui_message_session_vtbl
     core_ui_method methods_14_to_19[6];
     HRESULT (WINAPI *CloseEndpoint)(struct core_ui_interface *iface, ULONGLONG endpoint);
     HRESULT (WINAPI *CloseEndpointLegacy)(struct core_ui_interface *iface, ULONGLONG endpoint);
-    core_ui_method methods_22_to_66[45];
+    core_ui_method methods_22_to_36[15];
+    HRESULT (WINAPI *JoinConversationAsServer)(struct core_ui_interface *iface,
+            const WCHAR *name, const WCHAR *participant, IUnknown *port,
+            struct core_ui_scope_id scope, UINT owner, UINT server_style,
+            UINT connection_mode, void *host, UINT *id, void **conversation);
+    core_ui_method methods_38_to_41[4];
+    HRESULT (WINAPI *JoinConversationAsEagerClient)(struct core_ui_interface *iface,
+            const WCHAR *name, const WCHAR *participant, struct core_ui_scope_id scope,
+            UINT owner, UINT server_style, UINT connection_mode, void *host,
+            UINT *id, ULONGLONG *cookie, void **conversation);
+    core_ui_method methods_43_to_66[24];
 };
 
 struct core_ui_message_registrar_vtbl
@@ -162,6 +178,69 @@ struct core_ui_registration
     UINT32 scope;
     struct core_ui_endpoint_target *target;
 };
+
+struct core_ui_conversation_item
+{
+    struct core_ui_conversation_item *next;
+    UINT peer_id;
+    UINT item_id;
+    const void *data;
+};
+
+struct core_ui_conversation
+{
+    struct core_ui_conversation *next;
+    struct core_ui_interface IUnknown_iface;
+    struct core_ui_interface IExportMessageConversation_iface;
+    LONG ref;
+    UINT id;
+    ULONGLONG cookie;
+    IUnknown *host;
+    WCHAR *name;
+    struct core_ui_scope_id scope;
+    BOOL server;
+    BOOL connected;
+    struct core_ui_conversation *peer;
+    struct core_ui_conversation_item *items;
+    UINT next_item;
+};
+
+struct core_ui_conversation_callback
+{
+    IUnknown *host;
+    UINT kind;
+    UINT first;
+    UINT second;
+    UINT third;
+};
+
+struct core_ui_message_conversation_vtbl
+{
+    HRESULT (WINAPI *QueryInterface)(struct core_ui_interface *iface, REFIID iid, void **out);
+    ULONG (WINAPI *AddRef)(struct core_ui_interface *iface);
+    ULONG (WINAPI *Release)(struct core_ui_interface *iface);
+    HRESULT (WINAPI *AllocateItemForPeer)(struct core_ui_interface *iface, UINT peer_id,
+            const void *data, UINT *item_id);
+    core_ui_method AllocateItemForPeerWithCustomID;
+    HRESULT (WINAPI *SetItemData)(struct core_ui_interface *iface, UINT peer_id, UINT item_id,
+            const void *data);
+    HRESULT (WINAPI *RemoveItem)(struct core_ui_interface *iface, UINT peer_id, UINT item_id,
+            BOOL flush, void **data);
+    HRESULT (WINAPI *GetItem)(struct core_ui_interface *iface, UINT peer_id, UINT item_id,
+            void **data);
+    core_ui_method methods_8_to_66[59];
+};
+
+static const struct core_ui_vtbl core_ui_conversation_identity_vtbl;
+static const struct core_ui_message_conversation_vtbl core_ui_message_conversation_vtbl;
+static SRWLOCK core_ui_conversation_lock = SRWLOCK_INIT;
+static UINT core_ui_next_conversation_id;
+static ULONGLONG core_ui_next_conversation_cookie;
+static struct core_ui_conversation *core_ui_conversations;
+
+#define CORE_UI_CONVERSATION_CONNECTED 1
+#define CORE_UI_CONVERSATION_DISCONNECTED 2
+#define CORE_UI_E_ITEM_NOT_FOUND ((HRESULT)0x87b20805)
 
 static const struct core_ui_vtbl core_ui_identity_vtbl, core_ui_message_session_private_vtbl,
         core_ui_message_session_private2_vtbl, core_ui_dispatcher_queue_interop_vtbl,
@@ -378,6 +457,376 @@ static HRESULT WINAPI core_ui_session_method(struct core_ui_interface *iface)
     FIXME("iface %p (%s), caller %p, method contract not implemented.\n", iface,
             core_ui_interface_name(iface), __builtin_return_address(0));
     return E_NOTIMPL;
+}
+
+static HRESULT WINAPI core_ui_conversation_method(struct core_ui_interface *iface)
+{
+    FIXME("iface %p, conversation method not implemented.\n", iface);
+    return E_NOTIMPL;
+}
+
+static struct core_ui_conversation *core_ui_conversation_from_iface(struct core_ui_interface *iface)
+{
+    if (iface->lpVtbl == &core_ui_conversation_identity_vtbl)
+        return CONTAINING_RECORD(iface, struct core_ui_conversation, IUnknown_iface);
+    return CONTAINING_RECORD(iface, struct core_ui_conversation, IExportMessageConversation_iface);
+}
+
+static ULONG WINAPI core_ui_conversation_AddRef(struct core_ui_interface *iface)
+{
+    struct core_ui_conversation *conversation = core_ui_conversation_from_iface(iface);
+    ULONG ref = InterlockedIncrement(&conversation->ref);
+
+    TRACE("iface %p (conversation), ref %lu.\n", iface, ref);
+    return ref;
+}
+
+static DWORD WINAPI core_ui_conversation_callback_thread(void *arg)
+{
+    struct core_ui_conversation_callback *callback = arg;
+    void *context = NULL;
+    HRESULT hr;
+
+    if (callback->kind == CORE_UI_CONVERSATION_CONNECTED)
+    {
+        typedef HRESULT (WINAPI *connected_fn)(IUnknown *, UINT, UINT, UINT, void **);
+        connected_fn connected = (connected_fn)(*(void ***)callback->host)[4];
+
+        hr = connected(callback->host, callback->first, callback->second, callback->third, &context);
+    }
+    else
+    {
+        typedef HRESULT (WINAPI *disconnected_fn)(IUnknown *, UINT, void *, BYTE);
+        disconnected_fn disconnected = (disconnected_fn)(*(void ***)callback->host)[5];
+
+        hr = disconnected(callback->host, callback->first, NULL, (BYTE)callback->third);
+    }
+    TRACE("conversation callback kind %u, host %p, hr %#lx.\n", callback->kind,
+            callback->host, hr);
+    IUnknown_Release(callback->host);
+    free(callback);
+    return 0;
+}
+
+static void core_ui_conversation_queue_callback(IUnknown *host, UINT kind, UINT first,
+        UINT second, UINT third)
+{
+    struct core_ui_conversation_callback *callback;
+    HANDLE thread;
+
+    if (!(callback = calloc(1, sizeof(*callback)))) return;
+    callback->host = host;
+    callback->kind = kind;
+    callback->first = first;
+    callback->second = second;
+    callback->third = third;
+    IUnknown_AddRef(host);
+    if (!(thread = CreateThread(NULL, 0, core_ui_conversation_callback_thread, callback, 0, NULL)))
+    {
+        IUnknown_Release(host);
+        free(callback);
+        return;
+    }
+    CloseHandle(thread);
+}
+
+static ULONG WINAPI core_ui_conversation_Release(struct core_ui_interface *iface)
+{
+    struct core_ui_conversation *conversation = core_ui_conversation_from_iface(iface);
+    struct core_ui_conversation_item *item, *next;
+    struct core_ui_conversation **cursor;
+    struct core_ui_conversation *peer, *notify = NULL;
+    ULONG ref;
+
+    AcquireSRWLockExclusive(&core_ui_conversation_lock);
+    ref = InterlockedDecrement(&conversation->ref);
+    if (!ref)
+    {
+        for (cursor = &core_ui_conversations; *cursor; cursor = &(*cursor)->next)
+        {
+            if (*cursor != conversation) continue;
+            *cursor = conversation->next;
+            break;
+        }
+        if ((peer = conversation->peer))
+        {
+            peer->peer = NULL;
+            peer->connected = FALSE;
+            if (conversation->connected && !conversation->server)
+            {
+                core_ui_conversation_AddRef(&peer->IUnknown_iface);
+                notify = peer;
+            }
+        }
+    }
+    ReleaseSRWLockExclusive(&core_ui_conversation_lock);
+
+    TRACE("iface %p (conversation), ref %lu.\n", iface, ref);
+    if (!ref)
+    {
+        if (notify)
+        {
+            core_ui_conversation_queue_callback(notify->host,
+                    CORE_UI_CONVERSATION_DISCONNECTED, conversation->id, 0, 0);
+            core_ui_conversation_Release(&notify->IUnknown_iface);
+        }
+        for (item = conversation->items; item; item = next)
+        {
+            next = item->next;
+            free(item);
+        }
+        if (conversation->host)
+        {
+            IUnknown_Release(conversation->host);
+            IUnknown_Release(conversation->host);
+        }
+        free(conversation->name);
+        free(conversation);
+    }
+    return ref;
+}
+
+static HRESULT WINAPI core_ui_conversation_QueryInterface(struct core_ui_interface *iface,
+        REFIID iid, void **out)
+{
+    struct core_ui_conversation *conversation = core_ui_conversation_from_iface(iface);
+
+    TRACE("iface %p (conversation), iid %s, out %p.\n", iface, debugstr_guid(iid), out);
+    if (!out) return E_POINTER;
+    *out = NULL;
+    if (!IsEqualGUID(iid, &IID_IUnknown)) return E_NOINTERFACE;
+
+    *out = &conversation->IUnknown_iface;
+    core_ui_conversation_AddRef(*out);
+    return S_OK;
+}
+
+static struct core_ui_conversation_item *core_ui_conversation_find_item(
+        struct core_ui_conversation *conversation, UINT peer_id, UINT item_id,
+        struct core_ui_conversation_item ***previous)
+{
+    struct core_ui_conversation_item **cursor;
+
+    for (cursor = &conversation->items; *cursor; cursor = &(*cursor)->next)
+    {
+        if ((*cursor)->peer_id != peer_id || (*cursor)->item_id != item_id) continue;
+        if (previous) *previous = cursor;
+        return *cursor;
+    }
+    return NULL;
+}
+
+static HRESULT WINAPI core_ui_conversation_AllocateItemForPeer(struct core_ui_interface *iface,
+        UINT peer_id, const void *data, UINT *item_id)
+{
+    struct core_ui_conversation *conversation = core_ui_conversation_from_iface(iface);
+    struct core_ui_conversation_item *item;
+
+    TRACE("conversation %p, peer %u, data %p, item %p.\n", conversation, peer_id, data, item_id);
+    if (!item_id) return E_POINTER;
+    if (!(item = calloc(1, sizeof(*item)))) return E_OUTOFMEMORY;
+    item->peer_id = peer_id;
+    item->data = data;
+
+    AcquireSRWLockExclusive(&core_ui_conversation_lock);
+    item->item_id = conversation->next_item++;
+    if (!item->item_id) item->item_id = conversation->next_item++;
+    item->next = conversation->items;
+    conversation->items = item;
+    *item_id = item->item_id;
+    ReleaseSRWLockExclusive(&core_ui_conversation_lock);
+    return S_OK;
+}
+
+static HRESULT WINAPI core_ui_conversation_SetItemData(struct core_ui_interface *iface,
+        UINT peer_id, UINT item_id, const void *data)
+{
+    struct core_ui_conversation *conversation = core_ui_conversation_from_iface(iface);
+    struct core_ui_conversation_item *item;
+
+    AcquireSRWLockExclusive(&core_ui_conversation_lock);
+    item = core_ui_conversation_find_item(conversation, peer_id, item_id, NULL);
+    if (item) item->data = data;
+    ReleaseSRWLockExclusive(&core_ui_conversation_lock);
+    return item ? S_OK : CORE_UI_E_ITEM_NOT_FOUND;
+}
+
+static HRESULT WINAPI core_ui_conversation_RemoveItem(struct core_ui_interface *iface,
+        UINT peer_id, UINT item_id, BOOL flush, void **data)
+{
+    struct core_ui_conversation *conversation = core_ui_conversation_from_iface(iface);
+    struct core_ui_conversation_item **previous;
+    struct core_ui_conversation_item *item;
+
+    (void)flush;
+    if (!data) return E_POINTER;
+    *data = NULL;
+    AcquireSRWLockExclusive(&core_ui_conversation_lock);
+    item = core_ui_conversation_find_item(conversation, peer_id, item_id, &previous);
+    if (item) *previous = item->next;
+    ReleaseSRWLockExclusive(&core_ui_conversation_lock);
+    if (!item) return CORE_UI_E_ITEM_NOT_FOUND;
+    *data = (void *)item->data;
+    free(item);
+    return S_OK;
+}
+
+static HRESULT WINAPI core_ui_conversation_GetItem(struct core_ui_interface *iface,
+        UINT peer_id, UINT item_id, void **data)
+{
+    struct core_ui_conversation *conversation = core_ui_conversation_from_iface(iface);
+    struct core_ui_conversation_item *item;
+
+    if (!data) return E_POINTER;
+    *data = NULL;
+    AcquireSRWLockShared(&core_ui_conversation_lock);
+    item = core_ui_conversation_find_item(conversation, peer_id, item_id, NULL);
+    if (item) *data = (void *)item->data;
+    ReleaseSRWLockShared(&core_ui_conversation_lock);
+    return item ? S_OK : CORE_UI_E_ITEM_NOT_FOUND;
+}
+
+static BOOL core_ui_scope_supported(struct core_ui_scope_id scope)
+{
+    return (UINT)scope.second == 1;
+}
+
+static HRESULT WINAPI core_ui_session_JoinConversationAsEagerClient(struct core_ui_interface *iface,
+        const WCHAR *name, const WCHAR *participant, struct core_ui_scope_id scope,
+        UINT owner, UINT server_style, UINT connection_mode, void *host, UINT *id,
+        ULONGLONG *cookie, void **out)
+{
+    struct core_ui_conversation *conversation, *server = NULL;
+    IUnknown *host_interface;
+    size_t name_size;
+
+    TRACE("iface %p (%s), name %s, participant %s, scope %#I64x/%#I64x, owner %u, style %u, "
+            "mode %u, host %p, id %p, cookie %p, out %p.\n", iface, core_ui_interface_name(iface),
+            debugstr_w(name), debugstr_w(participant), scope.first, scope.second, owner,
+            server_style, connection_mode, host, id, cookie, out);
+    if (!id || !cookie || !out) return E_POINTER;
+    *id = 0;
+    *cookie = 0;
+    *out = NULL;
+    if (!host) return E_POINTER;
+    if (!name || !participant || !core_ui_scope_supported(scope)) return E_INVALIDARG;
+    if (owner != 3 || server_style != 2 || connection_mode) return E_NOTIMPL;
+    if (FAILED(IUnknown_QueryInterface((IUnknown *)host, &IID_IMessageConversationHost,
+            (void **)&host_interface))) return E_NOINTERFACE;
+    if (!(conversation = calloc(1, sizeof(*conversation))))
+    {
+        IUnknown_Release(host_interface);
+        return E_OUTOFMEMORY;
+    }
+    name_size = (wcslen(name) + 1) * sizeof(*name);
+    if (!(conversation->name = malloc(name_size)))
+    {
+        IUnknown_Release(host_interface);
+        free(conversation);
+        return E_OUTOFMEMORY;
+    }
+    memcpy(conversation->name, name, name_size);
+
+    conversation->IUnknown_iface.lpVtbl = &core_ui_conversation_identity_vtbl;
+    conversation->IExportMessageConversation_iface.lpVtbl = &core_ui_message_conversation_vtbl;
+    conversation->ref = 1;
+    conversation->scope = scope;
+    conversation->next_item = 0x80200000;
+    conversation->host = host_interface;
+    IUnknown_AddRef(conversation->host);
+    AcquireSRWLockExclusive(&core_ui_conversation_lock);
+    conversation->id = ++core_ui_next_conversation_id;
+    conversation->cookie = ++core_ui_next_conversation_cookie;
+    conversation->next = core_ui_conversations;
+    core_ui_conversations = conversation;
+    for (server = core_ui_conversations; server; server = server->next)
+    {
+        if (server == conversation || !server->server || server->connected || !server->name) continue;
+        if (server->scope.first != scope.first || server->scope.second != scope.second) continue;
+        if (wcscmp(server->name, name)) continue;
+        break;
+    }
+    if (server)
+    {
+        conversation->peer = server;
+        server->peer = conversation;
+        conversation->connected = TRUE;
+        server->connected = TRUE;
+        core_ui_conversation_AddRef(&server->IUnknown_iface);
+    }
+    ReleaseSRWLockExclusive(&core_ui_conversation_lock);
+
+    *id = conversation->id;
+    *cookie = conversation->cookie;
+    *out = &conversation->IExportMessageConversation_iface;
+    if (server)
+    {
+        core_ui_conversation_queue_callback(server->host, CORE_UI_CONVERSATION_CONNECTED,
+                GetCurrentProcessId(), conversation->id, 0x80000001);
+        core_ui_conversation_queue_callback(conversation->host, CORE_UI_CONVERSATION_CONNECTED,
+                GetCurrentProcessId(), server->id, 0x80000001);
+        core_ui_conversation_Release(&server->IUnknown_iface);
+    }
+    return S_OK;
+}
+
+static HRESULT WINAPI core_ui_session_JoinConversationAsServer(struct core_ui_interface *iface,
+        const WCHAR *name, const WCHAR *participant, IUnknown *port,
+        struct core_ui_scope_id scope, UINT owner, UINT server_style,
+        UINT connection_mode, void *host, UINT *id, void **out)
+{
+    struct core_ui_conversation *conversation;
+    IUnknown *port_interface, *host_interface;
+    size_t name_size;
+    HRESULT hr;
+
+    TRACE("iface %p (%s), name %s, participant %s, port %p, scope %#I64x/%#I64x, owner %u, "
+            "style %u, mode %u, host %p, id %p, out %p.\n", iface, core_ui_interface_name(iface),
+            debugstr_w(name), debugstr_w(participant), port, scope.first, scope.second, owner,
+            server_style, connection_mode, host, id, out);
+    if (!id || !out) return E_POINTER;
+    *id = 0;
+    *out = NULL;
+    if (!name || !participant || !port || !host || !core_ui_scope_supported(scope))
+        return E_INVALIDARG;
+    if (owner != 3 || server_style != 2 || connection_mode) return E_NOTIMPL;
+    hr = IUnknown_QueryInterface(port, &IID_IExportMessagePort, (void **)&port_interface);
+    if (FAILED(hr)) return hr;
+    IUnknown_Release(port_interface);
+    hr = IUnknown_QueryInterface((IUnknown *)host, &IID_IMessageConversationHost,
+            (void **)&host_interface);
+    if (FAILED(hr)) return E_NOINTERFACE;
+    if (!(conversation = calloc(1, sizeof(*conversation))))
+    {
+        IUnknown_Release(host_interface);
+        return E_OUTOFMEMORY;
+    }
+    name_size = (wcslen(name) + 1) * sizeof(*name);
+    if (!(conversation->name = malloc(name_size)))
+    {
+        IUnknown_Release(host_interface);
+        free(conversation);
+        return E_OUTOFMEMORY;
+    }
+    memcpy(conversation->name, name, name_size);
+
+    conversation->IUnknown_iface.lpVtbl = &core_ui_conversation_identity_vtbl;
+    conversation->IExportMessageConversation_iface.lpVtbl = &core_ui_message_conversation_vtbl;
+    conversation->ref = 1;
+    conversation->server = TRUE;
+    conversation->scope = scope;
+    conversation->next_item = 0x80200000;
+    conversation->host = host_interface;
+    IUnknown_AddRef(conversation->host);
+    AcquireSRWLockExclusive(&core_ui_conversation_lock);
+    conversation->id = ++core_ui_next_conversation_id;
+    conversation->next = core_ui_conversations;
+    core_ui_conversations = conversation;
+    ReleaseSRWLockExclusive(&core_ui_conversation_lock);
+
+    *id = conversation->id;
+    *out = &conversation->IExportMessageConversation_iface;
+    return S_OK;
 }
 
 static struct core_ui_registrar *core_ui_registrar_from_iface(struct core_ui_interface *iface)
@@ -845,7 +1294,23 @@ static const struct core_ui_message_session_vtbl core_ui_message_session_vtbl =
     {CORE_UI_METHODS_4, CORE_UI_METHODS_2},
     core_ui_session_CloseEndpoint,
     core_ui_session_CloseEndpoint,
-    {CORE_UI_METHODS_32, CORE_UI_METHODS_8, CORE_UI_METHODS_4, core_ui_session_method},
+    {CORE_UI_METHODS_8, CORE_UI_METHODS_4, CORE_UI_METHODS_2, core_ui_session_method},
+    core_ui_session_JoinConversationAsServer,
+    {CORE_UI_METHODS_4},
+    core_ui_session_JoinConversationAsEagerClient,
+    {CORE_UI_METHODS_16, CORE_UI_METHODS_8},
+};
+static const struct core_ui_vtbl core_ui_conversation_identity_vtbl =
+{
+    core_ui_conversation_QueryInterface, core_ui_conversation_AddRef, core_ui_conversation_Release,
+    {[0 ... 63] = core_ui_conversation_method},
+};
+static const struct core_ui_message_conversation_vtbl core_ui_message_conversation_vtbl =
+{
+    core_ui_conversation_QueryInterface, core_ui_conversation_AddRef, core_ui_conversation_Release,
+    core_ui_conversation_AllocateItemForPeer, core_ui_conversation_method,
+    core_ui_conversation_SetItemData, core_ui_conversation_RemoveItem, core_ui_conversation_GetItem,
+    {[0 ... 58] = core_ui_conversation_method},
 };
 static const struct core_ui_vtbl core_ui_message_session_private_vtbl = CORE_UI_VTBL_INIT;
 static const struct core_ui_vtbl core_ui_message_session_private2_vtbl = CORE_UI_VTBL_INIT;
@@ -907,6 +1372,9 @@ static const struct core_ui_loop_vtbl core_ui_loop_vtbl =
 };
 
 C_ASSERT(FIELD_OFFSET(struct core_ui_message_session_vtbl, GetMessageLoopExtensions) == 5 * sizeof(void *));
+C_ASSERT(FIELD_OFFSET(struct core_ui_message_session_vtbl, JoinConversationAsServer) == 37 * sizeof(void *));
+C_ASSERT(FIELD_OFFSET(struct core_ui_message_session_vtbl, JoinConversationAsEagerClient) == 42 * sizeof(void *));
+C_ASSERT(FIELD_OFFSET(struct core_ui_message_conversation_vtbl, GetItem) == 7 * sizeof(void *));
 C_ASSERT(FIELD_OFFSET(struct core_ui_loop_vtbl, GetThreadID) == 10 * sizeof(void *));
 C_ASSERT(FIELD_OFFSET(struct core_ui_loop_vtbl, GetDispatchingThreadID) == 11 * sizeof(void *));
 
