@@ -34,6 +34,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(appx);
 static const WCHAR manifest_namespace[] = L"http://schemas.microsoft.com/appx/manifest/foundation/windows10";
 static const WCHAR com_namespace[] = L"http://schemas.microsoft.com/appx/manifest/com/windows10";
 static const WCHAR phone_namespace[] = L"http://schemas.microsoft.com/appx/2014/phone/manifest";
+static const WCHAR desktop6_namespace[] = L"http://schemas.microsoft.com/appx/manifest/desktop/windows10/6";
 static const WCHAR virtualization_namespace[] = L"http://schemas.microsoft.com/appx/manifest/virtualization/windows10";
 
 #define MAX_TARGET_DEVICE_FAMILIES 128
@@ -105,7 +106,7 @@ struct manifest
     BOOL framework, applications_present, capabilities_present, dependencies_present, phone_identity_present;
     BOOL equivalent_application_ids, deployment_applicability;
     BOOL read_extension_metadata, package_extensions_present;
-    BOOL registry_write_virtualization_present;
+    BOOL properties_present, registry_write_virtualization_present;
 };
 
 static void free_application( struct manifest_application *app )
@@ -250,7 +251,7 @@ static BOOL is_manifest_schema_namespace( const WCHAR *uri, UINT len )
         L"http://schemas.microsoft.com/appx/manifest/desktop/windows10/3",
         L"http://schemas.microsoft.com/appx/manifest/desktop/windows10/4",
         L"http://schemas.microsoft.com/appx/manifest/desktop/windows10/5",
-        L"http://schemas.microsoft.com/appx/manifest/desktop/windows10/6",
+        desktop6_namespace,
         L"http://schemas.microsoft.com/appx/manifest/desktop/windows10/7",
         L"http://schemas.microsoft.com/appx/manifest/desktop/windows10/8",
         L"http://schemas.microsoft.com/appx/manifest/desktop/windows10/9",
@@ -1222,10 +1223,11 @@ static HRESULT read_v5_metadata( IXmlReader *reader, XmlNodeType type, struct ma
     }
     if (FAILED(hr = read_extension_element_name( reader, &name, &name_len, &ns, &ns_len ))) return hr;
     if (xml_string_equal( name, name_len, L"RegistryWriteVirtualization" ) &&
-        xml_string_equal( ns, ns_len, virtualization_namespace ))
+        (xml_string_equal( ns, ns_len, virtualization_namespace ) || xml_string_equal( ns, ns_len, desktop6_namespace )))
     {
-        if (*section != SECTION_PROPERTIES || depth != 2 || manifest->registry_write_virtualization_present)
-            return APPX_E_INVALID_MANIFEST;
+        if (*section != SECTION_PROPERTIES || depth != 2) return APPX_E_INVALID_MANIFEST;
+        if (xml_string_equal( ns, ns_len, desktop6_namespace )) return E_NOTIMPL;
+        if (manifest->registry_write_virtualization_present) return APPX_E_INVALID_MANIFEST;
         manifest->registry_write_virtualization_present = TRUE;
         return read_v5_row( reader, manifest, WINE_PACKAGE_EXTENSION_PACKAGE_SCOPE,
                             WINE_V5_REGISTRY_WRITE_VIRTUALIZATION, xml_error );
@@ -1315,7 +1317,12 @@ static HRESULT read_element( IXmlReader *reader, struct manifest *manifest,
             manifest->dependencies_present = TRUE;
             *section = SECTION_DEPENDENCIES;
         }
-        else if (xml_string_equal( name, name_len, L"Properties" )) *section = SECTION_PROPERTIES;
+        else if (xml_string_equal( name, name_len, L"Properties" ))
+        {
+            if (manifest->read_extension_metadata && manifest->properties_present) return APPX_E_INVALID_MANIFEST;
+            manifest->properties_present = TRUE;
+            *section = SECTION_PROPERTIES;
+        }
         else if (xml_string_equal( name, name_len, L"Extensions" ))
         {
             FIXME( "Package extensions are not supported.\n" );
