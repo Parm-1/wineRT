@@ -1133,6 +1133,7 @@ SOURCES = \
 	wine/atsvc.idl \
 	wine/confined_file.h \
 	wine/condrv.h \
+	wine/d3d11_guard.h \
 	wine/dcetypes.idl \
 	wine/dcomp_shared.h \
 	wine/debug.h \
