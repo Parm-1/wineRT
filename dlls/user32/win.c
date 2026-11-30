@@ -1632,9 +1632,47 @@ BOOL WINAPI SetWindowDisplayAffinity(HWND hwnd, DWORD affinity)
  */
 BOOL WINAPI SetWindowCompositionAttribute(HWND hwnd, void *data)
 {
-    FIXME("(%p, %p): stub\n", hwnd, data);
-    SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
-    return FALSE;
+    enum { WCA_ACCENT_POLICY = 19, ACCENT_DISABLED = 0, ACCENT_ENABLE_HOSTBACKDROP = 5 };
+    struct composition_attribute_data
+    {
+        UINT attribute;
+        void *value;
+        SIZE_T size;
+    };
+    struct accent_policy
+    {
+        UINT state;
+        DWORD flags;
+        DWORD color;
+        DWORD animation_id;
+    };
+    const struct composition_attribute_data *attribute = data;
+    const struct accent_policy *policy;
+
+    TRACE("(%p, %p)\n", hwnd, data);
+
+    if (!IsWindow(hwnd))
+    {
+        SetLastError(ERROR_INVALID_WINDOW_HANDLE);
+        return FALSE;
+    }
+    if (!attribute || attribute->attribute != WCA_ACCENT_POLICY || !attribute->value ||
+        attribute->size != sizeof(*policy))
+    {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+
+    policy = attribute->value;
+    if (policy->state != ACCENT_DISABLED && policy->state != ACCENT_ENABLE_HOSTBACKDROP)
+    {
+        FIXME("unsupported accent state %u\n", policy->state);
+        SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
+        return FALSE;
+    }
+
+    FIXME("host backdrop state %u is a visual no-op\n", policy->state);
+    return TRUE;
 }
 
 /**********************************************************************
