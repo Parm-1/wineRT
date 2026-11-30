@@ -1,5 +1,6 @@
 MODULE  = windows.storage.dll
-IMPORTS = shell32 combase advapi32 ntdll
+IMPORTS = shell32 combase advapi32 ntdll ole32 user32
+PARENTSRC = ../wintypes
 
 SOURCES = \
 	async.c \
@@ -8,9 +9,16 @@ SOURCES = \
 	data_reader.c \
 	file.c \
 	file_io.c \
+	file_save_picker.c \
 	file_stream.c \
 	file_uri.c \
 	folder.c \
 	main.c \
+	map.c \
+	picker_dialog.c \
+	picker_file_types.c \
+	picker_operation.c \
+	picker_private.idl \
 	streams.c \
-	weakref.c
+	weakref.c \
+	wintypes_private.idl
