@@ -2033,7 +2033,7 @@ static bool read_loose_receipt( const void *data, data_size_t size, struct appx_
         !valid_package_file_drive_anchor( &view->scope->drive ) ||
         !valid_package_file_drive_anchor( &view->scope->root ) ||
         !loose_same_filesystem( &view->scope->root, &view->scope->drive )) return false;
-    appx_loose_collect_members( view->data, &derived );
+    appx_loose_collect_members( view->data, &derived, memicmp_upper_strW );
     if (header->member_count != derived.member_count || header->selector_count != derived.selector_count ||
         memcmp( view->selectors, derived.selectors, header->selector_count * sizeof(*view->selectors) )) return false;
     for (i = 0; i < header->member_count; ++i)
@@ -5667,7 +5667,7 @@ static NTSTATUS transact_appx_loose_receipt( struct save_branch_info *branch, co
         if (header->data_size > WINE_PACKAGE_V5_MAX_SIZE) return STATUS_INVALID_PARAMETER;
         if (!(target = memdup( data, header->data_size ))) return STATUS_NO_MEMORY;
         if ((status = check_loose_registration( branch->key, target, header->data_size, &previous ))) goto done;
-        appx_loose_collect_members( target, &members );
+        appx_loose_collect_members( target, &members, memicmp_upper_strW );
         if (header->member_count != members.member_count)
         {
             status = STATUS_INVALID_PARAMETER;

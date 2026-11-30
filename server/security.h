@@ -96,6 +96,7 @@ extern struct wine_package_graph *get_loose_package_launch_graph( obj_handle_t u
 extern NTSTATUS check_loose_package_launch( UINT64 generation, const WCHAR *name, const WCHAR *application,
         struct dir *root, struct file *image, const struct wine_package_graph *graph );
 extern bool token_is_loose_package( const struct token *token );
+extern void strip_inherited_loose_package( struct token *token );
 extern bool token_has_reserved_legacy_package( const struct token *token );
 extern NTSTATUS consume_loose_package_launch( struct token *token, struct fd *image );
 

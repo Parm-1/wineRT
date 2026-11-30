@@ -1290,6 +1290,11 @@ static bool package_file_identity_matches( const struct package_file_identity *l
 #define PACKAGE_LOCATOR_MAX_DEPTH 64
 #define PACKAGE_LOCATOR_COMPONENT_MAX 255
 
+static char package_ascii_lower( char c )
+{
+    return (c >= 'A' && c <= 'Z') ? c + ('a' - 'A') : c;
+}
+
 #if defined(__linux__) && defined(SYS_name_to_handle_at) && defined(AT_EMPTY_PATH) && defined(O_PATH) && \
     defined(HAVE_SYS_VFS_H) && defined(HAVE_FSTATFS) && defined(HAVE_SYS_XATTR_H) && defined(HAVE_STRUCT_STAT_ST_CTIM)
 static bool verify_package_locator_image( int fd, const struct package_file_image *root,
@@ -1365,6 +1370,55 @@ static bool verify_package_component_spelling( int parent, const char *name, int
     return false;
 }
 
+/* Loose receipt locators admit ASCII components. The invariant NLS case
+ * pairs in this range match ASCII folding. Refuse case collisions even
+ * when one of the directory entries matches the supplied spelling exactly. */
+static bool find_loose_component_spelling( int parent, const char *name, size_t length, char *spelling )
+{
+    struct dirent *entry;
+    DIR *dir;
+    size_t i;
+    int fd, error;
+    bool found = false, ambiguous = false;
+
+    if ((fd = openat( parent, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC )) == -1)
+    {
+        file_set_error();
+        return false;
+    }
+    if (!(dir = fdopendir( fd )))
+    {
+        file_set_error();
+        close( fd );
+        return false;
+    }
+    errno = 0;
+    while ((entry = readdir( dir )))
+    {
+        if (strlen( entry->d_name ) != length) continue;
+        for (i = 0; i < length; ++i)
+            if (package_ascii_lower( name[i] ) != package_ascii_lower( entry->d_name[i] )) break;
+        if (i != length) continue;
+        if (found)
+        {
+            ambiguous = true;
+            break;
+        }
+        memcpy( spelling, entry->d_name, length );
+        found = true;
+    }
+    error = errno;
+    closedir( dir );
+    if (found && !error && !ambiguous) return true;
+    if (error)
+    {
+        errno = error;
+        file_set_error();
+    }
+    else set_error( STATUS_FILE_LOCK_CONFLICT );
+    return false;
+}
+
 /* Reopen the whole relative path under one kernel resolution. Individual
  * component checks can still walk through an intermediate directory after
  * it has been renamed away. This is a point-in-time check. */
@@ -1399,14 +1453,14 @@ static bool verify_package_whole_locator( int root_fd, const struct package_file
  * This does not prove that the root itself still occupies its absolute path. */
 static bool verify_package_file_locator_mode( int root_fd, const struct package_file_image *root,
                                               int file_fd, const struct package_file_image *file,
-                                              const char *relative, size_t length, bool literal )
+                                              const char *relative, size_t length, bool literal, char *case_path )
 {
 #if defined(__linux__) && defined(SYS_name_to_handle_at) && defined(AT_EMPTY_PATH) && defined(O_PATH) && \
     defined(HAVE_SYS_VFS_H) && defined(HAVE_FSTATFS) && defined(HAVE_SYS_XATTR_H) && defined(HAVE_STRUCT_STAT_ST_CTIM)
     int parent = root_fd, opened;
     unsigned int depth = 0;
     char component[PACKAGE_LOCATOR_COMPONENT_MAX + 1];
-    const char *end, *slash;
+    const char *start = relative, *end, *slash;
     size_t size;
     bool ok = false;
 
@@ -1431,6 +1485,11 @@ static bool verify_package_file_locator_mode( int root_fd, const struct package_
     }
 
     end = relative + length;
+    if (case_path)
+    {
+        memcpy( case_path, relative, length );
+        case_path[length] = 0;
+    }
     for (;;)
     {
         slash = memchr( relative, '/', end - relative );
@@ -1442,7 +1501,12 @@ static bool verify_package_file_locator_mode( int root_fd, const struct package_
             set_error( STATUS_INVALID_PARAMETER );
             break;
         }
-        memcpy( component, relative, size );
+        if (case_path)
+        {
+            if (!find_loose_component_spelling( parent, relative, size, component )) break;
+            memcpy( case_path + (relative - start), component, size );
+        }
+        else memcpy( component, relative, size );
         component[size] = 0;
 
         /* O_PATH on the leaf avoids opening disguised devices and FIFOs
@@ -1483,7 +1547,7 @@ static bool verify_package_file_locator( int root_fd, const struct package_file_
                                          int file_fd, const struct package_file_image *file,
                                          const char *relative, size_t length )
 {
-    return verify_package_file_locator_mode( root_fd, root, file_fd, file, relative, length, false );
+    return verify_package_file_locator_mode( root_fd, root, file_fd, file, relative, length, false, NULL );
 }
 
 static bool package_file_owner_matches( const struct stat *left, const struct stat *right )
@@ -1923,11 +1987,6 @@ struct package_file_tree
     struct package_file_tree_entry entries[];
 };
 
-static char package_ascii_lower( char c )
-{
-    return (c >= 'A' && c <= 'Z') ? c + ('a' - 'A') : c;
-}
-
 /* Reject DOS device aliases instead of treating their literal Unix
  * spellings as ordinary package directory components. */
 static bool package_dos_device_component( const char *name, unsigned int size )
@@ -2040,7 +2099,7 @@ static bool verify_package_drive_locator_mode( const struct package_drive_bindin
         goto done;
     }
     if (!verify_package_file_locator_mode( fd, &anchor, leaf->unix_fd, &leaf->before,
-                                           drive->path, drive->length, literal )) goto done;
+                                           drive->path, drive->length, literal, NULL )) goto done;
     if (parent &&
         !verify_package_file_locator( fd, &anchor, parent->unix_fd, &parent->before,
                                       drive->path, drive->parent_length )) goto done;
@@ -2690,7 +2749,7 @@ static bool verify_package_executable_at( const struct package_file_preparation 
     defined(HAVE_SYS_VFS_H) && defined(HAVE_FSTATFS) && defined(HAVE_SYS_XATTR_H) && defined(HAVE_STRUCT_STAT_ST_CTIM) && \
     !defined(WORDS_BIGENDIAN)
     struct package_file_image image = {0};
-    char relative[APPX_FILE_PLAN_MAX_PATH + 1];
+    char relative[APPX_FILE_PLAN_MAX_PATH + 1], case_path[APPX_FILE_PLAN_MAX_PATH + 1];
     int fd;
 
     if (!set_package_relative_path( relative, sizeof(relative) - 1, path, length, NULL ))
@@ -2710,9 +2769,9 @@ static bool verify_package_executable_at( const struct package_file_preparation 
         return false;
     }
     if (!capture_package_file_identity( fd, &image ) ||
-        !verify_package_file_locator_mode( root->unix_fd, &root->before, fd, &image, relative, length, true ) ||
+        !verify_package_file_locator_mode( root->unix_fd, &root->before, fd, &image, relative, length, false, case_path ) ||
         !verify_package_member_image( fd, image.stat.st_size ) ||
-        !verify_package_whole_locator( root->unix_fd, &root->before, &image, relative, length ))
+        !verify_package_whole_locator( root->unix_fd, &root->before, &image, case_path, length ))
         return false;
     *identity = image.identity;
     return true;
