@@ -9,9 +9,9 @@
 
 #include "windows.h"
 #include "initguid.h"
-#include "appmodel.h"
 #include "roapi.h"
 #include "winstring.h"
+#include "wine/appmodel.h"
 
 #define WIDL_using_Windows_ApplicationModel
 #define WIDL_using_Windows_Foundation
@@ -81,6 +81,7 @@ static HRESULT remove_package( IPackageManager *manager, HSTRING name, deploymen
 
 static int wait_deployment( deployment_async *operation )
 {
+    const ULONGLONG polling_budget_ms = 30000;
     IDeploymentResult *result;
     IAsyncInfo *info;
     const ULONGLONG start = GetTickCount64();
@@ -105,9 +106,11 @@ static int wait_deployment( deployment_async *operation )
             goto done;
         }
         if (state != Started) break;
-        if (GetTickCount64() - start >= 30000)
+        /* Status and cancellation calls are synchronous. The caller's host
+         * controller owns the process deadline and cleanup. */
+        if (GetTickCount64() - start >= polling_budget_ms)
         {
-            fprintf( stderr, "Deployment timed out; completion is unknown.\n" );
+            fputs( "Deployment status polling budget expired; completion is unknown.\n", stderr );
             if (FAILED(hr = IAsyncInfo_Cancel( info ))) print_error( "Deployment cancellation request", hr );
             goto done;
         }
@@ -155,9 +158,36 @@ static BOOL is_local_file_uri( const WCHAR *uri )
 
     if (_wcsnicmp( uri, prefix, ARRAY_SIZE(prefix) - 1 )) return FALSE;
     path = uri + ARRAY_SIZE(prefix) - 1;
-    /* Require a local drive path; callers must escape URI metacharacters. */
+    /* PathCreateFromUrl can truncate at a decoded NUL. */
     return ((path[0] >= 'A' && path[0] <= 'Z') || (path[0] >= 'a' && path[0] <= 'z')) &&
-           path[1] == ':' && path[2] == '/' && path[3] && !wcspbrk( path, L"?#[\\]" );
+           path[1] == ':' && path[2] == '/' && path[3] && !wcspbrk( path, L"?#[\\]" ) &&
+           !wcsstr( path, L"%00" );
+}
+
+static BOOL is_package_full_name( const WCHAR *name )
+{
+    struct
+    {
+        PACKAGE_ID id;
+        WCHAR storage[PACKAGE_FULL_NAME_MAX_LENGTH + 1];
+    } parsed;
+    WCHAR canonical[PACKAGE_FULL_NAME_MAX_LENGTH + 1], *p;
+    UINT32 size = sizeof(parsed), length = ARRAY_SIZE(canonical);
+
+    /* A sizing call returns before parsing the identity fields. */
+    if (wcsnlen( name, ARRAY_SIZE(canonical) ) == ARRAY_SIZE(canonical) ||
+        PackageIdFromFullName( name, 0, &size, (BYTE *)&parsed )) return FALSE;
+    if (!wine_package_valid_string( parsed.id.name, PACKAGE_NAME_MIN_LENGTH, PACKAGE_NAME_MAX_LENGTH ) ||
+        (wcscmp( parsed.id.resourceId, L"~" ) &&
+         !wine_package_valid_string( parsed.id.resourceId, PACKAGE_RESOURCEID_MIN_LENGTH,
+                                     PACKAGE_RESOURCEID_MAX_LENGTH )) ||
+        parsed.id.processorArchitecture == PROCESSOR_ARCHITECTURE_UNKNOWN) return FALSE;
+    for (p = parsed.id.publisherId; *p; ++p)
+        if (*p >= 'A' && *p <= 'Z') *p += 'a' - 'A';
+
+    /* Require a round trip because the basic parser normalizes version text. */
+    return wine_package_valid_publisher_id( parsed.id.publisherId ) &&
+           !PackageFullNameFromId( &parsed.id, &length, canonical ) && !wcsicmp( name, canonical );
 }
 
 int __cdecl wmain( int argc, WCHAR **argv )
@@ -165,7 +195,6 @@ int __cdecl wmain( int argc, WCHAR **argv )
     deployment_async *operation = NULL;
     IPackageManager *manager = NULL;
     HSTRING argument;
-    UINT32 size = 0;
     BOOL remove;
     HRESULT hr;
     int status = 1;
@@ -178,8 +207,7 @@ int __cdecl wmain( int argc, WCHAR **argv )
         return 2;
     }
     remove = !wcscmp( argv[1], L"remove-preserve" );
-    if (remove ? PackageIdFromFullName( argv[2], 0, &size, NULL ) != ERROR_INSUFFICIENT_BUFFER
-               : !is_local_file_uri( argv[2] ))
+    if (remove ? !is_package_full_name( argv[2] ) : !is_local_file_uri( argv[2] ))
     {
         fputs( remove ? "Expected a package full name.\n" : "Expected a local file URI (file:///C:/...).\n", stderr );
         return 2;
