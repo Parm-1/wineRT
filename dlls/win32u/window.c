@@ -448,6 +448,19 @@ void client_surface_present( struct client_surface *surface )
     pthread_mutex_unlock( &surfaces_lock );
 }
 
+/* Prepare native presentation against the same surface state as update and detach. */
+BOOL client_surface_prepare_present( struct client_surface *surface,
+                                     BOOL (*prepare)(struct client_surface *, void *), void *arg )
+{
+    BOOL ret = FALSE;
+
+    pthread_mutex_lock( &surfaces_lock );
+    if (surface->hwnd) ret = prepare( surface, arg );
+    else RtlSetLastWin32Error( ERROR_INVALID_WINDOW_HANDLE );
+    pthread_mutex_unlock( &surfaces_lock );
+    return ret;
+}
+
 void client_surface_update( struct client_surface *surface )
 {
     pthread_mutex_lock( &surfaces_lock );
