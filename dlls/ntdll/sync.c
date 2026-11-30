@@ -39,7 +39,7 @@
 WINE_DEFAULT_DEBUG_CHANNEL(sync);
 WINE_DECLARE_DEBUG_CHANNEL(relay);
 
-#ifdef __x86_64__
+#if defined(__x86_64__) && !defined(__arm64ec__)
 typedef NTSTATUS (CALLBACK *wnf_callback)(ULONG64, ULONG, const GUID *, void *, const void *, ULONG);
 
 /******************************************************************

@@ -1437,7 +1437,7 @@ static void test_barrier(void)
     }
 }
 
-#ifdef __x86_64__
+#if defined(__x86_64__) && !defined(__arm64ec__)
 typedef NTSTATUS (CALLBACK *wnf_callback)(ULONG64, ULONG, const GUID *, void *, const void *, ULONG);
 
 static NTSTATUS CALLBACK unexpected_wnf_callback( ULONG64 name, ULONG stamp, const GUID *type,
@@ -1530,7 +1530,7 @@ START_TEST(sync)
     test_completion_port_scheduling();
     test_delayexecution();
     test_barrier();
-#ifdef __x86_64__
+#if defined(__x86_64__) && !defined(__arm64ec__)
     test_wnf_subscription();
 #endif
 }
