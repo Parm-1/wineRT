@@ -823,10 +823,11 @@ def register_loose_layout(generation, count, setup):
     if inventory(target, uid=uid) != expected:
         raise ManagedError("Loose layout changed during staging")
     env = wine_env(generation, {})
+    registrar = generation / "runtime/lib/wine/x86_64-windows/w4amregister.exe"
     try:
         for path in manifests:
             uri = "file:///C:/w4am-layout/" + quote(path)
-            run_wine(generation, env, ("w4amregister.exe", "register", uri), timeout=45)
+            run_wine(generation, env, (registrar, "register", uri), timeout=45)
     finally:
         drain(generation / "runtime", generation / "prefix", env, count)
     verify_profile(generation)
