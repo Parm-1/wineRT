@@ -794,7 +794,7 @@ static inline const struct wine_package_data *wine_package_graph_entry( const st
     return (const struct wine_package_data *)((const BYTE *)graph + graph->offsets[index]);
 }
 
-static inline BOOL wine_package_graph_valid( const struct wine_package_graph *graph, SIZE_T size )
+static inline BOOL wine_package_graph_validate( const struct wine_package_graph *graph, SIZE_T size, BOOL server_snapshot )
 {
     const struct wine_package_dependency *dependencies = NULL;
     const struct wine_package_data *data, *head = NULL;
@@ -809,7 +809,9 @@ static inline BOOL wine_package_graph_valid( const struct wine_package_graph *gr
         if (offset > size || size - offset < offsetof(struct wine_package_data, applications) ||
             graph->offsets[i] != offset) return FALSE;
         data = wine_package_graph_entry( graph, i );
-        if (data->size > size - offset || !wine_package_validate( data, data->size ) ||
+        if (data->size > size - offset ||
+            !(server_snapshot && !i ? wine_package_validate_record( data, data->size ) :
+                                       wine_package_validate( data, data->size )) ||
             wine_package_is_framework( data ) != !!i) return FALSE;
         if (!i)
         {
@@ -822,6 +824,17 @@ static inline BOOL wine_package_graph_valid( const struct wine_package_graph *gr
         offset = wine_package_graph_align( offset + data->size );
     }
     return offset == size;
+}
+
+static inline BOOL wine_package_graph_valid( const struct wine_package_graph *graph, SIZE_T size )
+{
+    return wine_package_graph_validate( graph, size, FALSE );
+}
+
+/* Reserved for an immutable graph obtained from get_process_package_graph. */
+static inline BOOL wine_package_graph_valid_server_snapshot( const struct wine_package_graph *graph, SIZE_T size )
+{
+    return wine_package_graph_validate( graph, size, TRUE );
 }
 
 #ifndef WINE_UNIX_LIB
@@ -875,7 +888,9 @@ static inline LONG wine_package_resolve_dependencies( HKEY key, const struct win
         {
             match = wine_package_dependency_match( package, &dependencies[i], framework );
             if (match == WINE_PACKAGE_DEPENDENCY_NONE) continue;
-            if (packages[i] || match == WINE_PACKAGE_DEPENDENCY_UNSUPPORTED) unsupported = TRUE;
+            if (packages[i] || match == WINE_PACKAGE_DEPENDENCY_UNSUPPORTED ||
+                (package->format == WINE_PACKAGE_DATA_VERSION_5 && wine_package_is_implicit( framework )))
+                unsupported = TRUE;
             else
             {
                 packages[i] = framework;

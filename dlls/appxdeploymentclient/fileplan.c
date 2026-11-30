@@ -697,6 +697,8 @@ static NTSTATUS submit_loose_package_plan( HKEY user, unsigned int operation, co
     const struct appx_loose_request header = {APPX_LOOSE_REQUEST_TAG, APPX_LOOSE_VERSION, operation, size, count, 0};
     obj_handle_t members[APPX_LOOSE_MAX_MEMBERS];
     const data_size_t prefix = sizeof(header) + count * sizeof(*members);
+    const unsigned int publication = operation == APPX_LOOSE_PREFLIGHT ?
+                                     APPX_REGISTRY_UNPUBLISHED : APPX_REGISTRY_PUBLISHED_SYNCED;
     unsigned int i;
     NTSTATUS status;
 
@@ -716,16 +718,14 @@ static NTSTATUS submit_loose_package_plan( HKEY user, unsigned int operation, co
             *rollback = status && reply->cookie == APPX_LOOSE_REPLY_COOKIE &&
                         reply->publication == APPX_REGISTRY_UNPUBLISHED && !reply->state;
         if (!status && (reply->cookie != APPX_LOOSE_REPLY_COOKIE ||
-                        reply->publication != APPX_REGISTRY_PUBLISHED_SYNCED || reply->state))
+                        reply->publication != publication || reply->state))
             status = STATUS_UNSUCCESSFUL;
     }
     SERVER_END_REQ;
     return status;
 }
 
-/* Internal receipt lane. The public PackageManager callbacks still use
- * the legacy catalog and cannot provision a V5 package. */
-HRESULT register_loose_package_receipt( HKEY user, const struct wine_package_data *data, HANDLE directory )
+HRESULT register_loose_package_receipt_locked( HKEY user, const struct wine_package_data *data, HANDLE directory )
 {
     struct package_plan plan = {.max_entries = APPX_FILE_PLAN_MAX_ENTRIES,
                                 .max_retained_bytes = APPX_RECOVERY_MAX_BYTES};
@@ -733,21 +733,22 @@ HRESULT register_loose_package_receipt( HKEY user, const struct wine_package_dat
     struct appx_loose_members members;
     struct plan_buffer buffer = {0};
     HANDLE files[APPX_LOOSE_MAX_MEMBERS] = {0};
-    HANDLE mutex;
     WCHAR family[PACKAGE_FAMILY_NAME_MAX_LENGTH + 1], *profile = NULL;
     unsigned int i;
     UNICODE_STRING name;
     BOOL rollback = TRUE;
     NTSTATUS status;
     PACKAGE_ID id;
-    LONG error;
     HRESULT hr;
 
     if (!directory || !data || !wine_package_validate_record( data, data->size ) ||
         data->format != WINE_PACKAGE_DATA_VERSION_5 ||
         data->architecture != PROCESSOR_ARCHITECTURE_AMD64) return E_INVALIDARG;
     if ((status = query_loose_package_plan( user ))) return HRESULT_FROM_WIN32( RtlNtStatusToDosError( status ) );
-    if ((error = wine_appx_lock_catalog( &mutex ))) return HRESULT_FROM_WIN32( error );
+    status = submit_loose_package_plan( user, APPX_LOOSE_PREFLIGHT, &buffer, NULL, 0, data, data->size, NULL );
+    if (status == STATUS_OBJECT_NAME_NOT_FOUND || status == STATUS_DUPLICATE_NAME)
+        return HRESULT_FROM_WIN32( ERROR_INSTALL_RESOLVE_DEPENDENCY_FAILED );
+    if (status) return HRESULT_FROM_WIN32( RtlNtStatusToDosError( status ) );
     appx_loose_collect_members( data, &members );
     if (FAILED(hr = collect_package_plan( data, directory, PACKAGE_FILE_ACL_ADD, &plan ))) goto done;
     if ((status = write_package_plan( &plan, &buffer ))) goto failed;
@@ -769,6 +770,11 @@ HRESULT register_loose_package_receipt( HKEY user, const struct wine_package_dat
         (state.leaf_pending && FAILED(hr = package_local_state_create_leaf( &state, directory )))) goto done;
     status = submit_loose_package_plan( user, APPX_LOOSE_REGISTER, &buffer, files, members.member_count,
                                         data, data->size, &rollback );
+    if (status == STATUS_OBJECT_NAME_NOT_FOUND || status == STATUS_DUPLICATE_NAME)
+    {
+        hr = HRESULT_FROM_WIN32( ERROR_INSTALL_RESOLVE_DEPENDENCY_FAILED );
+        goto done;
+    }
 
 failed:
     hr = HRESULT_FROM_WIN32( RtlNtStatusToDosError( status ) );
@@ -779,8 +785,34 @@ done:
     free( profile );
     free( buffer.data );
     release_plan( &plan );
+    return hr;
+}
+
+HRESULT register_loose_package_receipt( HKEY user, const struct wine_package_data *data, HANDLE directory )
+{
+    HANDLE mutex;
+    LONG error;
+    HRESULT hr;
+
+    if ((error = wine_appx_lock_catalog( &mutex ))) return HRESULT_FROM_WIN32( error );
+    hr = register_loose_package_receipt_locked( user, data, directory );
     wine_appx_unlock_catalog( mutex );
     return hr;
+}
+
+HRESULT remove_loose_package_generation( HKEY user, const WCHAR *name, UINT64 generation )
+{
+    BYTE selector[sizeof(generation) + PACKAGE_FULL_NAME_MAX_LENGTH * sizeof(WCHAR)];
+    size_t length = wcslen( name ) * sizeof(WCHAR);
+    struct plan_buffer buffer = {0};
+    NTSTATUS status;
+
+    if (!length || length > sizeof(selector) - sizeof(generation)) return E_INVALIDARG;
+    memcpy( selector, &generation, sizeof(generation) );
+    memcpy( selector + sizeof(generation), name, length );
+    status = submit_loose_package_plan( user, APPX_LOOSE_REMOVE_GENERATION, &buffer, NULL, 0, selector,
+                                        sizeof(generation) + length, NULL );
+    return HRESULT_FROM_WIN32( RtlNtStatusToDosError( status ) );
 }
 
 HRESULT remove_loose_package_receipt( HKEY user, const void *receipt, UINT32 size,

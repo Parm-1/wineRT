@@ -4664,3 +4664,32 @@ struct appx_reopen_entry
 #define APPX_OWNERSHIP_NONE     0
 #define APPX_OWNERSHIP_ACTIVE   1
 #define APPX_OWNERSHIP_RETAINED 2
+
+/* Look up a checked loose package in the effective user's hive. */
+@REQ(query_loose_package)
+    obj_handle_t        user;           /* query handle to the effective user's hive root */
+    unsigned int        match;          /* APPX_LOOSE_MATCH_* */
+    VARARG(name,unicode_str);           /* exact full name or family, without NUL */
+@REPLY
+    file_pos_t          generation;
+    data_size_t         name_size;      /* canonical full name, with NUL */
+    data_size_t         record_size;    /* V5 record after eight-byte name padding */
+    VARARG(package,bytes);
+@END
+
+/* Issue one checked startup for the selected loose package application. */
+@REQ(create_loose_package_token)
+    obj_handle_t        user;           /* read handle to the effective user's hive root */
+    obj_handle_t        token;          /* rights-checked source token */
+    obj_handle_t        root;           /* held registered package directory */
+    obj_handle_t        image;          /* held selected application image */
+    file_pos_t          generation;
+    data_size_t         name_size;      /* full name including NUL */
+    VARARG(name,bytes);                 /* NUL-terminated full name and application ID */
+@REPLY
+    obj_handle_t        handle;
+@END
+
+#define APPX_LOOSE_MATCH_FULL_NAME 0
+#define APPX_LOOSE_MATCH_FAMILY    1
+#define APPX_LOOSE_MATCH_SNAPSHOT  2

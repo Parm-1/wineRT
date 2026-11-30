@@ -3504,6 +3504,145 @@ static NTSTATUS open_appx_catalog( struct key *user, struct key **catalog, unsig
     return STATUS_SUCCESS;
 }
 
+static struct unicode_str appx_package_family( const struct wine_package_data *data, WCHAR *family )
+{
+    const WCHAR *name = wine_package_string( data, data->name );
+    const WCHAR *publisher = wine_package_string( data, data->publisher_id );
+    unsigned int len = wine_package_strlen( name );
+
+    memcpy( family, name, len * sizeof(WCHAR) );
+    family[len++] = '_';
+    memcpy( family + len, publisher, (PACKAGE_PUBLISHERID_MAX_LENGTH + 1) * sizeof(WCHAR) );
+    return (struct unicode_str){family, (len + PACKAGE_PUBLISHERID_MAX_LENGTH) * sizeof(WCHAR)};
+}
+
+static bool equal_appx_names( struct unicode_str left, struct unicode_str right )
+{
+    return left.len == right.len && !memicmp_strW( left.str, right.str, left.len );
+}
+
+static bool appx_full_name_in_family( struct unicode_str full_name, struct unicode_str family )
+{
+    unsigned int i, count = full_name.len / sizeof(WCHAR), first = count, last = count;
+
+    for (i = 0; i < count; ++i)
+        if (full_name.str[i] == '_')
+        {
+            if (first == count) first = i;
+            last = i;
+        }
+    return first && first < last && last + 1 < count && (first + count - last) * sizeof(WCHAR) == family.len &&
+           !memicmp_strW( full_name.str, family.str, first * sizeof(WCHAR) ) &&
+           !memicmp_strW( full_name.str + last, family.str + first, (count - last) * sizeof(WCHAR) );
+}
+
+static const struct wine_package_data *get_catalog_package( struct unicode_str name, unsigned int type,
+                                                           const void *data, data_size_t size )
+{
+    WCHAR full_name[PACKAGE_FULL_NAME_MAX_LENGTH + 1];
+
+    if (type != REG_BINARY || name.len >= sizeof(full_name) || name.len % sizeof(WCHAR) ||
+        !wine_package_validate( data, size )) return NULL;
+    memcpy( full_name, name.str, name.len );
+    full_name[name.len / sizeof(WCHAR)] = 0;
+    if (wine_package_strlen( full_name ) * sizeof(WCHAR) != name.len ||
+        !wine_package_value_identity( full_name, data )) return NULL;
+    return data;
+}
+
+/* The server owns this snapshot for the duration of the request. Resolve
+ * every dependency to one explicit framework in declaration order. */
+static NTSTATUS resolve_loose_frameworks( struct key *user, const struct wine_package_data *data,
+                                          const struct wine_package_data **frameworks, unsigned int *count )
+{
+    WCHAR name[PACKAGE_FAMILY_NAME_MAX_LENGTH + 1], candidate[PACKAGE_FAMILY_NAME_MAX_LENGTH + 1];
+    struct unicode_str family = appx_package_family( data, name );
+    const struct wine_package_data *package;
+    const struct wine_package_dependency *dependencies = wine_package_dependencies( data, count );
+    enum wine_package_dependency_match match;
+    const struct key_value *value;
+    struct key *key;
+    unsigned int depth, j, access = KEY_QUERY_VALUE;
+    NTSTATUS status;
+    int i;
+
+    if ((status = open_appx_catalog( user, &key, &depth ))) return status;
+    if (depth < ARRAY_SIZE(appx_catalog_path)) return frameworks && *count ?
+                                                   STATUS_OBJECT_NAME_NOT_FOUND : STATUS_SUCCESS;
+    if (!check_object_access( NULL, &key->obj, &access )) return get_error();
+    if (frameworks) memset( frameworks, 0, *count * sizeof(*frameworks) );
+    for (i = 0; i <= key->last_value; ++i)
+    {
+        value = &key->values[i];
+        if (!(package = get_catalog_package( (struct unicode_str){value->name, value->namelen},
+                                             value->type, value->data, value->len ))) return STATUS_DATA_ERROR;
+        if (equal_appx_names( family, appx_package_family( package, candidate ) ))
+            return STATUS_OBJECT_NAME_COLLISION;
+        if (!frameworks) continue;
+        for (j = 0; j < *count; ++j)
+        {
+            match = wine_package_dependency_match( data, &dependencies[j], package );
+            if (match == WINE_PACKAGE_DEPENDENCY_NONE) continue;
+            if (match != WINE_PACKAGE_DEPENDENCY_CONCRETE || wine_package_is_implicit( package ) || frameworks[j])
+                return STATUS_DUPLICATE_NAME;
+            frameworks[j] = package;
+            break;
+        }
+    }
+    if (frameworks) for (j = 0; j < *count; ++j) if (!frameworks[j]) return STATUS_OBJECT_NAME_NOT_FOUND;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS check_loose_catalog_change( const struct save_branch_info *branch,
+                                           const struct registry_value_change *changes, unsigned int count )
+{
+    const struct appx_hive_record *record = &branch->loose_receipt;
+    WCHAR name[PACKAGE_FAMILY_NAME_MAX_LENGTH + 1], candidate[PACKAGE_FAMILY_NAME_MAX_LENGTH + 1];
+    const struct wine_package_dependency *dependencies;
+    const struct wine_package_data *package;
+    const struct registry_value_image *image;
+    struct appx_loose_view view;
+    struct unicode_str family;
+    unsigned int i, j, k, dependency_count;
+    NTSTATUS status;
+    void *data;
+
+    if (!count || !record->size || record->state == APPX_HIVE_QUARANTINED) return STATUS_SUCCESS;
+    if (!read_loose_receipt( record->data, record->size, &view )) return STATUS_DATA_ERROR;
+    if (!view.data) return STATUS_SUCCESS;
+    family = appx_package_family( view.data, name );
+    dependencies = wine_package_dependencies( view.data, &dependency_count );
+    for (i = 0; i < count; ++i)
+    {
+        const struct registry_value_change *change = &changes[i];
+
+        if (change->before.present && change->after.present &&
+            change->before.type == change->after.type && change->before.len == change->after.len &&
+            (!change->before.len || !memcmp( change->before.data, change->after.data, change->before.len ))) continue;
+        for (j = 0; j < 2; ++j)
+        {
+            image = j ? &change->after : &change->before;
+            if (!image->present) continue;
+            /* The UTF-16 name in a transaction need not align its images. */
+            if (!(data = memdup( image->data, image->len ))) return STATUS_NO_MEMORY;
+            status = STATUS_SUCCESS;
+            if (!(package = get_catalog_package( change->name, image->type, data, image->len )))
+                status = STATUS_DATA_ERROR;
+            else if (j && equal_appx_names( family, appx_package_family( package, candidate ) ))
+                status = STATUS_OBJECT_NAME_COLLISION;
+            else for (k = 0; k < dependency_count; ++k)
+                if (wine_package_dependency_match( view.data, &dependencies[k], package ) != WINE_PACKAGE_DEPENDENCY_NONE)
+                {
+                    status = STATUS_TRANSACTIONAL_CONFLICT;
+                    break;
+                }
+            free( data );
+            if (status) return status;
+        }
+    }
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS stage_appx_key( struct key *parent, struct unicode_str name, struct appx_created_keys *created,
                                struct key **key )
 {
@@ -3574,6 +3713,7 @@ static NTSTATUS replace_appx_hive_records( struct save_branch_info *branch, cons
     if (count)
     {
         if (find_user_save_branch( changes[0].key ) != branch) return STATUS_NOT_SUPPORTED;
+        if ((status = check_loose_catalog_change( branch, changes, count ))) return status;
         if (count == 1) status = stage_registry_value( changes, &staged );
         else
         {
@@ -4037,6 +4177,7 @@ static NTSTATUS execute_appx_file_plan( struct save_branch_info *branch, const v
         return STATUS_INVALID_PARAMETER;
     if ((status = compare_appx_file_catalog( branch->key, &view, &catalog, &parent, &depth ))) return status;
     if ((status = get_appx_file_target( &view, &target ))) return status;
+    if ((status = check_loose_catalog_change( branch, &catalog, 1 ))) goto done;
     if (localstate_handles && (!catalog.after.present || wine_package_is_framework( target )))
     {
         status = STATUS_INVALID_PARAMETER;
@@ -4111,6 +4252,249 @@ static void appx_file_reply_state( const struct save_branch_info *branch, enum r
     if (branch->sync_pending) *state |= APPX_REGISTRY_NEEDS_SYNC;
     if (publication == REGISTRY_PUBLISHED_UNSYNCED) *out = APPX_REGISTRY_PUBLISHED_UNSYNCED;
     else if (publication == REGISTRY_PUBLISHED_SYNCED) *out = APPX_REGISTRY_PUBLISHED_SYNCED;
+}
+
+static struct save_branch_info *get_loose_read_branch( obj_handle_t handle )
+{
+    struct token *token = current->token ? current->token : current->process->token;
+    struct save_branch_info *branch;
+    struct key *user;
+
+    if (!equal_sid( token_get_user( token ), &local_user_sid ))
+    {
+        set_error( STATUS_OBJECT_NAME_NOT_FOUND );
+        return NULL;
+    }
+    if (!(user = get_hkey_obj( handle, KEY_QUERY_VALUE ))) return NULL;
+    if (!(branch = find_user_save_branch( user )) || branch->key != user)
+    {
+        set_error( STATUS_ACCESS_DENIED );
+        branch = NULL;
+    }
+    release_object( user );
+    return branch;
+}
+
+static bool valid_loose_query( unsigned int match, struct unicode_str name )
+{
+    unsigned int i, count = name.len / sizeof(WCHAR);
+
+    if (match == APPX_LOOSE_MATCH_SNAPSHOT) return !name.len;
+    if (name.len % sizeof(WCHAR) || !count ||
+        (match == APPX_LOOSE_MATCH_FULL_NAME && count > PACKAGE_FULL_NAME_MAX_LENGTH) ||
+        (match == APPX_LOOSE_MATCH_FAMILY && count > PACKAGE_FAMILY_NAME_MAX_LENGTH) ||
+        match > APPX_LOOSE_MATCH_FAMILY) return false;
+    for (i = 0; i < count; ++i) if (!name.str[i]) return false;
+    return true;
+}
+
+static NTSTATUS find_loose_package( struct save_branch_info *branch, unsigned int match,
+                                   struct unicode_str name, struct appx_loose_view *view )
+{
+    const struct appx_hive_record *record = &branch->loose_receipt;
+    WCHAR family[PACKAGE_FAMILY_NAME_MAX_LENGTH + 1];
+    struct unicode_str actual;
+    struct key *legacy;
+    NTSTATUS status;
+    int index;
+
+    if (!branch->checked_admitted || branch->load_incomplete || record->state == APPX_HIVE_QUARANTINED ||
+        record->state == APPX_HIVE_MALFORMED || branch->appx_record.state == APPX_HIVE_MALFORMED)
+        return STATUS_NOT_SUPPORTED;
+    if (!record->size) return STATUS_OBJECT_NAME_NOT_FOUND;
+    if (!read_loose_receipt( record->data, record->size, view )) return STATUS_DATA_ERROR;
+    if (!view->data) return STATUS_OBJECT_NAME_NOT_FOUND;
+    if (match == APPX_LOOSE_MATCH_FULL_NAME)
+    {
+        actual = (struct unicode_str){view->scope->name, wine_package_strlen( view->scope->name ) * sizeof(WCHAR)};
+        if (!equal_appx_names( actual, name )) return STATUS_OBJECT_NAME_NOT_FOUND;
+    }
+    if (match == APPX_LOOSE_MATCH_FAMILY &&
+        !equal_appx_names( appx_package_family( view->data, family ), name )) return STATUS_OBJECT_NAME_NOT_FOUND;
+    if (branch->appx_record.size || branch->appx_record.install_pending || branch->sync_pending) return STATUS_RETRY;
+    if ((status = find_appx_child( branch->key, appx_recovery_key_name, &legacy ))) return status;
+    if (legacy && find_value( legacy, appx_prepared, &index )) return STATUS_RETRY;
+    return STATUS_SUCCESS;
+}
+
+static struct save_branch_info *local_loose_branch(void)
+{
+    unsigned int i;
+
+    for (i = 0; i < save_branch_count; ++i)
+        if (!strcmp( save_branch_info[i].filename, "user.reg" )) return &save_branch_info[i];
+    return NULL;
+}
+
+bool appx_loose_family_reserved( const struct sid *user, struct unicode_str family )
+{
+    struct save_branch_info *branch;
+    const struct appx_hive_record *record;
+    WCHAR name[PACKAGE_FAMILY_NAME_MAX_LENGTH + 1];
+    struct appx_loose_view view;
+
+    if (!equal_sid( user, &local_user_sid ) || !(branch = local_loose_branch())) return false;
+    record = &branch->loose_receipt;
+    if (record->state != APPX_HIVE_ADOPTED || !record->size ||
+        !read_loose_receipt( record->data, record->size, &view ) || !view.data) return false;
+    return equal_appx_names( appx_package_family( view.data, name ), family );
+}
+
+static NTSTATUS select_loose_application( struct save_branch_info *branch, UINT64 generation,
+        const WCHAR *name, const WCHAR *application, struct dir *root, struct file *image,
+        struct appx_loose_view *view, const struct wine_package_data **frameworks, unsigned int *count )
+{
+    struct unicode_str full_name = {name, wine_package_strlen( name ) * sizeof(WCHAR)};
+    const struct appx_loose_member *member;
+    const struct wine_package_data *data;
+    const WCHAR *path, *directory;
+    unsigned int i;
+    NTSTATUS status;
+
+    if ((status = find_loose_package( branch, APPX_LOOSE_MATCH_FULL_NAME, full_name, view ))) return status;
+    if (view->header->generation != generation) return STATUS_TRANSACTIONAL_CONFLICT;
+    data = view->data;
+    for (i = 0; i < data->application_count; ++i)
+        if (wine_package_names_equal( application, wine_package_string( data, data->applications[i].id ) )) break;
+    if (i == data->application_count) return STATUS_NOT_FOUND;
+    if (!wine_package_entry_point( wine_package_string( data, data->applications[i].entry_point ) ))
+        return STATUS_NOT_SUPPORTED;
+    member = &view->members[view->selectors[i].member];
+    path = wine_package_string( data, member->path );
+    directory = wine_package_string( data, data->path );
+    if ((status = resolve_loose_frameworks( branch->key, data, frameworks, count ))) return status;
+    if (!verify_loose_package_image( root, directory, wine_package_strlen( directory ), &view->scope->drive,
+                                     &view->scope->root, image, path, wine_package_strlen( path ), &member->identity ))
+        return get_error();
+    return STATUS_SUCCESS;
+}
+
+struct wine_package_graph *get_loose_package_launch_graph( obj_handle_t user, UINT64 generation, const WCHAR *name,
+        const WCHAR *application, struct dir *root, struct file *image, data_size_t *graph_size )
+{
+    const struct wine_package_data *frameworks[WINE_PACKAGE_V5_MAX_DEPENDENCIES], *data;
+    struct save_branch_info *branch;
+    struct wine_package_graph *graph;
+    struct appx_loose_view view;
+    unsigned int count, i;
+    size_t offset, size;
+    NTSTATUS status;
+
+    if (!(branch = get_loose_read_branch( user ))) return NULL;
+    if ((status = select_loose_application( branch, generation, name, application, root, image, &view,
+                                            frameworks, &count )))
+    {
+        set_error( status );
+        return NULL;
+    }
+    if (memcmp( name, view.scope->name, (wine_package_strlen( view.scope->name ) + 1) * sizeof(WCHAR) ))
+    {
+        set_error( STATUS_INVALID_PARAMETER );
+        return NULL;
+    }
+    offset = size = wine_package_graph_align( offsetof(struct wine_package_graph, offsets[count + 1]) );
+    for (i = 0; i <= count; ++i)
+    {
+        data = i ? frameworks[i - 1] : view.data;
+        if (data->size > WINE_PACKAGE_GRAPH_MAX_BYTES - size)
+        {
+            set_error( STATUS_BUFFER_OVERFLOW );
+            return NULL;
+        }
+        size = wine_package_graph_align( size + data->size );
+    }
+    if (!(graph = calloc( 1, size )))
+    {
+        set_error( STATUS_NO_MEMORY );
+        return NULL;
+    }
+    graph->version = WINE_PACKAGE_GRAPH_VERSION;
+    graph->count = count + 1;
+    for (i = 0; i <= count; ++i)
+    {
+        data = i ? frameworks[i - 1] : view.data;
+        graph->offsets[i] = offset;
+        memcpy( (unsigned char *)graph + offset, data, data->size );
+        offset = wine_package_graph_align( offset + data->size );
+    }
+    *graph_size = size;
+    return graph;
+}
+
+NTSTATUS check_loose_package_launch( UINT64 generation, const WCHAR *name, const WCHAR *application,
+                                     struct dir *root, struct file *image, const struct wine_package_graph *graph )
+{
+    const struct wine_package_data *frameworks[WINE_PACKAGE_V5_MAX_DEPENDENCIES], *data, *snapshot;
+    struct token *token = current->token ? current->token : current->process->token;
+    struct save_branch_info *branch;
+    struct appx_loose_view view;
+    unsigned int count, i, access = KEY_QUERY_VALUE;
+    NTSTATUS status;
+
+    if (!equal_sid( token_get_user( token ), &local_user_sid ) || !(branch = local_loose_branch()))
+        return STATUS_ACCESS_DENIED;
+    if (!check_object_access( token, &branch->key->obj, &access )) return get_error();
+    if ((status = select_loose_application( branch, generation, name, application, root, image, &view,
+                                            frameworks, &count ))) return status;
+    if (graph->count != count + 1) return STATUS_TRANSACTIONAL_CONFLICT;
+    for (i = 0; i <= count; ++i)
+    {
+        data = i ? frameworks[i - 1] : view.data;
+        snapshot = wine_package_graph_entry( graph, i );
+        if (data->size != snapshot->size || memcmp( data, snapshot, data->size )) return STATUS_TRANSACTIONAL_CONFLICT;
+    }
+    return STATUS_SUCCESS;
+}
+
+DECL_HANDLER(query_loose_package)
+{
+    struct unicode_str name = {get_req_data(), get_req_data_size()};
+    struct save_branch_info *branch;
+    struct appx_loose_view view = {0};
+    WCHAR family[PACKAGE_FAMILY_NAME_MAX_LENGTH + 1];
+    unsigned int count;
+    size_t offset, size;
+    unsigned char *data;
+    NTSTATUS status;
+
+    if (!valid_loose_query( req->match, name ))
+    {
+        set_error( STATUS_INVALID_PARAMETER );
+        return;
+    }
+    if (!(branch = get_loose_read_branch( req->user ))) return;
+    status = find_loose_package( branch, req->match, name, &view );
+    if (status == STATUS_OBJECT_NAME_NOT_FOUND && req->match == APPX_LOOSE_MATCH_FULL_NAME && view.data &&
+        appx_full_name_in_family( name, appx_package_family( view.data, family ) ))
+    {
+        /* An exact lookup must not fall back to a contradictory legacy
+         * registration of a different full name in the same family. */
+        NTSTATUS collision = resolve_loose_frameworks( branch->key, view.data, NULL, &count );
+        if (collision) status = collision;
+    }
+    if (!status) status = resolve_loose_frameworks( branch->key, view.data, NULL, &count );
+    if (status)
+    {
+        /* Unavailability before a match allows legacy lookup. A matched
+         * receipt remains authoritative while the catalog is inconsistent. */
+        if (status == STATUS_NOT_SUPPORTED && view.data) status = STATUS_DATA_ERROR;
+        set_error( status );
+        return;
+    }
+    reply->generation = view.header->generation;
+    reply->name_size = (wine_package_strlen( view.scope->name ) + 1) * sizeof(WCHAR);
+    reply->record_size = view.data->size;
+    offset = wine_package_graph_align( reply->name_size );
+    size = offset + reply->record_size;
+    if (get_reply_max_size() < size)
+    {
+        set_error( STATUS_BUFFER_TOO_SMALL );
+        return;
+    }
+    if (!(data = set_reply_data_size( size ))) return;
+    memcpy( data, view.scope->name, reply->name_size );
+    memset( data + reply->name_size, 0, offset - reply->name_size );
+    memcpy( data + offset, view.data, reply->record_size );
 }
 
 
@@ -4311,7 +4695,8 @@ static NTSTATUS prepare_appx_install( struct save_branch_info *branch, obj_handl
     if (!wine_appx_recovery_decode( catalog_data, intent.catalog_size, &comparison )) return STATUS_INVALID_PARAMETER;
     if ((status = get_appx_install_leaf( &comparison, leaf )) ||
         (status = check_appx_install_catalog_empty( branch->key )) ||
-        (status = compare_appx_file_catalog( branch->key, &comparison, &catalog, &parent, &depth ))) return status;
+        (status = compare_appx_file_catalog( branch->key, &comparison, &catalog, &parent, &depth )) ||
+        (status = check_loose_catalog_change( branch, &catalog, 1 ))) return status;
     if (!prepare_package_install( target, stage, leaf, data, plan_size, &intent.location,
                                   APPX_RECOVERY_MAX_BYTES - sizeof(intent) - sizeof(struct appx_remove_intent) - catalog_extent,
                                   &file, &intent.file_size )) return get_error();
@@ -4372,7 +4757,8 @@ static NTSTATUS commit_appx_install( struct save_branch_info *branch, enum regis
     if (branch->ownership_record.state != APPX_HIVE_LEGACY) return STATUS_TRANSACTIONAL_CONFLICT;
     if ((status = read_appx_install( branch, &view )) ||
         (status = check_appx_install_catalog_empty( branch->key )) ||
-        (status = compare_appx_file_catalog( branch->key, &view.comparison, &catalog, &parent, &depth ))) return status;
+        (status = compare_appx_file_catalog( branch->key, &view.comparison, &catalog, &parent, &depth )) ||
+        (status = check_loose_catalog_change( branch, &catalog, 1 ))) return status;
     if (!sync_registered_branch( branch ))
     {
         file_set_error();
@@ -4597,6 +4983,7 @@ static NTSTATUS execute_appx_remove( struct save_branch_info *branch, const stru
         (status = check_owned_catalog( branch->key, &view, !reclaim, &catalog ))) return status;
     if (!match_appx_remove_comparison( comparison, &view.comparison, reclaim )) return STATUS_TRANSACTIONAL_CONFLICT;
     if (!check_object_access( NULL, &catalog.key->obj, &access )) return get_error();
+    if (!reclaim && (status = check_loose_catalog_change( branch, &catalog, 1 ))) return status;
     if (ownership->size > APPX_RECOVERY_MAX_BYTES - sizeof(intent)) return STATUS_DATA_ERROR;
     intent.phase = reclaim ? APPX_REMOVE_RECLAIM_PREPARED : APPX_REMOVE_PREPARED;
     memcpy( intent.nonce, nonce, sizeof(intent.nonce) );
@@ -4736,7 +5123,8 @@ DECL_HANDLER(move_appx_stage)
     }
     if ((status = get_appx_install_leaf( &comparison, leaf )) ||
         (status = check_appx_install_catalog_empty( branch->key )) ||
-        (status = compare_appx_file_catalog( branch->key, &comparison, &catalog, &parent, &depth )))
+        (status = compare_appx_file_catalog( branch->key, &comparison, &catalog, &parent, &depth )) ||
+        (status = check_loose_catalog_change( branch, &catalog, 1 )))
     {
         set_error( status );
         return;
@@ -4877,6 +5265,7 @@ static NTSTATUS execute_appx_file_batch( struct save_branch_info *branch, const 
         status = STATUS_INVALID_PARAMETER;
         goto done;
     }
+    if ((status = check_loose_catalog_change( branch, catalog, count ))) goto done;
     if (!(held = prepare_package_file_trees( plans, count, trees )))
     {
         status = get_error();
@@ -5096,6 +5485,7 @@ static NTSTATUS execute_appx_contained_file_plan( struct save_branch_info *branc
             edit->row.anchor = &binding->anchor;
         }
     }
+    if ((status = check_loose_catalog_change( branch, catalog, header.retirement_count ))) goto done;
     if (!(held = prepare_contained_package_file_trees( plans, header.tree_count, bindings, binding_count, trees )))
     {
         status = get_error();
@@ -5240,6 +5630,19 @@ static NTSTATUS verify_loose_tree( struct package_file_tree *tree, const struct 
     return STATUS_SUCCESS;
 }
 
+static NTSTATUS check_loose_registration( struct key *user, const struct wine_package_data *target, data_size_t size,
+                                          const struct appx_loose_view *previous )
+{
+    const struct wine_package_data *frameworks[WINE_PACKAGE_V5_MAX_DEPENDENCIES];
+    unsigned int count;
+
+    if (!wine_package_validate_record( target, size ) || target->format != WINE_PACKAGE_DATA_VERSION_5 ||
+        target->architecture != PROCESSOR_ARCHITECTURE_AMD64) return STATUS_INVALID_PARAMETER;
+    if (previous->data && (previous->data->size != size || memcmp( previous->data, target, size )))
+        return STATUS_TRANSACTIONAL_CONFLICT;
+    return resolve_loose_frameworks( user, target, frameworks, &count );
+}
+
 static NTSTATUS transact_appx_loose_receipt( struct save_branch_info *branch, const struct appx_loose_request *header,
                                             const obj_handle_t *handles, const void *plan, data_size_t plan_size,
                                             const void *data, enum registry_publication *publication )
@@ -5263,21 +5666,11 @@ static NTSTATUS transact_appx_loose_receipt( struct save_branch_info *branch, co
     {
         if (header->data_size > WINE_PACKAGE_V5_MAX_SIZE) return STATUS_INVALID_PARAMETER;
         if (!(target = memdup( data, header->data_size ))) return STATUS_NO_MEMORY;
-        if (!wine_package_validate_record( target, header->data_size ) ||
-            target->format != WINE_PACKAGE_DATA_VERSION_5 || target->architecture != PROCESSOR_ARCHITECTURE_AMD64)
-        {
-            status = STATUS_INVALID_PARAMETER;
-            goto done;
-        }
+        if ((status = check_loose_registration( branch->key, target, header->data_size, &previous ))) goto done;
         appx_loose_collect_members( target, &members );
         if (header->member_count != members.member_count)
         {
             status = STATUS_INVALID_PARAMETER;
-            goto done;
-        }
-        if (previous.data && (previous.data->size != target->size || memcmp( previous.data, target, target->size )))
-        {
-            status = STATUS_TRANSACTIONAL_CONFLICT;
             goto done;
         }
         generation = previous_generation + !previous.data;
@@ -5389,6 +5782,13 @@ static NTSTATUS execute_appx_loose_frame( obj_handle_t user, const unsigned char
         }
         else if (header.member_count) return STATUS_INVALID_PARAMETER;
         break;
+    case APPX_LOOSE_PREFLIGHT:
+    case APPX_LOOSE_REMOVE_GENERATION:
+        if (header.member_count || plan_size != sizeof(header) || size <= plan_size ||
+            header.data_size != size - plan_size || get_reply_max_size()) return STATUS_INVALID_PARAMETER;
+        if (header.operation == APPX_LOOSE_PREFLIGHT && header.data_size > WINE_PACKAGE_V5_MAX_SIZE)
+            return STATUS_INVALID_PARAMETER;
+        break;
     default:
         return STATUS_NOT_SUPPORTED;
     }
@@ -5404,7 +5804,8 @@ static NTSTATUS execute_appx_loose_frame( obj_handle_t user, const unsigned char
         return STATUS_SUCCESS;
     }
     if (legacy && find_value( legacy, appx_prepared, &index )) reply->state |= APPX_REGISTRY_HAS_INTENT;
-    if (reply->state || branch->appx_record.size || branch->sync_pending) status = STATUS_RETRY;
+    if (reply->state || branch->appx_record.size || branch->appx_record.install_pending || branch->sync_pending)
+        status = STATUS_RETRY;
     else if (header.operation == APPX_LOOSE_READ)
     {
         const struct appx_hive_record *record = &branch->loose_receipt;
@@ -5415,6 +5816,37 @@ static NTSTATUS execute_appx_loose_frame( obj_handle_t user, const unsigned char
         else if (get_reply_max_size() < record->size) status = STATUS_BUFFER_TOO_SMALL;
         else if (!set_reply_data( record->data, record->size )) status = STATUS_NO_MEMORY;
         else status = STATUS_SUCCESS;
+    }
+    else if (header.operation == APPX_LOOSE_PREFLIGHT)
+    {
+        const struct appx_hive_record *record = &branch->loose_receipt;
+
+        view = (struct appx_loose_view){0};
+        if (record->size && !read_loose_receipt( record->data, record->size, &view )) status = STATUS_DATA_ERROR;
+        else status = check_loose_registration( branch->key, (const void *)(data + plan_size), header.data_size,
+                                                &view );
+    }
+    else if (header.operation == APPX_LOOSE_REMOVE_GENERATION)
+    {
+        const struct appx_hive_record *record = &branch->loose_receipt;
+        struct unicode_str name;
+        UINT64 generation;
+
+        if (header.data_size <= sizeof(generation)) return STATUS_INVALID_PARAMETER;
+        memcpy( &generation, data + plan_size, sizeof(generation) );
+        name = (struct unicode_str){(const WCHAR *)(data + plan_size + sizeof(generation)),
+                                    header.data_size - sizeof(generation)};
+        if (!generation || !valid_loose_query( APPX_LOOSE_MATCH_FULL_NAME, name )) return STATUS_INVALID_PARAMETER;
+        if (!(status = find_loose_package( branch, APPX_LOOSE_MATCH_FULL_NAME, name, &view )))
+        {
+            if (view.header->generation != generation) status = STATUS_TRANSACTIONAL_CONFLICT;
+            else
+            {
+                header.operation = APPX_LOOSE_REMOVE;
+                header.data_size = record->size;
+                status = transact_appx_loose_receipt( branch, &header, NULL, NULL, 0, record->data, &publication );
+            }
+        }
     }
     else status = transact_appx_loose_receipt( branch, &header, members, data + prefix, plan_size - prefix,
                                                data + plan_size, &publication );

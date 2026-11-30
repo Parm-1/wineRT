@@ -24,6 +24,7 @@
 #include "winreg.h"
 #include "sddl.h"
 #include "wine/appmodel.h"
+#include "wine/appx_loose.h"
 #include "wine/appx_recovery.h"
 #include "wine/storage.h"
 #include "wine/debug.h"
@@ -698,7 +699,7 @@ HRESULT WINAPI __wine_get_current_package( IPackage **out )
 struct package_catalog
 {
     HANDLE mutex;
-    HKEY key;
+    HKEY user, key;
     const struct wine_package_graph *process_graph;
 };
 
@@ -717,6 +718,7 @@ static const struct wine_package_graph *package_graph_for_record( const struct p
 static void close_package_catalog( struct package_catalog *catalog )
 {
     if (catalog->key) RegCloseKey( catalog->key );
+    RegCloseKey( catalog->user );
     wine_appx_unlock_catalog( catalog->mutex );
 }
 
@@ -731,6 +733,7 @@ static HRESULT open_package_catalog( struct package_catalog *catalog )
     HRESULT hr;
 
     catalog->key = NULL;
+    catalog->user = NULL;
     catalog->process_graph = NULL;
     /* Bind the registry path and process-graph comparison to the same caller. */
     if (!GetTokenInformation( GetCurrentThreadEffectiveToken(), TokenUser, &caller, sizeof(caller), &size ) ||
@@ -754,13 +757,15 @@ static HRESULT open_package_catalog( struct package_catalog *catalog )
             hr = HRESULT_FROM_WIN32( status );
         }
     }
-    RegCloseKey( user );
+    if (FAILED(hr)) RegCloseKey( user );
+    else catalog->user = user;
     return hr;
 }
 
 HRESULT package_lookup( HSTRING name, IPackage **out )
 {
     const WCHAR *full_name = WindowsGetStringRawBuffer( name, NULL );
+    struct wine_loose_package loose;
     struct wine_package_data *data;
     BOOL embedded;
     UINT32 size = 0;
@@ -775,7 +780,15 @@ HRESULT package_lookup( HSTRING name, IPackage **out )
     if (FAILED(hr = WindowsStringHasEmbeddedNull( name, &embedded ))) return hr;
     if (embedded || PackageIdFromFullName( full_name, 0, &size, NULL ) != ERROR_INSUFFICIENT_BUFFER) return E_INVALIDARG;
     if (FAILED(hr = open_package_catalog( &catalog ))) return hr;
-    if (catalog.key)
+    status = wine_appx_query_loose( catalog.user, APPX_LOOSE_MATCH_FULL_NAME, full_name, &loose );
+    if (!status)
+    {
+        data = loose.data;
+        hr = package_create( loose.name, data, package_graph_for_record( &catalog, data ), catalog.key, out );
+        if (FAILED(hr)) HeapFree( GetProcessHeap(), 0, data );
+    }
+    else if (!wine_appx_loose_unavailable( status )) hr = HRESULT_FROM_WIN32( status );
+    else if (catalog.key)
     {
         status = wine_package_read( catalog.key, full_name, &data );
         if (!status)
@@ -1193,6 +1206,7 @@ HRESULT packages_enumerate( HSTRING name, HSTRING publisher, HSTRING family, IIt
     WCHAR full_name[PACKAGE_FULL_NAME_MAX_LENGTH + 1];
     WCHAR family_name[PACKAGE_FAMILY_NAME_MAX_LENGTH + 1];
     struct wine_package_data *data = NULL;
+    struct wine_loose_package loose;
     SIZE_T capacity = 0, next_capacity;
     struct packages *impl;
     IPackage *package, **items;
@@ -1214,22 +1228,30 @@ HRESULT packages_enumerate( HSTRING name, HSTRING publisher, HSTRING family, IIt
     impl->IIterable_Package_iface.lpVtbl = &packages_vtbl;
     impl->ref = 1;
     if (FAILED(hr = open_package_catalog( &catalog ))) goto failed;
-    for (index = 0; catalog.key; ++index)
+    status = wine_appx_query_loose( catalog.user, family ? APPX_LOOSE_MATCH_FAMILY : APPX_LOOSE_MATCH_SNAPSHOT,
+                                   family ? WindowsGetStringRawBuffer( family, NULL ) : NULL, &loose );
+    if (status && !wine_appx_loose_unavailable( status )) hr = HRESULT_FROM_WIN32( status );
+    for (index = 0; SUCCEEDED(hr);)
     {
-        length = ARRAY_SIZE(full_name);
-        status = RegEnumValueW( catalog.key, index, full_name, &length, NULL, NULL, NULL, NULL );
-        if (status == ERROR_NO_MORE_ITEMS) break;
-        if (status)
+        if (loose.data)
         {
-            hr = HRESULT_FROM_WIN32( status );
-            break;
+            wcscpy( full_name, loose.name );
+            data = loose.data;
+            loose.data = NULL;
         }
-        status = wine_package_read( catalog.key, full_name, &data );
-        if (status == ERROR_FILE_NOT_FOUND) continue;
-        if (status)
+        else
         {
-            hr = HRESULT_FROM_WIN32( status );
-            break;
+            if (!catalog.key) break;
+            length = ARRAY_SIZE(full_name);
+            status = RegEnumValueW( catalog.key, index++, full_name, &length, NULL, NULL, NULL, NULL );
+            if (status == ERROR_NO_MORE_ITEMS) break;
+            if (!status) status = wine_package_read( catalog.key, full_name, &data );
+            if (status == ERROR_FILE_NOT_FOUND) continue;
+            if (status)
+            {
+                hr = HRESULT_FROM_WIN32( status );
+                break;
+            }
         }
         swprintf( family_name, ARRAY_SIZE(family_name), L"%s_%s",
                   wine_package_string( data, data->name ), wine_package_string( data, data->publisher_id ) );
@@ -1259,6 +1281,7 @@ HRESULT packages_enumerate( HSTRING name, HSTRING publisher, HSTRING family, IIt
         impl->items[impl->count++] = package;
     }
     close_package_catalog( &catalog );
+    HeapFree( GetProcessHeap(), 0, loose.data );
     HeapFree( GetProcessHeap(), 0, data );
     if (FAILED(hr)) goto failed;
 

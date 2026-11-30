@@ -29,6 +29,7 @@
 enum appx_loose_operation
 {
     APPX_LOOSE_QUERY, APPX_LOOSE_REGISTER, APPX_LOOSE_READ, APPX_LOOSE_REMOVE,
+    APPX_LOOSE_PREFLIGHT, APPX_LOOSE_REMOVE_GENERATION,
 };
 
 /* Register: member handles, an unchanged ACL plan, and a V5 metadata image.
@@ -89,5 +90,122 @@ static inline void appx_loose_collect_members( const struct wine_package_data *d
         members->selectors[i] = selector;
     }
 }
+
+#ifndef WINE_UNIX_LIB
+
+#include "wine/appx_recovery.h"
+
+struct wine_loose_package
+{
+    WCHAR name[PACKAGE_FULL_NAME_MAX_LENGTH + 1];
+    UINT64 generation;
+    struct wine_package_data *data;
+};
+
+/* Read access is independent of the checked mutation request. The reply
+ * contains only identity and metadata, with one server generation. */
+static inline LONG wine_appx_query_loose( HKEY user, unsigned int match, const WCHAR *name,
+                                          struct wine_loose_package *package )
+{
+    SIZE_T length = name ? wine_package_strlen( name ) : 0, offset, size;
+    data_size_t received, name_size, record_size;
+    unsigned int attempt, i;
+    BYTE *data = NULL, *next;
+    UINT64 generation;
+    LONG error = ERROR_RETRY;
+    DWORD capacity = 0;
+
+    *package = (struct wine_loose_package){0};
+    if ((match == APPX_LOOSE_MATCH_FULL_NAME && length > PACKAGE_FULL_NAME_MAX_LENGTH) ||
+        (match == APPX_LOOSE_MATCH_FAMILY && length > PACKAGE_FAMILY_NAME_MAX_LENGTH) ||
+        (!length && match != APPX_LOOSE_MATCH_SNAPSHOT)) return ERROR_FILE_NOT_FOUND;
+    for (attempt = 0; attempt < 3; ++attempt)
+    {
+        SERVER_START_REQ( query_loose_package )
+        {
+            req->user = wine_server_obj_handle( user );
+            req->match = match;
+            if (length) wine_server_add_data( req, name, length * sizeof(WCHAR) );
+            if (capacity) wine_server_set_reply( req, data, capacity );
+            error = RtlNtStatusToDosError( wine_server_call( req ) );
+            received = wine_server_reply_size( reply );
+            name_size = reply->name_size;
+            record_size = reply->record_size;
+            generation = reply->generation;
+        }
+        SERVER_END_REQ;
+        if (error && error != ERROR_INSUFFICIENT_BUFFER) break;
+        if (!generation || name_size < 2 * sizeof(WCHAR) || name_size > sizeof(package->name) ||
+            name_size % sizeof(WCHAR) || record_size > WINE_PACKAGE_V5_MAX_SIZE ||
+            record_size < offsetof(struct wine_package_data, applications))
+        {
+            error = ERROR_INVALID_DATA;
+            break;
+        }
+        offset = wine_package_graph_align( name_size );
+        size = offset + record_size;
+        if (!error)
+        {
+            const struct wine_package_data *record = (const void *)(data + offset);
+            const WCHAR *canonical = (const void *)data;
+
+            if (received != size || received > capacity || canonical[name_size / sizeof(WCHAR) - 1] ||
+                wine_package_strlen( canonical ) != name_size / sizeof(WCHAR) - 1 ||
+                !wine_package_validate_record( record, record_size ) || record->format != WINE_PACKAGE_DATA_VERSION_5 ||
+                !wine_package_value_identity( canonical, record ))
+            {
+                error = ERROR_INVALID_DATA;
+                break;
+            }
+            for (i = name_size; i < offset; ++i)
+                if (data[i]) break;
+            if (i != offset)
+            {
+                error = ERROR_INVALID_DATA;
+                break;
+            }
+            memcpy( package->name, canonical, name_size );
+            memmove( data, record, record_size );
+            package->data = (void *)data;
+            package->generation = generation;
+            return ERROR_SUCCESS;
+        }
+        if (size <= capacity)
+        {
+            error = ERROR_INVALID_DATA;
+            break;
+        }
+        next = data ? HeapReAlloc( GetProcessHeap(), 0, data, size ) : HeapAlloc( GetProcessHeap(), 0, size );
+        if (!next)
+        {
+            error = ERROR_OUTOFMEMORY;
+            break;
+        }
+        data = next;
+        capacity = size;
+    }
+    HeapFree( GetProcessHeap(), 0, data );
+    return attempt == 3 ? ERROR_RETRY : error;
+}
+
+static inline LONG wine_appx_query_current_loose( unsigned int match, const WCHAR *name,
+                                                  struct wine_loose_package *package )
+{
+    HKEY user;
+    LONG error;
+
+    *package = (struct wine_loose_package){0};
+    if ((error = wine_appx_open_user( KEY_QUERY_VALUE, &user ))) return error;
+    error = wine_appx_query_loose( user, match, name, package );
+    RegCloseKey( user );
+    return error;
+}
+
+static inline BOOL wine_appx_loose_unavailable( LONG error )
+{
+    return error == ERROR_FILE_NOT_FOUND || error == ERROR_NOT_SUPPORTED;
+}
+
+#endif /* WINE_UNIX_LIB */
 
 #endif /* __WINE_APPX_LOOSE_H */

@@ -38,6 +38,7 @@
 #include "wine/appmodel.h"
 
 #include "handle.h"
+#include "file.h"
 #include "thread.h"
 #include "process.h"
 #include "request.h"
@@ -117,6 +118,7 @@ struct token_package
     data_size_t size;
     data_size_t family_size;
     data_size_t graph_size;
+    bool checked_loose;
     struct wine_package_graph *graph;
     WCHAR data[];
 };
@@ -147,6 +149,9 @@ struct token
     int            elevation;       /* elevation type */
     struct list    kernel_object;   /* list of kernel object pointers */
     struct token_package *package;   /* owned immutable package identity */
+    struct dir    *launch_root;      /* retained only by the one-shot activation token */
+    struct file   *launch_image;
+    UINT64         launch_generation;
 };
 
 struct privilege
@@ -489,6 +494,8 @@ static void token_destroy( struct object *obj )
 
     free( token->default_dacl );
     release_package( token->package );
+    if (token->launch_root) release_object( token->launch_root );
+    if (token->launch_image) release_object( token->launch_image );
 }
 
 /* creates a new token.
@@ -529,6 +536,9 @@ static struct token *create_token( unsigned int primary, unsigned int session_id
         token->default_dacl = NULL;
         token->elevation = elevation;
         token->package = NULL;
+        token->launch_root = NULL;
+        token->launch_image = NULL;
+        token->launch_generation = 0;
 
         /* copy user */
         token->user = memdup( user, sid_len( user ));
@@ -922,6 +932,12 @@ DECL_HANDLER(create_package_token)
         !package_string_valid( names + (req->full_name_size + req->app_id_size) / sizeof(WCHAR),
                                path_size, 32767 )) goto invalid;
     if (!(family_size = package_family_name( names, req->full_name_size, family ))) goto invalid;
+    if (appx_loose_family_reserved( token_get_user( source ),
+                                    (struct unicode_str){family, family_size - sizeof(WCHAR)} ))
+    {
+        set_error( STATUS_ACCESS_DENIED );
+        goto done;
+    }
     if (req->graph_size)
     {
         /* The names in the request need not leave the graph aligned. */
@@ -949,6 +965,7 @@ DECL_HANDLER(create_package_token)
     package->size = size;
     package->family_size = family_size;
     package->graph_size = req->graph_size;
+    package->checked_loose = false;
     package->graph = graph;
     graph = NULL;
     memcpy( package->data, names, size );
@@ -969,6 +986,127 @@ done:
 invalid:
     set_error( STATUS_INVALID_PARAMETER );
     goto done;
+}
+
+DECL_HANDLER(create_loose_package_token)
+{
+    const WCHAR *name = get_req_data(), *app, *path, *canonical_app;
+    data_size_t size = get_req_data_size(), full_name_size = req->name_size, app_size, path_size, graph_size;
+    struct wine_package_graph *graph = NULL;
+    WCHAR family[PACKAGE_FAMILY_NAME_MAX_LENGTH + 1];
+    const struct wine_package_data *head;
+    struct token *source, *token, *effective;
+    struct token_package *package;
+    struct dir *root = NULL;
+    struct file *image = NULL;
+    data_size_t family_size;
+    unsigned int i;
+
+    if (!req->generation || full_name_size >= size ||
+        !package_string_valid( name, full_name_size, PACKAGE_FULL_NAME_MAX_LENGTH ) ||
+        !package_string_valid( name + full_name_size / sizeof(WCHAR), size - full_name_size,
+                               PACKAGE_RELATIVE_APPLICATION_ID_MAX_LENGTH ) ||
+        !(family_size = package_family_name( name, full_name_size, family )))
+    {
+        set_error( STATUS_INVALID_PARAMETER );
+        return;
+    }
+    app = name + full_name_size / sizeof(WCHAR);
+    if (!*app)
+    {
+        set_error( STATUS_INVALID_PARAMETER );
+        return;
+    }
+    if (!(source = get_token_obj( current->process, req->token, TOKEN_DUPLICATE ))) return;
+    effective = current->token ? current->token : current->process->token;
+    if (!equal_sid( token_get_user( effective ), token_get_user( source ) ))
+    {
+        set_error( STATUS_ACCESS_DENIED );
+        goto done;
+    }
+    if (!(root = get_dir_obj( current->process, req->root, FILE_TRAVERSE | FILE_READ_ATTRIBUTES ))) goto done;
+    if (!(image = get_file_obj( current->process, req->image, FILE_READ_DATA | FILE_READ_ATTRIBUTES | FILE_EXECUTE )))
+        goto done;
+    if (!(graph = get_loose_package_launch_graph( req->user, req->generation, name, app, root, image, &graph_size )))
+        goto done;
+    head = wine_package_graph_entry( graph, 0 );
+    canonical_app = NULL;
+    for (i = 0; i < head->application_count; ++i)
+    {
+        canonical_app = wine_package_string( head, head->applications[i].id );
+        if (wine_package_names_equal( app, canonical_app )) break;
+    }
+    assert( i < head->application_count );
+    app_size = (wine_package_strlen( canonical_app ) + 1) * sizeof(WCHAR);
+    path = wine_package_string( head, head->path );
+    path_size = (wine_package_strlen( path ) + 1) * sizeof(WCHAR);
+    size = full_name_size + app_size + path_size;
+    if (!(package = mem_alloc( sizeof(*package) + size + family_size ))) goto done;
+    *package = (struct token_package){.refs = 1, .full_name_size = full_name_size, .app_id_size = app_size,
+                  .size = size, .family_size = family_size, .graph_size = graph_size, .checked_loose = true, .graph = graph};
+    graph = NULL;
+    memcpy( package->data, name, full_name_size );
+    memcpy( (char *)package->data + full_name_size, canonical_app, app_size );
+    memcpy( (char *)package->data + full_name_size + app_size, path, path_size );
+    memcpy( (char *)package->data + size, family, family_size );
+    if ((token = token_duplicate( source, 1, -1, NULL, NULL, 0, NULL, 0 )))
+    {
+        release_package( token->package );
+        token->package = package;
+        token->launch_root = (struct dir *)grab_object( root );
+        token->launch_image = (struct file *)grab_object( image );
+        token->launch_generation = req->generation;
+        allocate_luid( &token->modified_id );
+        reply->handle = alloc_handle( current->process, token, TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY, 0 );
+        release_object( token );
+    }
+    else release_package( package );
+
+done:
+    if (image) release_object( image );
+    if (root) release_object( root );
+    free( graph );
+    release_object( source );
+}
+
+bool token_is_loose_package( const struct token *token )
+{
+    return token && token->package && token->package->checked_loose;
+}
+
+bool token_has_reserved_legacy_package( const struct token *token )
+{
+    const struct token_package *package;
+
+    if (!token || !(package = token->package) || package->checked_loose) return false;
+    return appx_loose_family_reserved( token_get_user( token ),
+                (struct unicode_str){package->data + package->size / sizeof(WCHAR),
+                                     package->family_size - sizeof(WCHAR)} );
+}
+
+/* Neither token duplication nor process token capture copies these two
+ * handles. An issued launch can initialize one process only. */
+NTSTATUS consume_loose_package_launch( struct token *token, struct fd *image )
+{
+    const struct token_package *package = token->package;
+    struct fd *admitted;
+    NTSTATUS status;
+    bool matches;
+
+    if (!image || !token->launch_image || !token->launch_root) return STATUS_ACCESS_DENIED;
+    if (!(admitted = get_obj_fd( (struct object *)token->launch_image ))) return get_error();
+    matches = is_same_file_fd( admitted, image );
+    release_object( admitted );
+    if (!matches) return STATUS_INVALID_IMAGE_FORMAT;
+    status = check_loose_package_launch( token->launch_generation, package->data,
+                package->data + package->full_name_size / sizeof(WCHAR), token->launch_root, token->launch_image,
+                package->graph );
+    if (status) return status;
+    release_object( token->launch_root );
+    release_object( token->launch_image );
+    token->launch_root = NULL;
+    token->launch_image = NULL;
+    return STATUS_SUCCESS;
 }
 
 void capture_process_package( struct process *process )

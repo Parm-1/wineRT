@@ -3821,6 +3821,37 @@ static void dump_execute_appx_remove_transaction_reply( const struct execute_app
     fprintf( stderr, ", witnessed=%08x", req->witnessed );
 }
 
+static void dump_query_loose_package_request( const struct query_loose_package_request *req )
+{
+    fprintf( stderr, " user=%04x", req->user );
+    fprintf( stderr, ", match=%08x", req->match );
+    dump_varargs_unicode_str( ", name=", cur_size );
+}
+
+static void dump_query_loose_package_reply( const struct query_loose_package_reply *req )
+{
+    dump_uint64( " generation=", &req->generation );
+    fprintf( stderr, ", name_size=%u", req->name_size );
+    fprintf( stderr, ", record_size=%u", req->record_size );
+    dump_varargs_bytes( ", package=", cur_size );
+}
+
+static void dump_create_loose_package_token_request( const struct create_loose_package_token_request *req )
+{
+    fprintf( stderr, " user=%04x", req->user );
+    fprintf( stderr, ", token=%04x", req->token );
+    fprintf( stderr, ", root=%04x", req->root );
+    fprintf( stderr, ", image=%04x", req->image );
+    dump_uint64( ", generation=", &req->generation );
+    fprintf( stderr, ", name_size=%u", req->name_size );
+    dump_varargs_bytes( ", name=", cur_size );
+}
+
+static void dump_create_loose_package_token_reply( const struct create_loose_package_token_reply *req )
+{
+    fprintf( stderr, " handle=%04x", req->handle );
+}
+
 typedef void (*dump_func)( const void *req );
 
 static const dump_func req_dumpers[REQ_NB_REQUESTS] =
@@ -4154,6 +4185,8 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_execute_appx_install_transaction_request,
     (dump_func)dump_move_appx_stage_request,
     (dump_func)dump_execute_appx_remove_transaction_request,
+    (dump_func)dump_query_loose_package_request,
+    (dump_func)dump_create_loose_package_token_request,
 };
 
 static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
@@ -4487,6 +4520,8 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_execute_appx_install_transaction_reply,
     (dump_func)dump_move_appx_stage_reply,
     (dump_func)dump_execute_appx_remove_transaction_reply,
+    (dump_func)dump_query_loose_package_reply,
+    (dump_func)dump_create_loose_package_token_reply,
 };
 
 static const char * const req_names[REQ_NB_REQUESTS] =
@@ -4820,6 +4855,8 @@ static const char * const req_names[REQ_NB_REQUESTS] =
     "execute_appx_install_transaction",
     "move_appx_stage",
     "execute_appx_remove_transaction",
+    "query_loose_package",
+    "create_loose_package_token",
 };
 
 static const struct
@@ -4879,6 +4916,7 @@ static const struct
     { "INFO_LENGTH_MISMATCH",        STATUS_INFO_LENGTH_MISMATCH },
     { "INSTANCE_NOT_AVAILABLE",      STATUS_INSTANCE_NOT_AVAILABLE },
     { "INSUFFICIENT_RESOURCES",      STATUS_INSUFFICIENT_RESOURCES },
+    { "INTEGER_OVERFLOW",            STATUS_INTEGER_OVERFLOW },
     { "INVALID_ACL",                 STATUS_INVALID_ACL },
     { "INVALID_ADDRESS",             STATUS_INVALID_ADDRESS },
     { "INVALID_ADDRESS_COMPONENT",   STATUS_INVALID_ADDRESS_COMPONENT },

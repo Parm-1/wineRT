@@ -1700,7 +1700,8 @@ NTSTATUS init_process_package_graph(void)
         received = wine_server_reply_size( reply );
     }
     SERVER_END_REQ;
-    if (!status && (received != size || !wine_package_graph_valid( graph, size ))) status = STATUS_DATA_ERROR;
+    if (!status && (received != size || !wine_package_graph_valid_server_snapshot( graph, size )))
+        status = STATUS_DATA_ERROR;
     if (!status) process_package_graph = graph;
     else RtlFreeHeap( GetProcessHeap(), 0, graph );
     return status;

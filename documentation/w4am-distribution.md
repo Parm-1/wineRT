@@ -25,6 +25,21 @@ previous preview's reproducibility check compared independent fresh
 checkouts on one host using the same pinned SDK. New revisions require
 their own comparison.
 
+## Loose development packages
+
+The checked development registration path for mixed-extension manifests
+supports one active x86-64 package per Wine prefix. The package directory
+and executables must remain at their registered paths. Dependencies must
+resolve to exactly one explicitly registered framework per declaration.
+Current-user discovery and ordinary application activation use the checked
+registration. Extensions such as aliases, file or protocol handlers, and
+packaged COM are stored as metadata pending their runtime implementations.
+Administrative queries across all users remain unavailable.
+
+Removing one of these development packages retires its registration.
+Wine leaves the caller's layout, its ACLs, and LocalState in place.
+Processes already running retain the package graph selected at startup.
+
 ## RFC 3161 timestamp verification repair
 
 The local Wine 11.22 source candidate

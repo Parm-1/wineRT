@@ -27,6 +27,7 @@
 #include "object.h"
 
 struct fd;
+struct dir;
 struct mapping;
 struct async_queue;
 struct completion;
@@ -274,6 +275,10 @@ extern bool delete_package_retirement( struct package_retirement *retirement );
 
 /* Check the canonical shape accepted for a persisted V3 drive anchor. */
 extern bool valid_package_file_drive_anchor( const struct package_file_identity *anchor );
+extern bool verify_loose_package_image( struct dir *directory, const WCHAR *root_path, size_t root_length,
+                                        const struct package_file_identity *drive, const struct package_file_identity *root,
+                                        struct file *image, const WCHAR *path, size_t length,
+                                        const struct package_file_identity *member );
 
 struct package_localstate_identity
 {
