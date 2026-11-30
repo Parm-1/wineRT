@@ -376,7 +376,7 @@ struct x11drv_client_surface
     HWND composition_toplevel;
     Window composition_parent;
     UINT64 presentation_generation; /* changes when clear or detach invalidates pending swaps */
-    unsigned int pending_presents;
+    BOOL presentation_pending;
     BOOL presentation_started;     /* a first swap has been submitted */
 
     HDC hdc_src;
