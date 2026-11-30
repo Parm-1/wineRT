@@ -3179,11 +3179,20 @@ BOOL WINAPI NtUserGetPointerInfoList( UINT32 id, POINTER_INPUT_TYPE type, UINT_P
 
     if (type != PT_POINTER) FIXME( "Pointer type %#x not implemented\n", type );
 
+    if (!pointer_info && (*entry_count || *pointer_count))
+    {
+        RtlSetLastWin32Error( ERROR_INVALID_PARAMETER );
+        return FALSE;
+    }
+
     *entry_count = 1;
     *pointer_count = 1;
 
-    memset( pointer_info, 0, size );
-    *(POINTER_INFO *)pointer_info = pointer->info;
+    if (pointer_info)
+    {
+        memset( pointer_info, 0, size );
+        *(POINTER_INFO *)pointer_info = pointer->info;
+    }
     return TRUE;
 }
 
