@@ -297,7 +297,7 @@ static void x11drv_client_surface_detach( struct client_surface *client )
     }
 }
 
-static void client_surface_update_geometry( HWND hwnd, struct x11drv_client_surface *surface )
+void update_client_surface_geometry( HWND hwnd, struct x11drv_client_surface *surface )
 {
     RECT rect = surface->client.raw ? surface->client.monitor_rect : surface->client.virtual_rect;
     XWindowChanges changes = surface->changes;
@@ -323,7 +323,6 @@ static void client_surface_update_geometry( HWND hwnd, struct x11drv_client_surf
 static void client_surface_update_offscreen( HWND hwnd, struct x11drv_client_surface *surface )
 {
     BOOL offscreen = needs_offscreen_rendering( hwnd, surface->client.raw );
-    BOOL automatic = client_window_is_automatically_redirected( hwnd, surface->window );
     struct x11drv_win_data *data;
 
     if (InterlockedExchange( &surface->client.offscreen, offscreen ) == offscreen)
@@ -343,7 +342,7 @@ static void client_surface_update_offscreen( HWND hwnd, struct x11drv_client_sur
     if (!offscreen)
     {
 #ifdef SONAME_LIBXCOMPOSITE
-        if (usexcomposite && !automatic)
+        if (usexcomposite)
             pXCompositeUnredirectWindow( gdi_display, surface->window, CompositeRedirectManual );
 #endif
         if (surface->hdc_dst)
@@ -363,13 +362,19 @@ static void client_surface_update_offscreen( HWND hwnd, struct x11drv_client_sur
         UNICODE_STRING device_str = RTL_CONSTANT_STRING(displayW);
         RECT rect = surface->client.virtual_rect;
 
+        if ((data = get_win_data( hwnd )))
+        {
+            /* Drop the composition group's redirect before taking the manual one. */
+            if (data->automatic_client_window == surface->window) detach_client_window( data, surface->window );
+            release_win_data( data );
+        }
         OffsetRect( &rect, -rect.left, -rect.top );
         surface->hdc_dst = NtGdiOpenDCW( &device_str, NULL, NULL, 0, TRUE, NULL, NULL, NULL );
         surface->hdc_src = NtGdiOpenDCW( &device_str, NULL, NULL, 0, TRUE, NULL, NULL, NULL );
         set_dc_drawable( surface->hdc_src, surface->window, &rect, IncludeInferiors );
 
 #ifdef SONAME_LIBXCOMPOSITE
-        if (usexcomposite && !automatic)
+        if (usexcomposite)
             pXCompositeRedirectWindow( gdi_display, surface->window, CompositeRedirectManual );
 #endif
     }
@@ -387,12 +392,12 @@ static void x11drv_client_surface_update( struct client_surface *client )
     struct x11drv_client_surface *surface = impl_from_client_surface( client );
     HWND hwnd = client->hwnd;
 
-    client_surface_update_geometry( hwnd, surface );
     if (client->layer != CLIENT_SURFACE_DIRECT)
     {
-        attach_composition_window( surface );
+        update_composition_window( surface );
         return;
     }
+    update_client_surface_geometry( hwnd, surface );
     client_surface_update_offscreen( hwnd, surface );
 }
 
@@ -479,12 +484,9 @@ static struct client_surface *X11DRV_CreateCompositionSurface( HWND hwnd, int fo
 {
 #if defined(SONAME_LIBXCOMPOSITE) && defined(HAVE_LIBXSHAPE)
     struct x11drv_client_surface *surface = NULL;
-    XSetWindowAttributes attr;
     XVisualInfo visual = default_visual;
-    static XRectangle empty_rect;
     Colormap colormap;
-    RECT rect;
-    int x, y, cx, cy, shape_major, shape_minor;
+    int shape_major, shape_minor;
 
     if (!usexcomposite || layer == CLIENT_SURFACE_DIRECT ||
         !XShapeQueryVersion( gdi_display, &shape_major, &shape_minor ) ||
@@ -511,25 +513,9 @@ static struct client_surface *X11DRV_CreateCompositionSurface( HWND hwnd, int fo
     surface->client.layer = layer;
     surface->colormap = colormap;
 
-    rect = surface->client.virtual_rect;
-    x = rect.left;
-    y = rect.top;
-    cx = min( max( 1, rect.right - rect.left ), 65535 );
-    cy = min( max( 1, rect.bottom - rect.top ), 65535 );
-    attr.colormap = colormap;
-    attr.bit_gravity = NorthWestGravity;
-    attr.win_gravity = NorthWestGravity;
-    attr.backing_store = NotUseful;
-    attr.border_pixel = 0;
-    if (!(surface->window = XCreateWindow( gdi_display, get_dummy_parent(), x, y, cx, cy, 0,
-                                           visual.depth, InputOutput, visual.visual,
-                                           CWBitGravity | CWWinGravity | CWBackingStore |
-                                           CWColormap | CWBorderPixel, &attr ))) goto failed;
-
-    /* A composition plane must never become an input target, even briefly. */
-    XShapeCombineRectangles( gdi_display, surface->window, ShapeInput, 0, 0,
-                             &empty_rect, 1, ShapeSet, YXBanded );
-    if (!attach_composition_window( surface )) goto failed;
+    if (!(surface->window = create_composition_window( &surface->client.virtual_rect, &visual, colormap )))
+        goto failed;
+    surface->presentation_generation = 1;
 
     TRACE( "Created %s for composition window %lx\n",
            debugstr_client_surface( &surface->client ), surface->window );
