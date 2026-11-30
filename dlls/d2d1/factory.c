@@ -46,6 +46,7 @@ static inline struct d2d_factory *impl_from_ID2D1Multithread(ID2D1Multithread *i
     return CONTAINING_RECORD(iface, struct d2d_factory, ID2D1Multithread_iface);
 }
 
+#ifdef __x86_64__
 static inline struct d2d_factory *impl_from_ID2D1PrivateFactory(IUnknown *iface)
 {
     return CONTAINING_RECORD(iface, struct d2d_factory, ID2D1PrivateFactory_iface);
@@ -89,6 +90,7 @@ struct d2d_private_factory_vtbl
 };
 
 static const struct d2d_private_factory_vtbl d2d_private_factory_vtbl;
+#endif
 
 static BOOL WINAPI d2d_factory_builtins_initonce(INIT_ONCE *once, void *param, void **context)
 {
@@ -167,12 +169,14 @@ static HRESULT STDMETHODCALLTYPE d2d_factory_QueryInterface(ID2D1Factory7 *iface
         *out = &factory->ID2D1Multithread_iface;
         return S_OK;
     }
+#ifdef __x86_64__
     else if (IsEqualGUID(iid, &IID_ID2D1PrivateFactory))
     {
         ID2D1Factory7_AddRef(iface);
         *out = &factory->ID2D1PrivateFactory_iface;
         return S_OK;
     }
+#endif
 
     WARN("%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid));
 
@@ -213,6 +217,7 @@ static ULONG STDMETHODCALLTYPE d2d_factory_Release(ID2D1Factory7 *iface)
     return refcount;
 }
 
+#ifdef __x86_64__
 static HRESULT STDMETHODCALLTYPE d2d_private_factory_QueryInterface(IUnknown *iface, REFIID iid, void **out)
 {
     struct d2d_factory *factory = impl_from_ID2D1PrivateFactory(iface);
@@ -322,6 +327,7 @@ static const struct d2d_private_factory_vtbl d2d_private_factory_vtbl =
 };
 
 C_ASSERT(sizeof(d2d_private_factory_vtbl) == 22 * sizeof(void *));
+#endif
 
 static HRESULT STDMETHODCALLTYPE d2d_factory_ReloadSystemMetrics(ID2D1Factory7 *iface)
 {
@@ -1517,7 +1523,9 @@ static void d2d_factory_init(struct d2d_factory *factory, D2D1_FACTORY_TYPE fact
     factory->ID2D1Factory7_iface.lpVtbl = &d2d_factory_vtbl;
     factory->ID2D1Multithread_iface.lpVtbl = factory_type == D2D1_FACTORY_TYPE_SINGLE_THREADED ?
             &d2d_factory_multithread_noop_vtbl : &d2d_factory_multithread_vtbl;
+#ifdef __x86_64__
     factory->ID2D1PrivateFactory_iface.lpVtbl = (const IUnknownVtbl *)&d2d_private_factory_vtbl;
+#endif
     factory->factory_type = factory_type;
     factory->refcount = 1;
     d2d_factory_reload_sysmetrics(factory);
