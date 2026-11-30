@@ -34,6 +34,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(appx);
 static const WCHAR manifest_namespace[] = L"http://schemas.microsoft.com/appx/manifest/foundation/windows10";
 static const WCHAR com_namespace[] = L"http://schemas.microsoft.com/appx/manifest/com/windows10";
 static const WCHAR phone_namespace[] = L"http://schemas.microsoft.com/appx/2014/phone/manifest";
+static const WCHAR virtualization_namespace[] = L"http://schemas.microsoft.com/appx/manifest/virtualization/windows10";
 
 #define MAX_TARGET_DEVICE_FAMILIES 128
 #define MAX_TARGET_DEVICE_FAMILY_NAME 32767
@@ -104,6 +105,7 @@ struct manifest
     BOOL framework, applications_present, capabilities_present, dependencies_present, phone_identity_present;
     BOOL equivalent_application_ids, deployment_applicability;
     BOOL read_extension_metadata, package_extensions_present;
+    BOOL registry_write_virtualization_present;
 };
 
 static void free_application( struct manifest_application *app )
@@ -956,6 +958,7 @@ static BOOL extension_element_matches( const struct wine_package_v5_schema *sche
         [WINE_V5_NS_DESKTOP] = L"http://schemas.microsoft.com/appx/manifest/desktop/windows10",
         [WINE_V5_NS_DESKTOP2] = L"http://schemas.microsoft.com/appx/manifest/desktop/windows10/2",
         [WINE_V5_NS_COM] = com_namespace,
+        [WINE_V5_NS_VIRTUALIZATION] = virtualization_namespace,
     };
 
     return xml_ascii_equal( name, name_len, schema->element ) &&
@@ -1082,7 +1085,9 @@ static HRESULT read_extension_node( IXmlReader *reader, struct manifest *manifes
     extension->node_tail = &node->next;
     ++extension->node_count;
     node->value.type = kind;
-    if (FAILED(hr = read_extension_node_attributes( reader, manifest, schema, !depth, node ))) return hr;
+    if (FAILED(hr = read_extension_node_attributes( reader, manifest, schema,
+                                                     !depth && kind != WINE_V5_REGISTRY_WRITE_VIRTUALIZATION,
+                                                     node ))) return hr;
     if (!IXmlReader_IsEmptyElement( reader ))
     {
         while ((hr = IXmlReader_Read( reader, &type )) == S_OK)
@@ -1122,6 +1127,24 @@ static HRESULT read_extension_node( IXmlReader *reader, struct manifest *manifes
     return wine_package_v5_children_complete( schema, counts ) ? S_OK : APPX_E_INVALID_MANIFEST;
 }
 
+static HRESULT read_v5_row( IXmlReader *reader, struct manifest *manifest, UINT32 owner,
+                            UINT16 kind, HRESULT *xml_error )
+{
+    struct manifest_extension *extension;
+
+    if (manifest->extension_count == WINE_PACKAGE_V5_MAX_EXTENSIONS ||
+        !reserve_extension_bytes( manifest, sizeof(struct wine_package_extension_entry) ))
+        return APPX_E_INVALID_MANIFEST;
+    if (!(extension = calloc( 1, sizeof(*extension) ))) return E_OUTOFMEMORY;
+    *manifest->extension_tail = extension;
+    manifest->extension_tail = &extension->next;
+    extension->owner = owner;
+    extension->type = kind;
+    extension->node_tail = &extension->nodes;
+    ++manifest->extension_count;
+    return read_extension_node( reader, manifest, extension, kind, 0, xml_error );
+}
+
 static HRESULT read_v5_extension( IXmlReader *reader, struct manifest *manifest, UINT32 owner, HRESULT *xml_error )
 {
     static const WCHAR *const categories[] =
@@ -1136,7 +1159,6 @@ static HRESULT read_v5_extension( IXmlReader *reader, struct manifest *manifest,
         [WINE_V5_CACHE_EXTENSION] = L"windows.publisherCacheFolders",
         [WINE_V5_PROXY_EXTENSION] = L"windows.activatableClass.proxyStub",
     };
-    struct manifest_extension *extension;
     const WCHAR *name, *ns;
     UINT name_len, ns_len, kind;
     WCHAR *category;
@@ -1159,20 +1181,31 @@ static HRESULT read_v5_extension( IXmlReader *reader, struct manifest *manifest,
     if (!wine_package_v5_scope_valid( kind, owner, manifest->application_count )) return APPX_E_INVALID_MANIFEST;
     if (!extension_element_matches( wine_package_v5_schema( kind ), name, name_len, ns, ns_len ))
         return E_NOTIMPL;
-    if (manifest->extension_count == WINE_PACKAGE_V5_MAX_EXTENSIONS ||
-        !reserve_extension_bytes( manifest, sizeof(struct wine_package_extension_entry) ))
-        return APPX_E_INVALID_MANIFEST;
-    if (!(extension = calloc( 1, sizeof(*extension) ))) return E_OUTOFMEMORY;
-    *manifest->extension_tail = extension;
-    manifest->extension_tail = &extension->next;
-    extension->owner = owner;
-    extension->type = kind;
-    extension->node_tail = &extension->nodes;
-    ++manifest->extension_count;
-    return read_extension_node( reader, manifest, extension, kind, 0, xml_error );
+    return read_v5_row( reader, manifest, owner, kind, xml_error );
 }
 
-static HRESULT read_v5_extensions( IXmlReader *reader, XmlNodeType type, struct manifest *manifest,
+/* The recursive schema reader consumes legal rows. These names must never
+ * disappear when they occur outside their supported container or scope. */
+static BOOL v5_metadata_element( const WCHAR *name, UINT name_len, const WCHAR *ns, UINT ns_len )
+{
+    return (xml_string_equal( name, name_len, L"Extension" ) ||
+            xml_string_equal( name, name_len, L"Extensions" ) ||
+            xml_string_equal( name, name_len, L"RegistryWriteVirtualization" ) ||
+            xml_string_equal( name, name_len, L"ExcludedKeys" ) ||
+            xml_string_equal( name, name_len, L"ExcludedKey" )) && is_manifest_schema_namespace( ns, ns_len );
+}
+
+static HRESULT check_ignored_v5_element( IXmlReader *reader )
+{
+    const WCHAR *name, *ns;
+    UINT name_len, ns_len;
+    HRESULT hr;
+
+    if (FAILED(hr = read_extension_element_name( reader, &name, &name_len, &ns, &ns_len ))) return hr;
+    return v5_metadata_element( name, name_len, ns, ns_len ) ? APPX_E_INVALID_MANIFEST : S_OK;
+}
+
+static HRESULT read_v5_metadata( IXmlReader *reader, XmlNodeType type, struct manifest *manifest,
         enum manifest_section *section, struct application_extensions *application, HRESULT *xml_error )
 {
     const WCHAR *name, *ns, *value;
@@ -1188,7 +1221,17 @@ static HRESULT read_v5_extensions( IXmlReader *reader, XmlNodeType type, struct 
         return S_FALSE;
     }
     if (FAILED(hr = read_extension_element_name( reader, &name, &name_len, &ns, &ns_len ))) return hr;
-    if (!xml_string_equal( name, name_len, L"Extensions" )) return S_FALSE;
+    if (xml_string_equal( name, name_len, L"RegistryWriteVirtualization" ) &&
+        xml_string_equal( ns, ns_len, virtualization_namespace ))
+    {
+        if (*section != SECTION_PROPERTIES || depth != 2 || manifest->registry_write_virtualization_present)
+            return APPX_E_INVALID_MANIFEST;
+        manifest->registry_write_virtualization_present = TRUE;
+        return read_v5_row( reader, manifest, WINE_PACKAGE_EXTENSION_PACKAGE_SCOPE,
+                            WINE_V5_REGISTRY_WRITE_VIRTUALIZATION, xml_error );
+    }
+    if (!xml_string_equal( name, name_len, L"Extensions" ))
+        return v5_metadata_element( name, name_len, ns, ns_len ) ? APPX_E_INVALID_MANIFEST : S_FALSE;
     if (!xml_string_equal( ns, ns_len, manifest_namespace )) return APPX_E_INVALID_MANIFEST;
     if (depth == 1)
     {
@@ -1260,6 +1303,7 @@ static HRESULT read_element( IXmlReader *reader, struct manifest *manifest,
         if (xml_string_equal( name, name_len, L"Identity" )) return read_identity( reader, manifest );
         else if (xml_string_equal( name, name_len, L"Applications" ))
         {
+            if (manifest->read_extension_metadata && manifest->applications_present) return APPX_E_INVALID_MANIFEST;
             manifest->applications_present = TRUE;
             *section = SECTION_APPLICATIONS;
         }
@@ -1398,6 +1442,8 @@ static HRESULT read_manifest( IXmlReader *reader, struct manifest *manifest, HRE
         if (FAILED(validation)) continue;
         if (ignored_elements)
         {
+            if (manifest->read_extension_metadata && type == XmlNodeType_Element &&
+                FAILED(validation = check_ignored_v5_element( reader ))) continue;
             if (type == XmlNodeType_Element && !IXmlReader_IsEmptyElement( reader )) ++ignored_elements;
             else if (type == XmlNodeType_EndElement) --ignored_elements;
             continue;
@@ -1419,7 +1465,7 @@ static HRESULT read_manifest( IXmlReader *reader, struct manifest *manifest, HRE
         }
         if (manifest->read_extension_metadata && root)
         {
-            hr = read_v5_extensions( reader, type, manifest, &section, &extensions, &extension_xml_error );
+            hr = read_v5_metadata( reader, type, manifest, &section, &extensions, &extension_xml_error );
             if (FAILED(extension_xml_error))
             {
                 hr = extension_xml_error;
