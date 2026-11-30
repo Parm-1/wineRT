@@ -40,6 +40,59 @@
 
 struct d3d_device;
 
+/* Private D3D11 composition device ABI. */
+struct d3d11_partner_device3_iface;
+
+struct d3d11_partner_device3_vtbl
+{
+    HRESULT (STDMETHODCALLTYPE *QueryInterface)(struct d3d11_partner_device3_iface *iface,
+            REFIID iid, void **out);
+    ULONG (STDMETHODCALLTYPE *AddRef)(struct d3d11_partner_device3_iface *iface);
+    ULONG (STDMETHODCALLTYPE *Release)(struct d3d11_partner_device3_iface *iface);
+    HRESULT (STDMETHODCALLTYPE *BeginGuardRectangleSupport)(struct d3d11_partner_device3_iface *iface);
+    void (STDMETHODCALLTYPE *EndGuardRectangleSupport)(struct d3d11_partner_device3_iface *iface);
+    HRESULT (STDMETHODCALLTYPE *CreateGuardableTexture2D)(struct d3d11_partner_device3_iface *iface,
+            const D3D11_TEXTURE2D_DESC *desc, const D3D11_SUBRESOURCE_DATA *data,
+            ID3D11Texture2D **texture);
+    void (STDMETHODCALLTYPE *SetGuardRect)(struct d3d11_partner_device3_iface *iface,
+            ID3D11Texture2D *texture, RECT rect);
+    void (STDMETHODCALLTYPE *SetEmptyGuardRect)(struct d3d11_partner_device3_iface *iface,
+            ID3D11Texture2D *texture);
+    void (STDMETHODCALLTYPE *SetUnguarded)(struct d3d11_partner_device3_iface *iface,
+            ID3D11Texture2D *texture);
+    HRESULT (STDMETHODCALLTYPE *OfferResourcesInternal)(struct d3d11_partner_device3_iface *iface,
+            UINT resource_count, IDXGIResource *const *resources,
+            DXGI_OFFER_RESOURCE_PRIORITY priority, UINT flags);
+    HRESULT (STDMETHODCALLTYPE *ReclaimResourcesInternal)(struct d3d11_partner_device3_iface *iface,
+            UINT resource_count, IDXGIResource *const *resources,
+            DXGI_RECLAIM_RESOURCE_RESULTS *results);
+    UINT (STDMETHODCALLTYPE *GetPartnerCaps)(struct d3d11_partner_device3_iface *iface);
+    HRESULT (STDMETHODCALLTYPE *CreateCompositionBuffer)(struct d3d11_partner_device3_iface *iface,
+            UINT width, UINT height, DXGI_FORMAT format, BOOL is_stereo, UINT bind_flags,
+            UINT misc_flags, REFGUID guid, void **buffer, void **surface);
+    HRESULT (STDMETHODCALLTYPE *PresentCompositionBuffers)(struct d3d11_partner_device3_iface *iface,
+            void *present_data, IUnknown *const *buffers, UINT buffer_count);
+    void (STDMETHODCALLTYPE *GetGuardRect)(struct d3d11_partner_device3_iface *iface,
+            ID3D11Texture2D *texture, BOOL *is_guarded, RECT *rect);
+    HRESULT (STDMETHODCALLTYPE *CreateSynchronizedChannel)(struct d3d11_partner_device3_iface *iface,
+            void **channel);
+    HRESULT (STDMETHODCALLTYPE *OpenSynchronizedChannel)(struct d3d11_partner_device3_iface *iface,
+            HANDLE handle, void **channel);
+    HRESULT (STDMETHODCALLTYPE *PresentFlipManagerToken)(struct d3d11_partner_device3_iface *iface,
+            void *token, UINT64 present_id, UINT64 target_id, UINT width, UINT height,
+            IUnknown *const *objects, UINT object_count);
+    HRESULT (STDMETHODCALLTYPE *CancelFlipManagerPresent)(struct d3d11_partner_device3_iface *iface,
+            LUID adapter_luid, UINT64 present_id, UINT64 target_id);
+    HRESULT (STDMETHODCALLTYPE *EnableVariableRefreshForProcess)(struct d3d11_partner_device3_iface *iface);
+    HRESULT (STDMETHODCALLTYPE *FlushCompletedPresents)(struct d3d11_partner_device3_iface *iface,
+            LUID adapter_luid, void *present_data);
+};
+
+struct d3d11_partner_device3_iface
+{
+    const struct d3d11_partner_device3_vtbl *lpVtbl;
+};
+
 extern const struct wined3d_parent_ops d3d_null_wined3d_parent_ops;
 
 /* TRACE helper functions */
@@ -575,8 +628,10 @@ struct d3d_device
     ID3D10Multithread ID3D10Multithread_iface;
     IWineDXGIDeviceParent IWineDXGIDeviceParent_iface;
     ID3D11VideoDevice1 ID3D11VideoDevice1_iface;
+    struct d3d11_partner_device3_iface ID3D11PartnerDevice3_iface;
     IUnknown *outer_unk;
     LONG refcount;
+    LONG guard_rectangle_depth;
 
     BOOL d3d11_only;
 
