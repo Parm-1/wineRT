@@ -22,10 +22,19 @@
 #include "weakref.h"
 
 #include "wine/debug.h"
+#include "wine/list.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(ui);
 
 static EventRegistrationToken dummy_cookie = {.value = 0xdeadbeef};
+static LONG next_uisettings_token;
+
+struct uisettings_event_handler
+{
+    struct list entry;
+    EventRegistrationToken token;
+    IUnknown *handler;
+};
 
 struct uisettings
 {
@@ -34,8 +43,68 @@ struct uisettings
     IUISettings3 IUISettings3_iface;
     IUISettings4 IUISettings4_iface;
     IUISettings5 IUISettings5_iface;
+    IUISettings6 IUISettings6_iface;
     struct weak_reference_source weak_reference_source;
+    SRWLOCK event_handlers_lock;
+    struct list animations_enabled_handlers;
+    struct list message_duration_handlers;
 };
+
+static HRESULT uisettings_event_handler_add( struct uisettings *impl, struct list *list, IUnknown *handler,
+        EventRegistrationToken *token )
+{
+    struct uisettings_event_handler *entry;
+    EventRegistrationToken registration;
+
+    if (!token) return E_INVALIDARG;
+    token->value = 0;
+    if (!handler) return E_INVALIDARG;
+    if (!(entry = malloc( sizeof(*entry) ))) return E_OUTOFMEMORY;
+
+    entry->handler = handler;
+    IUnknown_AddRef( handler );
+    registration.value = InterlockedIncrement( &next_uisettings_token );
+    entry->token = registration;
+
+    AcquireSRWLockExclusive( &impl->event_handlers_lock );
+    list_add_tail( list, &entry->entry );
+    ReleaseSRWLockExclusive( &impl->event_handlers_lock );
+
+    *token = registration;
+    return S_OK;
+}
+
+static HRESULT uisettings_event_handler_remove( struct uisettings *impl, struct list *list,
+        EventRegistrationToken token )
+{
+    struct uisettings_event_handler *entry;
+
+    AcquireSRWLockExclusive( &impl->event_handlers_lock );
+    LIST_FOR_EACH_ENTRY( entry, list, struct uisettings_event_handler, entry )
+    {
+        if (entry->token.value != token.value) continue;
+        list_remove( &entry->entry );
+        ReleaseSRWLockExclusive( &impl->event_handlers_lock );
+        IUnknown_Release( entry->handler );
+        free( entry );
+        return S_OK;
+    }
+    ReleaseSRWLockExclusive( &impl->event_handlers_lock );
+
+    return S_OK;
+}
+
+static void uisettings_event_handlers_clear( struct list *list )
+{
+    struct uisettings_event_handler *entry, *next;
+
+    LIST_FOR_EACH_ENTRY_SAFE( entry, next, list, struct uisettings_event_handler, entry )
+    {
+        list_remove( &entry->entry );
+        IUnknown_Release( entry->handler );
+        free( entry );
+    }
+}
 
 static inline struct uisettings *impl_from_IUISettings( IUISettings *iface )
 {
@@ -73,6 +142,10 @@ static HRESULT WINAPI uisettings_QueryInterface( IUISettings *iface, REFIID iid,
     {
         *out = &impl->IUISettings5_iface;
     }
+    else if (IsEqualGUID( iid, &IID_IUISettings6 ))
+    {
+        *out = &impl->IUISettings6_iface;
+    }
     else if (IsEqualGUID( iid, &IID_IWeakReferenceSource ))
     {
         *out = &impl->weak_reference_source.IWeakReferenceSource_iface;
@@ -103,7 +176,12 @@ static ULONG WINAPI uisettings_Release( IUISettings *iface )
 
     TRACE( "iface %p, ref %lu.\n", iface, ref );
 
-    if (!ref) free( impl );
+    if (!ref)
+    {
+        uisettings_event_handlers_clear( &impl->animations_enabled_handlers );
+        uisettings_event_handlers_clear( &impl->message_duration_handlers );
+        free( impl );
+    }
     return ref;
 }
 
@@ -520,6 +598,62 @@ static const struct IUISettings5Vtbl uisettings5_vtbl =
     uisettings5_remove_AutoHideScrollBarsChanged,
 };
 
+DEFINE_IINSPECTABLE( uisettings6, IUISettings6, struct uisettings, IUISettings_iface );
+
+static HRESULT WINAPI uisettings6_add_AnimationsEnabledChanged( IUISettings6 *iface,
+        ITypedEventHandler_UISettings_UISettingsAnimationsEnabledChangedEventArgs *handler,
+        EventRegistrationToken *token )
+{
+    struct uisettings *impl = impl_from_IUISettings6( iface );
+
+    TRACE( "iface %p, handler %p, token %p.\n", iface, handler, token );
+    return uisettings_event_handler_add( impl, &impl->animations_enabled_handlers, (IUnknown *)handler, token );
+}
+
+static HRESULT WINAPI uisettings6_remove_AnimationsEnabledChanged( IUISettings6 *iface,
+        EventRegistrationToken token )
+{
+    struct uisettings *impl = impl_from_IUISettings6( iface );
+
+    TRACE( "iface %p, token %#I64x.\n", iface, token.value );
+    return uisettings_event_handler_remove( impl, &impl->animations_enabled_handlers, token );
+}
+
+static HRESULT WINAPI uisettings6_add_MessageDurationChanged( IUISettings6 *iface,
+        ITypedEventHandler_UISettings_UISettingsMessageDurationChangedEventArgs *handler,
+        EventRegistrationToken *token )
+{
+    struct uisettings *impl = impl_from_IUISettings6( iface );
+
+    TRACE( "iface %p, handler %p, token %p.\n", iface, handler, token );
+    return uisettings_event_handler_add( impl, &impl->message_duration_handlers, (IUnknown *)handler, token );
+}
+
+static HRESULT WINAPI uisettings6_remove_MessageDurationChanged( IUISettings6 *iface,
+        EventRegistrationToken token )
+{
+    struct uisettings *impl = impl_from_IUISettings6( iface );
+
+    TRACE( "iface %p, token %#I64x.\n", iface, token.value );
+    return uisettings_event_handler_remove( impl, &impl->message_duration_handlers, token );
+}
+
+static const struct IUISettings6Vtbl uisettings6_vtbl =
+{
+    uisettings6_QueryInterface,
+    uisettings6_AddRef,
+    uisettings6_Release,
+    /* IInspectable methods */
+    uisettings6_GetIids,
+    uisettings6_GetRuntimeClassName,
+    uisettings6_GetTrustLevel,
+    /* IUISettings6 methods */
+    uisettings6_add_AnimationsEnabledChanged,
+    uisettings6_remove_AnimationsEnabledChanged,
+    uisettings6_add_MessageDurationChanged,
+    uisettings6_remove_MessageDurationChanged,
+};
+
 struct uisettings_statics
 {
     IActivationFactory IActivationFactory_iface;
@@ -603,6 +737,9 @@ static HRESULT WINAPI factory_ActivateInstance( IActivationFactory *iface, IInsp
     impl->IUISettings3_iface.lpVtbl = &uisettings3_vtbl;
     impl->IUISettings4_iface.lpVtbl = &uisettings4_vtbl;
     impl->IUISettings5_iface.lpVtbl = &uisettings5_vtbl;
+    impl->IUISettings6_iface.lpVtbl = &uisettings6_vtbl;
+    list_init( &impl->animations_enabled_handlers );
+    list_init( &impl->message_duration_handlers );
 
     if (FAILED(hr = weak_reference_source_init( &impl->weak_reference_source,
                                                 (IUnknown *)&impl->IUISettings_iface )))
@@ -612,7 +749,7 @@ static HRESULT WINAPI factory_ActivateInstance( IActivationFactory *iface, IInsp
         return hr;
     }
 
-    *instance = (IInspectable *)&impl->IUISettings5_iface;
+    *instance = (IInspectable *)&impl->IUISettings6_iface;
     return S_OK;
 }
 
