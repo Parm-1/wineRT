@@ -564,6 +564,58 @@ static HRESULT WINAPI statics_GetFileFromApplicationUriAsync( IStorageFileStatic
     return storage_file_get_from_application_uri( uri, out );
 }
 
+struct file_lookup_params
+{
+    IUnknown IUnknown_iface;
+    LONG ref;
+    HSTRING path;
+};
+
+static void file_lookup_params_destroy( struct file_lookup_params *params )
+{
+    WindowsDeleteString( params->path );
+    free( params );
+}
+
+DEFINE_ASYNC_PARAMS( file_lookup_params )
+
+static HRESULT file_lookup_callback( IUnknown *invoker, IUnknown *param, PROPVARIANT *result, BOOL called_async )
+{
+    struct file_lookup_params *params = file_lookup_params_from_IUnknown( param );
+    IStorageFile *file;
+    HRESULT hr;
+
+    if (!called_async) return STATUS_PENDING;
+    if (FAILED(hr = storage_file_create( params->path, &file ))) return hr;
+    result->vt = VT_UNKNOWN;
+    result->punkVal = (IUnknown *)file;
+    return S_OK;
+}
+
+static HRESULT WINAPI statics_GetFileFromPathAsync( IStorageFileStatics *iface, HSTRING path,
+        IAsyncOperation_StorageFile **out )
+{
+    struct file_lookup_params *params;
+    const WCHAR *buffer;
+    UINT32 length;
+    HRESULT hr;
+
+    TRACE( "iface %p, path %s, out %p.\n", iface, debugstr_hstring( path ), out );
+
+    if (!out) return E_POINTER;
+    *out = NULL;
+    buffer = WindowsGetStringRawBuffer( path, &length );
+    if (wcslen( buffer ) != length || wcschr( buffer, '/' ) ||
+            !storage_is_absolute_path( buffer, length )) return E_INVALIDARG;
+    if (FAILED(hr = storage_check_thread_token())) return hr;
+
+    if (!(params = file_lookup_params_alloc())) return E_OUTOFMEMORY;
+    if (SUCCEEDED(hr = WindowsDuplicateString( path, &params->path )))
+        hr = async_operation_storage_file_create( NULL, &params->IUnknown_iface, file_lookup_callback, out );
+    IUnknown_Release( &params->IUnknown_iface );
+    return hr;
+}
+
 #define STATICS_STUB( method, args ) \
 static HRESULT WINAPI statics_##method args \
 { \
@@ -572,7 +624,6 @@ static HRESULT WINAPI statics_##method args \
     return E_NOTIMPL; \
 }
 
-STATICS_STUB( GetFileFromPathAsync, (IStorageFileStatics *iface, HSTRING path, IAsyncOperation_StorageFile **out) )
 STATICS_STUB( CreateStreamedFileAsync, (IStorageFileStatics *iface, HSTRING name,
         IStreamedFileDataRequestedHandler *handler, IRandomAccessStreamReference *thumbnail,
         IAsyncOperation_StorageFile **out) )

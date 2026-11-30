@@ -57,7 +57,7 @@ DEFINE_ASYNC_PARAMS( folder_lookup_params )
 
 static HRESULT folder_lookup_callback( IUnknown *invoker, IUnknown *param, PROPVARIANT *result, BOOL called_async );
 
-static BOOL is_absolute_path( const WCHAR *path, UINT32 len )
+BOOL storage_is_absolute_path( const WCHAR *path, UINT32 len )
 {
     const WCHAR *share;
 
@@ -148,7 +148,7 @@ static HRESULT folder_lookup_start( HSTRING parent, HSTRING input, IAsyncOperati
 
     path = WindowsGetStringRawBuffer( input, &len );
     if (wcslen( path ) != len || wcschr( path, '/' )) return E_INVALIDARG;
-    if (parent ? !is_relative_path( path ) : !is_absolute_path( path, len )) return E_INVALIDARG;
+    if (parent ? !is_relative_path( path ) : !storage_is_absolute_path( path, len )) return E_INVALIDARG;
     if (FAILED(hr = storage_check_thread_token())) return hr;
 
     if (!(params = folder_lookup_params_alloc())) return E_OUTOFMEMORY;
