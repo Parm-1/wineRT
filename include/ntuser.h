@@ -1742,5 +1742,6 @@ static inline LONG_PTR NtUserSetPrivateData( HWND hwnd, UINT offset, UINT size, 
 
 W32KAPI NTSTATUS WINAPI NtDCompositionCreateSharedResourceHandle( ULONG resource_type, HANDLE *handle );
 W32KAPI NTSTATUS WINAPI NtWineDCompAttach( void *buffer, UINT size );
+W32KAPI NTSTATUS WINAPI NtUserWineSharedTexture( UINT operation, void *params, UINT size );
 
 #endif /* _NTUSER_ */

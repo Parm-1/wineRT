@@ -1540,4 +1540,5 @@
 @ stub -syscall NtValidateCompositionSurfaceHandle
 @ stub -syscall NtVisualCaptureBits
 @ stdcall -syscall NtWineDCompAttach(ptr long)
+@ stdcall -syscall=0x1605 NtUserWineSharedTexture(long ptr long)
 # extern gDispatchTableValues

@@ -1541,7 +1541,8 @@
     SYSCALL_ENTRY( 0x1601, NtUserZapActiveAndFocus, 0 ) \
     SYSCALL_ENTRY( 0x1602, NtValidateCompositionSurfaceHandle, 0 ) \
     SYSCALL_ENTRY( 0x1603, NtVisualCaptureBits, 0 ) \
-    SYSCALL_ENTRY( 0x1604, NtWineDCompAttach, 8 )
+    SYSCALL_ENTRY( 0x1604, NtWineDCompAttach, 8 ) \
+    SYSCALL_ENTRY( 0x1605, NtUserWineSharedTexture, 12 )
 #ifdef _WIN64
 #define ALL_SYSCALLS \
     SYSCALL_ENTRY( 0x1000, NtBindCompositionSurface, 0 ) \
@@ -3084,7 +3085,8 @@
     SYSCALL_ENTRY( 0x1601, NtUserZapActiveAndFocus, 0 ) \
     SYSCALL_ENTRY( 0x1602, NtValidateCompositionSurfaceHandle, 0 ) \
     SYSCALL_ENTRY( 0x1603, NtVisualCaptureBits, 0 ) \
-    SYSCALL_ENTRY( 0x1604, NtWineDCompAttach, 16 )
+    SYSCALL_ENTRY( 0x1604, NtWineDCompAttach, 16 ) \
+    SYSCALL_ENTRY( 0x1605, NtUserWineSharedTexture, 24 )
 #else
 #define ALL_SYSCALLS ALL_SYSCALLS32
 #endif
