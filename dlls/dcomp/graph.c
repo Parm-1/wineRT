@@ -25,10 +25,12 @@
 #include <limits.h>
 #include "dcomp_private.h"
 #include "dcomp.h"
+#include "ntuser.h"
 #include "objects.h"
 #include "surface.h"
 #include "d3d11.h"
 #include "wine/debug.h"
+#include "wine/dcomp_shared.h"
 #include "wine/list.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(dcomp);
@@ -36,10 +38,14 @@ WINE_DEFAULT_DEBUG_CHANNEL(dcomp);
 struct dcomp_device;
 struct dcomp_visual;
 struct dcomp_target;
+struct dcomp_shared_resource;
 
 #ifdef __x86_64__
 static const GUID IID_IDCompositionDeviceInternal2 =
         {0x6b556968, 0x2d25, 0x11e2, {0x99, 0xf6, 0x8b, 0xc3, 0x60, 0x88, 0x70, 0x9b}};
+
+static const GUID IID_IDCompositionBatchDevice =
+        {0x28d6ad3d, 0xee2a, 0x4bcd, {0x94, 0x19, 0x7d, 0x54, 0x80, 0x04, 0x35, 0xb1}};
 
 /* Only the x86-64 ABI of HintSize has been established. Keep every observed
  * vtable slot in bounds, but do not infer the remaining method prototypes or
@@ -48,11 +54,62 @@ struct dcomp_device_internal2_vtbl
 {
     IUnknownVtbl base;
     HRESULT (WINAPI *HintSize)(IUnknown *iface, UINT width, UINT height);
-    HRESULT (WINAPI *unimplemented[5])(IUnknown *iface, ...);
+    HRESULT (WINAPI *unimplemented_before_completion)(IUnknown *iface, ...);
+    HRESULT (WINAPI *SetCommitCompletionEvent)(IUnknown *iface, HANDLE event);
+    HRESULT (WINAPI *unimplemented_after_completion[3])(IUnknown *iface, ...);
 };
 
 C_ASSERT(FIELD_OFFSET(struct dcomp_device_internal2_vtbl, HintSize) == 3 * sizeof(void *));
+C_ASSERT(FIELD_OFFSET(struct dcomp_device_internal2_vtbl, SetCommitCompletionEvent) == 5 * sizeof(void *));
 C_ASSERT(sizeof(struct dcomp_device_internal2_vtbl) == 9 * sizeof(void *));
+#endif
+
+#ifdef __x86_64__
+static const GUID IID_IDCompositionDesktopDevicePartner6 =
+        {0xd14b6158, 0xc3fa, 0x4bce, {0x9c, 0x1f, 0xb6, 0x1d, 0x86, 0x65, 0xea, 0xb0}};
+
+static const GUID IID_IDCompositionVisualRestricted =
+        {0x2c4eef28, 0x1bc0, 0x4736, {0xb7, 0xdd, 0xb6, 0x26, 0x92, 0xf9, 0xbd, 0x67}};
+#endif
+
+struct dcomp_partner6_vtbl
+{
+    IDCompositionDesktopDeviceVtbl base;
+    HRESULT (WINAPI *CreateSharedResource)(IDCompositionDesktopDevice *, REFGUID, void **);
+    HRESULT (WINAPI *OpenSharedResourceHandle)(IDCompositionDesktopDevice *, IUnknown *, void **);
+    HRESULT (WINAPI *OpenSharedResource)(IDCompositionDesktopDevice *, HANDLE, REFGUID, void **);
+    HRESULT (WINAPI *unimplemented[15])(IDCompositionDesktopDevice *, ...);
+    HRESULT (WINAPI *GetSubmittedBatchNext)(IDCompositionDesktopDevice *, UINT *);
+    HRESULT (WINAPI *GetProcessedBatch)(IDCompositionDesktopDevice *, UINT *);
+};
+
+C_ASSERT(FIELD_OFFSET(struct dcomp_partner6_vtbl, GetSubmittedBatchNext) == 45 * sizeof(void *));
+C_ASSERT(FIELD_OFFSET(struct dcomp_partner6_vtbl, GetProcessedBatch) == 46 * sizeof(void *));
+
+#ifdef __x86_64__
+typedef HRESULT (WINAPI *dcomp_visual_restricted_stub_fn)(IDCompositionVisual2 *, ...);
+
+struct dcomp_visual_restricted_vtbl
+{
+    IDCompositionVisual2Vtbl visual2;
+    dcomp_visual_restricted_stub_fn private_before_input[13];
+    HRESULT (WINAPI *SetInputSink)(IDCompositionVisual2 *, HANDLE);
+    HRESULT (WINAPI *SetWidth)(IDCompositionVisual2 *, float);
+    HRESULT (WINAPI *SetHeight)(IDCompositionVisual2 *, float);
+    HRESULT (WINAPI *SetRelativeOffsetX)(IDCompositionVisual2 *, float);
+    HRESULT (WINAPI *SetRelativeOffsetY)(IDCompositionVisual2 *, float);
+    HRESULT (WINAPI *SetRelativeWidth)(IDCompositionVisual2 *, float);
+    HRESULT (WINAPI *SetRelativeHeight)(IDCompositionVisual2 *, float);
+};
+
+C_ASSERT(FIELD_OFFSET(struct dcomp_visual_restricted_vtbl, SetInputSink) == 35 * sizeof(void *));
+C_ASSERT(FIELD_OFFSET(struct dcomp_visual_restricted_vtbl, SetWidth) == 36 * sizeof(void *));
+C_ASSERT(FIELD_OFFSET(struct dcomp_visual_restricted_vtbl, SetHeight) == 37 * sizeof(void *));
+C_ASSERT(FIELD_OFFSET(struct dcomp_visual_restricted_vtbl, SetRelativeOffsetX) == 38 * sizeof(void *));
+C_ASSERT(FIELD_OFFSET(struct dcomp_visual_restricted_vtbl, SetRelativeOffsetY) == 39 * sizeof(void *));
+C_ASSERT(FIELD_OFFSET(struct dcomp_visual_restricted_vtbl, SetRelativeWidth) == 40 * sizeof(void *));
+C_ASSERT(FIELD_OFFSET(struct dcomp_visual_restricted_vtbl, SetRelativeHeight) == 41 * sizeof(void *));
+C_ASSERT(sizeof(struct dcomp_visual_restricted_vtbl) == 42 * sizeof(void *));
 #endif
 
 struct content
@@ -61,6 +118,13 @@ struct content
     IWineDXGICompositionSwapChain2 *source;
     struct dcomp_surface *surface;
     DXGI_ALPHA_MODE alpha;
+    unsigned int width, height;
+};
+
+struct dcomp_input_sink
+{
+    LONG refs;
+    HANDLE handle;
 };
 
 struct visual_state
@@ -68,10 +132,14 @@ struct visual_state
     struct list garbage_entry;
     unsigned int refs, child_count;
     struct dcomp_scene_node geometry;
+    float size[2], relative_offset[2], relative_size[2];
+    float sprite_anchor[2];
+    BOOL sprite_layout;
     enum DCOMPOSITION_BORDER_MODE border;
     enum DCOMPOSITION_COMPOSITE_MODE composite;
     struct content *content;
     struct dcomp_object *transform, *clip;
+    struct dcomp_input_sink *input;
     struct dcomp_visual **children;
 };
 
@@ -95,6 +163,10 @@ struct dcomp_device
     struct dcomp_system *system;
     struct dcomp_surface_device surfaces;
     UINT64 serial;
+#ifdef __x86_64__
+    HANDLE completion_event;
+    BOOL commit_started;
+#endif
 };
 
 struct dcomp_visual
@@ -107,6 +179,8 @@ struct dcomp_visual
     struct visual_state *pending, *committed;
     struct dcomp_visual *parent, *mark_next;
     struct dcomp_target *root_target;
+    struct dcomp_shared_resource *shared;
+    HANDLE shared_endpoint;
     BOOL marked;
     UINT64 visit;
 };
@@ -125,10 +199,25 @@ struct dcomp_target
     struct dcomp_device *device;
     struct target_backend *backend;
     struct dcomp_visual *pending, *committed;
+    struct dcomp_shared_resource *shared;
+    HANDLE shared_endpoint;
+    HWND hwnd;
+    BOOL topmost;
+    HANDLE input_regions;
+};
+
+struct dcomp_shared_resource
+{
+    struct list entry;
+    UINT64 id;
+    struct dcomp_visual *root;
+    HANDLE destroyed;
+    PTP_WAIT wait;
+    HMODULE module;
 };
 
 struct visual_snapshot { struct dcomp_visual *visual; struct visual_state *state; };
-struct root_snapshot { struct dcomp_target *target; struct dcomp_visual *root; };
+struct root_snapshot { struct dcomp_target *target; struct dcomp_visual *root; BOOL adopt; };
 struct transaction
 {
     struct list entry;
@@ -148,19 +237,141 @@ struct garbage
 
 SRWLOCK dcomp_graph_lock = SRWLOCK_INIT;
 static struct list visuals = LIST_INIT(visuals), targets = LIST_INIT(targets);
+static struct list shared_resources = LIST_INIT(shared_resources);
 static struct dcomp_system *shared_system;
 static struct list transactions = LIST_INIT(transactions);
+static SRWLOCK shared_attach_lock = SRWLOCK_INIT;
+static SRWLOCK input_publish_lock = SRWLOCK_INIT;
 static UINT64 graph_epoch;
 static UINT64 visit_serial;
 static const IDCompositionDeviceVtbl device_vtbl;
-static const IDCompositionDesktopDeviceVtbl device2_vtbl;
+static const struct dcomp_partner6_vtbl device2_vtbl;
 static HRESULT WINAPI device_QueryInterface(IDCompositionDevice *iface, REFIID iid, void **out);
 #ifdef __x86_64__
 static const struct dcomp_device_internal2_vtbl device_internal2_vtbl;
 #endif
 static const IDCompositionVisualVtbl visual_vtbl;
 static const IDCompositionVisual2Vtbl visual2_vtbl;
+#ifdef __x86_64__
+static const struct dcomp_visual_restricted_vtbl visual_restricted_vtbl;
+#endif
 static const IDCompositionTargetVtbl target_vtbl;
+static void garbage_init(struct garbage *garbage);
+static void collect_visuals(struct garbage *garbage);
+static void garbage_destroy(struct garbage *garbage);
+
+static HRESULT dcomp_shared_status_to_hresult(NTSTATUS status)
+{
+    switch ((ULONG)status)
+    {
+    case 0xc0000008: /* STATUS_INVALID_HANDLE */
+    case 0xc0000024: /* STATUS_OBJECT_TYPE_MISMATCH */
+        return E_HANDLE;
+    case 0xc000000d: return E_INVALIDARG;   /* STATUS_INVALID_PARAMETER */
+    case 0xc0000022: return E_ACCESSDENIED; /* STATUS_ACCESS_DENIED */
+    case 0xc0000002:                       /* STATUS_NOT_IMPLEMENTED */
+    case 0xc00000bb: return E_NOTIMPL;     /* STATUS_NOT_SUPPORTED */
+    default: return status ? E_FAIL : S_OK;
+    }
+}
+
+HRESULT dcomp_shared_handle_create(HANDLE *handle)
+{
+    NTSTATUS status;
+
+    if (!handle) return E_INVALIDARG;
+    *handle = NULL;
+    status = NtDCompositionCreateSharedResourceHandle(0xb8, handle);
+    TRACE("shared handle create status %#lx, handle %p.\n", status, *handle);
+    return dcomp_shared_status_to_hresult(status);
+}
+
+static void CALLBACK shared_resource_destroyed(PTP_CALLBACK_INSTANCE instance, void *context,
+        PTP_WAIT wait, TP_WAIT_RESULT result)
+{
+    struct dcomp_shared_resource *shared = context;
+    struct garbage garbage;
+    HMODULE module = shared->module;
+
+    garbage_init(&garbage);
+    AcquireSRWLockExclusive(&dcomp_graph_lock);
+    TRACE("shared resource %s destroyed.\n", wine_dbgstr_longlong(shared->id));
+    list_remove(&shared->entry);
+    shared->root = NULL;
+    collect_visuals(&garbage);
+    ReleaseSRWLockExclusive(&dcomp_graph_lock);
+    garbage_destroy(&garbage);
+    CloseHandle(shared->destroyed);
+    CloseThreadpoolWait(wait);
+    free(shared);
+    FreeLibraryWhenCallbackReturns(instance, module);
+}
+
+static HRESULT shared_resource_attach(HANDLE handle, unsigned int role,
+        struct dcomp_shared_resource **result, HANDLE *retained)
+{
+    struct wine_dcomp_shared_attach params = {0};
+    struct dcomp_shared_resource *created, *shared = NULL, *entry;
+    HRESULT hr = E_OUTOFMEMORY;
+    NTSTATUS status;
+
+    *result = NULL;
+    *retained = NULL;
+    if (!(created = calloc(1, sizeof(*created)))) return E_OUTOFMEMORY;
+    if (!(created->destroyed = CreateEventW(NULL, TRUE, FALSE, NULL))) goto done;
+    if (!(created->wait = CreateThreadpoolWait(shared_resource_destroyed, created, NULL))) goto done;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+            (const WCHAR *)shared_resource_destroyed, &created->module)) goto done;
+
+    params.version = WINE_DCOMP_SHARED_VERSION;
+    params.role = role;
+    params.handle = (UINT_PTR)handle;
+    params.destroyed_event = (UINT_PTR)created->destroyed;
+
+    AcquireSRWLockExclusive(&shared_attach_lock);
+    status = NtWineDCompAttach(&params, sizeof(params));
+    hr = dcomp_shared_status_to_hresult(status);
+    if (SUCCEEDED(hr))
+    {
+        AcquireSRWLockExclusive(&dcomp_graph_lock);
+        LIST_FOR_EACH_ENTRY(entry, &shared_resources, struct dcomp_shared_resource, entry)
+            if (entry->id == params.resource_id) { shared = entry; break; }
+        if (!shared && params.first_binding)
+        {
+            shared = created;
+            created = NULL;
+            shared->id = params.resource_id;
+            list_add_tail(&shared_resources, &shared->entry);
+        }
+        ReleaseSRWLockExclusive(&dcomp_graph_lock);
+        if (!shared)
+        {
+            CloseHandle((HANDLE)(UINT_PTR)params.retained_handle);
+            hr = E_NOTIMPL;
+        }
+        else
+        {
+            *result = shared;
+            *retained = (HANDLE)(UINT_PTR)params.retained_handle;
+            TRACE("shared resource %s attached as %s, endpoint %p, first binding %u.\n",
+                    wine_dbgstr_longlong(shared->id),
+                    role == WINE_DCOMP_SHARED_TARGET ? "target" : "visual", *retained,
+                    params.first_binding);
+            if (params.first_binding) SetThreadpoolWait(shared->wait, shared->destroyed, NULL);
+        }
+    }
+    ReleaseSRWLockExclusive(&shared_attach_lock);
+
+done:
+    if (created)
+    {
+        if (created->wait) CloseThreadpoolWait(created->wait);
+        if (created->destroyed) CloseHandle(created->destroyed);
+        if (created->module) FreeLibrary(created->module);
+        free(created);
+    }
+    return hr;
+}
 
 static struct dcomp_device *device_from_iface(IDCompositionDevice *iface)
 { return CONTAINING_RECORD(iface, struct dcomp_device, IDCompositionDevice_iface); }
@@ -192,6 +403,18 @@ static void content_release(struct content *content)
     free(content);
 }
 
+static void input_sink_addref(struct dcomp_input_sink *sink)
+{
+    if (sink) InterlockedIncrement(&sink->refs);
+}
+
+static void input_sink_release(struct dcomp_input_sink *sink)
+{
+    if (!sink || InterlockedDecrement(&sink->refs)) return;
+    CloseHandle(sink->handle);
+    free(sink);
+}
+
 static void backend_release(struct target_backend *backend)
 {
     if (!backend || InterlockedDecrement(&backend->refs)) return;
@@ -216,6 +439,11 @@ static struct visual_state *state_clone(struct visual_state *state)
     }
     copy->refs = 1;
     copy->geometry = state->geometry;
+    copy->sprite_layout = state->sprite_layout;
+    memcpy(copy->sprite_anchor, state->sprite_anchor, sizeof(copy->sprite_anchor));
+    memcpy(copy->size, state->size, sizeof(copy->size));
+    memcpy(copy->relative_offset, state->relative_offset, sizeof(copy->relative_offset));
+    memcpy(copy->relative_size, state->relative_size, sizeof(copy->relative_size));
     copy->border = state->border;
     copy->composite = state->composite;
     copy->child_count = state->child_count;
@@ -223,6 +451,7 @@ static struct visual_state *state_clone(struct visual_state *state)
     if ((copy->content = state->content)) InterlockedIncrement(&copy->content->refs);
     if ((copy->transform = state->transform)) dcomp_object_addref(copy->transform);
     if ((copy->clip = state->clip)) dcomp_object_addref(copy->clip);
+    if ((copy->input = state->input)) input_sink_addref(copy->input);
     return copy;
 }
 
@@ -260,12 +489,15 @@ static void collect_visuals(struct garbage *garbage)
 {
     struct dcomp_visual *visual, *next, *work = NULL;
     struct dcomp_target *target;
+    struct dcomp_shared_resource *shared;
     struct transaction *transaction;
     unsigned int i;
 
     LIST_FOR_EACH_ENTRY(visual, &visuals, struct dcomp_visual, entry) visual->marked = FALSE;
     LIST_FOR_EACH_ENTRY(visual, &visuals, struct dcomp_visual, entry)
         if (visual->refs) mark_visual(visual, &work);
+    LIST_FOR_EACH_ENTRY(shared, &shared_resources, struct dcomp_shared_resource, entry)
+        mark_visual(shared->root, &work);
     LIST_FOR_EACH_ENTRY(target, &targets, struct dcomp_target, entry)
         if (target->refs)
         {
@@ -314,16 +546,20 @@ static void garbage_destroy(struct garbage *garbage)
         content_release(state->content);
         if (state->transform) dcomp_object_release(state->transform);
         if (state->clip) dcomp_object_release(state->clip);
+        input_sink_release(state->input);
         free(state->children);
         free(state);
     }
     LIST_FOR_EACH_ENTRY_SAFE(visual, next_visual, &garbage->visuals, struct dcomp_visual, entry)
     {
+        if (visual->shared_endpoint) CloseHandle(visual->shared_endpoint);
         IDCompositionDevice_Release(&visual->device->IDCompositionDevice_iface);
         free(visual);
     }
     LIST_FOR_EACH_ENTRY_SAFE(target, next_target, &garbage->targets, struct dcomp_target, entry)
     {
+        if (target->shared_endpoint) CloseHandle(target->shared_endpoint);
+        if (target->input_regions) CloseHandle(target->input_regions);
         backend_release(target->backend);
         IDCompositionDevice_Release(&target->device->IDCompositionDevice_iface);
         free(target);
@@ -377,6 +613,9 @@ static ULONG WINAPI device_Release(IDCompositionDevice *iface)
     }
     if (device->backend) IWineDXGICompositionDevice_Release(device->backend);
     dcomp_rendering_device_release(device->rendering);
+#ifdef __x86_64__
+    if (device->completion_event) CloseHandle(device->completion_event);
+#endif
     free(device);
     return 0;
 }
@@ -420,12 +659,31 @@ static HRESULT WINAPI device_internal2_unimplemented(IUnknown *iface, ...)
     return E_NOTIMPL;
 }
 
+static HRESULT WINAPI device_internal2_SetCommitCompletionEvent(IUnknown *iface, HANDLE event)
+{
+    struct dcomp_device *device = device_internal2_from_iface(iface);
+    HANDLE retained = NULL;
+    HRESULT hr = S_OK;
+
+    TRACE("iface %p, event %p.\n", iface, event);
+    if (!event) return E_INVALIDARG;
+    AcquireSRWLockExclusive(&dcomp_graph_lock);
+    if (device->completion_event || device->commit_started) hr = E_ACCESSDENIED;
+    else if (!DuplicateHandle(GetCurrentProcess(), event, GetCurrentProcess(), &retained,
+            EVENT_MODIFY_STATE, FALSE, 0))
+        hr = HRESULT_FROM_WIN32(GetLastError());
+    else device->completion_event = retained;
+    ReleaseSRWLockExclusive(&dcomp_graph_lock);
+    return hr;
+}
+
 static const struct dcomp_device_internal2_vtbl device_internal2_vtbl =
 {
     {device_internal2_QueryInterface, device_internal2_AddRef, device_internal2_Release},
     device_internal2_HintSize,
+    device_internal2_unimplemented,
+    device_internal2_SetCommitCompletionEvent,
     {device_internal2_unimplemented, device_internal2_unimplemented,
-            device_internal2_unimplemented, device_internal2_unimplemented,
             device_internal2_unimplemented},
 };
 #endif
@@ -439,7 +697,13 @@ static HRESULT WINAPI device_QueryInterface(IDCompositionDevice *iface, REFIID i
     if (!iid) return E_INVALIDARG;
     if (IsEqualGUID(iid, &IID_IUnknown) || IsEqualGUID(iid, &IID_IDCompositionDevice)) *out = iface;
     else if (device->version >= 2 && (IsEqualGUID(iid, &IID_IDCompositionDevice2)
-            || IsEqualGUID(iid, &IID_IDCompositionDesktopDevice))) *out = &device->IDCompositionDesktopDevice_iface;
+            || IsEqualGUID(iid, &IID_IDCompositionDesktopDevice)
+#ifdef __x86_64__
+            || IsEqualGUID(iid, &IID_IDCompositionDesktopDevicePartner6)
+            || IsEqualGUID(iid, &IID_IDCompositionBatchDevice)
+#endif
+            ))
+        *out = &device->IDCompositionDesktopDevice_iface;
 #ifdef __x86_64__
     else if (device->version >= 2 && IsEqualGUID(iid, &IID_IDCompositionDeviceInternal2))
         *out = &device->IDCompositionDeviceInternal2_iface;
@@ -486,17 +750,40 @@ static ULONG WINAPI visual_Release(IDCompositionVisual *iface)
     return refs;
 }
 
+#ifdef __x86_64__
+static HRESULT WINAPI visual_restricted_unimplemented(IDCompositionVisual2 *iface, ...)
+{
+    FIXME("iface %p, unsupported restricted visual method.\n", iface);
+    return E_NOTIMPL;
+}
+#endif
+
 static HRESULT WINAPI visual_QueryInterface(IDCompositionVisual *iface, REFIID iid, void **out)
 {
     struct dcomp_visual *visual = visual_from_iface(iface);
 
-    if (!out) return E_POINTER;
+    if (!out)
+    {
+#ifdef __x86_64__
+        if (iid && IsEqualGUID(iid, &IID_IDCompositionVisualRestricted)) return E_INVALIDARG;
+#endif
+        return E_POINTER;
+    }
     *out = NULL;
     if (!iid) return E_INVALIDARG;
     if (IsEqualGUID(iid, &IID_IUnknown) || IsEqualGUID(iid, &IID_IDCompositionVisual)) *out = iface;
     else if (visual->device->version >= 2 && IsEqualGUID(iid, &IID_IDCompositionVisual2))
         *out = &visual->IDCompositionVisual2_iface;
-    else return E_NOINTERFACE;
+#ifdef __x86_64__
+    else if (IsEqualGUID(iid, &IID_IDCompositionVisualRestricted))
+        *out = &visual->IDCompositionVisual2_iface;
+#endif
+    else
+    {
+        TRACE("visual %p rejected iid %s.\n", visual, debugstr_guid(iid));
+        return E_NOINTERFACE;
+    }
+    TRACE("visual %p accepted iid %s as %p.\n", visual, debugstr_guid(iid), *out);
     visual_AddRef(iface);
     return S_OK;
 }
@@ -506,6 +793,10 @@ static struct dcomp_visual *checked_visual(IDCompositionVisual *iface)
     if (!iface) return NULL;
     if (iface->lpVtbl == &visual_vtbl) return visual_from_iface(iface);
     if ((const void *)iface->lpVtbl == &visual2_vtbl) return visual2_from_iface((IDCompositionVisual2 *)iface);
+#ifdef __x86_64__
+    if ((const void *)iface->lpVtbl == &visual_restricted_vtbl.visual2)
+        return visual2_from_iface((IDCompositionVisual2 *)iface);
+#endif
     return NULL;
 }
 
@@ -524,6 +815,96 @@ static void unlock_state(struct garbage *garbage)
     ReleaseSRWLockExclusive(&dcomp_graph_lock);
     garbage_destroy(garbage);
 }
+
+#ifdef __x86_64__
+static HRESULT visual_restricted_set_layout(IDCompositionVisual2 *iface, unsigned int property, float value)
+{
+    struct dcomp_visual *visual = visual2_from_iface(iface);
+    struct visual_state *state;
+    struct garbage garbage;
+
+    TRACE("iface %p, property %u, value %f.\n", iface, property, value);
+
+    /* The native scalar differential covers finite validation for absolute
+     * size and relative offset. The relative-size invalid-value contract has
+     * not been established, so retain its value instead of inventing one. */
+    if (property < 4 && !isfinite(value)) return E_INVALIDARG;
+    if (!(state = lock_state(visual, &garbage))) return E_OUTOFMEMORY;
+    if (property < 2) state->size[property] = value;
+    else if (property < 4) state->relative_offset[property - 2] = value;
+    else state->relative_size[property - 4] = value;
+    unlock_state(&garbage);
+    return S_OK;
+}
+
+static HRESULT WINAPI visual_restricted_SetInputSink(IDCompositionVisual2 *iface, HANDLE handle)
+{
+    struct dcomp_visual *visual = visual2_from_iface(iface);
+    struct wine_dcomp_input_update request = {0};
+    struct dcomp_input_sink *sink = NULL, *old;
+    struct visual_state *state;
+    struct garbage garbage;
+    HRESULT hr;
+
+    TRACE("iface %p, sink %p.\n", iface, handle);
+    if (handle)
+    {
+        if (!(sink = calloc(1, sizeof(*sink)))) return E_OUTOFMEMORY;
+        request.version = WINE_DCOMP_INPUT_VERSION;
+        request.operation = WINE_DCOMP_INPUT_RETAIN;
+        request.handle = (UINT_PTR)handle;
+        hr = dcomp_shared_status_to_hresult(NtWineDCompAttach(&request, sizeof(request)));
+        if (FAILED(hr))
+        {
+            free(sink);
+            return hr;
+        }
+        sink->refs = 1;
+        sink->handle = (HANDLE)(UINT_PTR)request.handle;
+    }
+    if (!(state = lock_state(visual, &garbage)))
+    {
+        input_sink_release(sink);
+        return E_OUTOFMEMORY;
+    }
+    old = state->input;
+    state->input = sink;
+    unlock_state(&garbage);
+    input_sink_release(old);
+    return S_OK;
+}
+
+static HRESULT WINAPI visual_restricted_SetWidth(IDCompositionVisual2 *iface, float value)
+{
+    return visual_restricted_set_layout(iface, 0, value);
+}
+
+static HRESULT WINAPI visual_restricted_SetHeight(IDCompositionVisual2 *iface, float value)
+{
+    return visual_restricted_set_layout(iface, 1, value);
+}
+
+static HRESULT WINAPI visual_restricted_SetRelativeOffsetX(IDCompositionVisual2 *iface, float value)
+{
+    return visual_restricted_set_layout(iface, 2, value);
+}
+
+static HRESULT WINAPI visual_restricted_SetRelativeOffsetY(IDCompositionVisual2 *iface, float value)
+{
+    return visual_restricted_set_layout(iface, 3, value);
+}
+
+static HRESULT WINAPI visual_restricted_SetRelativeWidth(IDCompositionVisual2 *iface, float value)
+{
+    return visual_restricted_set_layout(iface, 4, value);
+}
+
+static HRESULT WINAPI visual_restricted_SetRelativeHeight(IDCompositionVisual2 *iface, float value)
+{
+    return visual_restricted_set_layout(iface, 5, value);
+}
+
+#endif
 
 static HRESULT set_offset(IDCompositionVisual *iface, unsigned int axis, float value)
 {
@@ -557,6 +938,36 @@ static HRESULT WINAPI visual_SetTransform(IDCompositionVisual *iface, const D2D_
     for (i = 0; i < ARRAY_SIZE(values); ++i) if (!isfinite(values[i])) return E_INVALIDARG;
     if (!(state = lock_state(visual_from_iface(iface), &garbage))) return E_OUTOFMEMORY;
     memcpy(state->geometry.matrix, values, sizeof(values));
+    old = state->transform;
+    state->transform = NULL;
+    unlock_state(&garbage);
+    if (old) dcomp_object_release(old);
+    return S_OK;
+}
+
+HRESULT dcomp_sprite_set_layout(IDCompositionVisual2 *iface, const D2D_MATRIX_3X2_F *matrix,
+        float width, float height, float relative_width, float relative_height,
+        float relative_x, float relative_y, float anchor_x, float anchor_y)
+{
+    struct dcomp_visual *visual = checked_visual((IDCompositionVisual *)iface);
+    struct visual_state *state;
+    struct dcomp_object *old;
+    struct garbage garbage;
+
+    if (!visual || !matrix) return E_INVALIDARG;
+    if (matrix->_12 || matrix->_21) return E_NOTIMPL;
+    if (!(state = lock_state(visual, &garbage))) return E_OUTOFMEMORY;
+    memcpy(state->geometry.matrix, matrix, sizeof(state->geometry.matrix));
+    state->geometry.offset[0] = state->geometry.offset[1] = 0;
+    state->size[0] = width;
+    state->size[1] = height;
+    state->relative_size[0] = relative_width;
+    state->relative_size[1] = relative_height;
+    state->relative_offset[0] = relative_x;
+    state->relative_offset[1] = relative_y;
+    state->sprite_anchor[0] = anchor_x;
+    state->sprite_anchor[1] = anchor_y;
+    state->sprite_layout = TRUE;
     old = state->transform;
     state->transform = NULL;
     unlock_state(&garbage);
@@ -707,6 +1118,7 @@ static HRESULT create_content(struct dcomp_device *owner, IUnknown *object, stru
         content->refs = 1;
         content->surface = impl;
         content->alpha = dcomp_surface_alpha(impl);
+        dcomp_surface_get_size(impl, &content->width, &content->height);
         *out = content;
         return S_OK;
     }
@@ -717,7 +1129,12 @@ static HRESULT create_content(struct dcomp_device *owner, IUnknown *object, stru
     {
         if (desc.AlphaMode != DXGI_ALPHA_MODE_PREMULTIPLIED && desc.AlphaMode != DXGI_ALPHA_MODE_IGNORE)
             hr = E_NOTIMPL;
-        else content->alpha = desc.AlphaMode;
+        else
+        {
+            content->alpha = desc.AlphaMode;
+            content->width = desc.Width;
+            content->height = desc.Height;
+        }
     }
     if (SUCCEEDED(hr)) hr = IDXGISwapChain1_QueryInterface(swapchain,
             &IID_IWineDXGICompositionSwapChain2, (void **)&content->source);
@@ -993,6 +1410,44 @@ static const IDCompositionVisual2Vtbl visual2_vtbl =
     visual2_SetOpacityMode, visual2_SetBackFaceVisibility,
 };
 
+#ifdef __x86_64__
+static const struct dcomp_visual_restricted_vtbl visual_restricted_vtbl =
+{
+    {
+        visual2_QueryInterface,
+        visual2_AddRef,
+        visual2_Release,
+        visual2_SetOffsetXAnimation,
+        visual2_SetOffsetX,
+        visual2_SetOffsetYAnimation,
+        visual2_SetOffsetY,
+        visual2_SetTransformObject,
+        visual2_SetTransform,
+        visual2_SetTransformParent,
+        visual2_SetEffect,
+        visual2_SetBitmapInterpolationMode,
+        visual2_SetBorderMode,
+        visual2_SetClipObject,
+        visual2_SetClip,
+        visual2_SetContent,
+        visual2_AddVisual,
+        visual2_RemoveVisual,
+        visual2_RemoveAllVisuals,
+        visual2_SetCompositeMode,
+        visual2_SetOpacityMode,
+        visual2_SetBackFaceVisibility,
+    },
+    {[0 ... 12] = visual_restricted_unimplemented},
+    visual_restricted_SetInputSink,
+    visual_restricted_SetWidth,
+    visual_restricted_SetHeight,
+    visual_restricted_SetRelativeOffsetX,
+    visual_restricted_SetRelativeOffsetY,
+    visual_restricted_SetRelativeWidth,
+    visual_restricted_SetRelativeHeight,
+};
+#endif
+
 static ULONG WINAPI target_AddRef(IDCompositionTarget *iface)
 {
     ULONG refs;
@@ -1017,7 +1472,7 @@ static ULONG WINAPI target_Release(IDCompositionTarget *iface)
     {
         if (graph_epoch != ~(UINT64)0) ++graph_epoch;
         retire = target->backend;
-        InterlockedIncrement(&retire->refs);
+        if (retire) InterlockedIncrement(&retire->refs);
         if (target->pending) target->pending->root_target = NULL;
         target->pending = target->committed = NULL;
         list_remove(&target->entry);
@@ -1080,7 +1535,11 @@ static HRESULT WINAPI device_CreateVisual(IDCompositionDevice *iface, IDComposit
     if (!(visual = calloc(1, sizeof(*visual)))) return E_OUTOFMEMORY;
     if (!(state = calloc(1, sizeof(*state)))) { free(visual); return E_OUTOFMEMORY; }
     visual->IDCompositionVisual_iface.lpVtbl = &visual_vtbl;
+#ifdef __x86_64__
+    visual->IDCompositionVisual2_iface.lpVtbl = &visual_restricted_vtbl.visual2;
+#else
     visual->IDCompositionVisual2_iface.lpVtbl = &visual2_vtbl;
+#endif
     visual->refs = 1;
     visual->device = device_from_iface(iface);
     device_AddRef(iface);
@@ -1128,6 +1587,8 @@ static HRESULT WINAPI device_CreateTargetForHwnd(IDCompositionDevice *iface, HWN
     target->backend = backend;
     target->refs = 1;
     target->device = device;
+    target->hwnd = hwnd;
+    target->topmost = topmost;
     device_AddRef(iface);
     target->IDCompositionTarget_iface.lpVtbl = &target_vtbl;
     AcquireSRWLockExclusive(&dcomp_graph_lock);
@@ -1137,6 +1598,33 @@ static HRESULT WINAPI device_CreateTargetForHwnd(IDCompositionDevice *iface, HWN
     return S_OK;
 }
 
+static HRESULT create_shared_target(struct dcomp_device *device, struct dcomp_shared_resource *shared,
+        HANDLE endpoint, IDCompositionTarget **out)
+{
+    struct dcomp_target *target;
+
+    if (!(target = calloc(1, sizeof(*target)))) return E_OUTOFMEMORY;
+    target->IDCompositionTarget_iface.lpVtbl = &target_vtbl;
+    target->refs = 1;
+    target->device = device;
+    target->shared = shared;
+    target->shared_endpoint = endpoint;
+    device_AddRef(&device->IDCompositionDevice_iface);
+    AcquireSRWLockExclusive(&dcomp_graph_lock);
+    list_add_tail(&targets, &target->entry);
+    ReleaseSRWLockExclusive(&dcomp_graph_lock);
+    *out = &target->IDCompositionTarget_iface;
+    return S_OK;
+}
+
+struct dcomp_input_frame
+{
+    struct wine_dcomp_input_region *regions;
+    unsigned int count, capacity;
+    struct wine_dcomp_input_update *request;
+    UINT request_size;
+};
+
 struct scene_input
 {
     struct dcomp_scene_node *nodes;
@@ -1145,6 +1633,8 @@ struct scene_input
     struct dcomp_surface_snapshot *surface_sources;
     unsigned int content_count;
     struct target_backend *backend;
+    struct dcomp_target *target;
+    struct dcomp_input_frame input;
 };
 struct scene_inputs
 {
@@ -1170,6 +1660,8 @@ static void release_inputs(struct scene_inputs *inputs)
         free(inputs->scenes[i].sources);
         free(inputs->scenes[i].contents);
         free(inputs->scenes[i].surface_sources);
+        free(inputs->scenes[i].input.regions);
+        free(inputs->scenes[i].input.request);
     }
     free(inputs->scenes);
     free(inputs->bindings);
@@ -1178,6 +1670,155 @@ static void release_inputs(struct scene_inputs *inputs)
 static struct visual_state *selected_state(struct dcomp_visual *visual, struct dcomp_device *device)
 {
     return visual->device == device ? visual->pending : visual->committed;
+}
+
+static BOOL compose_input_matrix(double *out, const struct dcomp_scene_node *node, const double *parent)
+{
+    double local[6];
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE(local); ++i)
+    {
+        if (!isfinite(node->matrix[i])) return FALSE;
+        local[i] = node->matrix[i];
+    }
+    if (!isfinite(node->offset[0]) || !isfinite(node->offset[1])) return FALSE;
+    local[4] += node->offset[0] * local[0] + node->offset[1] * local[2];
+    local[5] += node->offset[0] * local[1] + node->offset[1] * local[3];
+    if (parent)
+    {
+        out[0] = local[0] * parent[0] + local[1] * parent[2];
+        out[1] = local[0] * parent[1] + local[1] * parent[3];
+        out[2] = local[2] * parent[0] + local[3] * parent[2];
+        out[3] = local[2] * parent[1] + local[3] * parent[3];
+        out[4] = local[4] * parent[0] + local[5] * parent[2] + parent[4];
+        out[5] = local[4] * parent[1] + local[5] * parent[3] + parent[5];
+    }
+    else memcpy(out, local, sizeof(local));
+    for (i = 0; i < ARRAY_SIZE(local); ++i) if (!isfinite(out[i])) return FALSE;
+    return TRUE;
+}
+
+static HRESULT capture_input_regions(struct scene_input *scene, const struct walk_entry *order,
+        struct dcomp_device *device, unsigned int count)
+{
+    struct dcomp_input_sink **sinks = NULL, *sink;
+    struct wine_dcomp_input_region *regions, *region;
+    double (*matrices)[6] = NULL;
+    BOOL *clipped = NULL;
+    struct visual_state *state;
+    const double *parent;
+    double left, top, right, bottom, width, height;
+    unsigned int i, capacity;
+    HRESULT hr = E_OUTOFMEMORY;
+
+    if (count && (!(matrices = calloc(count, sizeof(*matrices)))
+            || !(sinks = calloc(count, sizeof(*sinks)))
+            || !(clipped = calloc(count, sizeof(*clipped))))) goto done;
+    for (i = 0; i < count; ++i)
+    {
+        parent = order[i].parent == DCOMP_SCENE_NONE ? NULL : matrices[order[i].parent];
+        hr = E_INVALIDARG;
+        if (!compose_input_matrix(matrices[i], &scene->nodes[i], parent)) goto done;
+        state = selected_state(order[i].visual, device);
+        sink = state->input;
+        if (!sink && order[i].parent != DCOMP_SCENE_NONE) sink = sinks[order[i].parent];
+        sinks[i] = sink;
+        clipped[i] = scene->nodes[i].has_clip
+                || (order[i].parent != DCOMP_SCENE_NONE && clipped[order[i].parent]);
+        if (!sink || !state->content) continue;
+        /* The measured contract is positive axis-aligned content bounds. */
+        hr = E_NOTIMPL;
+        if (clipped[i] || matrices[i][1] != 0.0 || matrices[i][2] != 0.0
+                || matrices[i][0] < 0.0 || matrices[i][3] < 0.0) goto done;
+        width = state->content->width;
+        height = state->content->height;
+        if (!state->content->surface && scene->nodes[i].layout_size[0] > 0.0f
+                && scene->nodes[i].layout_size[1] > 0.0f)
+        {
+            width = scene->nodes[i].layout_size[0];
+            height = scene->nodes[i].layout_size[1];
+        }
+        left = ceil(matrices[i][4]);
+        top = ceil(matrices[i][5]);
+        right = ceil(matrices[i][4] + width * matrices[i][0]);
+        bottom = ceil(matrices[i][5] + height * matrices[i][3]);
+        if (!isfinite(left) || !isfinite(top) || !isfinite(right) || !isfinite(bottom)
+                || left < INT_MIN || top < INT_MIN || right > INT_MAX || bottom > INT_MAX
+                || right < left || bottom < top) goto done;
+        if (scene->input.count == WINE_DCOMP_INPUT_MAX_REGIONS) goto done;
+        if (scene->input.count == scene->input.capacity)
+        {
+            capacity = scene->input.capacity ? scene->input.capacity * 2 : 8;
+            if (capacity > WINE_DCOMP_INPUT_MAX_REGIONS) capacity = WINE_DCOMP_INPUT_MAX_REGIONS;
+            if (!(regions = realloc(scene->input.regions, capacity * sizeof(*regions))))
+            {
+                hr = E_OUTOFMEMORY;
+                goto done;
+            }
+            scene->input.regions = regions;
+            scene->input.capacity = capacity;
+        }
+        region = &scene->input.regions[scene->input.count++];
+        region->sink = (UINT_PTR)sink->handle;
+        region->left = left;
+        region->top = top;
+        region->right = right;
+        region->bottom = bottom;
+    }
+    hr = S_OK;
+done:
+    free(matrices);
+    free(sinks);
+    free(clipped);
+    return hr;
+}
+
+static struct dcomp_visual *selected_shared_root(struct dcomp_shared_resource *shared,
+        struct dcomp_device *device)
+{
+    struct dcomp_target *target;
+
+    LIST_FOR_EACH_ENTRY(target, &targets, struct dcomp_target, entry)
+        if (target->shared == shared && target->device == device) return target->pending;
+    return shared->root;
+}
+
+static void target_layout_size(struct dcomp_target *target, float size[2])
+{
+    RECT client;
+
+    size[0] = size[1] = 0.0f;
+    if (target->hwnd && GetClientRect(target->hwnd, &client))
+    {
+        size[0] = max(client.right - client.left, 0);
+        size[1] = max(client.bottom - client.top, 0);
+    }
+}
+
+static HRESULT resolve_visual_layout(struct dcomp_scene_node *node, const struct visual_state *state,
+        const float parent_size[2])
+{
+    float offset, size;
+    unsigned int i;
+
+    for (i = 0; i < 2; ++i)
+    {
+        offset = node->offset[i] + state->relative_offset[i] * parent_size[i];
+        size = fmaxf(0.0f, state->size[i] + state->relative_size[i] * parent_size[i]);
+        if (!isfinite(offset) || !isfinite(size)) return E_INVALIDARG;
+        node->offset[i] = offset;
+        node->layout_size[i] = size;
+        if (state->sprite_layout)
+        {
+            /* The painted texel spans the resolved extent. Position it in parent coordinates. */
+            node->matrix[4 + i] += offset - state->sprite_anchor[i] * size * node->matrix[3 * i];
+            node->matrix[3 * i] *= size;
+            node->offset[i] = 0;
+        }
+    }
+    node->scale_content = state->content && !state->content->surface;
+    return S_OK;
 }
 
 /* graph_lock is held. Only internal references are taken here. */
@@ -1189,7 +1830,9 @@ static HRESULT capture_transaction(struct dcomp_device *device, struct transacti
     struct scene_input *scene;
     struct dcomp_scene_binding *binding;
     struct walk_entry *stack = NULL, *order = NULL, entry;
-    unsigned int node_count = 0, visual_count = 0, target_count = 0, own_targets = 0;
+    const float *parent_size;
+    float root_size[2];
+    unsigned int node_count = 0, visual_count = 0, scene_target_count = 0, target_count = 0;
     unsigned int i, j, index, count, depth;
     HRESULT hr = E_OUTOFMEMORY;
 
@@ -1211,10 +1854,14 @@ static HRESULT capture_transaction(struct dcomp_device *device, struct transacti
     {
         if (target_count == UINT_MAX) return E_OUTOFMEMORY;
         ++target_count;
-        if (target->device == device) ++own_targets;
+        if (target->backend)
+        {
+            if (scene_target_count == UINT_MAX) return E_OUTOFMEMORY;
+            ++scene_target_count;
+        }
     }
     if ((visual_count && !(tx->visuals = calloc(visual_count, sizeof(*tx->visuals))))
-            || (own_targets && !(tx->targets = calloc(own_targets, sizeof(*tx->targets))))) goto done;
+            || (target_count && !(tx->targets = calloc(target_count, sizeof(*tx->targets))))) goto done;
     LIST_FOR_EACH_ENTRY(visual, &visuals, struct dcomp_visual, entry)
         if (visual->device == device)
         {
@@ -1222,17 +1869,19 @@ static HRESULT capture_transaction(struct dcomp_device *device, struct transacti
             tx->visuals[tx->visual_count++] = (struct visual_snapshot){visual, visual->pending};
         }
     LIST_FOR_EACH_ENTRY(target, &targets, struct dcomp_target, entry)
-        if (target->device == device)
-        {
-            ++target->pins;
-            tx->targets[tx->target_count++] = (struct root_snapshot){target, target->pending};
-        }
-    list_add_tail(&transactions, &tx->entry);
-    if (target_count)
     {
-        if (!(inputs->scenes = calloc(target_count, sizeof(*inputs->scenes)))
-                || !(inputs->bindings = calloc(target_count, sizeof(*inputs->bindings)))) goto done;
-        inputs->count = target_count;
+        BOOL own = target->device == device;
+
+        ++target->pins;
+        tx->targets[tx->target_count++] = (struct root_snapshot){target,
+                own ? target->pending : target->committed, own};
+    }
+    list_add_tail(&transactions, &tx->entry);
+    if (scene_target_count)
+    {
+        if (!(inputs->scenes = calloc(scene_target_count, sizeof(*inputs->scenes)))
+                || !(inputs->bindings = calloc(scene_target_count, sizeof(*inputs->bindings)))) goto done;
+        inputs->count = scene_target_count;
     }
     if (node_count && (!(stack = calloc(node_count, sizeof(*stack))) || !(order = calloc(node_count, sizeof(*order))))) goto done;
     if (!++visit_serial)
@@ -1243,9 +1892,11 @@ static HRESULT capture_transaction(struct dcomp_device *device, struct transacti
     index = 0;
     LIST_FOR_EACH_ENTRY(target, &targets, struct dcomp_target, entry)
     {
+        if (!target->backend) continue;
         scene = &inputs->scenes[index];
         binding = &inputs->bindings[index++];
         scene->backend = target->backend;
+        scene->target = target;
         InterlockedIncrement(&scene->backend->refs);
         binding->target = (IWineDXGICompositionTarget *)scene->backend->target;
         root = target->device == device ? target->pending : target->committed;
@@ -1273,6 +1924,18 @@ static HRESULT capture_transaction(struct dcomp_device *device, struct transacti
                 child->visit = visit_serial;
                 stack[depth++] = (struct walk_entry){child, count};
             }
+            if (visual->shared)
+            {
+                struct dcomp_visual *shared_root = selected_shared_root(visual->shared, device);
+
+                if (shared_root)
+                {
+                    hr = E_NOTIMPL;
+                    if (shared_root->visit == visit_serial || depth == node_count) goto done;
+                    shared_root->visit = visit_serial;
+                    stack[depth++] = (struct walk_entry){shared_root, count};
+                }
+            }
             ++count;
         }
         hr = E_OUTOFMEMORY;
@@ -1283,6 +1946,7 @@ static HRESULT capture_transaction(struct dcomp_device *device, struct transacti
         binding->node_count = count;
         binding->nodes = scene->nodes;
         binding->sources = scene->sources;
+        target_layout_size(target, root_size);
         for (i = 0; i < count; ++i)
         {
             state = selected_state(order[i].visual, device);
@@ -1292,6 +1956,9 @@ static HRESULT capture_transaction(struct dcomp_device *device, struct transacti
             if (state->clip) dcomp_clip_get_rect(state->clip, &device->IDCompositionDevice_iface, scene->nodes[i].clip);
             scene->nodes[i].parent = order[i].parent;
             scene->nodes[i].source = DCOMP_SCENE_NONE;
+            parent_size = order[i].parent == DCOMP_SCENE_NONE
+                    ? root_size : scene->nodes[order[i].parent].layout_size;
+            if (FAILED(hr = resolve_visual_layout(&scene->nodes[i], state, parent_size))) goto done;
             if (!state->content) continue;
             j = binding->source_count++;
             scene->nodes[i].source = j;
@@ -1305,11 +1972,76 @@ static HRESULT capture_transaction(struct dcomp_device *device, struct transacti
             scene->contents[scene->content_count++] = state->content;
             InterlockedIncrement(&state->content->refs);
         }
+        if (FAILED(hr = capture_input_regions(scene, order, device, count))) goto done;
     }
     hr = S_OK;
 done:
     free(stack);
     free(order);
+    return hr;
+}
+
+static HRESULT prepare_input_updates(struct scene_inputs *inputs)
+{
+    struct dcomp_input_frame *frame;
+    struct wine_dcomp_input_update *request;
+    struct dcomp_target *target;
+    SIZE_T size;
+    unsigned int i;
+
+    for (i = 0; i < inputs->count; ++i)
+    {
+        frame = &inputs->scenes[i].input;
+        target = inputs->scenes[i].target;
+        if (!frame->count) continue;
+        size = sizeof(*request) + frame->count * sizeof(*frame->regions);
+        if (size > UINT_MAX || !(request = calloc(1, size))) return E_OUTOFMEMORY;
+        request->version = WINE_DCOMP_INPUT_VERSION;
+        request->operation = WINE_DCOMP_INPUT_REGIONS;
+        request->hwnd = (UINT_PTR)target->hwnd;
+        request->count = frame->count;
+        request->topmost = target->topmost;
+        memcpy(request + 1, frame->regions, frame->count * sizeof(*frame->regions));
+        frame->request = request;
+        frame->request_size = size;
+    }
+    return S_OK;
+}
+
+static HRESULT publish_input_update(struct scene_input *scene)
+{
+    struct dcomp_input_frame *frame = &scene->input;
+    struct dcomp_target *target = scene->target;
+    HANDLE old = target->input_regions, retained;
+    HRESULT hr;
+
+    if (!frame->count)
+    {
+        if (old) CloseHandle(old);
+        target->input_regions = NULL;
+        return S_OK;
+    }
+    frame->request->handle = (UINT_PTR)old;
+    hr = dcomp_shared_status_to_hresult(NtWineDCompAttach(frame->request, frame->request_size));
+    if (FAILED(hr))
+    {
+        if (old) CloseHandle(old);
+        target->input_regions = NULL;
+        return hr;
+    }
+    retained = (HANDLE)(UINT_PTR)frame->request->handle;
+    if (old && old != retained) CloseHandle(old);
+    target->input_regions = retained;
+    return S_OK;
+}
+
+static HRESULT publish_input_updates(struct scene_inputs *inputs)
+{
+    HRESULT hr = S_OK, current;
+    unsigned int i;
+
+    for (i = 0; i < inputs->count; ++i)
+        if (FAILED(current = publish_input_update(&inputs->scenes[i])) && SUCCEEDED(hr)) hr = current;
     return hr;
 }
 
@@ -1338,7 +2070,28 @@ static void finish_transaction(struct transaction *tx, BOOL adopt, struct garbag
     for (i = 0; i < tx->target_count; ++i)
     {
         target = tx->targets[i].target;
-        if (adopt && target->refs) target->committed = tx->targets[i].root;
+        if (adopt && tx->targets[i].adopt)
+        {
+            if (target->refs) target->committed = tx->targets[i].root;
+            if (target->shared)
+            {
+                target->shared->root = tx->targets[i].root;
+                TRACE("shared resource %s published root %p.\n",
+                        wine_dbgstr_longlong(target->shared->id), tx->targets[i].root);
+            }
+        }
+    }
+    collect_visuals(garbage);
+}
+
+static void release_transaction_targets(struct transaction *tx, struct garbage *garbage)
+{
+    struct dcomp_target *target;
+    unsigned int i;
+
+    for (i = 0; i < tx->target_count; ++i)
+    {
+        target = tx->targets[i].target;
         if (!--target->pins && !target->refs) list_add_tail(&garbage->targets, &target->entry);
     }
     collect_visuals(garbage);
@@ -1353,20 +2106,27 @@ static HRESULT WINAPI device_Commit(IDCompositionDevice *iface)
     struct garbage garbage;
     UINT64 serial;
     unsigned int i, j;
-    BOOL retry, published;
-    HRESULT hr;
+    BOOL retry, published, input_locked;
+    HRESULT hr, input_hr;
 
     /* Releasing captured resources can call application code which drops the
      * last external device reference. Keep the device alive across retries. */
     device_AddRef(iface);
+#ifdef __x86_64__
+    AcquireSRWLockExclusive(&dcomp_graph_lock);
+    device->commit_started = TRUE;
+    ReleaseSRWLockExclusive(&dcomp_graph_lock);
+#endif
     for (;;)
     {
         garbage_init(&garbage);
         batch = displaced = NULL;
         published = FALSE;
+        input_locked = FALSE;
         AcquireSRWLockExclusive(&dcomp_graph_lock);
         hr = capture_transaction(device, &tx, &inputs);
         ReleaseSRWLockExclusive(&dcomp_graph_lock);
+        if (SUCCEEDED(hr)) hr = prepare_input_updates(&inputs);
         if (SUCCEEDED(hr)) hr = dcomp_surfaces_prepare(tx.surfaces, tx.surface_count);
         if (SUCCEEDED(hr))
             for (i = 0; i < inputs.count; ++i)
@@ -1376,6 +2136,15 @@ static HRESULT WINAPI device_Commit(IDCompositionDevice *iface)
                                 &inputs.scenes[i].surface_sources[j], tx.surfaces);
         if (SUCCEEDED(hr)) hr = dcomp_compositor_prepare_scenes(device->system->compositor,
                 inputs.bindings, inputs.count, &batch);
+#ifdef __x86_64__
+        if (SUCCEEDED(hr) && device->completion_event)
+            hr = dcomp_compositor_set_completion_event(batch, device->completion_event);
+#endif
+        if (SUCCEEDED(hr))
+        {
+            AcquireSRWLockExclusive(&input_publish_lock);
+            input_locked = TRUE;
+        }
         AcquireSRWLockExclusive(&dcomp_graph_lock);
         retry = tx.epoch != graph_epoch;
         if (!retry && SUCCEEDED(hr))
@@ -1388,6 +2157,11 @@ static HRESULT WINAPI device_Commit(IDCompositionDevice *iface)
             }
         }
         finish_transaction(&tx, published, &garbage);
+        ReleaseSRWLockExclusive(&dcomp_graph_lock);
+        if (published && FAILED(input_hr = publish_input_updates(&inputs))) hr = input_hr;
+        if (input_locked) ReleaseSRWLockExclusive(&input_publish_lock);
+        AcquireSRWLockExclusive(&dcomp_graph_lock);
+        release_transaction_targets(&tx, &garbage);
         ReleaseSRWLockExclusive(&dcomp_graph_lock);
         if (!published) dcomp_compositor_discard(batch);
         dcomp_compositor_discard(displaced);
@@ -1733,35 +2507,139 @@ static HRESULT WINAPI device2_CreateSurfaceFactory(IDCompositionDesktopDevice *i
     return hr;
 }
 
-static const IDCompositionDesktopDeviceVtbl device2_vtbl =
+static HRESULT WINAPI device2_CreateSharedResource(IDCompositionDesktopDevice *iface,
+        REFGUID resource_iid, void **resource)
 {
-    device2_QueryInterface,
-    device2_AddRef,
-    device2_Release,
-    device2_Commit,
-    device2_WaitForCommitCompletion,
-    device2_GetFrameStatistics,
-    device2_CreateVisual,
-    device2_CreateSurfaceFactory,
-    device2_CreateSurface,
-    device2_CreateVirtualSurface,
-    device2_CreateTranslateTransform,
-    device2_CreateScaleTransform,
-    device2_CreateRotateTransform,
-    device2_CreateSkewTransform,
-    device2_CreateMatrixTransform,
-    device2_CreateTransformGroup,
-    device2_CreateTranslateTransform3D,
-    device2_CreateScaleTransform3D,
-    device2_CreateRotateTransform3D,
-    device2_CreateMatrixTransform3D,
-    device2_CreateTransform3DGroup,
-    device2_CreateEffectGroup,
-    device2_CreateRectangleClip,
-    device2_CreateAnimation,
-    device2_CreateTargetForHwnd,
-    device2_CreateSurfaceFromHandle,
-    device2_CreateSurfaceFromHwnd,
+    if (resource) *resource = NULL;
+    FIXME("iface %p, resource_iid %s, resource %p: unsupported private method.\n",
+            iface, debugstr_guid(resource_iid), resource);
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI device2_OpenSharedResourceHandle(IDCompositionDesktopDevice *iface,
+        IUnknown *resource, void **handle)
+{
+    if (handle) *handle = NULL;
+    FIXME("iface %p, resource %p, handle %p: unsupported private method.\n", iface, resource, handle);
+    return E_NOTIMPL;
+}
+
+HRESULT WINAPI dcomp_open_shared_resource(IDCompositionDesktopDevice *iface,
+        HANDLE handle, REFGUID resource_iid, void **resource)
+{
+    struct dcomp_device *device = device2_from_iface(iface);
+    struct dcomp_shared_resource *shared;
+    struct dcomp_visual *visual;
+    IDCompositionVisual *visual_iface;
+    HANDLE endpoint;
+    unsigned int role;
+    HRESULT hr;
+
+    TRACE("iface %p, handle %p, resource_iid %s, resource %p.\n",
+            iface, handle, debugstr_guid(resource_iid), resource);
+    if (!resource) return E_INVALIDARG;
+    *resource = NULL;
+    if (!handle) return E_HANDLE;
+    if (!resource_iid) return E_INVALIDARG;
+    if (IsEqualGUID(resource_iid, &IID_IDCompositionVisual)) role = WINE_DCOMP_SHARED_VISUAL;
+    else if (IsEqualGUID(resource_iid, &IID_IDCompositionTarget)) role = WINE_DCOMP_SHARED_TARGET;
+    else return E_NOINTERFACE;
+    if (FAILED(hr = shared_resource_attach(handle, role, &shared, &endpoint))) return hr;
+
+    if (role == WINE_DCOMP_SHARED_TARGET)
+    {
+        hr = create_shared_target(device, shared, endpoint, (IDCompositionTarget **)resource);
+        if (FAILED(hr)) CloseHandle(endpoint);
+        return hr;
+    }
+
+    if (FAILED(hr = device_CreateVisual(&device->IDCompositionDevice_iface, &visual_iface)))
+    {
+        CloseHandle(endpoint);
+        return hr;
+    }
+    visual = visual_from_iface(visual_iface);
+    visual->shared = shared;
+    visual->shared_endpoint = endpoint;
+    *resource = visual_iface;
+    return S_OK;
+}
+
+static HRESULT WINAPI device2_unimplemented(IDCompositionDesktopDevice *iface, ...)
+{
+    FIXME("iface %p, unsupported private Partner6 method.\n", iface);
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI device2_GetSubmittedBatchNext(IDCompositionDesktopDevice *iface, UINT *value)
+{
+    struct dcomp_device *device = device2_from_iface(iface);
+    UINT64 serial;
+
+    if (!value) return E_INVALIDARG;
+    AcquireSRWLockShared(&dcomp_graph_lock);
+    serial = device->serial;
+    ReleaseSRWLockShared(&dcomp_graph_lock);
+    *value = serial >= UINT_MAX ? UINT_MAX : serial + 1;
+    return S_OK;
+}
+
+static HRESULT WINAPI device2_GetProcessedBatch(IDCompositionDesktopDevice *iface, UINT *value)
+{
+    struct dcomp_device *device = device2_from_iface(iface);
+    UINT64 serial;
+
+    if (!value) return E_INVALIDARG;
+    AcquireSRWLockShared(&dcomp_graph_lock);
+    serial = device->serial;
+    ReleaseSRWLockShared(&dcomp_graph_lock);
+    *value = serial >= UINT_MAX ? UINT_MAX : serial;
+    return S_OK;
+}
+
+static const struct dcomp_partner6_vtbl device2_vtbl =
+{
+    {
+        device2_QueryInterface,
+        device2_AddRef,
+        device2_Release,
+        device2_Commit,
+        device2_WaitForCommitCompletion,
+        device2_GetFrameStatistics,
+        device2_CreateVisual,
+        device2_CreateSurfaceFactory,
+        device2_CreateSurface,
+        device2_CreateVirtualSurface,
+        device2_CreateTranslateTransform,
+        device2_CreateScaleTransform,
+        device2_CreateRotateTransform,
+        device2_CreateSkewTransform,
+        device2_CreateMatrixTransform,
+        device2_CreateTransformGroup,
+        device2_CreateTranslateTransform3D,
+        device2_CreateScaleTransform3D,
+        device2_CreateRotateTransform3D,
+        device2_CreateMatrixTransform3D,
+        device2_CreateTransform3DGroup,
+        device2_CreateEffectGroup,
+        device2_CreateRectangleClip,
+        device2_CreateAnimation,
+        device2_CreateTargetForHwnd,
+        device2_CreateSurfaceFromHandle,
+        device2_CreateSurfaceFromHwnd,
+    },
+    device2_CreateSharedResource,
+    device2_OpenSharedResourceHandle,
+    dcomp_open_shared_resource,
+    {
+        device2_unimplemented, device2_unimplemented, device2_unimplemented,
+        device2_unimplemented, device2_unimplemented, device2_unimplemented,
+        device2_unimplemented, device2_unimplemented, device2_unimplemented,
+        device2_unimplemented, device2_unimplemented, device2_unimplemented,
+        device2_unimplemented, device2_unimplemented, device2_unimplemented,
+    },
+    device2_GetSubmittedBatchNext,
+    device2_GetProcessedBatch,
 };
 
 static HRESULT create_device(IUnknown *rendering_device, unsigned int version, REFIID iid, void **out)
@@ -1774,7 +2652,12 @@ static HRESULT create_device(IUnknown *rendering_device, unsigned int version, R
     if (!iid || (version == 1 && !rendering_device)) return E_INVALIDARG;
     if (!IsEqualGUID(iid, &IID_IUnknown) && !IsEqualGUID(iid, &IID_IDCompositionDevice)
             && !(version >= 2 && (IsEqualGUID(iid, &IID_IDCompositionDevice2)
-            || IsEqualGUID(iid, &IID_IDCompositionDesktopDevice)))) return E_NOINTERFACE;
+            || IsEqualGUID(iid, &IID_IDCompositionDesktopDevice)
+#ifdef __x86_64__
+            || IsEqualGUID(iid, &IID_IDCompositionDesktopDevicePartner6)
+            || IsEqualGUID(iid, &IID_IDCompositionBatchDevice)
+#endif
+            ))) return E_NOINTERFACE;
     if (!(device = calloc(1, sizeof(*device)))) return E_OUTOFMEMORY;
     dcomp_surfaces_init(&device->surfaces);
     if (rendering_device)
@@ -1785,7 +2668,7 @@ static HRESULT create_device(IUnknown *rendering_device, unsigned int version, R
     }
     if (FAILED(hr = acquire_system(&device->system))) goto failed;
     device->IDCompositionDevice_iface.lpVtbl = &device_vtbl;
-    device->IDCompositionDesktopDevice_iface.lpVtbl = &device2_vtbl;
+    device->IDCompositionDesktopDevice_iface.lpVtbl = &device2_vtbl.base;
 #ifdef __x86_64__
     device->IDCompositionDeviceInternal2_iface.lpVtbl = &device_internal2_vtbl.base;
 #endif

@@ -3852,6 +3852,30 @@ static void dump_create_loose_package_token_reply( const struct create_loose_pac
     fprintf( stderr, " handle=%04x", req->handle );
 }
 
+static void dump_dcomp_shared_resource_create_request( const struct dcomp_shared_resource_create_request *req )
+{
+    fprintf( stderr, " resource_type=%08x", req->resource_type );
+}
+
+static void dump_dcomp_shared_resource_create_reply( const struct dcomp_shared_resource_create_reply *req )
+{
+    fprintf( stderr, " handle=%04x", req->handle );
+}
+
+static void dump_dcomp_shared_resource_attach_request( const struct dcomp_shared_resource_attach_request *req )
+{
+    fprintf( stderr, " handle=%04x", req->handle );
+    fprintf( stderr, ", destroyed=%04x", req->destroyed );
+    fprintf( stderr, ", role=%08x", req->role );
+}
+
+static void dump_dcomp_shared_resource_attach_reply( const struct dcomp_shared_resource_attach_reply *req )
+{
+    dump_uint64( " resource_id=", &req->resource_id );
+    fprintf( stderr, ", retained=%04x", req->retained );
+    fprintf( stderr, ", first_binding=%08x", req->first_binding );
+}
+
 typedef void (*dump_func)( const void *req );
 
 static const dump_func req_dumpers[REQ_NB_REQUESTS] =
@@ -4187,6 +4211,8 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_execute_appx_remove_transaction_request,
     (dump_func)dump_query_loose_package_request,
     (dump_func)dump_create_loose_package_token_request,
+    (dump_func)dump_dcomp_shared_resource_create_request,
+    (dump_func)dump_dcomp_shared_resource_attach_request,
 };
 
 static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
@@ -4522,6 +4548,8 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_execute_appx_remove_transaction_reply,
     (dump_func)dump_query_loose_package_reply,
     (dump_func)dump_create_loose_package_token_reply,
+    (dump_func)dump_dcomp_shared_resource_create_reply,
+    (dump_func)dump_dcomp_shared_resource_attach_reply,
 };
 
 static const char * const req_names[REQ_NB_REQUESTS] =
@@ -4857,6 +4885,8 @@ static const char * const req_names[REQ_NB_REQUESTS] =
     "execute_appx_remove_transaction",
     "query_loose_package",
     "create_loose_package_token",
+    "dcomp_shared_resource_create",
+    "dcomp_shared_resource_attach",
 };
 
 static const struct
@@ -4889,6 +4919,7 @@ static const struct
     { "DEVICE_NOT_READY",            STATUS_DEVICE_NOT_READY },
     { "DIRECTORY_NOT_EMPTY",         STATUS_DIRECTORY_NOT_EMPTY },
     { "DISK_FULL",                   STATUS_DISK_FULL },
+    { "DUPLICATE_NAME",              STATUS_DUPLICATE_NAME },
     { "EA_TOO_LARGE",                STATUS_EA_TOO_LARGE },
     { "ERROR_CLASS_ALREADY_EXISTS",  0xc0010000 | ERROR_CLASS_ALREADY_EXISTS },
     { "ERROR_CLASS_DOES_NOT_EXIST",  0xc0010000 | ERROR_CLASS_DOES_NOT_EXIST },

@@ -1,14 +1,22 @@
 MODULE    = dcomp.dll
-IMPORTS   = dxgi
+IMPORTS   = combase coremessaging d3d11 dxgi user32 win32u
 
 VER_PRODUCTVERSION = 10,0,14393,0
 
 SOURCES = \
+	capabilities.c \
+	classes.idl \
+	color_brush.c \
+	compositor_runtime.c \
 	compositor.c \
 	device.c \
 	factory.c \
 	graph.c \
 	guids.c \
 	objects.c \
+	scalar_animation.c \
 	scene.c \
-	surface.c
+	scoped_batch.c \
+	sprite_runtime.c \
+	surface.c \
+	winrt_factory.c

@@ -1133,6 +1133,7 @@ SOURCES = \
 	wine/confined_file.h \
 	wine/condrv.h \
 	wine/dcetypes.idl \
+	wine/dcomp_shared.h \
 	wine/debug.h \
 	wine/dplaysp.h \
 	wine/epm.idl \

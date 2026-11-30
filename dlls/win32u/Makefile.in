@@ -26,6 +26,7 @@ SOURCES = \
 	dibdrv/graphics.c \
 	dibdrv/objects.c \
 	dibdrv/primitives.c \
+	dcomp.c \
 	driver.c \
 	emfdrv.c \
 	font.c \
