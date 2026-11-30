@@ -85,6 +85,8 @@ struct package_file_edit
 extern HRESULT execute_package_file_batch( HKEY user, const struct package_file_edit *edits, unsigned int count );
 extern HRESULT recover_package_files( HKEY user );
 extern HRESULT register_loose_package_receipt( HKEY user, const struct wine_package_data *data, HANDLE directory );
+extern HRESULT register_loose_package_receipt_locked( HKEY user, const struct wine_package_data *data, HANDLE directory );
+extern HRESULT remove_loose_package_generation( HKEY user, const WCHAR *name, UINT64 generation );
 extern HRESULT remove_loose_package_receipt( HKEY user, const void *receipt, UINT32 size,
                                              const struct wine_package_data *acl_data, HANDLE directory );
 
@@ -114,6 +116,8 @@ extern HRESULT package_manifest_read( const WCHAR *filename, WCHAR **full_name, 
                                       HRESULT *extended_error );
 extern HRESULT package_manifest_read_loose_extensions( const WCHAR *filename, WCHAR **full_name,
                                                        struct wine_package_data **data, HRESULT *extended_error );
+extern HRESULT package_manifest_read_registration( const WCHAR *filename, WCHAR **full_name,
+        struct wine_package_data **data, HANDLE *directory, HANDLE *file, HRESULT *extended_error );
 enum deployment_kind
 {
     DEPLOYMENT_ADD,

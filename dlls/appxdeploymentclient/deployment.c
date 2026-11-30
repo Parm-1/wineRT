@@ -34,6 +34,7 @@
 #include "winioctl.h"
 #include "wine/appmodel.h"
 #include "wine/appx_file_plan.h"
+#include "wine/appx_loose.h"
 #include "wine/appx_recovery.h"
 #include "wine/appxpackaging.h"
 #include "wine/debug.h"
@@ -1724,6 +1725,7 @@ static HRESULT remove_owned_framework( HKEY user, const WCHAR *name, const struc
 static HRESULT remove_package( HKEY user, const WCHAR *name, RemovalOptions options )
 {
     struct package_registry_value before = {0};
+    struct wine_loose_package loose;
     const struct wine_package_data *data;
     struct wine_package_data **dependencies = NULL, *implicit;
     struct package_directory *directories = NULL;
@@ -1735,6 +1737,17 @@ static HRESULT remove_package( HKEY user, const WCHAR *name, RemovalOptions opti
     LONG status;
     HKEY key;
     HRESULT hr;
+
+    status = wine_appx_query_loose( user, APPX_LOOSE_MATCH_FULL_NAME, name, &loose );
+    if (!status)
+    {
+        /* The development layout and profile remain with the caller.
+         * This operation retires only the checked registration. */
+        hr = remove_loose_package_generation( user, loose.name, loose.generation );
+        HeapFree( GetProcessHeap(), 0, loose.data );
+        return hr;
+    }
+    if (!wine_appx_loose_unavailable( status )) return HRESULT_FROM_WIN32( status );
 
     status = RegOpenKeyExW( user, WINE_PACKAGE_REGISTRY_KEY, 0,
                             KEY_QUERY_VALUE | KEY_SET_VALUE | KEY_WOW64_64KEY, &key );
@@ -3478,6 +3491,7 @@ static void CALLBACK deployment_callback( TP_CALLBACK_INSTANCE *instance, void *
     struct deployment_operation *impl = context;
     struct wine_package_data *data = NULL;
     HANDLE deployment_mutex = NULL;
+    HANDLE directory = NULL, manifest = NULL;
     WCHAR *name = NULL;
     BOOL completed, canceled, is_bundle = FALSE;
     HRESULT hr, init_hr, extended_error = S_OK;
@@ -3493,10 +3507,12 @@ static void CALLBACK deployment_callback( TP_CALLBACK_INSTANCE *instance, void *
         if (!canceled && impl->kind == DEPLOYMENT_ADD) hr = open_package_file( impl, &extended_error, &is_bundle );
         else if (!canceled && impl->kind == DEPLOYMENT_REGISTER)
         {
-            hr = package_manifest_read( impl->path, &name, &data, &extended_error );
+            hr = package_manifest_read_registration( impl->path, &name, &data, &directory, &manifest, &extended_error );
             /* A decoded declaration cannot be published until activation
              * and executable admission can honor its package ownership. */
             if (SUCCEEDED(hr) && data->format == WINE_PACKAGE_DATA_VERSION_4) hr = E_NOTIMPL;
+            if (SUCCEEDED(hr) && directory)
+                hr = HRESULT_FROM_WIN32( wine_appx_lock_catalog( &deployment_mutex ) );
         }
         else if (!canceled && impl->kind == DEPLOYMENT_REMOVE)
         {
@@ -3519,7 +3535,7 @@ static void CALLBACK deployment_callback( TP_CALLBACK_INSTANCE *instance, void *
         }
         else if (SUCCEEDED(hr))
         {
-            if (impl->kind != DEPLOYMENT_REMOVE)
+            if (impl->kind != DEPLOYMENT_REMOVE && !deployment_mutex)
                 hr = HRESULT_FROM_WIN32( wine_appx_lock_catalog( &deployment_mutex ) );
             if (SUCCEEDED(hr))
             {
@@ -3527,6 +3543,8 @@ static void CALLBACK deployment_callback( TP_CALLBACK_INSTANCE *instance, void *
                 if (SUCCEEDED(hr))
                 {
                     if (impl->kind == DEPLOYMENT_REMOVE) hr = remove_package( impl->user, impl->path, impl->removal_options );
+                    else if (directory)
+                        hr = register_loose_package_receipt_locked( impl->user, data, directory );
                     else hr = register_package( impl->user, name, data );
                 }
             }
@@ -3538,6 +3556,8 @@ static void CALLBACK deployment_callback( TP_CALLBACK_INSTANCE *instance, void *
     completed = impl->status == Completed;
     LeaveCriticalSection( &impl->cs );
     if (deployment_mutex) wine_appx_unlock_catalog( deployment_mutex );
+    if (manifest) NtClose( manifest );
+    if (directory) NtClose( directory );
     free( data );
     free( name );
     if (completed) report_progress( impl, 100 );

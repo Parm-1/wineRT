@@ -336,6 +336,8 @@ DECL_HANDLER(alpc_impersonate);
 DECL_HANDLER(execute_appx_install_transaction);
 DECL_HANDLER(move_appx_stage);
 DECL_HANDLER(execute_appx_remove_transaction);
+DECL_HANDLER(query_loose_package);
+DECL_HANDLER(create_loose_package_token);
 
 typedef void (*req_handler)( const void *req, void *reply );
 static const req_handler req_handlers[REQ_NB_REQUESTS] =
@@ -669,6 +671,8 @@ static const req_handler req_handlers[REQ_NB_REQUESTS] =
     (req_handler)req_execute_appx_install_transaction,
     (req_handler)req_move_appx_stage,
     (req_handler)req_execute_appx_remove_transaction,
+    (req_handler)req_query_loose_package,
+    (req_handler)req_create_loose_package_token,
 };
 
 C_ASSERT( sizeof(abstime_t) == 8 );
@@ -2592,3 +2596,19 @@ C_ASSERT( offsetof(struct execute_appx_remove_transaction_reply, phase) == 20 );
 C_ASSERT( offsetof(struct execute_appx_remove_transaction_reply, movement) == 24 );
 C_ASSERT( offsetof(struct execute_appx_remove_transaction_reply, witnessed) == 28 );
 C_ASSERT( sizeof(struct execute_appx_remove_transaction_reply) == 32 );
+C_ASSERT( offsetof(struct query_loose_package_request, user) == 12 );
+C_ASSERT( offsetof(struct query_loose_package_request, match) == 16 );
+C_ASSERT( sizeof(struct query_loose_package_request) == 24 );
+C_ASSERT( offsetof(struct query_loose_package_reply, generation) == 8 );
+C_ASSERT( offsetof(struct query_loose_package_reply, name_size) == 16 );
+C_ASSERT( offsetof(struct query_loose_package_reply, record_size) == 20 );
+C_ASSERT( sizeof(struct query_loose_package_reply) == 24 );
+C_ASSERT( offsetof(struct create_loose_package_token_request, user) == 12 );
+C_ASSERT( offsetof(struct create_loose_package_token_request, token) == 16 );
+C_ASSERT( offsetof(struct create_loose_package_token_request, root) == 20 );
+C_ASSERT( offsetof(struct create_loose_package_token_request, image) == 24 );
+C_ASSERT( offsetof(struct create_loose_package_token_request, generation) == 32 );
+C_ASSERT( offsetof(struct create_loose_package_token_request, name_size) == 40 );
+C_ASSERT( sizeof(struct create_loose_package_token_request) == 48 );
+C_ASSERT( offsetof(struct create_loose_package_token_reply, handle) == 8 );
+C_ASSERT( sizeof(struct create_loose_package_token_reply) == 16 );

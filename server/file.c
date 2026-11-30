@@ -2683,49 +2683,89 @@ invalid:
 }
 #endif
 
-bool verify_package_executable_member( const struct package_file_tree *tree, obj_handle_t handle,
-                                       const WCHAR *path, size_t length, struct package_file_identity *identity )
+static bool verify_package_executable_at( const struct package_file_preparation *root, struct file *file,
+                                          const WCHAR *path, size_t length, struct package_file_identity *identity )
 {
 #if defined(__linux__) && defined(SYS_name_to_handle_at) && defined(AT_EMPTY_PATH) && defined(O_PATH) && \
     defined(HAVE_SYS_VFS_H) && defined(HAVE_FSTATFS) && defined(HAVE_SYS_XATTR_H) && defined(HAVE_STRUCT_STAT_ST_CTIM) && \
     !defined(WORDS_BIGENDIAN)
-    const struct package_file_preparation *root = &tree->entries[0].file;
     struct package_file_image image = {0};
     char relative[APPX_FILE_PLAN_MAX_PATH + 1];
-    struct file *file;
     int fd;
-    bool valid = false;
 
     if (!set_package_relative_path( relative, sizeof(relative) - 1, path, length, NULL ))
     {
         set_error( STATUS_NOT_SUPPORTED );
         return false;
     }
-    if (!(file = get_file_obj( current->process, handle, FILE_READ_DATA | FILE_READ_ATTRIBUTES | FILE_EXECUTE )))
-        return false;
-    if ((fd = get_file_unix_fd( file )) == -1) goto done;
+    if ((fd = get_file_unix_fd( file )) == -1) return false;
     if (fstat( fd, &image.stat ) == -1)
     {
         file_set_error();
-        goto done;
+        return false;
     }
     if (!S_ISREG(image.stat.st_mode) || image.stat.st_nlink != 1)
     {
         set_error( STATUS_NOT_SUPPORTED );
-        goto done;
+        return false;
     }
     if (!capture_package_file_identity( fd, &image ) ||
         !verify_package_file_locator_mode( root->unix_fd, &root->before, fd, &image, relative, length, true ) ||
-        !verify_package_member_image( fd, image.stat.st_size )) goto done;
-    valid = verify_package_whole_locator( root->unix_fd, &root->before, &image, relative, length );
-    if (valid) *identity = image.identity;
-done:
-    release_object( file );
-    return valid;
+        !verify_package_member_image( fd, image.stat.st_size ) ||
+        !verify_package_whole_locator( root->unix_fd, &root->before, &image, relative, length ))
+        return false;
+    *identity = image.identity;
+    return true;
 #else
     set_error( STATUS_NOT_SUPPORTED );
     return false;
 #endif
+}
+
+bool verify_package_executable_member( const struct package_file_tree *tree, obj_handle_t handle,
+                                       const WCHAR *path, size_t length, struct package_file_identity *identity )
+{
+    struct file *file;
+    bool valid;
+
+    if (!(file = get_file_obj( current->process, handle, FILE_READ_DATA | FILE_READ_ATTRIBUTES | FILE_EXECUTE )))
+        return false;
+    valid = verify_package_executable_at( &tree->entries[0].file, file, path, length, identity );
+    release_object( file );
+    return valid;
+}
+
+bool verify_loose_package_image( struct dir *directory, const WCHAR *root_path, size_t root_length,
+                                 const struct package_file_identity *drive_id, const struct package_file_identity *root_id,
+                                 struct file *image, const WCHAR *path, size_t length,
+                                 const struct package_file_identity *member_id )
+{
+    struct package_file_preparation root = {0};
+    struct package_drive_binding drive = {0};
+    struct package_file_identity member;
+    struct fd *fd;
+
+    if (!set_package_drive_path( &drive, root_path, root_length )) return false;
+    if (!(fd = get_obj_fd( (struct object *)directory ))) return false;
+    root.unix_fd = get_unix_fd( fd );
+    release_object( fd );
+    if (root.unix_fd == -1) return false;
+    if (fstat( root.unix_fd, &root.before.stat ) == -1)
+    {
+        file_set_error();
+        return false;
+    }
+    if (!capture_package_file_identity( root.unix_fd, &root.before )) return false;
+    if (!S_ISDIR(root.before.stat.st_mode) || !package_file_identity_matches( &root.before.identity, root_id ))
+    {
+        set_error( STATUS_FILE_LOCK_CONFLICT );
+        return false;
+    }
+    if (!verify_package_drive_locator_mode( &drive, &root, NULL, drive_id, NULL, true ) ||
+        !verify_package_executable_at( &root, image, path, length, &member )) return false;
+    if (package_file_identity_matches( &member, member_id )) return true;
+    set_error( STATUS_FILE_LOCK_CONFLICT );
+    return false;
 }
 
 static bool verify_package_file_image( int fd, const struct package_file_image *expected, bool present,

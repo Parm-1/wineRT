@@ -6701,6 +6701,49 @@ struct execute_appx_remove_transaction_reply
 #define APPX_OWNERSHIP_RETAINED 2
 
 
+struct query_loose_package_request
+{
+    struct request_header __header;
+    obj_handle_t        user;
+    unsigned int        match;
+    /* VARARG(name,unicode_str); */
+    char __pad_20[4];
+};
+struct query_loose_package_reply
+{
+    struct reply_header __header;
+    file_pos_t          generation;
+    data_size_t         name_size;
+    data_size_t         record_size;
+    /* VARARG(package,bytes); */
+};
+
+
+struct create_loose_package_token_request
+{
+    struct request_header __header;
+    obj_handle_t        user;
+    obj_handle_t        token;
+    obj_handle_t        root;
+    obj_handle_t        image;
+    char __pad_28[4];
+    file_pos_t          generation;
+    data_size_t         name_size;
+    /* VARARG(name,bytes); */
+    char __pad_44[4];
+};
+struct create_loose_package_token_reply
+{
+    struct reply_header __header;
+    obj_handle_t        handle;
+    char __pad_12[4];
+};
+
+#define APPX_LOOSE_MATCH_FULL_NAME 0
+#define APPX_LOOSE_MATCH_FAMILY    1
+#define APPX_LOOSE_MATCH_SNAPSHOT  2
+
+
 enum request
 {
     REQ_new_process,
@@ -7032,6 +7075,8 @@ enum request
     REQ_execute_appx_install_transaction,
     REQ_move_appx_stage,
     REQ_execute_appx_remove_transaction,
+    REQ_query_loose_package,
+    REQ_create_loose_package_token,
     REQ_NB_REQUESTS
 };
 
@@ -7368,6 +7413,8 @@ union generic_request
     struct execute_appx_install_transaction_request execute_appx_install_transaction_request;
     struct move_appx_stage_request move_appx_stage_request;
     struct execute_appx_remove_transaction_request execute_appx_remove_transaction_request;
+    struct query_loose_package_request query_loose_package_request;
+    struct create_loose_package_token_request create_loose_package_token_request;
 };
 union generic_reply
 {
@@ -7702,8 +7749,10 @@ union generic_reply
     struct execute_appx_install_transaction_reply execute_appx_install_transaction_reply;
     struct move_appx_stage_reply move_appx_stage_reply;
     struct execute_appx_remove_transaction_reply execute_appx_remove_transaction_reply;
+    struct query_loose_package_reply query_loose_package_reply;
+    struct create_loose_package_token_reply create_loose_package_token_reply;
 };
 
-#define SERVER_PROTOCOL_VERSION 995
+#define SERVER_PROTOCOL_VERSION 997
 
 #endif /* __WINE_WINE_SERVER_PROTOCOL_H */

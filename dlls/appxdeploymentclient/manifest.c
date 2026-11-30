@@ -18,10 +18,13 @@
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
  */
 
+#include "ntstatus.h"
+#define WIN32_NO_STATUS
 #include "private.h"
 #include "appmodel.h"
 #include "wine/package_identity.h"
 #include "shlwapi.h"
+#undef FileAttributes /* WinRT enum collides with NT file information fields. */
 #include "winternl.h"
 #include "xmllite.h"
 #include "wine/appmodel.h"
@@ -39,6 +42,7 @@ static const WCHAR virtualization_namespace[] = L"http://schemas.microsoft.com/a
 
 #define MAX_TARGET_DEVICE_FAMILIES 128
 #define MAX_TARGET_DEVICE_FAMILY_NAME 32767
+#define MAX_LOOSE_MANIFEST_BYTES (4 * 1024 * 1024)
 
 struct manifest_application
 {
@@ -89,6 +93,12 @@ struct manifest_namespace
     WCHAR text[];
 };
 
+enum package_manifest_fallback
+{
+    PACKAGE_MANIFEST_FALLBACK_NONE,
+    PACKAGE_MANIFEST_FALLBACK_EXTENSIONS,
+};
+
 struct manifest
 {
     WCHAR *name, *publisher, *resource_id, *architecture_name;
@@ -107,6 +117,7 @@ struct manifest
     BOOL equivalent_application_ids, deployment_applicability;
     BOOL read_extension_metadata, package_extensions_present;
     BOOL properties_present, registry_write_virtualization_present;
+    enum package_manifest_fallback *fallback;
 };
 
 static void free_application( struct manifest_application *app )
@@ -834,6 +845,27 @@ struct application_extensions
     BOOL open;
 };
 
+static UINT extension_category( const WCHAR *category )
+{
+    static const WCHAR *const categories[] =
+    {
+        [WINE_V5_COM_EXTENSION] = L"windows.comServer",
+        [WINE_V5_ALIAS_EXTENSION] = L"windows.appExecutionAlias",
+        [WINE_V5_URI_HANDLER_EXTENSION] = L"windows.appUriHandler",
+        [WINE_V5_ASSOCIATION_EXTENSION] = L"windows.fileTypeAssociation",
+        [WINE_V5_PROTOCOL_EXTENSION] = L"windows.protocol",
+        [WINE_V5_FULL_TRUST_EXTENSION] = L"windows.fullTrustProcess",
+        [WINE_V5_FIREWALL_EXTENSION] = L"windows.firewallRules",
+        [WINE_V5_CACHE_EXTENSION] = L"windows.publisherCacheFolders",
+        [WINE_V5_PROXY_EXTENSION] = L"windows.activatableClass.proxyStub",
+    };
+    UINT i;
+
+    for (i = 1; i < ARRAY_SIZE(categories); ++i)
+        if (!wcscmp( category, categories[i] )) return i;
+    return 0;
+}
+
 static HRESULT read_application_extensions( IXmlReader *reader, XmlNodeType type, struct manifest *manifest,
                                             struct application_extensions *extensions )
 {
@@ -886,7 +918,18 @@ static HRESULT read_application_extensions( IXmlReader *reader, XmlNodeType type
     if (!xml_string_equal( ns, ns_len, com_namespace ))
     {
         if (depth == EXTENSION_DEPTH && xml_string_equal( name, name_len, L"Extension" ) &&
-            is_manifest_schema_namespace( ns, ns_len )) return E_NOTIMPL;
+            is_manifest_schema_namespace( ns, ns_len ))
+        {
+            if (manifest->fallback)
+            {
+                if (SUCCEEDED(hr = read_bounded_attribute( reader, L"Category", TRUE, 64, &category )) &&
+                    extension_category( category ))
+                    *manifest->fallback = PACKAGE_MANIFEST_FALLBACK_EXTENSIONS;
+                free( category );
+                if (hr == E_OUTOFMEMORY) return hr;
+            }
+            return E_NOTIMPL;
+        }
         if (depth == EXE_SERVER_DEPTH &&
             xml_string_equal( ns, ns_len, L"http://schemas.microsoft.com/appx/manifest/com/windows10/3" ))
             return E_NOTIMPL;
@@ -1148,18 +1191,6 @@ static HRESULT read_v5_row( IXmlReader *reader, struct manifest *manifest, UINT3
 
 static HRESULT read_v5_extension( IXmlReader *reader, struct manifest *manifest, UINT32 owner, HRESULT *xml_error )
 {
-    static const WCHAR *const categories[] =
-    {
-        [WINE_V5_COM_EXTENSION] = L"windows.comServer",
-        [WINE_V5_ALIAS_EXTENSION] = L"windows.appExecutionAlias",
-        [WINE_V5_URI_HANDLER_EXTENSION] = L"windows.appUriHandler",
-        [WINE_V5_ASSOCIATION_EXTENSION] = L"windows.fileTypeAssociation",
-        [WINE_V5_PROTOCOL_EXTENSION] = L"windows.protocol",
-        [WINE_V5_FULL_TRUST_EXTENSION] = L"windows.fullTrustProcess",
-        [WINE_V5_FIREWALL_EXTENSION] = L"windows.firewallRules",
-        [WINE_V5_CACHE_EXTENSION] = L"windows.publisherCacheFolders",
-        [WINE_V5_PROXY_EXTENSION] = L"windows.activatableClass.proxyStub",
-    };
     const WCHAR *name, *ns;
     UINT name_len, ns_len, kind;
     WCHAR *category;
@@ -1173,10 +1204,9 @@ static HRESULT read_v5_extension( IXmlReader *reader, struct manifest *manifest,
         free( category );
         return hr;
     }
-    for (kind = 1; kind < ARRAY_SIZE(categories); ++kind)
-        if (!wcscmp( category, categories[kind] )) break;
+    kind = extension_category( category );
     free( category );
-    if (kind == ARRAY_SIZE(categories)) return E_NOTIMPL;
+    if (!kind) return E_NOTIMPL;
     /* Moving to an attribute invalidates the previous node's string pointers. */
     if (FAILED(hr = read_extension_element_name( reader, &name, &name_len, &ns, &ns_len ))) return hr;
     if (!wine_package_v5_scope_valid( kind, owner, manifest->application_count )) return APPX_E_INVALID_MANIFEST;
@@ -1325,6 +1355,7 @@ static HRESULT read_element( IXmlReader *reader, struct manifest *manifest,
         }
         else if (xml_string_equal( name, name_len, L"Extensions" ))
         {
+            if (manifest->fallback) *manifest->fallback = PACKAGE_MANIFEST_FALLBACK_EXTENSIONS;
             FIXME( "Package extensions are not supported.\n" );
             return E_NOTIMPL;
         }
@@ -1563,6 +1594,7 @@ static HRESULT read_package_manifest_stream( IStream *stream, const WCHAR *path,
                                              WCHAR **full_name, struct wine_package_data **out,
                                              struct wine_package_applicability *applicability,
                                              BOOL read_extension_metadata,
+                                             enum package_manifest_fallback *fallback,
                                              HRESULT *extended_error )
 {
     WCHAR id[PACKAGE_PUBLISHERID_MAX_LENGTH + 1], fullname[PACKAGE_FULL_NAME_MAX_LENGTH + 1];
@@ -1586,6 +1618,8 @@ static HRESULT read_package_manifest_stream( IStream *stream, const WCHAR *path,
     *out = NULL;
     manifest.deployment_applicability = !!applicability;
     manifest.read_extension_metadata = read_extension_metadata;
+    manifest.fallback = fallback;
+    if (fallback) *fallback = PACKAGE_MANIFEST_FALLBACK_NONE;
     manifest.extension_tail = &manifest.extensions;
     if (applicability) *applicability = (struct wine_package_applicability){0};
     *extended_error = S_OK;
@@ -1768,18 +1802,19 @@ done:
 HRESULT package_manifest_read_stream( IStream *stream, const WCHAR *path, WCHAR **full_name,
                                       struct wine_package_data **out, HRESULT *extended_error )
 {
-    return read_package_manifest_stream( stream, path, NULL, full_name, out, NULL, FALSE, extended_error );
+    return read_package_manifest_stream( stream, path, NULL, full_name, out, NULL, FALSE, NULL, extended_error );
 }
 
 HRESULT package_manifest_read_deployment_stream( IStream *stream, WCHAR **full_name,
         struct wine_package_data **out, struct wine_package_applicability *applicability,
         HRESULT *extended_error )
 {
-    return read_package_manifest_stream( stream, NULL, NULL, full_name, out, applicability, FALSE, extended_error );
+    return read_package_manifest_stream( stream, NULL, NULL, full_name, out, applicability, FALSE, NULL, extended_error );
 }
 
 static HRESULT read_package_manifest_file( const WCHAR *filename, BOOL read_extension_metadata,
-        WCHAR **full_name, struct wine_package_data **out, HRESULT *extended_error )
+        WCHAR **full_name, struct wine_package_data **out, enum package_manifest_fallback *fallback,
+        HRESULT *extended_error )
 {
     const WCHAR *basename;
     WCHAR *path, *end;
@@ -1789,6 +1824,7 @@ static HRESULT read_package_manifest_file( const WCHAR *filename, BOOL read_exte
     *full_name = NULL;
     *out = NULL;
     *extended_error = S_OK;
+    if (fallback) *fallback = PACKAGE_MANIFEST_FALLBACK_NONE;
     if (!(path = wcsdup( filename ))) return E_OUTOFMEMORY;
     if (!(end = wcsrchr( path, '\\' )))
     {
@@ -1802,7 +1838,7 @@ static HRESULT read_package_manifest_file( const WCHAR *filename, BOOL read_exte
     if (SUCCEEDED(hr = SHCreateStreamOnFileEx( filename, STGM_READ | STGM_SHARE_DENY_WRITE, 0, FALSE, NULL, &stream )))
     {
         hr = read_package_manifest_stream( stream, path, basename, full_name, out, NULL, read_extension_metadata,
-                                           extended_error );
+                                           fallback, extended_error );
         IStream_Release( stream );
     }
     else *extended_error = hr;
@@ -1813,7 +1849,7 @@ static HRESULT read_package_manifest_file( const WCHAR *filename, BOOL read_exte
 HRESULT package_manifest_read( const WCHAR *filename, WCHAR **full_name, struct wine_package_data **out,
                                HRESULT *extended_error )
 {
-    return read_package_manifest_file( filename, FALSE, full_name, out, extended_error );
+    return read_package_manifest_file( filename, FALSE, full_name, out, NULL, extended_error );
 }
 
 /* Parse a loose manifest into a V5 snapshot for metadata inspection. The
@@ -1821,5 +1857,97 @@ HRESULT package_manifest_read( const WCHAR *filename, WCHAR **full_name, struct 
 HRESULT package_manifest_read_loose_extensions( const WCHAR *filename, WCHAR **full_name,
                                                 struct wine_package_data **out, HRESULT *extended_error )
 {
-    return read_package_manifest_file( filename, TRUE, full_name, out, extended_error );
+    return read_package_manifest_file( filename, TRUE, full_name, out, NULL, extended_error );
+}
+
+static HRESULT read_package_manifest_loose_handle( HANDLE file, const WCHAR *path, const WCHAR *basename,
+        WCHAR **full_name, struct wine_package_data **out, HRESULT *extended_error )
+{
+    LARGE_INTEGER size;
+    IStream *stream;
+    BYTE *bytes;
+    DWORD read;
+    HRESULT hr;
+
+    if (GetFileType( file ) != FILE_TYPE_DISK ) return APPX_E_INVALID_MANIFEST;
+    if (!GetFileSizeEx( file, &size )) return HRESULT_FROM_WIN32( GetLastError() );
+    if (size.QuadPart <= 0 || size.QuadPart > MAX_LOOSE_MANIFEST_BYTES) return APPX_E_INVALID_MANIFEST;
+    if (!(bytes = malloc( size.LowPart ))) return E_OUTOFMEMORY;
+    if (!ReadFile( file, bytes, size.LowPart, &read, NULL )) hr = HRESULT_FROM_WIN32( GetLastError() );
+    else if (read != size.LowPart) hr = APPX_E_INVALID_MANIFEST;
+    else if (!(stream = SHCreateMemStream( bytes, read ))) hr = E_OUTOFMEMORY;
+    else
+    {
+        hr = read_package_manifest_stream( stream, path, basename, full_name, out, NULL, TRUE, NULL, extended_error );
+        IStream_Release( stream );
+    }
+    free( bytes );
+    return hr;
+}
+
+HRESULT package_manifest_read_registration( const WCHAR *filename, WCHAR **full_name,
+        struct wine_package_data **data, HANDLE *directory, HANDLE *file, HRESULT *extended_error )
+{
+    FILE_ATTRIBUTE_TAG_INFORMATION tag;
+    enum package_manifest_fallback fallback;
+    UNICODE_STRING nt_name, relative;
+    OBJECT_ATTRIBUTES attr;
+    IO_STATUS_BLOCK io;
+    const WCHAR *basename;
+    WCHAR *path, *end;
+    NTSTATUS status;
+    HRESULT hr;
+
+    *directory = *file = NULL;
+    hr = read_package_manifest_file( filename, FALSE, full_name, data, &fallback, extended_error );
+    if (hr != E_NOTIMPL || fallback != PACKAGE_MANIFEST_FALLBACK_EXTENSIONS) return hr;
+
+    basename = wcsrchr( filename, '\\' ) + 1;
+    if (!wine_package_valid_manifest_filename( basename ))
+    {
+        *extended_error = APPX_E_INVALID_MANIFEST;
+        return APPX_E_INVALID_MANIFEST;
+    }
+    if (!(path = wcsdup( filename ))) return E_OUTOFMEMORY;
+    end = path + (basename - filename) - 1;
+    if (end == path + 2 && path[1] == ':') end[1] = 0;
+    else *end = 0;
+    *extended_error = S_OK;
+
+    if (!RtlDosPathNameToNtPathName_U( path, &nt_name, NULL, NULL ))
+    {
+        hr = HRESULT_FROM_WIN32( ERROR_PATH_NOT_FOUND );
+        goto done;
+    }
+    InitializeObjectAttributes( &attr, &nt_name, OBJ_CASE_INSENSITIVE, NULL, NULL );
+    status = NtOpenFile( directory, READ_CONTROL | FILE_TRAVERSE | FILE_READ_ATTRIBUTES, &attr, &io,
+                         FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT );
+    RtlFreeUnicodeString( &nt_name );
+    if (!status) status = NtQueryInformationFile( *directory, &io, &tag, sizeof(tag), FileAttributeTagInformation );
+    if (!status && (tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) status = STATUS_REPARSE_POINT_ENCOUNTERED;
+    if (status)
+    {
+        hr = HRESULT_FROM_WIN32( RtlNtStatusToDosError( status ) );
+        goto done;
+    }
+
+    RtlInitUnicodeString( &relative, basename );
+    InitializeObjectAttributes( &attr, &relative, OBJ_CASE_INSENSITIVE, *directory, NULL );
+    status = NtOpenFile( file, FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE, &attr, &io, FILE_SHARE_READ,
+                         FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT );
+    if (!status) status = NtQueryInformationFile( *file, &io, &tag, sizeof(tag), FileAttributeTagInformation );
+    if (!status && (tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) status = STATUS_REPARSE_POINT_ENCOUNTERED;
+    if (status) hr = HRESULT_FROM_WIN32( RtlNtStatusToDosError( status ) );
+    else hr = read_package_manifest_loose_handle( *file, path, basename, full_name, data, extended_error );
+
+done:
+    if (FAILED(hr))
+    {
+        if (SUCCEEDED(*extended_error)) *extended_error = hr;
+        if (*file) NtClose( *file );
+        if (*directory) NtClose( *directory );
+        *directory = *file = NULL;
+    }
+    free( path );
+    return hr;
 }

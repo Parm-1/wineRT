@@ -19,5 +19,7 @@
  * access, kept live by the caller for the duration of the call. The child
  * still has to open the executable with its own access and share checks. */
 #define PS_ATTRIBUTE_WINE_STARTUP_IMAGE (0x80000000 | PS_ATTRIBUTE_INPUT)
+/* KernelBase's bridge carries the retained handle into NtCreateUserProcess. */
+#define PROC_THREAD_ATTRIBUTE_WINE_STARTUP_IMAGE (0x80000000 | PROC_THREAD_ATTRIBUTE_INPUT | 30)
 
 #endif

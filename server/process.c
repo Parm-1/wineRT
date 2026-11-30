@@ -1434,10 +1434,27 @@ DECL_HANDLER(new_process)
         goto done;
     }
 
+    if (token_has_reserved_legacy_package( token ))
+    {
+        set_error( STATUS_ACCESS_DENIED );
+        close( socket_fd );
+        goto done;
+    }
     if (req->expected_image && !(expected_image = get_expected_image( req->expected_image, req->image_file )))
     {
         close( socket_fd );
         goto done;
+    }
+    if (token_is_loose_package( token ))
+    {
+        unsigned int status = consume_loose_package_launch( token, expected_image );
+
+        if (status)
+        {
+            set_error( status );
+            close( socket_fd );
+            goto done;
+        }
     }
 
     if (!(process = create_process( socket_fd, parent, req->flags, info->data, params.sd,

@@ -86,6 +86,18 @@ extern int token_has_package( struct token *token );
 extern int token_filter_package( struct token *token, const struct security_descriptor *sd );
 extern void capture_process_package( struct process *process );
 extern void release_process_package( struct process *process );
+struct wine_package_graph;
+struct dir;
+struct file;
+struct fd;
+extern bool appx_loose_family_reserved( const struct sid *user, struct unicode_str family );
+extern struct wine_package_graph *get_loose_package_launch_graph( obj_handle_t user, UINT64 generation,
+        const WCHAR *name, const WCHAR *application, struct dir *root, struct file *image, data_size_t *graph_size );
+extern NTSTATUS check_loose_package_launch( UINT64 generation, const WCHAR *name, const WCHAR *application,
+        struct dir *root, struct file *image, const struct wine_package_graph *graph );
+extern bool token_is_loose_package( const struct token *token );
+extern bool token_has_reserved_legacy_package( const struct token *token );
+extern NTSTATUS consume_loose_package_launch( struct token *token, struct fd *image );
 
 static inline struct ace *ace_first( const struct acl *acl )
 {

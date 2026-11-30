@@ -27,6 +27,7 @@
 #include "winnls.h"
 #include "wincontypes.h"
 #include "winternl.h"
+#include "wine/startup_image.h"
 #include "processsnapshot.h"
 
 #include "kernelbase.h"
@@ -355,6 +356,13 @@ static NTSTATUS create_nt_process( HANDLE token, HANDLE debug, SECURITY_ATTRIBUT
             attr->Attributes[pos].Attribute    = PS_ATTRIBUTE_DESKTOP_APP_POLICY;
             attr->Attributes[pos].Size         = attrs->attrs[i].size;
             attr->Attributes[pos].ValuePtr     = attrs->attrs[i].value;
+            attr->Attributes[pos].ReturnLength = NULL;
+            pos++;
+            break;
+        case PROC_THREAD_ATTRIBUTE_WINE_STARTUP_IMAGE:
+            attr->Attributes[pos].Attribute    = PS_ATTRIBUTE_WINE_STARTUP_IMAGE;
+            attr->Attributes[pos].Size         = sizeof(HANDLE);
+            attr->Attributes[pos].ValuePtr     = *(HANDLE *)attrs->attrs[i].value;
             attr->Attributes[pos].ReturnLength = NULL;
             pos++;
             break;
@@ -1835,6 +1843,9 @@ static inline DWORD validate_proc_thread_attribute( DWORD_PTR attr, SIZE_T size 
         break;
     case PROC_THREAD_ATTRIBUTE_DESKTOP_APP_POLICY:
         if (size != sizeof(DWORD)) return ERROR_BAD_LENGTH;
+        break;
+    case PROC_THREAD_ATTRIBUTE_WINE_STARTUP_IMAGE:
+        if (size != sizeof(HANDLE)) return ERROR_BAD_LENGTH;
         break;
     default:
         FIXME( "Unhandled attribute %Iu\n", attr & PROC_THREAD_ATTRIBUTE_NUMBER );
