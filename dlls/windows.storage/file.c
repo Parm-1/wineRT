@@ -33,7 +33,7 @@ struct storage_file
     UINT32 relative_offset;
 };
 
-static HRESULT open_file( HSTRING path, DWORD access, DWORD flags, HANDLE *out )
+static HRESULT open_file( HSTRING path, DWORD access, DWORD sharing, DWORD flags, HANDLE *out )
 {
     BY_HANDLE_FILE_INFORMATION info;
     HANDLE file;
@@ -41,8 +41,7 @@ static HRESULT open_file( HSTRING path, DWORD access, DWORD flags, HANDLE *out )
     HRESULT hr;
 
     file = CreateFileW( WindowsGetStringRawBuffer( path, NULL ), access,
-                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
-                        flags, NULL );
+                        sharing, NULL, OPEN_EXISTING, flags, NULL );
     if (file == INVALID_HANDLE_VALUE)
     {
         error = GetLastError();
@@ -392,7 +391,8 @@ static HRESULT open_sequential_callback( IUnknown *invoker, IUnknown *param, PRO
         const WCHAR *path = WindowsGetStringRawBuffer( impl->path, NULL ) + impl->relative_offset;
         hr = storage_file_open_package_path( impl->package_root, path, GENERIC_READ, &file );
     }
-    else hr = open_file( impl->path, GENERIC_READ, FILE_FLAG_SEQUENTIAL_SCAN, &file );
+    else hr = open_file( impl->path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                         FILE_FLAG_SEQUENTIAL_SCAN, &file );
     if (FAILED(hr)) return hr;
     if (FAILED(hr = file_input_stream_create( file, &stream )))
     {
@@ -458,9 +458,20 @@ HRESULT storage_file_create( HSTRING path, IStorageFile **out )
     HANDLE file;
     HRESULT hr;
 
-    if (FAILED(hr = open_file( path, FILE_READ_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS, &file ))) return hr;
+    if (FAILED(hr = open_file( path, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               FILE_FLAG_BACKUP_SEMANTICS, &file ))) return hr;
     CloseHandle( file );
     return create_storage_file( path, NULL, 0, out );
+}
+
+HRESULT storage_file_open_for_write( IStorageFile *file, HANDLE *out )
+{
+    struct storage_file *impl;
+
+    if (file->lpVtbl != &storage_file_vtbl) return E_NOTIMPL;
+    impl = impl_from_IStorageFile( file );
+    if (impl->package_root) return E_ACCESSDENIED;
+    return open_file( impl->path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, FILE_ATTRIBUTE_NORMAL, out );
 }
 
 /* The StorageFile takes ownership of root only on success. */
