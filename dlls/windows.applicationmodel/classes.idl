@@ -27,7 +27,6 @@ import "windows.system.idl";
 import "windows.applicationmodel.idl";
 
 namespace Windows.ApplicationModel {
-    runtimeclass AppInstance;
     runtimeclass Package;
     runtimeclass DesignMode;
 }

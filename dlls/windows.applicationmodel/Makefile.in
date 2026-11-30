@@ -3,6 +3,7 @@ IMPORTS = appxdeploymentclient combase kernelbase
 
 SOURCES = \
 	appinstance.c \
+	appinstance.rc \
 	classes.idl \
 	designmode.c \
 	main.c \
