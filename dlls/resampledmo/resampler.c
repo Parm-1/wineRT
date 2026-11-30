@@ -51,7 +51,7 @@ static enum AVSampleFormat sample_format_from_wave_format_tag(UINT tag, UINT dep
     switch (tag)
     {
     case WAVE_FORMAT_PCM:
-        if (depth == 32) return AV_SAMPLE_FMT_S32;
+        if (depth == 32 || depth == 24) return AV_SAMPLE_FMT_S32;
         if (depth == 16) return AV_SAMPLE_FMT_S16;
         if (depth == 8)  return AV_SAMPLE_FMT_U8;
         break;
@@ -85,6 +85,44 @@ static const char *debugstr_time(INT64 time)
 {
     if (time == AV_NOPTS_VALUE) return "(none)";
     return wine_dbg_sprintf("%I64d", time);
+}
+
+static BOOL is_packed_pcm24(const WAVEFORMATEXTENSIBLE *format)
+{
+    return format->Format.wBitsPerSample == 24 && (format->Format.wFormatTag == WAVE_FORMAT_PCM
+            || (format->Format.wFormatTag == WAVE_FORMAT_EXTENSIBLE && IsEqualGUID(&format->SubFormat, &MFAudioFormat_PCM)));
+}
+
+static int alloc_packed_pcm24_frame(AVFrame *frame, const WAVEFORMATEXTENSIBLE *format, int samples)
+{
+    audio_frame_init_from_format(frame, format);
+    if (frame->ch_layout.nb_channels != format->Format.nChannels)
+        return AVERROR(EINVAL);
+    frame->nb_samples = samples;
+    return av_frame_get_buffer(frame, 0);
+}
+
+static void unpack_pcm24(AVFrame *frame, const BYTE *src)
+{
+    UINT32 *dst = (UINT32 *)frame->data[0];
+    size_t i, count = (size_t)frame->nb_samples * frame->ch_layout.nb_channels;
+
+    /* FFmpeg stores the signed samples left-aligned in native S32. */
+    for (i = 0; i < count; ++i, src += 3)
+        dst[i] = (UINT32)src[0] << 8 | (UINT32)src[1] << 16 | (UINT32)src[2] << 24;
+}
+
+static void pack_pcm24(const AVFrame *frame, BYTE *dst)
+{
+    const UINT32 *src = (const UINT32 *)frame->data[0];
+    size_t i, count = (size_t)frame->nb_samples * frame->ch_layout.nb_channels;
+
+    for (i = 0; i < count; ++i, dst += 3)
+    {
+        dst[0] = src[i] >> 8;
+        dst[1] = src[i] >> 16;
+        dst[2] = src[i] >> 24;
+    }
 }
 
 static void media_buffer_release(void *opaque, uint8_t *data)
@@ -218,32 +256,48 @@ static INT64 resampler_time_from_user(struct resampler *impl, INT64 time)
 
 static HRESULT resampler_process_frame(struct resampler *impl, AVFrame *input_frame, DMO_OUTPUT_DATA_BUFFER *output)
 {
+    BOOL packed_pcm24 = is_packed_pcm24(&impl->output_format);
     INT64 pts, duration = INT64_MAX;
     AVFrame output_frame = {0};
     AVBufferRef *buffer;
     IMFSample *sample;
     HRESULT hr;
-    int ret;
+    int capacity, ret;
 
     if (!(buffer = buffer_from_media_buffer(output->pBuffer, 0)))
         return E_OUTOFMEMORY;
-    if ((ret = audio_frame_wrap_buffer(&output_frame, &impl->output_format, buffer)) < 0)
+    capacity = buffer->size / impl->output_format.Format.nBlockAlign;
+    if (packed_pcm24)
+    {
+        if (!capacity || alloc_packed_pcm24_frame(&output_frame, &impl->output_format, capacity) < 0)
+        {
+            av_frame_unref(&output_frame);
+            av_buffer_unref(&buffer);
+            return capacity ? E_OUTOFMEMORY : MF_E_BUFFERTOOSMALL;
+        }
+    }
+    else if ((ret = audio_frame_wrap_buffer(&output_frame, &impl->output_format, buffer)) < 0)
         av_frame_move_ref(&output_frame, &impl->output_frame);
 
     pts = swr_next_pts(impl->context, input_frame->pts);
-    if ((ret = swr_convert(impl->context, output_frame.data, buffer->size / impl->output_format.Format.nBlockAlign,
+    if ((ret = swr_convert(impl->context, output_frame.data, capacity,
             (const uint8_t **)input_frame->data, input_frame->nb_samples)) < 0)
         ERR("error ret %d (%s)\n", -ret, av_err2str(ret));
     else if ((output_frame.nb_samples = ret))
     {
-        if (!output_frame.opaque)
+        if (packed_pcm24)
+        {
+            pack_pcm24(&output_frame, buffer->data);
+            ret *= impl->output_format.Format.nBlockAlign;
+        }
+        else if (!output_frame.opaque)
             ret = audio_frame_copy_to_buffer(&output_frame, &impl->output_format, buffer);
         else
             ret = output_frame.nb_samples * impl->output_format.Format.nBlockAlign;
         duration = av_rescale(output_frame.nb_samples, 10000000, output_frame.sample_rate);
     }
 
-    if (!output_frame.opaque)
+    if (!packed_pcm24 && !output_frame.opaque)
         av_frame_move_ref(&impl->output_frame, &output_frame);
     else
         av_frame_unref(&output_frame);
@@ -297,7 +351,19 @@ static HRESULT resampler_process_input(struct resampler *impl, const DMO_OUTPUT_
 
     if (!(buffer = buffer_from_media_buffer(input->pBuffer, AV_BUFFER_FLAG_READONLY)))
         return E_OUTOFMEMORY;
-    if ((ret = audio_frame_wrap_buffer(&impl->current_frame, &impl->input_format, buffer)) < 0)
+    if (is_packed_pcm24(&impl->input_format))
+    {
+        int samples = buffer->size / impl->input_format.Format.nBlockAlign;
+
+        if (!samples || alloc_packed_pcm24_frame(&impl->current_frame, &impl->input_format, samples) < 0)
+        {
+            av_frame_unref(&impl->current_frame);
+            av_buffer_unref(&buffer);
+            return samples ? E_OUTOFMEMORY : E_INVALIDARG;
+        }
+        unpack_pcm24(&impl->current_frame, buffer->data);
+    }
+    else if ((ret = audio_frame_wrap_buffer(&impl->current_frame, &impl->input_format, buffer)) < 0)
     {
         ret = audio_frame_copy_from_buffer(&impl->input_frame, &impl->input_format, buffer);
         av_frame_move_ref(&impl->current_frame, &impl->input_frame);
@@ -329,7 +395,7 @@ static HRESULT resampler_process_output(struct resampler *impl, DMO_OUTPUT_DATA_
         return DMO_E_TYPE_NOT_SET;
 
     hr = resampler_process_frame(impl, &impl->current_frame, output);
-    if (!impl->current_frame.opaque)
+    if (!is_packed_pcm24(&impl->input_format) && !impl->current_frame.opaque)
         av_frame_move_ref(&impl->input_frame, &impl->current_frame);
     else
         av_frame_unref(&impl->current_frame);
@@ -907,6 +973,25 @@ static HRESULT check_dmo_media_type(const DMO_MEDIA_TYPE *type, UINT *block_alig
     wfx = (WAVEFORMATEX *)type->pbFormat;
     if (!wfx->wBitsPerSample || !wfx->nAvgBytesPerSec || !wfx->nChannels || !wfx->nSamplesPerSec || !wfx->nBlockAlign)
         return DMO_E_INVALIDTYPE;
+    if (wfx->wBitsPerSample == 24 && IsEqualGUID(&type->subtype, &MFAudioFormat_PCM))
+    {
+        if (wfx->nBlockAlign != 3 * wfx->nChannels)
+            return DMO_E_INVALIDTYPE;
+        if (wfx->wFormatTag == WAVE_FORMAT_EXTENSIBLE)
+        {
+            const WAVEFORMATEXTENSIBLE *extensible = (const WAVEFORMATEXTENSIBLE *)wfx;
+            AVChannelLayout layout = {0};
+
+            if (type->cbFormat < sizeof(*extensible) || wfx->cbSize < sizeof(*extensible) - sizeof(*wfx)
+                    || !IsEqualGUID(&extensible->SubFormat, &MFAudioFormat_PCM))
+                return DMO_E_INVALIDTYPE;
+            av_channel_layout_from_mask(&layout, extensible->dwChannelMask);
+            if (layout.nb_channels != wfx->nChannels)
+                return DMO_E_INVALIDTYPE;
+        }
+        else if (wfx->wFormatTag != WAVE_FORMAT_PCM)
+            return DMO_E_INVALIDTYPE;
+    }
 
     *block_alignment = wfx->nBlockAlign;
     return S_OK;
