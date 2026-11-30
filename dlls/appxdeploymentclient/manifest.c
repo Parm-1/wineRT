@@ -1177,7 +1177,7 @@ static HRESULT read_package_manifest_stream( IStream *stream, const WCHAR *path,
     if (reader) IXmlReader_Release( reader );
     if (FAILED(hr) || FAILED(hr = wine_package_publisher_id( manifest.publisher, id ))) goto done;
 
-    if (manifest.framework || server->executable) filename = NULL;
+    if (manifest.framework) filename = NULL;
     if (swprintf( fullname, ARRAY_SIZE(fullname), L"%s_%u.%u.%u.%u_%s_%s_%s", manifest.name,
                   manifest.version.Major, manifest.version.Minor, manifest.version.Build, manifest.version.Revision,
                   manifest.architecture_name, manifest.resource_id, id ) < 0)
