@@ -801,3 +801,12 @@ struct d2d_bitmap *unsafe_impl_from_ID2D1Bitmap(ID2D1Bitmap *iface)
     assert(iface->lpVtbl == (ID2D1BitmapVtbl *)&d2d_bitmap_vtbl);
     return CONTAINING_RECORD(iface, struct d2d_bitmap, ID2D1Bitmap1_iface);
 }
+
+#ifdef __x86_64__
+struct d2d_bitmap *d2d_bitmap_from_ID2D1Bitmap1(ID2D1Bitmap1 *iface)
+{
+    if (!iface || iface->lpVtbl != &d2d_bitmap_vtbl)
+        return NULL;
+    return CONTAINING_RECORD(iface, struct d2d_bitmap, ID2D1Bitmap1_iface);
+}
+#endif
