@@ -268,6 +268,10 @@ int X11DRV_check_error(void)
  */
 static int error_handler( Display *display, XErrorEvent *error_evt )
 {
+#ifdef SONAME_LIBGL
+    /* The thread reading the swap error can have its own request trap. */
+    if (glx_handle_swap_error( display, error_evt )) return 0;
+#endif
     if (err_callback && display == err_callback_display &&
         (!error_evt->serial || error_evt->serial >= err_serial))
     {
