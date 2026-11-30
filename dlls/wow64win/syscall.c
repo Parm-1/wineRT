@@ -45,6 +45,14 @@ static void DECLSPEC_NORETURN stub_syscall( const char *name )
 #define SYSCALL_STUB(name) NTSTATUS WINAPI wow64_ ## name( UINT *args ) { stub_syscall( #name ); }
 ALL_SYSCALL_STUBS
 
+/* These private composition transports do not define a WoW64 ABI. */
+#define UNSUPPORTED_COMPOSITION_CALL(name) \
+    NTSTATUS WINAPI wow64_ ## name( UINT *args ) { return STATUS_NOT_SUPPORTED; }
+UNSUPPORTED_COMPOSITION_CALL( NtDCompositionCreateSharedResourceHandle )
+UNSUPPORTED_COMPOSITION_CALL( NtWineDCompAttach )
+UNSUPPORTED_COMPOSITION_CALL( NtUserWineSharedTexture )
+#undef UNSUPPORTED_COMPOSITION_CALL
+
 static void * const win32_syscalls[] =
 {
 #define SYSCALL_ENTRY(id,name,args) wow64_ ## name,

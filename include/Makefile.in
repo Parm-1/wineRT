@@ -1166,6 +1166,7 @@ SOURCES = \
 	wine/server.h \
 	wine/startup_image.h \
 	wine/server_protocol.h \
+	wine/shared_texture.h \
 	wine/storage.h \
 	wine/strmbase.h \
 	wine/svcctl.idl \

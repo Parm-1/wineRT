@@ -36,10 +36,12 @@
 
 #include "wine/glu.h"
 #include "wine/rbtree.h"
+#include "wine/shared_texture.h"
 #include "wine/debug.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(opengl);
 WINE_DECLARE_DEBUG_CHANNEL(fps);
+WINE_DECLARE_DEBUG_CHANNEL(glshare);
 
 static const MAT2 identity = { {0,1},{0,0},{0,0},{0,1} };
 
@@ -890,6 +892,31 @@ GLuint *map_context_objects( enum object_type type, UINT n, GLuint *handles )
     ReleaseSRWLockShared( &table->lock );
 
     return handles;
+}
+
+NTSTATUS WINAPI __wine_gl_shared_texture( UINT operation, struct wine_shared_texture *params )
+{
+    struct wine_shared_texture host;
+    struct object_table *table;
+    struct context *ctx;
+    NTSTATUS status;
+
+    if (!params) return STATUS_INVALID_PARAMETER;
+    host = *params;
+    if (operation == WINE_SHARED_TEXTURE_EXPORT || operation == WINE_SHARED_TEXTURE_IMPORT)
+    {
+        if (!(ctx = get_current_context()) || !(table = get_object_table( ctx, OBJ_TYPE_TEXTURE, FALSE )))
+            return STATUS_INVALID_PARAMETER;
+        AcquireSRWLockShared( &table->lock );
+        host.texture = get_object( table, params->texture, TRUE );
+        ReleaseSRWLockShared( &table->lock );
+        if (!host.texture) return STATUS_INVALID_PARAMETER;
+        TRACE_(glshare)( "operation %u client texture %u -> host %u\n", operation, params->texture, host.texture );
+    }
+    status = NtUserWineSharedTexture( operation, &host, sizeof(host) );
+    params->resource = host.resource;
+    params->desc = host.desc;
+    return status;
 }
 
 static GLuint get_pname_object_type( GLenum pname )
