@@ -2036,6 +2036,57 @@ failed:
     return 0;
 }
 
+NTSTATUS d3dkmt_create_resource_with_data( int fd, const void *data, UINT size, D3DKMT_HANDLE *local )
+{
+    struct d3dkmt_resource *resource;
+    struct d3dkmt_object *allocation;
+    NTSTATUS status;
+
+    *local = 0;
+    if ((status = d3dkmt_resource_create( fd, TRUE, data, size, &resource ))) return status;
+    if ((status = d3dkmt_allocation_alloc( &allocation )))
+    {
+        d3dkmt_resource_free( resource );
+        return status;
+    }
+    resource->allocation = allocation->local;
+    *local = resource->obj.local;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS d3dkmt_open_resource_with_data( HANDLE shared, void *data, UINT size, D3DKMT_HANDLE *local )
+{
+    struct d3dkmt_resource *resource;
+    struct d3dkmt_object *allocation;
+    OBJECT_BASIC_INFORMATION info;
+    HANDLE retained;
+    UINT actual_size;
+    NTSTATUS status;
+
+    *local = 0;
+    if ((status = NtDuplicateObject( GetCurrentProcess(), shared, GetCurrentProcess(),
+                                    &retained, 0, 0, DUPLICATE_SAME_ACCESS ))) return status;
+    status = NtQueryObject( retained, ObjectBasicInformation, &info, sizeof(info), NULL );
+    /* Import binds writable storage (DXGI_SHARED_RESOURCE_WRITE). */
+    if (!status && !(info.GrantedAccess & 1)) status = STATUS_ACCESS_DENIED;
+    if (!status) status = d3dkmt_object_query( D3DKMT_RESOURCE, 0, retained, &actual_size );
+    if (!status && actual_size != size) status = STATUS_INVALID_PARAMETER;
+    if (!status) status = d3dkmt_resource_open( 0, retained, data, &actual_size, &resource );
+    NtClose( retained );
+    if (status) return status;
+
+    if (actual_size != size) status = STATUS_INVALID_PARAMETER;
+    else status = d3dkmt_allocation_alloc( &allocation );
+    if (status)
+    {
+        d3dkmt_resource_free( resource );
+        return status;
+    }
+    resource->allocation = allocation->local;
+    *local = resource->obj.local;
+    return STATUS_SUCCESS;
+}
+
 /* open a D3DKMT global or shared resource */
 D3DKMT_HANDLE d3dkmt_open_resource( D3DKMT_HANDLE global, HANDLE shared, D3DKMT_HANDLE *mutex_local, D3DKMT_HANDLE *sync_local )
 {
