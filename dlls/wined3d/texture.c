@@ -21,6 +21,7 @@
  */
 
 #include "wined3d_private.h"
+#include "wine/shared_texture.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(d3d);
 WINE_DECLARE_DEBUG_CHANNEL(d3d_perf);
@@ -244,6 +245,12 @@ BOOL wined3d_texture_load_location(struct wined3d_texture *texture,
 
     TRACE("Current resource location %s.\n", wined3d_debug_location(current));
 
+    /* A different view may have changed the shared GL storage. */
+    if (texture->shared_handle && (current & WINED3D_LOCATION_TEXTURE_RGB))
+    {
+        wined3d_texture_invalidate_location(texture, sub_resource_idx, ~WINED3D_LOCATION_TEXTURE_RGB);
+        current = WINED3D_LOCATION_TEXTURE_RGB;
+    }
     if (current & location)
     {
         TRACE("Location %s is already up to date.\n", wined3d_debug_location(location));
@@ -348,7 +355,7 @@ void wined3d_texture_get_memory(struct wined3d_texture *texture, unsigned int su
     TRACE("texture %p, context %p, sub_resource_idx %u, data %p, locations %s.\n",
             texture, context, sub_resource_idx, data, wined3d_debug_location(locations));
 
-    if (locations & (WINED3D_LOCATION_DISCARDED | WINED3D_LOCATION_CLEARED))
+    if (texture->shared_handle || (locations & (WINED3D_LOCATION_DISCARDED | WINED3D_LOCATION_CLEARED)))
     {
         locations = (wined3d_texture_use_pbo(texture, context->d3d_info) ? WINED3D_LOCATION_BUFFER : WINED3D_LOCATION_SYSMEM);
         if (!wined3d_texture_load_location(texture, sub_resource_idx, context, locations))
@@ -671,6 +678,14 @@ static void wined3d_texture_destroy_object(void *object)
         }
     }
     resource->resource_ops->resource_unload(resource);
+    if (texture->shared_resource)
+    {
+        struct wine_shared_texture params = {0};
+        params.version = WINE_SHARED_TEXTURE_VERSION;
+        params.resource = texture->shared_resource;
+        __wine_gl_shared_texture(WINE_SHARED_TEXTURE_RELEASE, &params);
+    }
+    if (texture->shared_handle) CloseHandle(texture->shared_handle);
 }
 
 void wined3d_texture_cleanup(struct wined3d_texture *texture)

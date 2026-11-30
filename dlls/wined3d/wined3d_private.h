@@ -3404,6 +3404,8 @@ struct wined3d_texture
     struct wined3d_resource resource;
     const struct wined3d_texture_ops *texture_ops;
     struct wined3d_swapchain *swapchain;
+    HANDLE shared_handle;
+    unsigned int shared_resource;
     UINT layer_count;
     unsigned int level_count;
     unsigned int download_count;
