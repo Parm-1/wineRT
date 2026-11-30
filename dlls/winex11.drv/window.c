@@ -2369,18 +2369,21 @@ done:
 #endif
 }
 
-static void release_automatic_client_window( struct x11drv_win_data *data )
+static void unredirect_client_window_automatic( Window window )
 {
 #ifdef SONAME_LIBXCOMPOSITE
-    Window window = data->automatic_client_window;
-
     if (!window) return;
-    data->automatic_client_window = 0;
     X11DRV_expect_error( gdi_display, client_window_error_handler, NULL );
     pXCompositeUnredirectWindow( gdi_display, window, CompositeRedirectAutomatic );
     XSync( gdi_display, False );
     X11DRV_check_error();
 #endif
+}
+
+static void release_automatic_client_window( struct x11drv_win_data *data )
+{
+    unredirect_client_window_automatic( data->automatic_client_window );
+    data->automatic_client_window = 0;
 }
 
 struct client_order_entry
@@ -2497,13 +2500,113 @@ static void park_composition_window( struct x11drv_client_surface *surface )
     XReparentWindow( gdi_display, surface->window, get_dummy_parent(), 0, 0 );
 }
 
+static int query_composition_window_error( Display *display, XErrorEvent *event, void *arg )
+{
+    if (event->error_code == BadWindow) *(BOOL *)arg = TRUE;
+    return TRUE;
+}
+
+/* XQueryTree returns children in bottom-to-top order. */
+static BOOL query_composition_children( Window window, Window **children, unsigned int *count, BOOL *destroyed )
+{
+    Window root, parent;
+    BOOL ret;
+
+    *children = NULL;
+    *count = 0;
+    *destroyed = FALSE;
+    X11DRV_expect_error( gdi_display, query_composition_window_error, destroyed );
+    ret = XQueryTree( gdi_display, window, &root, &parent, children, count );
+    if (X11DRV_check_error()) ret = FALSE;
+    return ret;
+}
+
+static void forget_composition_window( struct x11drv_client_surface *surface )
+{
+    list_remove( &surface->composition_entry );
+    list_init( &surface->composition_entry );
+    surface->composition_toplevel = 0;
+    surface->composition_parent = 0;
+    surface->window = 0;
+}
+
+static void forget_destroyed_composition_parent( struct x11drv_win_data *data )
+{
+    struct x11drv_client_surface *surface, *next;
+    unsigned int count;
+    Window *children;
+    BOOL destroyed;
+
+    /* DestroyNotify still owns whole-window cleanup. The X server already
+     * destroyed attached children, including any staged before the failure. */
+    LIST_FOR_EACH_ENTRY_SAFE( surface, next, &data->composition_surfaces,
+                              struct x11drv_client_surface, composition_entry )
+    {
+        if (!surface->composition_parent)
+        {
+            query_composition_children( surface->window, &children, &count, &destroyed );
+            XFree( children );
+            if (!destroyed) continue;
+        }
+        forget_composition_window( surface );
+    }
+    if (data->client_window)
+        XDeleteContext( data->display, data->client_window, winContext );
+    data->client_window = data->automatic_client_window = 0;
+    data->client_order_dirty = !list_empty( &data->composition_surfaces );
+}
+
+static void restore_composition_order( struct x11drv_win_data *data, Window *previous, unsigned int count )
+{
+    unsigned int child_count, i, j, kept = 0;
+    Window *children;
+    BOOL destroyed;
+
+    if (!query_composition_children( data->whole_window, &children, &child_count, &destroyed ))
+    {
+        XFree( children );
+        if (destroyed) forget_destroyed_composition_parent( data );
+        return;
+    }
+
+    /* Restore the previous relative order using only siblings that still
+     * belong to this parent. A concurrent insertion has no saved position. */
+    for (i = 0; i < count / 2; ++i)
+    {
+        Window window = previous[i];
+
+        previous[i] = previous[count - i - 1];
+        previous[count - i - 1] = window;
+    }
+    for (i = 0; i < count; ++i)
+    {
+        for (j = 0; j < child_count; ++j)
+            if (previous[i] == children[j]) break;
+        if (j != child_count) previous[kept++] = previous[i];
+    }
+    XFree( children );
+    if (kept > 1)
+    {
+        X11DRV_expect_error( gdi_display, client_window_error_handler, NULL );
+        XRestackWindows( gdi_display, previous, kept );
+        XSync( gdi_display, False );
+        if (X11DRV_check_error())
+        {
+            query_composition_children( data->whole_window, &children, &child_count, &destroyed );
+            XFree( children );
+            if (destroyed) forget_destroyed_composition_parent( data );
+        }
+    }
+}
+
 /* Caller holds win_data_mutex. Prepare the complete order before changing X11
  * state, then parent and stack the new members while they are still unmapped. */
 static BOOL sync_composition_windows( struct x11drv_win_data *data )
 {
     struct x11drv_client_surface *surface;
-    BOOL redirect_direct = FALSE, had_parked_windows = FALSE;
-    Window *order;
+    BOOL redirect_direct = FALSE, had_parked_windows = FALSE, destroyed;
+    Window *order, *previous;
+    unsigned int previous_count;
     ULONG count;
 
     if (!data->whole_window || !data->client_order_dirty) return TRUE;
@@ -2514,11 +2617,20 @@ static BOOL sync_composition_windows( struct x11drv_win_data *data )
         return TRUE;
     }
     if (!get_client_window_order( data, &order, &count )) return FALSE;
+    if (!query_composition_children( data->whole_window, &previous, &previous_count, &destroyed ))
+    {
+        XFree( previous );
+        free( order );
+        if (destroyed) forget_destroyed_composition_parent( data );
+        RtlSetLastWin32Error( ERROR_RETRY );
+        return FALSE;
+    }
 
     if (data->client_window && !data->automatic_client_window)
     {
         if (!redirect_client_window_automatic( data->client_window ))
         {
+            XFree( previous );
             free( order );
             return FALSE;
         }
@@ -2549,6 +2661,7 @@ static BOOL sync_composition_windows( struct x11drv_win_data *data )
         LIST_FOR_EACH_ENTRY( surface, &data->composition_surfaces, struct x11drv_client_surface, composition_entry )
             surface->composition_parent = data->whole_window;
     }
+    XFree( previous );
     data->client_order_dirty = FALSE;
     return TRUE;
 
@@ -2558,6 +2671,8 @@ failed:
         if (!surface->composition_parent) park_composition_window( surface );
     XSync( gdi_display, False );
     X11DRV_check_error();
+    restore_composition_order( data, previous, previous_count );
+    XFree( previous );
     if (redirect_direct) release_automatic_client_window( data );
     RtlSetLastWin32Error( ERROR_RETRY );
     return FALSE;
@@ -2619,7 +2734,7 @@ static BOOL attach_composition_window( struct x11drv_client_surface *surface, HW
         data->client_order_dirty = TRUE;
     }
     ret = sync_composition_windows( data );
-    if (!ret && added)
+    if (!ret && added && surface->composition_toplevel)
     {
         list_remove( &surface->composition_entry );
         list_init( &surface->composition_entry );
@@ -2647,7 +2762,7 @@ void update_composition_window( struct x11drv_client_surface *surface )
     {
         if (surface->composition_toplevel != toplevel) remove_composition_window( surface );
         update_client_surface_geometry( client->hwnd, surface );
-        if (surface->presentation_started || surface->pending_presents) attach_composition_window( surface, toplevel );
+        if (surface->presentation_started || surface->presentation_pending) attach_composition_window( surface, toplevel );
     }
     pthread_mutex_unlock( &win_data_mutex );
 }
@@ -2663,7 +2778,7 @@ BOOL prepare_composition_present( struct client_surface *client, void *arg )
     if (ret && !surface->presentation_started)
     {
         *generation = surface->presentation_generation;
-        surface->pending_presents++;
+        surface->presentation_pending = TRUE;
     }
     pthread_mutex_unlock( &win_data_mutex );
     return ret;
@@ -2676,9 +2791,9 @@ void finish_composition_present( struct x11drv_client_surface *surface, UINT64 g
     pthread_mutex_lock( &win_data_mutex );
     if (generation == surface->presentation_generation)
     {
-        surface->pending_presents--;
+        surface->presentation_pending = FALSE;
         if (success) surface->presentation_started = TRUE;
-        else if (!surface->presentation_started && !surface->pending_presents) remove_composition_window( surface );
+        else remove_composition_window( surface );
     }
     pthread_mutex_unlock( &win_data_mutex );
 }
@@ -2688,7 +2803,7 @@ void detach_composition_window( struct x11drv_client_surface *surface )
     pthread_mutex_lock( &win_data_mutex );
     remove_composition_window( surface );
     surface->presentation_started = FALSE;
-    surface->pending_presents = 0;
+    surface->presentation_pending = FALSE;
     if (!++surface->presentation_generation) surface->presentation_generation++;
     pthread_mutex_unlock( &win_data_mutex );
 }
@@ -2703,13 +2818,7 @@ static void park_composition_windows( struct x11drv_win_data *data, BOOL destroy
         if (!surface->composition_parent) continue;
         surface->composition_parent = 0;
         if (!destroyed) park_composition_window( surface );
-        else
-        {
-            list_remove( &surface->composition_entry );
-            list_init( &surface->composition_entry );
-            surface->composition_toplevel = 0;
-            surface->window = 0;
-        }
+        else forget_composition_window( surface );
     }
     data->client_order_dirty = !list_empty( &data->composition_surfaces );
 }
@@ -2770,22 +2879,21 @@ static BOOL map_grouped_client_window( Window window )
 void attach_client_window( struct x11drv_win_data *data, Window client_window )
 {
     BOOL grouped = data->whole_window && !list_empty( &data->composition_surfaces );
+    int x, y;
 
     if (data->client_window == client_window || !client_window) return;
 
     TRACE( "%p/%lx attaching client window %lx\n", data->hwnd, data->whole_window, client_window );
 
-    if (grouped && !redirect_client_window_automatic( client_window )) return;
-    detach_client_window( data, data->client_window );
     if (grouped)
     {
-        data->automatic_client_window = client_window;
+        if (!redirect_client_window_automatic( client_window )) return;
         /* Reparenting a mapped window implicitly maps it under the new parent. */
+        x = data->rects.client.left - data->rects.visible.left;
+        y = data->rects.client.top - data->rects.visible.top;
         X11DRV_expect_error( gdi_display, client_window_error_handler, NULL );
         XUnmapWindow( gdi_display, client_window );
-        XReparentWindow( gdi_display, client_window, data->whole_window,
-                         data->rects.client.left - data->rects.visible.left,
-                         data->rects.client.top - data->rects.visible.top );
+        XReparentWindow( gdi_display, client_window, data->whole_window, x, y );
         XSync( gdi_display, False );
         if (X11DRV_check_error() || !map_grouped_client_window( client_window ))
         {
@@ -2794,16 +2902,26 @@ void attach_client_window( struct x11drv_win_data *data, Window client_window )
             XReparentWindow( gdi_display, client_window, get_dummy_parent(), 0, 0 );
             XSync( gdi_display, False );
             X11DRV_check_error();
-            release_automatic_client_window( data );
+            unredirect_client_window_automatic( client_window );
+            RtlSetLastWin32Error( ERROR_RETRY );
             return;
         }
+
+        /* The new child is ready, with the old child still visible until now. */
+        detach_client_window( data, data->client_window );
+        data->automatic_client_window = client_window;
         client_window_events_enable( data, client_window );
     }
-    else if (data->whole_window)
+    else
     {
-        client_window_events_enable( data, client_window );
-        XReparentWindow( gdi_display, client_window, data->whole_window, data->rects.client.left - data->rects.visible.left,
-                         data->rects.client.top - data->rects.visible.top );
+        detach_client_window( data, data->client_window );
+        if (data->whole_window)
+        {
+            client_window_events_enable( data, client_window );
+            XReparentWindow( gdi_display, client_window, data->whole_window,
+                             data->rects.client.left - data->rects.visible.left,
+                             data->rects.client.top - data->rects.visible.top );
+        }
     }
 
     data->client_window = client_window;
@@ -2843,6 +2961,7 @@ Window create_client_window( HWND hwnd, RECT client_rect, const XVisualInfo *vis
 {
     struct x11drv_win_data *data = get_win_data( hwnd ), dummy = {0};
     XSetWindowAttributes attr;
+    BOOL grouped;
     Window ret;
     int x, y, cx, cy;
 
@@ -2853,7 +2972,8 @@ Window create_client_window( HWND hwnd, RECT client_rect, const XVisualInfo *vis
         data = &dummy;
     }
 
-    detach_client_window( data, data->client_window );
+    grouped = data->whole_window && !list_empty( &data->composition_surfaces );
+    if (!grouped) detach_client_window( data, data->client_window );
 
     attr.colormap = colormap;
     attr.bit_gravity = NorthWestGravity;
@@ -2867,43 +2987,48 @@ Window create_client_window( HWND hwnd, RECT client_rect, const XVisualInfo *vis
     cy = min( max( 1, client_rect.bottom - client_rect.top ), 65535 );
 
     XSync( gdi_display, False ); /* make sure whole_window is known from gdi_display */
-    ret = data->client_window = XCreateWindow( gdi_display,
-                                               data->whole_window ? data->whole_window : get_dummy_parent(),
-                                               x, y, cx, cy, 0, visual->depth, InputOutput,
-                                               visual->visual, CWBitGravity | CWWinGravity |
-                                               CWBackingStore | CWColormap | CWBorderPixel, &attr );
-    if (data->client_window)
+    if (grouped) X11DRV_expect_error( gdi_display, client_window_error_handler, NULL );
+    ret = XCreateWindow( gdi_display, data->whole_window ? data->whole_window : get_dummy_parent(),
+                         x, y, cx, cy, 0, visual->depth, InputOutput, visual->visual,
+                         CWBitGravity | CWWinGravity | CWBackingStore | CWColormap | CWBorderPixel, &attr );
+    if (grouped)
     {
-        if (data->whole_window && !list_empty( &data->composition_surfaces ))
+        XSync( gdi_display, False );
+        if (X11DRV_check_error() || !ret)
         {
-            if (!redirect_client_window_automatic( data->client_window ))
-            {
-                XDestroyWindow( gdi_display, data->client_window );
-                data->client_window = 0;
-                ret = 0;
-                goto done;
-            }
-            data->automatic_client_window = data->client_window;
-            if (!map_grouped_client_window( data->client_window ))
-            {
-                release_automatic_client_window( data );
-                XDestroyWindow( gdi_display, data->client_window );
-                data->client_window = 0;
-                RtlSetLastWin32Error( ERROR_RETRY );
-                ret = 0;
-                goto done;
-            }
-            data->client_order_dirty = TRUE;
+            RtlSetLastWin32Error( ERROR_NO_SYSTEM_RESOURCES );
+            ret = 0;
+            goto done;
         }
-        else XMapWindow( gdi_display, data->client_window );
-        if (data->whole_window)
+        if (!redirect_client_window_automatic( ret )) goto destroy;
+        if (!map_grouped_client_window( ret ))
         {
-            XFlush( gdi_display ); /* make sure client_window is created for XSelectInput */
-            client_window_events_enable( data, data->client_window );
+            unredirect_client_window_automatic( ret );
+            RtlSetLastWin32Error( ERROR_RETRY );
+            goto destroy;
         }
-        TRACE( "%p xwin %lx/%lx\n", data->hwnd, data->whole_window, data->client_window );
-    }
 
+        detach_client_window( data, data->client_window );
+        data->automatic_client_window = ret;
+        data->client_order_dirty = TRUE;
+    }
+    else if (ret) XMapWindow( gdi_display, ret );
+
+    data->client_window = ret;
+    if (ret && data->whole_window)
+    {
+        XFlush( gdi_display ); /* make sure client_window is created for XSelectInput */
+        client_window_events_enable( data, ret );
+    }
+    if (ret) TRACE( "%p xwin %lx/%lx\n", data->hwnd, data->whole_window, ret );
+    goto done;
+
+destroy:
+    X11DRV_expect_error( gdi_display, client_window_error_handler, NULL );
+    XDestroyWindow( gdi_display, ret );
+    XSync( gdi_display, False );
+    X11DRV_check_error();
+    ret = 0;
 done:
     if (data != &dummy) release_win_data( data );
     return ret;

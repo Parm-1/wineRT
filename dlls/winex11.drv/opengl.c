@@ -1439,12 +1439,17 @@ static void x11drv_init_extensions( struct opengl_funcs *funcs, BOOLEAN extensio
     }
 }
 
+static int composition_swap_error_handler( Display *display, XErrorEvent *event, void *arg )
+{
+    return TRUE;
+}
+
 static BOOL x11drv_surface_swap( struct opengl_drawable *base )
 {
     struct opengl_context *ctx = NtCurrentTeb()->glReserved2;
     struct gl_drawable *gl = impl_from_opengl_drawable( base );
     INT64 ust, msc, sbc, target_sbc = 0;
-    BOOL composition = base->client->layer != CLIENT_SURFACE_DIRECT, offscreen;
+    BOOL composition = base->client->layer != CLIENT_SURFACE_DIRECT, offscreen, ret = TRUE;
     UINT64 generation = 0;
 
     TRACE( "drawable %s\n", debugstr_opengl_drawable( base ) );
@@ -1452,20 +1457,36 @@ static BOOL x11drv_surface_swap( struct opengl_drawable *base )
     if (composition && !client_surface_prepare_present( base->client, prepare_composition_present, &generation ))
         return FALSE;
 
+    /* glXSwapBuffers has no return value. Check a provisional submission before
+     * retaining its placement; steady presentation keeps the normal async path. */
+    if (generation) X11DRV_expect_error( gdi_display, composition_swap_error_handler, NULL );
     if (!(offscreen = InterlockedCompareExchange( &base->client->offscreen, 0, 0 )) ||
         !ctx || !pglXSwapBuffersMscOML) pglXSwapBuffers( gdi_display, gl->drawable );
     else
     {
         funcs->p_glFlush();
         target_sbc = pglXSwapBuffersMscOML( gdi_display, gl->drawable, 0, 0, 0 );
-        if (pglXWaitForSbcOML) pglXWaitForSbcOML( gdi_display, gl->drawable, target_sbc, &ust, &msc, &sbc );
+        if (composition && target_sbc < 0) ret = FALSE;
+        else if (pglXWaitForSbcOML && !pglXWaitForSbcOML( gdi_display, gl->drawable, target_sbc, &ust, &msc, &sbc ))
+            ret = !composition;
     }
 
     if (offscreen && !pglXWaitForSbcOML) XFlush( gdi_display );
 
-    if (composition) finish_composition_present( impl_from_client_surface( base->client ), generation, TRUE );
+    if (generation)
+    {
+        XSync( gdi_display, False );
+        if (X11DRV_check_error()) ret = FALSE;
+    }
+
+    if (composition)
+    {
+        finish_composition_present( impl_from_client_surface( base->client ), generation, ret );
+        client_surface_end_present( base->client );
+        if (!ret) RtlSetLastWin32Error( ERROR_GEN_FAILURE );
+    }
     else client_surface_present( base->client );
-    return TRUE;
+    return ret;
 }
 
 static void x11drv_egl_surface_destroy( struct opengl_drawable *base )
@@ -1504,6 +1525,7 @@ static BOOL x11drv_egl_surface_swap( struct opengl_drawable *base )
     if (composition)
     {
         finish_composition_present( impl_from_client_surface( base->client ), generation, ret );
+        client_surface_end_present( base->client );
         if (!ret) RtlSetLastWin32Error( ERROR_GEN_FAILURE );
         return ret;
     }
