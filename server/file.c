@@ -1365,6 +1365,32 @@ static bool verify_package_component_spelling( int parent, const char *name, int
     return false;
 }
 
+/* Reopen the whole relative path under one kernel resolution. Individual
+ * component checks can still walk through an intermediate directory after
+ * it has been renamed away. This is a point-in-time check. */
+static bool verify_package_whole_locator( int root_fd, const struct package_file_image *root,
+                                          const struct package_file_image *expected,
+                                          const char *relative, size_t length )
+{
+    char path[APPX_FILE_PLAN_MAX_PATH + 1];
+    bool valid;
+    int named;
+
+    memcpy( path, relative, length );
+    path[length] = 0;
+    do named = open_confined_path( root_fd, path, O_PATH | O_CLOEXEC );
+    while (named == -1 && errno == EINTR);
+    if (named == -1)
+    {
+        if (errno == ENOSYS) set_error( STATUS_NOT_SUPPORTED );
+        else file_set_error();
+        return false;
+    }
+    valid = verify_package_locator_image( named, root, expected );
+    close( named );
+    return valid;
+}
+
 #endif
 
 /* Verify the current physical directory entry for a rights-checked file.
@@ -2018,6 +2044,7 @@ static bool verify_package_drive_locator_mode( const struct package_drive_bindin
     if (parent &&
         !verify_package_file_locator( fd, &anchor, parent->unix_fd, &parent->before,
                                       drive->path, drive->parent_length )) goto done;
+    if (literal && !verify_package_whole_locator( fd, &anchor, &leaf->before, drive->path, drive->length )) goto done;
     if (captured_anchor) *captured_anchor = anchor.identity;
     ok = true;
 
@@ -2666,7 +2693,7 @@ bool verify_package_executable_member( const struct package_file_tree *tree, obj
     struct package_file_image image = {0};
     char relative[APPX_FILE_PLAN_MAX_PATH + 1];
     struct file *file;
-    int fd, named;
+    int fd;
     bool valid = false;
 
     if (!set_package_relative_path( relative, sizeof(relative) - 1, path, length, NULL ))
@@ -2674,7 +2701,6 @@ bool verify_package_executable_member( const struct package_file_tree *tree, obj
         set_error( STATUS_NOT_SUPPORTED );
         return false;
     }
-    relative[length] = 0;
     if (!(file = get_file_obj( current->process, handle, FILE_READ_DATA | FILE_READ_ATTRIBUTES | FILE_EXECUTE )))
         return false;
     if ((fd = get_file_unix_fd( file )) == -1) goto done;
@@ -2691,18 +2717,7 @@ bool verify_package_executable_member( const struct package_file_tree *tree, obj
     if (!capture_package_file_identity( fd, &image ) ||
         !verify_package_file_locator_mode( root->unix_fd, &root->before, fd, &image, relative, length, true ) ||
         !verify_package_member_image( fd, image.stat.st_size )) goto done;
-    /* Check the whole lookup with the kernel as well: walking one component
-     * at a time alone cannot detect a concurrent rename out of the root. */
-    do named = open_confined_path( root->unix_fd, relative, O_PATH | O_CLOEXEC );
-    while (named == -1 && errno == EINTR);
-    if (named == -1)
-    {
-        if (errno == ENOSYS) set_error( STATUS_NOT_SUPPORTED );
-        else file_set_error();
-        goto done;
-    }
-    valid = verify_package_locator_image( named, &root->before, &image );
-    close( named );
+    valid = verify_package_whole_locator( root->unix_fd, &root->before, &image, relative, length );
     if (valid) *identity = image.identity;
 done:
     release_object( file );
