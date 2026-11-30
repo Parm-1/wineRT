@@ -2128,9 +2128,10 @@ static bool load_keys( struct key *key, const char *filename, FILE *f, int prefi
             struct appx_loose_view view;
 
             info.line += 2 + (loose->size + APPX_HIVE_CHUNK - 1) / APPX_HIVE_CHUNK;
-            /* A complete, bounded envelope can be copied through an unrelated
-             * hive save without interpreting its contents as a receipt. */
-            if (appx_record->state != APPX_HIVE_ADOPTED || !read_loose_receipt( loose->data, loose->size, &view ))
+            /* The existing main envelope must already bind this receipt to
+             * the checked hive. Never let a later legacy save supply it. */
+            if (appx_record->state != APPX_HIVE_ADOPTED) reject_hive_record( loose );
+            else if (!read_loose_receipt( loose->data, loose->size, &view ))
                 loose->state = APPX_HIVE_QUARANTINED;
         }
     }
