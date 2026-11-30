@@ -84,6 +84,9 @@ typedef struct tagACLMulti {
 
     ITfDocumentMgr *focus;
     LONG activationCount;
+    DWORD mouse_modality;
+    POINT mouse_position;
+    HWND mouse_window;
 
     ITfKeyEventSink *foregroundKeyEventSink;
     CLSID foregroundTextService;
@@ -379,6 +382,45 @@ static void ThreadMgr_Destructor(ThreadMgr *This)
     CompartmentMgr_Destructor(This->CompartmentMgr);
 
     free(This);
+}
+
+/***********************************************************************
+ *              TF_Notify (MSCTF.@)
+ */
+BOOL WINAPI TF_Notify(UINT kind, WPARAM message, LPARAM param)
+{
+    const MOUSEHOOKSTRUCT *mouse = (const MOUSEHOOKSTRUCT *)param;
+    DWORD last_error;
+    ThreadMgr *mgr;
+
+    if (kind != 0x70000 || !mouse ||
+        (message != WM_MOUSEMOVE && message != WM_LBUTTONDOWN && message != WM_LBUTTONUP))
+        return FALSE;
+
+    last_error = GetLastError();
+    mgr = TlsGetValue(tlsIndex);
+    if (!mgr)
+    {
+        TRACE("mouse message %#x without manager\n", (UINT)message);
+        SetLastError(last_error);
+        return FALSE;
+    }
+
+    if (message == WM_LBUTTONDOWN)
+    {
+        DWORD tag = (DWORD)mouse->dwExtraInfo;
+
+        mgr->mouse_modality = tag == 0xff515700 ? 16 : tag == 0xff515780 ? 2 : 1;
+        mgr->mouse_position = mouse->pt;
+        mgr->mouse_window = mouse->hwnd;
+    }
+    TRACE("mouse message %#x active %ld modality %lu position %s window %p\n",
+          (UINT)message, mgr->activationCount, mgr->mouse_modality,
+          wine_dbgstr_point(&mgr->mouse_position), mgr->mouse_window);
+
+    /* No measured input-panel or text-service consumer is registered here. */
+    SetLastError(last_error);
+    return FALSE;
 }
 
 static HRESULT WINAPI ThreadMgr_QueryInterface(ITfThreadMgrEx *iface, REFIID iid, LPVOID *ppvOut)
