@@ -11,6 +11,7 @@ SOURCES = \
 	condition.c \
 	condition.h \
 	console.c \
+	dcomp.c \
 	d3dkmt.c \
 	debugger.c \
 	device.c \

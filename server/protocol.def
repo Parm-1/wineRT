@@ -4660,3 +4660,23 @@ struct appx_reopen_entry
 #define APPX_OWNERSHIP_NONE     0
 #define APPX_OWNERSHIP_ACTIVE   1
 #define APPX_OWNERSHIP_RETAINED 2
+
+
+/* Create a server-backed DirectComposition shared visual resource. */
+@REQ(dcomp_shared_resource_create)
+    unsigned int        resource_type;
+@REPLY
+    obj_handle_t        handle;
+@END
+
+
+/* Attach one exclusive visual consumer or target producer endpoint. */
+@REQ(dcomp_shared_resource_attach)
+    obj_handle_t        handle;
+    obj_handle_t        destroyed;      /* signaled after final resource release */
+    unsigned int        role;
+@REPLY
+    object_id_t         resource_id;
+    obj_handle_t        retained;       /* endpoint lease */
+    unsigned int        first_binding;
+@END

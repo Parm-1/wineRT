@@ -70,6 +70,7 @@ struct dcomp_batch
     UINT64 serial;
     unsigned int count;
     struct frame_job *jobs;
+    HANDLE completion_event;
 };
 
 struct dcomp_compositor
@@ -166,6 +167,7 @@ static HRESULT destroy_batch(struct dcomp_batch *batch, BOOL clear, const struct
         }
         release_job(job);
     }
+    if (batch->completion_event) CloseHandle(batch->completion_event);
     free(batch->jobs);
     free(batch);
     return hr;
@@ -421,6 +423,11 @@ static DWORD WINAPI compositor_run(void *context)
             hr = destroy_batch(current, TRUE, pending);
             current = pending;
             if (FAILED(hr)) break;
+            if (current->completion_event && !SetEvent(current->completion_event))
+            {
+                hr = HRESULT_FROM_WIN32(GetLastError());
+                break;
+            }
             EnterCriticalSection(&compositor->lock);
             compositor->processed = current->serial;
             WakeAllConditionVariable(&compositor->processed_event);
@@ -521,6 +528,19 @@ HRESULT dcomp_compositor_prepare_scenes(struct dcomp_compositor *compositor,
         const struct dcomp_scene_binding *bindings, unsigned int count, struct dcomp_batch **out)
 {
     return prepare_batch(compositor, NULL, bindings, count, out);
+}
+
+HRESULT dcomp_compositor_set_completion_event(struct dcomp_batch *batch, HANDLE event)
+{
+    HANDLE retained;
+
+    if (!batch || !event) return E_INVALIDARG;
+    if (!DuplicateHandle(GetCurrentProcess(), event, GetCurrentProcess(), &retained,
+            EVENT_MODIFY_STATE, FALSE, 0))
+        return HRESULT_FROM_WIN32(GetLastError());
+    if (batch->completion_event) CloseHandle(batch->completion_event);
+    batch->completion_event = retained;
+    return S_OK;
 }
 
 static HRESULT submit_batch(struct dcomp_compositor *compositor, struct dcomp_batch *batch, UINT64 *serial)

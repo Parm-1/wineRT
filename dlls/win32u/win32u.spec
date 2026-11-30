@@ -22,7 +22,7 @@
 @ stub -syscall NtDCompositionCreateChannel
 @ stub -syscall NtDCompositionCreateConnection
 @ stub -syscall NtDCompositionCreateDwmChannel
-@ stub -syscall NtDCompositionCreateSharedResourceHandle
+@ stdcall -syscall NtDCompositionCreateSharedResourceHandle(long ptr)
 @ stub -syscall NtDCompositionCreateSynchronizationObject
 @ stub -syscall NtDCompositionDestroyChannel
 @ stub -syscall NtDCompositionDestroyConnection
@@ -1539,4 +1539,5 @@
 @ stub -syscall NtUserZapActiveAndFocus
 @ stub -syscall NtValidateCompositionSurfaceHandle
 @ stub -syscall NtVisualCaptureBits
+@ stdcall -syscall NtWineDCompAttach(ptr long)
 # extern gDispatchTableValues

@@ -33,6 +33,7 @@ struct wined3d_device_parent;
 
 HRESULT dcomp_device_create(IDXGIDevice *dxgi_device, REFIID iid, void **out);
 HRESULT dcomp_device_create2(IUnknown *rendering_device, REFIID iid, void **out);
+HRESULT dcomp_shared_handle_create(HANDLE *handle);
 
 struct dcomp_compositor;
 struct dcomp_batch;
@@ -48,8 +49,8 @@ enum dcomp_scene_filter { DCOMP_FILTER_INHERIT, DCOMP_FILTER_NEAREST, DCOMP_FILT
 struct dcomp_scene_node
 {
     unsigned int parent, source;
-    float offset[2], matrix[6], clip[4];
-    BOOL has_clip;
+    float offset[2], matrix[6], clip[4], layout_size[2];
+    BOOL has_clip, scale_content, hidden;
     enum dcomp_scene_filter filter;
 };
 
@@ -106,6 +107,7 @@ HRESULT dcomp_compositor_commit_scenes(struct dcomp_compositor *compositor,
         const struct dcomp_scene_binding *bindings, unsigned int count, UINT64 *serial);
 HRESULT dcomp_compositor_prepare_scenes(struct dcomp_compositor *compositor,
         const struct dcomp_scene_binding *bindings, unsigned int count, struct dcomp_batch **out);
+HRESULT dcomp_compositor_set_completion_event(struct dcomp_batch *batch, HANDLE event);
 /* A successful publish consumes batch and returns the displaced pending batch;
  * failure leaves ownership with the caller. No external COM calls or disposal occur. */
 HRESULT dcomp_compositor_publish(struct dcomp_compositor *compositor, struct dcomp_batch *batch,

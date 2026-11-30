@@ -6698,6 +6698,37 @@ struct execute_appx_remove_transaction_reply
 #define APPX_OWNERSHIP_RETAINED 2
 
 
+
+struct dcomp_shared_resource_create_request
+{
+    struct request_header __header;
+    unsigned int        resource_type;
+};
+struct dcomp_shared_resource_create_reply
+{
+    struct reply_header __header;
+    obj_handle_t        handle;
+    char __pad_12[4];
+};
+
+
+
+struct dcomp_shared_resource_attach_request
+{
+    struct request_header __header;
+    obj_handle_t        handle;
+    obj_handle_t        destroyed;
+    unsigned int        role;
+};
+struct dcomp_shared_resource_attach_reply
+{
+    struct reply_header __header;
+    object_id_t         resource_id;
+    obj_handle_t        retained;
+    unsigned int        first_binding;
+};
+
+
 enum request
 {
     REQ_new_process,
@@ -7029,6 +7060,8 @@ enum request
     REQ_execute_appx_install_transaction,
     REQ_move_appx_stage,
     REQ_execute_appx_remove_transaction,
+    REQ_dcomp_shared_resource_create,
+    REQ_dcomp_shared_resource_attach,
     REQ_NB_REQUESTS
 };
 
@@ -7365,6 +7398,8 @@ union generic_request
     struct execute_appx_install_transaction_request execute_appx_install_transaction_request;
     struct move_appx_stage_request move_appx_stage_request;
     struct execute_appx_remove_transaction_request execute_appx_remove_transaction_request;
+    struct dcomp_shared_resource_create_request dcomp_shared_resource_create_request;
+    struct dcomp_shared_resource_attach_request dcomp_shared_resource_attach_request;
 };
 union generic_reply
 {
@@ -7699,8 +7734,10 @@ union generic_reply
     struct execute_appx_install_transaction_reply execute_appx_install_transaction_reply;
     struct move_appx_stage_reply move_appx_stage_reply;
     struct execute_appx_remove_transaction_reply execute_appx_remove_transaction_reply;
+    struct dcomp_shared_resource_create_reply dcomp_shared_resource_create_reply;
+    struct dcomp_shared_resource_attach_reply dcomp_shared_resource_attach_reply;
 };
 
-#define SERVER_PROTOCOL_VERSION 994
+#define SERVER_PROTOCOL_VERSION 995
 
 #endif /* __WINE_WINE_SERVER_PROTOCOL_H */

@@ -38,7 +38,14 @@ HRESULT WINAPI DCompositionCreateDevice2(IUnknown *rendering_device, REFIID iid,
 
 HRESULT WINAPI DCompositionCreateDevice3(IUnknown *rendering_device, REFIID iid, void **device)
 {
-    FIXME("%p, %s, %p.\n", rendering_device, debugstr_guid(iid), device);
+    TRACE("%p, %s, %p.\n", rendering_device, debugstr_guid(iid), device);
 
-    return E_NOTIMPL;
+    return dcomp_device_create2(rendering_device, iid, device);
+}
+
+HRESULT WINAPI DCompositionCreateSharedVisualHandle(HANDLE *handle)
+{
+    TRACE("%p.\n", handle);
+
+    return dcomp_shared_handle_create(handle);
 }
