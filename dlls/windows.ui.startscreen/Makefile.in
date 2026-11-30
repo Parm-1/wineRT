@@ -1,0 +1,6 @@
+MODULE    = windows.ui.startscreen.dll
+IMPORTS   = combase uuid
+
+SOURCES = \
+	classes.idl \
+	main.c
