@@ -1020,7 +1020,8 @@ static HRESULT pulse_spec_from_waveformat(struct pulse_stream *stream, const WAV
                         stream->ss.format = PA_SAMPLE_S24LE;
                     break;
                 case 32:
-                    if (valid == 32)
+                    /* Windows left-aligns 24 valid PCM bits in the 32-bit render container. */
+                    if (valid == 32 || (valid == 24 && stream->dataflow == eRender))
                         stream->ss.format = PA_SAMPLE_S32LE;
                     break;
                 default:
@@ -2087,10 +2088,16 @@ static NTSTATUS pulse_release_capture_buffer(void *args)
 static NTSTATUS pulse_is_format_supported(void *args)
 {
     struct is_format_supported_params *params = args;
+    const WAVEFORMATEX *fmt = params->fmt_in;
+    const WAVEFORMATEXTENSIBLE *ext = (const WAVEFORMATEXTENSIBLE *)fmt;
 
     /* This driver does not support exclusive mode. */
     if (params->share == AUDCLNT_SHAREMODE_EXCLUSIVE)
         params->result = AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED;
+    else if (params->flow == eCapture && fmt->wFormatTag == WAVE_FORMAT_EXTENSIBLE &&
+            fmt->cbSize >= sizeof(*ext) - sizeof(*fmt) && fmt->wBitsPerSample == 32 &&
+            ext->Samples.wValidBitsPerSample == 24 && IsEqualGUID(&ext->SubFormat, &KSDATAFORMAT_SUBTYPE_PCM))
+        params->result = AUDCLNT_E_UNSUPPORTED_FORMAT;
     else
         params->result = S_OK;
 
