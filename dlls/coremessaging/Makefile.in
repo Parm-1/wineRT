@@ -5,6 +5,7 @@ IMPORTLIB = coremessaging
 SOURCES = \
 	async.c \
 	async_private.idl \
+	call_host.c \
 	classes.idl \
 	dispatcher_queue.c \
 	main.c

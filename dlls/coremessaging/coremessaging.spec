@@ -1,5 +1,5 @@
 @ stub CoreUICallComputeMaximumMessageSize
-@ stub CoreUICallCreateConversationHost
+@ stdcall CoreUICallCreateConversationHost(ptr ptr ptr ptr)
 @ stub CoreUICallCreateEndpointHost
 @ stub CoreUICallCreateEndpointHostWithSendPriority
 @ stub CoreUICallGetAddressOfParameterInBuffer
