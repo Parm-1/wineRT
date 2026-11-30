@@ -79,6 +79,7 @@ struct window
     unsigned int     is_linked : 1;   /* is it linked into the parent z-order list? */
     unsigned int     is_layered : 1;  /* has layered info been set? */
     unsigned int     is_orphan : 1;   /* is window orphaned */
+    unsigned int     destroying : 1;  /* explicit or final destruction started */
     unsigned int     set_foreground : 1;/* has window been foreground once */
     unsigned int     color_key;       /* color key for a layered window */
     unsigned int     alpha;           /* alpha value for a layered window */
@@ -673,6 +674,7 @@ static struct window *create_window( struct window *parent, struct window *owner
     win->is_layered     = 0;
     win->is_orphan      = 0;
     win->set_foreground = 0;
+    win->destroying     = 0;
     win->text           = NULL;
     win->text_len       = 0;
     win->paint_flags    = 0;
@@ -2436,6 +2438,23 @@ DECL_HANDLER(get_window_info)
         if (req->size) set_win32_error( ERROR_INVALID_INDEX );
         break;
     }
+}
+
+DECL_HANDLER(window_destroy_state)
+{
+    struct window *win;
+
+    if (!(win = get_window( req->handle ))) return;
+    if (req->mark)
+    {
+        if (win->thread != current || is_desktop_window( win ))
+        {
+            set_error( STATUS_ACCESS_DENIED );
+            return;
+        }
+        win->destroying = 1;
+    }
+    reply->destroying = win->destroying ? 0x80 : 0;
 }
 
 
