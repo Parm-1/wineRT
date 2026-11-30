@@ -1184,6 +1184,32 @@ BOOL WINAPI IsWindow( HWND hwnd )
     return NtUserIsWindow( hwnd );
 }
 
+BOOL WINAPI IsShellManagedWindow( HWND hwnd )
+{
+    HWND shell = GetShellWindow();
+
+    return shell && WIN_GetFullHandle( hwnd ) == shell;
+}
+
+BOOL WINAPI GetWindowBand( HWND hwnd, DWORD *band )
+{
+    enum { ZBID_DESKTOP = 1 };
+
+    if (!band)
+    {
+        SetLastError( ERROR_INVALID_PARAMETER );
+        return FALSE;
+    }
+    if (!IsWindow( hwnd ))
+    {
+        SetLastError( ERROR_INVALID_WINDOW_HANDLE );
+        return FALSE;
+    }
+    /* Windows on the Wine desktop do not have distinct z-order bands. */
+    *band = ZBID_DESKTOP;
+    return TRUE;
+}
+
 
 /***********************************************************************
  *		GetWindowThreadProcessId (USER32.@)
