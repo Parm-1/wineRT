@@ -47,20 +47,21 @@ static const GUID IID_IDCompositionDeviceInternal2 =
 static const GUID IID_IDCompositionBatchDevice =
         {0x28d6ad3d, 0xee2a, 0x4bcd, {0x94, 0x19, 0x7d, 0x54, 0x80, 0x04, 0x35, 0xb1}};
 
-/* Only the x86-64 ABI of HintSize has been established. Keep every observed
- * vtable slot in bounds, but do not infer the remaining method prototypes or
- * expose them on architectures with argument-dependent stack cleanup. */
+/* Keep the observed x86-64 layout. The newer FrameworkUdk thunk uses a
+ * second slot for the same commit-completion event contract. */
 struct dcomp_device_internal2_vtbl
 {
     IUnknownVtbl base;
     HRESULT (WINAPI *HintSize)(IUnknown *iface, UINT width, UINT height);
     HRESULT (WINAPI *unimplemented_before_completion)(IUnknown *iface, ...);
     HRESULT (WINAPI *SetCommitCompletionEvent)(IUnknown *iface, HANDLE event);
-    HRESULT (WINAPI *unimplemented_after_completion[3])(IUnknown *iface, ...);
+    HRESULT (WINAPI *unimplemented_after_completion[2])(IUnknown *iface, ...);
+    HRESULT (WINAPI *SetCommitCompletionEventCo)(IUnknown *iface, HANDLE event);
 };
 
 C_ASSERT(FIELD_OFFSET(struct dcomp_device_internal2_vtbl, HintSize) == 3 * sizeof(void *));
 C_ASSERT(FIELD_OFFSET(struct dcomp_device_internal2_vtbl, SetCommitCompletionEvent) == 5 * sizeof(void *));
+C_ASSERT(FIELD_OFFSET(struct dcomp_device_internal2_vtbl, SetCommitCompletionEventCo) == 8 * sizeof(void *));
 C_ASSERT(sizeof(struct dcomp_device_internal2_vtbl) == 9 * sizeof(void *));
 #endif
 
@@ -683,8 +684,8 @@ static const struct dcomp_device_internal2_vtbl device_internal2_vtbl =
     device_internal2_HintSize,
     device_internal2_unimplemented,
     device_internal2_SetCommitCompletionEvent,
-    {device_internal2_unimplemented, device_internal2_unimplemented,
-            device_internal2_unimplemented},
+    {device_internal2_unimplemented, device_internal2_unimplemented},
+    device_internal2_SetCommitCompletionEvent,
 };
 #endif
 
