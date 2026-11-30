@@ -368,9 +368,13 @@ struct x11drv_escape_get_drawable
 struct x11drv_client_surface
 {
     struct client_surface client;
+    struct list composition_entry;
     XWindowChanges changes;
     Colormap colormap;
     Window window;
+    HWND composition_toplevel;
+    Window composition_parent;
+    BOOL automatic_redirected;
 
     HDC hdc_src;
     HDC hdc_dst;
@@ -680,6 +684,8 @@ struct x11drv_win_data
     HWND        hwnd;           /* hwnd that this private data belongs to */
     Window      whole_window;   /* X window for the complete window */
     Window      client_window;  /* X window for the client area */
+    Window      automatic_client_window; /* automatically redirected direct client */
+    struct list composition_surfaces; /* attached composition surfaces */
     struct window_rects rects;  /* window rects in monitor DPI, relative to parent client area */
     struct host_window *parent; /* the host window parent, frame or embedder, NULL if root_window */
     XIC         xic;            /* X input context */
@@ -746,6 +752,9 @@ extern Window create_client_window( HWND hwnd, RECT client_rect, const XVisualIn
 extern void detach_client_window( struct x11drv_win_data *data, Window client_window );
 extern void attach_client_window( struct x11drv_win_data *data, Window client_window );
 extern void destroy_client_window( HWND hwnd, Window client_window );
+extern BOOL attach_composition_window( struct x11drv_client_surface *surface );
+extern void detach_composition_window( struct x11drv_client_surface *surface );
+extern BOOL client_window_is_automatically_redirected( HWND hwnd, Window client_window );
 extern void set_window_visual( struct x11drv_win_data *data, const XVisualInfo *vis, BOOL use_alpha );
 extern void change_systray_owner( Display *display, Window systray_window );
 extern BOOL update_clipboard( HWND hwnd );

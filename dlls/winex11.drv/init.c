@@ -32,6 +32,9 @@
 #include "winbase.h"
 #include "winreg.h"
 #include "x11drv.h"
+#ifdef HAVE_LIBXSHAPE
+#include <X11/extensions/shape.h>
+#endif
 #include "xcomposite.h"
 #include "wine/debug.h"
 
@@ -265,6 +268,7 @@ static void x11drv_client_surface_destroy( struct client_surface *client )
 
     TRACE( "%s\n", debugstr_client_surface( client ) );
 
+    if (client->layer != CLIENT_SURFACE_DIRECT) detach_composition_window( surface );
     if (surface->colormap != default_colormap) XFreeColormap( gdi_display, surface->colormap );
     if (surface->window) destroy_client_window( hwnd, surface->window );
     if (surface->hdc_dst) NtGdiDeleteObjectApp( surface->hdc_dst );
@@ -279,6 +283,12 @@ static void x11drv_client_surface_detach( struct client_surface *client )
     HWND hwnd = client->hwnd;
 
     TRACE( "%s\n", debugstr_client_surface( client ) );
+
+    if (client->layer != CLIENT_SURFACE_DIRECT)
+    {
+        detach_composition_window( surface );
+        return;
+    }
 
     if ((data = get_win_data( hwnd )))
     {
@@ -313,6 +323,7 @@ static void client_surface_update_geometry( HWND hwnd, struct x11drv_client_surf
 static void client_surface_update_offscreen( HWND hwnd, struct x11drv_client_surface *surface )
 {
     BOOL offscreen = needs_offscreen_rendering( hwnd, surface->client.raw );
+    BOOL automatic = client_window_is_automatically_redirected( hwnd, surface->window );
     struct x11drv_win_data *data;
 
     if (InterlockedExchange( &surface->client.offscreen, offscreen ) == offscreen)
@@ -332,7 +343,8 @@ static void client_surface_update_offscreen( HWND hwnd, struct x11drv_client_sur
     if (!offscreen)
     {
 #ifdef SONAME_LIBXCOMPOSITE
-        if (usexcomposite) pXCompositeUnredirectWindow( gdi_display, surface->window, CompositeRedirectManual );
+        if (usexcomposite && !automatic)
+            pXCompositeUnredirectWindow( gdi_display, surface->window, CompositeRedirectManual );
 #endif
         if (surface->hdc_dst)
         {
@@ -357,7 +369,8 @@ static void client_surface_update_offscreen( HWND hwnd, struct x11drv_client_sur
         set_dc_drawable( surface->hdc_src, surface->window, &rect, IncludeInferiors );
 
 #ifdef SONAME_LIBXCOMPOSITE
-        if (usexcomposite) pXCompositeRedirectWindow( gdi_display, surface->window, CompositeRedirectManual );
+        if (usexcomposite && !automatic)
+            pXCompositeRedirectWindow( gdi_display, surface->window, CompositeRedirectManual );
 #endif
     }
 
@@ -375,6 +388,11 @@ static void x11drv_client_surface_update( struct client_surface *client )
     HWND hwnd = client->hwnd;
 
     client_surface_update_geometry( hwnd, surface );
+    if (client->layer != CLIENT_SURFACE_DIRECT)
+    {
+        attach_composition_window( surface );
+        return;
+    }
     client_surface_update_offscreen( hwnd, surface );
 }
 
@@ -442,6 +460,7 @@ struct client_surface *X11DRV_CreateClientSurface( HWND hwnd, int format, BOOL r
     if (!colormap) return NULL;
 
     if (!(surface = client_surface_create( &x11drv_client_surface_funcs, hwnd, format, raw ))) goto failed;
+    list_init( &surface->composition_entry );
     surface->colormap = colormap;
     rect = raw ? surface->client.monitor_rect : surface->client.virtual_rect;
     if (!(surface->window = create_client_window( hwnd, rect, &visual, colormap ))) goto failed;
@@ -453,6 +472,78 @@ failed:
     if (surface) client_surface_release( &surface->client );
     else if (colormap != default_colormap) XFreeColormap( gdi_display, colormap );
     return NULL;
+}
+
+static struct client_surface *X11DRV_CreateCompositionSurface( HWND hwnd, int format,
+                                                               enum client_surface_layer layer )
+{
+#if defined(SONAME_LIBXCOMPOSITE) && defined(HAVE_LIBXSHAPE)
+    struct x11drv_client_surface *surface = NULL;
+    XSetWindowAttributes attr;
+    XVisualInfo visual = default_visual;
+    static XRectangle empty_rect;
+    Colormap colormap;
+    RECT rect;
+    int x, y, cx, cy, shape_major, shape_minor;
+
+    if (!usexcomposite || layer == CLIENT_SURFACE_DIRECT ||
+        !XShapeQueryVersion( gdi_display, &shape_major, &shape_minor ) ||
+        (shape_major == 1 && shape_minor < 1))
+    {
+        RtlSetLastWin32Error( ERROR_NOT_SUPPORTED );
+        return NULL;
+    }
+    if (format && !visual_from_pixel_format( format, &visual ))
+    {
+        RtlSetLastWin32Error( ERROR_INVALID_PIXEL_FORMAT );
+        return NULL;
+    }
+    if (visual.visualid == default_visual.visualid) colormap = default_colormap;
+    else colormap = XCreateColormap( gdi_display, get_dummy_parent(), visual.visual,
+                                    visual_class_alloc( visual.class ) );
+    if (!colormap)
+    {
+        RtlSetLastWin32Error( ERROR_NO_SYSTEM_RESOURCES );
+        return NULL;
+    }
+    if (!(surface = client_surface_create( &x11drv_client_surface_funcs, hwnd, format, FALSE ))) goto failed;
+    list_init( &surface->composition_entry );
+    surface->client.layer = layer;
+    surface->colormap = colormap;
+
+    rect = surface->client.virtual_rect;
+    x = rect.left;
+    y = rect.top;
+    cx = min( max( 1, rect.right - rect.left ), 65535 );
+    cy = min( max( 1, rect.bottom - rect.top ), 65535 );
+    attr.colormap = colormap;
+    attr.bit_gravity = NorthWestGravity;
+    attr.win_gravity = NorthWestGravity;
+    attr.backing_store = NotUseful;
+    attr.border_pixel = 0;
+    if (!(surface->window = XCreateWindow( gdi_display, get_dummy_parent(), x, y, cx, cy, 0,
+                                           visual.depth, InputOutput, visual.visual,
+                                           CWBitGravity | CWWinGravity | CWBackingStore |
+                                           CWColormap | CWBorderPixel, &attr ))) goto failed;
+
+    /* A composition plane must never become an input target, even briefly. */
+    XShapeCombineRectangles( gdi_display, surface->window, ShapeInput, 0, 0,
+                             &empty_rect, 1, ShapeSet, YXBanded );
+    if (!attach_composition_window( surface )) goto failed;
+
+    TRACE( "Created %s for composition window %lx\n",
+           debugstr_client_surface( &surface->client ), surface->window );
+    return &surface->client;
+
+failed:
+    if (surface) client_surface_release( &surface->client );
+    else if (colormap != default_colormap) XFreeColormap( gdi_display, colormap );
+    if (!RtlGetLastWin32Error()) RtlSetLastWin32Error( ERROR_NO_SYSTEM_RESOURCES );
+    return NULL;
+#else
+    RtlSetLastWin32Error( ERROR_NOT_SUPPORTED );
+    return NULL;
+#endif
 }
 
 /**********************************************************************
@@ -662,6 +753,7 @@ static const struct user_driver_funcs x11drv_funcs =
     .pGetWindowStyleMasks = X11DRV_GetWindowStyleMasks,
     .pGetWindowStateUpdates = X11DRV_GetWindowStateUpdates,
     .pCreateClientSurface = X11DRV_CreateClientSurface,
+    .pCreateCompositionSurface = X11DRV_CreateCompositionSurface,
     .pCreateWindowSurface = X11DRV_CreateWindowSurface,
     .pMoveWindowBits = X11DRV_MoveWindowBits,
     .pWindowPosChanged = X11DRV_WindowPosChanged,
