@@ -1963,32 +1963,32 @@ static void set_process_affinity( struct process *process, affinity_t affinity )
 DECL_HANDLER(set_process_info)
 {
     struct process *process;
+    struct token *token = NULL;
 
     if ((process = get_process_from_handle( req->handle, PROCESS_SET_INFORMATION )))
     {
+        if (req->mask & SET_PROCESS_INFO_TOKEN)
+        {
+            if (!(token = get_token_obj( current->process, req->token, TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY )))
+                goto done;
+            if (token_is_loose_package( token ))
+            {
+                /* Checked entry identity requires the new_process image binding. */
+                release_object( token );
+                set_error( STATUS_ACCESS_DENIED );
+                goto done;
+            }
+        }
         if (req->mask & SET_PROCESS_INFO_PRIORITY) set_process_priority( process, req->priority );
         if (req->mask & SET_PROCESS_INFO_BASE_PRIORITY) set_process_base_priority( process, req->base_priority );
         if (req->mask & SET_PROCESS_INFO_DISABLE_BOOST) set_process_disable_boost( process, req->disable_boost );
         if (req->mask & SET_PROCESS_INFO_AFFINITY) set_process_affinity( process, req->affinity );
-        if (req->mask & SET_PROCESS_INFO_TOKEN)
+        if (token)
         {
-            struct token *token;
-
-            if ((token = get_token_obj( current->process, req->token, TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY )))
-            {
-                if (token_is_loose_package( token ))
-                {
-                    /* Checked entry identity requires the new_process image binding. */
-                    release_object( token );
-                    set_error( STATUS_ACCESS_DENIED );
-                }
-                else
-                {
-                    release_object( process->token );
-                    process->token = token;
-                }
-            }
+            release_object( process->token );
+            process->token = token;
         }
+    done:
         release_object( process );
     }
 }
