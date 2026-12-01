@@ -1517,17 +1517,17 @@ static BOOL x11drv_surface_swap( struct opengl_drawable *base )
     struct gl_drawable *gl = impl_from_opengl_drawable( base );
     INT64 ust, msc, sbc, target_sbc = 0;
     BOOL composition = base->client->layer != CLIENT_SURFACE_DIRECT, offscreen, ret = TRUE;
-    UINT64 generation = 0;
+    struct x11drv_composition_present present = {0};
 
     TRACE( "drawable %s\n", debugstr_opengl_drawable( base ) );
 
-    if (composition && !client_surface_prepare_present( base->client, prepare_composition_present, &generation ))
+    if (composition && !client_surface_prepare_present( base->client, prepare_composition_present, &present ))
         return FALSE;
 
     if (!(offscreen = InterlockedCompareExchange( &base->client->offscreen, 0, 0 )) ||
         !ctx || !pglXSwapBuffersMscOML)
     {
-        if (generation) ret = glx_swap_buffers_checked( gl->drawable );
+        if (present.generation) ret = glx_swap_buffers_checked( gl->drawable );
         else pglXSwapBuffers( gdi_display, gl->drawable );
     }
     else
@@ -1543,9 +1543,8 @@ static BOOL x11drv_surface_swap( struct opengl_drawable *base )
 
     if (composition)
     {
-        finish_composition_present( impl_from_client_surface( base->client ), generation, ret );
+        ret = finish_composition_present( impl_from_client_surface( base->client ), &present, ret );
         client_surface_end_present( base->client );
-        if (!ret) RtlSetLastWin32Error( ERROR_GEN_FAILURE );
     }
     else client_surface_present( base->client );
     return ret;
@@ -1576,19 +1575,18 @@ static BOOL x11drv_egl_surface_swap( struct opengl_drawable *base )
 {
     struct gl_drawable *gl = impl_from_opengl_drawable( base );
     BOOL composition = base->client->layer != CLIENT_SURFACE_DIRECT, ret;
-    UINT64 generation = 0;
+    struct x11drv_composition_present present = {0};
 
     TRACE( "%s\n", debugstr_opengl_drawable( base ) );
 
-    if (composition && !client_surface_prepare_present( base->client, prepare_composition_present, &generation ))
+    if (composition && !client_surface_prepare_present( base->client, prepare_composition_present, &present ))
         return FALSE;
 
     ret = funcs->p_eglSwapBuffers( egl->display, gl->base.surface );
     if (composition)
     {
-        finish_composition_present( impl_from_client_surface( base->client ), generation, ret );
+        ret = finish_composition_present( impl_from_client_surface( base->client ), &present, ret );
         client_surface_end_present( base->client );
-        if (!ret) RtlSetLastWin32Error( ERROR_GEN_FAILURE );
         return ret;
     }
 
