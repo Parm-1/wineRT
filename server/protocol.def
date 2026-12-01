@@ -319,7 +319,7 @@ struct hardware_msg_data
 {
     lparam_t             info;      /* extra info */
     data_size_t          size;      /* size of hardware message data */
-    int                  __pad;
+    int                  composition; /* composition-selected mouse recipient */
     unsigned int         hw_id;     /* unique id */
     unsigned int         flags;     /* hook flags */
     struct hw_msg_source source;    /* message source */
@@ -4737,4 +4737,32 @@ struct appx_reopen_entry
     obj_handle_t        handle;
 @REPLY
     struct luid         luid;
+@END
+
+
+/* Retain a typed sink independently of the caller's handle. */
+@REQ(dcomp_input_sink_retain)
+    obj_handle_t        handle;
+@REPLY
+    obj_handle_t        retained;
+@END
+
+
+struct dcomp_input_region
+{
+    obj_handle_t        sink;
+    struct rectangle   bounds;
+    unsigned int       scale[2];
+    unsigned int       offset[2];
+};
+
+
+/* Atomically replace one target's committed composition input regions. */
+@REQ(dcomp_input_regions_set)
+    obj_handle_t        handle;
+    user_handle_t       hwnd;
+    unsigned int       topmost;
+    VARARG(regions,bytes);
+@REPLY
+    obj_handle_t        retained;
 @END

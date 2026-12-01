@@ -303,7 +303,7 @@ struct hardware_msg_data
 {
     lparam_t             info;
     data_size_t          size;
-    int                  __pad;
+    int                  composition;
     unsigned int         hw_id;
     unsigned int         flags;
     struct hw_msg_source source;
@@ -6819,6 +6819,46 @@ struct composition_input_sink_query_luid_reply
 };
 
 
+
+struct dcomp_input_sink_retain_request
+{
+    struct request_header __header;
+    obj_handle_t        handle;
+};
+struct dcomp_input_sink_retain_reply
+{
+    struct reply_header __header;
+    obj_handle_t        retained;
+    char __pad_12[4];
+};
+
+
+struct dcomp_input_region
+{
+    obj_handle_t        sink;
+    struct rectangle   bounds;
+    unsigned int       scale[2];
+    unsigned int       offset[2];
+};
+
+
+
+struct dcomp_input_regions_set_request
+{
+    struct request_header __header;
+    obj_handle_t        handle;
+    user_handle_t       hwnd;
+    unsigned int       topmost;
+    /* VARARG(regions,bytes); */
+};
+struct dcomp_input_regions_set_reply
+{
+    struct reply_header __header;
+    obj_handle_t        retained;
+    char __pad_12[4];
+};
+
+
 enum request
 {
     REQ_new_process,
@@ -7157,6 +7197,8 @@ enum request
     REQ_window_destroy_state,
     REQ_composition_input_sink_create,
     REQ_composition_input_sink_query_luid,
+    REQ_dcomp_input_sink_retain,
+    REQ_dcomp_input_regions_set,
     REQ_NB_REQUESTS
 };
 
@@ -7500,6 +7542,8 @@ union generic_request
     struct window_destroy_state_request window_destroy_state_request;
     struct composition_input_sink_create_request composition_input_sink_create_request;
     struct composition_input_sink_query_luid_request composition_input_sink_query_luid_request;
+    struct dcomp_input_sink_retain_request dcomp_input_sink_retain_request;
+    struct dcomp_input_regions_set_request dcomp_input_regions_set_request;
 };
 union generic_reply
 {
@@ -7841,8 +7885,10 @@ union generic_reply
     struct window_destroy_state_reply window_destroy_state_reply;
     struct composition_input_sink_create_reply composition_input_sink_create_reply;
     struct composition_input_sink_query_luid_reply composition_input_sink_query_luid_reply;
+    struct dcomp_input_sink_retain_reply dcomp_input_sink_retain_reply;
+    struct dcomp_input_regions_set_reply dcomp_input_regions_set_reply;
 };
 
-#define SERVER_PROTOCOL_VERSION 1000
+#define SERVER_PROTOCOL_VERSION 1001
 
 #endif /* __WINE_WINE_SERVER_PROTOCOL_H */
