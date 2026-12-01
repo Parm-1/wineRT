@@ -420,4 +420,5 @@
 @ cdecl vkd3d_shader_preprocess(ptr ptr ptr)
 @ cdecl vkd3d_shader_scan(ptr ptr)
 @ cdecl vkd3d_shader_serialize_dxbc(long ptr ptr ptr)
+@ cdecl vkd3d_shader_link_d3d11(ptr ptr ptr)
 @ cdecl vkd3d_shader_serialize_root_signature(ptr ptr ptr)
