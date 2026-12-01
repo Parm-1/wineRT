@@ -1884,4 +1884,3 @@ static struct resource_manager resource_manager =
 };
 
 IActivationFactory *resource_manager_factory = &resource_manager.IActivationFactory_iface;
-
