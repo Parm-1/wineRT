@@ -8214,6 +8214,23 @@ done:
     return status;
 }
 
+BOOL get_gpu_source_count_from_luid( const LUID *luid, UINT *count )
+{
+    struct gpu *gpu;
+    BOOL found = FALSE;
+
+    if (!lock_display_devices( FALSE )) return FALSE;
+    LIST_FOR_EACH_ENTRY( gpu, &gpus, struct gpu, entry )
+    {
+        if (memcmp( &gpu->luid, luid, sizeof(*luid) )) continue;
+        *count = gpu->source_count;
+        found = TRUE;
+        break;
+    }
+    unlock_display_devices();
+    return found;
+}
+
 /* Find the GPU device UUID corresponding to a LUID */
 BOOL get_gpu_uuid_from_luid( const LUID *luid, GUID *uuid )
 {
