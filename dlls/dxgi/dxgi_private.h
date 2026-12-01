@@ -120,6 +120,8 @@ struct dxgi_factory
     struct wined3d *wined3d;
     BOOL extended;
     HWND device_window;
+    struct list adapter_change_registrations;
+    SRWLOCK adapter_change_lock;
 };
 
 HRESULT dxgi_factory_create(REFIID riid, void **factory, BOOL extended);

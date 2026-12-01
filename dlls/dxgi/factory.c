@@ -21,9 +21,32 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(dxgi);
 
+struct dxgi_adapter_change_registration
+{
+    struct list entry;
+    HANDLE source_event;
+    HANDLE event;
+    DWORD cookie;
+};
+
 static inline struct dxgi_factory *impl_from_IWineDXGIFactory(IWineDXGIFactory *iface)
 {
     return CONTAINING_RECORD(iface, struct dxgi_factory, IWineDXGIFactory_iface);
+}
+
+static void dxgi_factory_cleanup_adapter_change_registrations(struct dxgi_factory *factory)
+{
+    struct dxgi_adapter_change_registration *registration, *next;
+
+    AcquireSRWLockExclusive(&factory->adapter_change_lock);
+    LIST_FOR_EACH_ENTRY_SAFE(registration, next, &factory->adapter_change_registrations,
+            struct dxgi_adapter_change_registration, entry)
+    {
+        list_remove(&registration->entry);
+        CloseHandle(registration->event);
+        free(registration);
+    }
+    ReleaseSRWLockExclusive(&factory->adapter_change_lock);
 }
 
 static HRESULT STDMETHODCALLTYPE dxgi_factory_QueryInterface(IWineDXGIFactory *iface, REFIID iid, void **out)
@@ -84,6 +107,7 @@ static ULONG STDMETHODCALLTYPE dxgi_factory_Release(IWineDXGIFactory *iface)
         if (factory->device_window)
             DestroyWindow(factory->device_window);
 
+        dxgi_factory_cleanup_adapter_change_registrations(factory);
         wined3d_decref(factory->wined3d);
         wined3d_private_store_cleanup(&factory->private_store);
         free(factory);
@@ -538,17 +562,98 @@ static HRESULT STDMETHODCALLTYPE dxgi_factory_EnumAdapterByGpuPreference(IWineDX
 static HRESULT STDMETHODCALLTYPE dxgi_factory_RegisterAdaptersChangedEvent(IWineDXGIFactory *iface,
         HANDLE event, DWORD *cookie)
 {
-    FIXME("iface %p, event %p, cookie %p stub!\n", iface, event, cookie);
+    struct dxgi_factory *factory = impl_from_IWineDXGIFactory(iface);
+    struct dxgi_adapter_change_registration *registration, *current;
+    DWORD candidate;
 
-    return E_NOTIMPL;
+    TRACE("iface %p, event %p, cookie %p.\n", iface, event, cookie);
+
+    if (!event || !cookie)
+        return DXGI_ERROR_INVALID_CALL;
+
+    if (!(registration = malloc(sizeof(*registration))))
+        return E_OUTOFMEMORY;
+
+    if (!DuplicateHandle(GetCurrentProcess(), event, GetCurrentProcess(), &registration->event,
+            EVENT_MODIFY_STATE | SYNCHRONIZE, FALSE, 0))
+    {
+        free(registration);
+        return E_OUTOFMEMORY;
+    }
+    registration->source_event = event;
+
+    AcquireSRWLockExclusive(&factory->adapter_change_lock);
+
+    LIST_FOR_EACH_ENTRY(current, &factory->adapter_change_registrations,
+            struct dxgi_adapter_change_registration, entry)
+    {
+        if (current->source_event == event)
+        {
+            ReleaseSRWLockExclusive(&factory->adapter_change_lock);
+            CloseHandle(registration->event);
+            free(registration);
+            return DXGI_ERROR_INVALID_CALL;
+        }
+    }
+
+    for (candidate = 1; candidate; ++candidate)
+    {
+        BOOL available = TRUE;
+
+        LIST_FOR_EACH_ENTRY(current, &factory->adapter_change_registrations,
+                struct dxgi_adapter_change_registration, entry)
+        {
+            if (current->cookie == candidate)
+            {
+                available = FALSE;
+                break;
+            }
+        }
+
+        if (available)
+            break;
+    }
+
+    if (!candidate)
+    {
+        ReleaseSRWLockExclusive(&factory->adapter_change_lock);
+        CloseHandle(registration->event);
+        free(registration);
+        return E_OUTOFMEMORY;
+    }
+
+    registration->cookie = candidate;
+    list_add_tail(&factory->adapter_change_registrations, &registration->entry);
+    ReleaseSRWLockExclusive(&factory->adapter_change_lock);
+
+    *cookie = candidate;
+    return S_OK;
 }
 
 static HRESULT STDMETHODCALLTYPE dxgi_factory_UnregisterAdaptersChangedEvent(IWineDXGIFactory *iface,
         DWORD cookie)
 {
-    FIXME("iface %p, cookie %#lx stub!\n", iface, cookie);
+    struct dxgi_factory *factory = impl_from_IWineDXGIFactory(iface);
+    struct dxgi_adapter_change_registration *registration;
 
-    return E_NOTIMPL;
+    TRACE("iface %p, cookie %#lx.\n", iface, cookie);
+
+    AcquireSRWLockExclusive(&factory->adapter_change_lock);
+    LIST_FOR_EACH_ENTRY(registration, &factory->adapter_change_registrations,
+            struct dxgi_adapter_change_registration, entry)
+    {
+        if (registration->cookie == cookie)
+        {
+            list_remove(&registration->entry);
+            ReleaseSRWLockExclusive(&factory->adapter_change_lock);
+            CloseHandle(registration->event);
+            free(registration);
+            return S_OK;
+        }
+    }
+    ReleaseSRWLockExclusive(&factory->adapter_change_lock);
+
+    return DXGI_ERROR_NOT_FOUND;
 }
 
 static const struct IWineDXGIFactoryVtbl dxgi_factory_vtbl =
@@ -619,6 +724,8 @@ static HRESULT dxgi_factory_init(struct dxgi_factory *factory, BOOL extended)
     dxgi_composition_factory_init(factory);
     factory->refcount = 1;
     wined3d_private_store_init(&factory->private_store);
+    list_init(&factory->adapter_change_registrations);
+    InitializeSRWLock(&factory->adapter_change_lock);
 
     wined3d_mutex_lock();
     factory->wined3d = wined3d_create(0);
