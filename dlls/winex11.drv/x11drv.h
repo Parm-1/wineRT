@@ -375,12 +375,17 @@ struct x11drv_client_surface
     HWND composition_target; /* desired root from the latest client update */
     HWND composition_toplevel;
     Window composition_parent;
-    UINT64 presentation_generation; /* changes when clear or detach invalidates pending swaps */
-    BOOL presentation_pending;
-    BOOL presentation_started;     /* a first swap has been submitted */
+    UINT64 presentation_generation; /* invalidates an in-flight first swap */
+    BOOL presentation_started;     /* the first submitted frame has been placed in the window order */
 
     HDC hdc_src;
     HDC hdc_dst;
+};
+
+struct x11drv_composition_present
+{
+    HWND hwnd;
+    UINT64 generation;
 };
 
 extern struct x11drv_client_surface *impl_from_client_surface( struct client_surface *client );
@@ -688,7 +693,8 @@ struct x11drv_win_data
     Window      whole_window;   /* X window for the complete window */
     Window      client_window;  /* X window for the client area */
     Window      automatic_client_window; /* automatically redirected direct client */
-    struct list composition_surfaces; /* attached or temporarily parked composition surfaces */
+    struct list composition_surfaces; /* published surfaces, including temporarily parked ones */
+    struct list pending_composition_surfaces; /* mapped lowest, waiting for their first swap */
     BOOL        client_order_dirty;    /* native membership or HWND order changed */
     struct window_rects rects;  /* window rects in monitor DPI, relative to parent client area */
     struct host_window *parent; /* the host window parent, frame or embedder, NULL if root_window */
@@ -759,7 +765,8 @@ extern void destroy_client_window( HWND hwnd, Window client_window );
 extern Window create_composition_window( const RECT *rect, const XVisualInfo *visual, Colormap colormap );
 extern void update_composition_window( struct x11drv_client_surface *surface );
 extern BOOL prepare_composition_present( struct client_surface *client, void *arg );
-extern void finish_composition_present( struct x11drv_client_surface *surface, UINT64 generation, BOOL success );
+extern BOOL finish_composition_present( struct x11drv_client_surface *surface,
+                                        const struct x11drv_composition_present *present, BOOL success );
 extern void update_client_surface_geometry( HWND hwnd, struct x11drv_client_surface *surface );
 extern void detach_composition_window( struct x11drv_client_surface *surface );
 extern void set_window_visual( struct x11drv_win_data *data, const XVisualInfo *vis, BOOL use_alpha );
