@@ -2793,6 +2793,10 @@ static bool shader_sm4_init(struct vkd3d_shader_sm4_parser *sm4, struct vsir_pro
             version.type = VKD3D_SHADER_TYPE_COMPUTE;
             break;
 
+        case VKD3D_SM4_LIB:
+            version.type = VKD3D_SHADER_TYPE_LIBRARY;
+            break;
+
         default:
             FIXME("Unrecognised shader type %#x.\n", version_token >> 16);
     }
