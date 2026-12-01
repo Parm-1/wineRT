@@ -155,6 +155,7 @@ struct dcomp_device
 {
     IDCompositionDevice IDCompositionDevice_iface;
     IDCompositionDesktopDevice IDCompositionDesktopDevice_iface;
+    IDCompositionDevice3 IDCompositionDevice3_iface;
 #ifdef __x86_64__
     IUnknown IDCompositionDeviceInternal2_iface;
 #endif
@@ -248,6 +249,7 @@ static UINT64 graph_epoch;
 static UINT64 visit_serial;
 static const IDCompositionDeviceVtbl device_vtbl;
 static const struct dcomp_partner6_vtbl device2_vtbl;
+static const IDCompositionDevice3Vtbl device3_vtbl;
 static HRESULT WINAPI device_QueryInterface(IDCompositionDevice *iface, REFIID iid, void **out);
 #ifdef __x86_64__
 static const struct dcomp_device_internal2_vtbl device_internal2_vtbl;
@@ -381,6 +383,8 @@ static struct dcomp_visual *visual_from_iface(IDCompositionVisual *iface)
 { return CONTAINING_RECORD(iface, struct dcomp_visual, IDCompositionVisual_iface); }
 static struct dcomp_device *device2_from_iface(IDCompositionDesktopDevice *iface)
 { return CONTAINING_RECORD(iface, struct dcomp_device, IDCompositionDesktopDevice_iface); }
+static struct dcomp_device *device3_from_iface(IDCompositionDevice3 *iface)
+{ return CONTAINING_RECORD(iface, struct dcomp_device, IDCompositionDevice3_iface); }
 #ifdef __x86_64__
 static struct dcomp_device *device_internal2_from_iface(IUnknown *iface)
 { return CONTAINING_RECORD(iface, struct dcomp_device, IDCompositionDeviceInternal2_iface); }
@@ -707,6 +711,8 @@ static HRESULT WINAPI device_QueryInterface(IDCompositionDevice *iface, REFIID i
 #endif
             ))
         *out = &device->IDCompositionDesktopDevice_iface;
+    else if (device->version >= 2 && IsEqualGUID(iid, &IID_IDCompositionDevice3))
+        *out = &device->IDCompositionDevice3_iface;
 #ifdef __x86_64__
     else if (device->version >= 2 && IsEqualGUID(iid, &IID_IDCompositionDeviceInternal2))
         *out = &device->IDCompositionDeviceInternal2_iface;
@@ -2521,6 +2527,184 @@ static HRESULT WINAPI device2_CreateSurfaceFactory(IDCompositionDesktopDevice *i
     return hr;
 }
 
+static HRESULT WINAPI device3_QueryInterface(IDCompositionDevice3 *iface, REFIID iid, void **out)
+{
+    return device_QueryInterface(&device3_from_iface(iface)->IDCompositionDevice_iface, iid, out);
+}
+
+static ULONG WINAPI device3_AddRef(IDCompositionDevice3 *iface)
+{
+    return device_AddRef(&device3_from_iface(iface)->IDCompositionDevice_iface);
+}
+
+static ULONG WINAPI device3_Release(IDCompositionDevice3 *iface)
+{
+    return device_Release(&device3_from_iface(iface)->IDCompositionDevice_iface);
+}
+
+static HRESULT WINAPI device3_Commit(IDCompositionDevice3 *iface)
+{
+    return device2_Commit(&device3_from_iface(iface)->IDCompositionDesktopDevice_iface);
+}
+
+static HRESULT WINAPI device3_WaitForCommitCompletion(IDCompositionDevice3 *iface)
+{
+    return device2_WaitForCommitCompletion(&device3_from_iface(iface)->IDCompositionDesktopDevice_iface);
+}
+
+static HRESULT WINAPI device3_GetFrameStatistics(IDCompositionDevice3 *iface,
+        DCOMPOSITION_FRAME_STATISTICS *statistics)
+{
+    return device2_GetFrameStatistics(&device3_from_iface(iface)->IDCompositionDesktopDevice_iface, statistics);
+}
+
+static HRESULT WINAPI device3_CreateVisual(IDCompositionDevice3 *iface, IDCompositionVisual2 **visual)
+{
+    return device2_CreateVisual(&device3_from_iface(iface)->IDCompositionDesktopDevice_iface, visual);
+}
+
+static HRESULT WINAPI device3_CreateSurfaceFactory(IDCompositionDevice3 *iface,
+        IUnknown *rendering_device, IDCompositionSurfaceFactory **surface_factory)
+{
+    return device2_CreateSurfaceFactory(&device3_from_iface(iface)->IDCompositionDesktopDevice_iface,
+            rendering_device, surface_factory);
+}
+
+static HRESULT WINAPI device3_CreateSurface(IDCompositionDevice3 *iface, UINT width, UINT height,
+        DXGI_FORMAT pixel_format, DXGI_ALPHA_MODE alpha_mode, IDCompositionSurface **surface)
+{
+    return device2_CreateSurface(&device3_from_iface(iface)->IDCompositionDesktopDevice_iface,
+            width, height, pixel_format, alpha_mode, surface);
+}
+
+static HRESULT WINAPI device3_CreateVirtualSurface(IDCompositionDevice3 *iface, UINT width, UINT height,
+        DXGI_FORMAT pixel_format, DXGI_ALPHA_MODE alpha_mode, IDCompositionVirtualSurface **surface)
+{
+    return device2_CreateVirtualSurface(&device3_from_iface(iface)->IDCompositionDesktopDevice_iface,
+            width, height, pixel_format, alpha_mode, surface);
+}
+
+static HRESULT WINAPI device3_CreateTranslateTransform(IDCompositionDevice3 *iface,
+        IDCompositionTranslateTransform **transform)
+{
+    return device2_CreateTranslateTransform(&device3_from_iface(iface)->IDCompositionDesktopDevice_iface,
+            transform);
+}
+
+static HRESULT WINAPI device3_CreateScaleTransform(IDCompositionDevice3 *iface,
+        IDCompositionScaleTransform **transform)
+{
+    return device2_CreateScaleTransform(&device3_from_iface(iface)->IDCompositionDesktopDevice_iface,
+            transform);
+}
+
+static HRESULT WINAPI device3_CreateRotateTransform(IDCompositionDevice3 *iface,
+        IDCompositionRotateTransform **transform)
+{
+    return device2_CreateRotateTransform(&device3_from_iface(iface)->IDCompositionDesktopDevice_iface,
+            transform);
+}
+
+static HRESULT WINAPI device3_CreateSkewTransform(IDCompositionDevice3 *iface,
+        IDCompositionSkewTransform **transform)
+{
+    return device2_CreateSkewTransform(&device3_from_iface(iface)->IDCompositionDesktopDevice_iface,
+            transform);
+}
+
+static HRESULT WINAPI device3_CreateMatrixTransform(IDCompositionDevice3 *iface,
+        IDCompositionMatrixTransform **transform)
+{
+    return device2_CreateMatrixTransform(&device3_from_iface(iface)->IDCompositionDesktopDevice_iface,
+            transform);
+}
+
+static HRESULT WINAPI device3_CreateTransformGroup(IDCompositionDevice3 *iface,
+        IDCompositionTransform **transforms, UINT elements, IDCompositionTransform **transform_group)
+{
+    return device2_CreateTransformGroup(&device3_from_iface(iface)->IDCompositionDesktopDevice_iface,
+            transforms, elements, transform_group);
+}
+
+static HRESULT WINAPI device3_CreateTranslateTransform3D(IDCompositionDevice3 *iface,
+        IDCompositionTranslateTransform3D **transform)
+{
+    return device2_CreateTranslateTransform3D(&device3_from_iface(iface)->IDCompositionDesktopDevice_iface,
+            transform);
+}
+
+static HRESULT WINAPI device3_CreateScaleTransform3D(IDCompositionDevice3 *iface,
+        IDCompositionScaleTransform3D **transform)
+{
+    return device2_CreateScaleTransform3D(&device3_from_iface(iface)->IDCompositionDesktopDevice_iface,
+            transform);
+}
+
+static HRESULT WINAPI device3_CreateRotateTransform3D(IDCompositionDevice3 *iface,
+        IDCompositionRotateTransform3D **transform)
+{
+    return device2_CreateRotateTransform3D(&device3_from_iface(iface)->IDCompositionDesktopDevice_iface,
+            transform);
+}
+
+static HRESULT WINAPI device3_CreateMatrixTransform3D(IDCompositionDevice3 *iface,
+        IDCompositionMatrixTransform3D **transform)
+{
+    return device2_CreateMatrixTransform3D(&device3_from_iface(iface)->IDCompositionDesktopDevice_iface,
+            transform);
+}
+
+static HRESULT WINAPI device3_CreateTransform3DGroup(IDCompositionDevice3 *iface,
+        IDCompositionTransform3D **transforms, UINT elements, IDCompositionTransform3D **transform_group)
+{
+    return device2_CreateTransform3DGroup(&device3_from_iface(iface)->IDCompositionDesktopDevice_iface,
+            transforms, elements, transform_group);
+}
+
+static HRESULT WINAPI device3_CreateEffectGroup(IDCompositionDevice3 *iface,
+        IDCompositionEffectGroup **effect_group)
+{
+    return device2_CreateEffectGroup(&device3_from_iface(iface)->IDCompositionDesktopDevice_iface,
+            effect_group);
+}
+
+static HRESULT WINAPI device3_CreateRectangleClip(IDCompositionDevice3 *iface,
+        IDCompositionRectangleClip **clip)
+{
+    return device2_CreateRectangleClip(&device3_from_iface(iface)->IDCompositionDesktopDevice_iface, clip);
+}
+
+static HRESULT WINAPI device3_CreateAnimation(IDCompositionDevice3 *iface,
+        IDCompositionAnimation **animation)
+{
+    return device2_CreateAnimation(&device3_from_iface(iface)->IDCompositionDesktopDevice_iface, animation);
+}
+
+#define DEFINE_DEVICE3_EFFECT_CREATE(name, type) \
+static HRESULT WINAPI device3_##name(IDCompositionDevice3 *iface, type **effect) \
+{ \
+    if (!effect) return E_POINTER; \
+    *effect = NULL; \
+    FIXME("iface %p, effect %p: unsupported IDCompositionDevice3 method " #name ".\n", iface, effect); \
+    return E_NOTIMPL; \
+}
+
+DEFINE_DEVICE3_EFFECT_CREATE(CreateGaussianBlurEffect, IDCompositionGaussianBlurEffect)
+DEFINE_DEVICE3_EFFECT_CREATE(CreateBrightnessEffect, IDCompositionBrightnessEffect)
+DEFINE_DEVICE3_EFFECT_CREATE(CreateColorMatrixEffect, IDCompositionColorMatrixEffect)
+DEFINE_DEVICE3_EFFECT_CREATE(CreateShadowEffect, IDCompositionShadowEffect)
+DEFINE_DEVICE3_EFFECT_CREATE(CreateHueRotationEffect, IDCompositionHueRotationEffect)
+DEFINE_DEVICE3_EFFECT_CREATE(CreateSaturationEffect, IDCompositionSaturationEffect)
+DEFINE_DEVICE3_EFFECT_CREATE(CreateTurbulenceEffect, IDCompositionTurbulenceEffect)
+DEFINE_DEVICE3_EFFECT_CREATE(CreateLinearTransferEffect, IDCompositionLinearTransferEffect)
+DEFINE_DEVICE3_EFFECT_CREATE(CreateTableTransferEffect, IDCompositionTableTransferEffect)
+DEFINE_DEVICE3_EFFECT_CREATE(CreateCompositeEffect, IDCompositionCompositeEffect)
+DEFINE_DEVICE3_EFFECT_CREATE(CreateBlendEffect, IDCompositionBlendEffect)
+DEFINE_DEVICE3_EFFECT_CREATE(CreateArithmeticCompositeEffect, IDCompositionArithmeticCompositeEffect)
+DEFINE_DEVICE3_EFFECT_CREATE(CreateAffineTransform2DEffect, IDCompositionAffineTransform2DEffect)
+
+#undef DEFINE_DEVICE3_EFFECT_CREATE
+
 static HRESULT WINAPI device2_CreateSharedResource(IDCompositionDesktopDevice *iface,
         REFGUID resource_iid, void **resource)
 {
@@ -2656,6 +2840,47 @@ static const struct dcomp_partner6_vtbl device2_vtbl =
     device2_GetProcessedBatch,
 };
 
+static const IDCompositionDevice3Vtbl device3_vtbl =
+{
+    device3_QueryInterface,
+    device3_AddRef,
+    device3_Release,
+    device3_Commit,
+    device3_WaitForCommitCompletion,
+    device3_GetFrameStatistics,
+    device3_CreateVisual,
+    device3_CreateSurfaceFactory,
+    device3_CreateSurface,
+    device3_CreateVirtualSurface,
+    device3_CreateTranslateTransform,
+    device3_CreateScaleTransform,
+    device3_CreateRotateTransform,
+    device3_CreateSkewTransform,
+    device3_CreateMatrixTransform,
+    device3_CreateTransformGroup,
+    device3_CreateTranslateTransform3D,
+    device3_CreateScaleTransform3D,
+    device3_CreateRotateTransform3D,
+    device3_CreateMatrixTransform3D,
+    device3_CreateTransform3DGroup,
+    device3_CreateEffectGroup,
+    device3_CreateRectangleClip,
+    device3_CreateAnimation,
+    device3_CreateGaussianBlurEffect,
+    device3_CreateBrightnessEffect,
+    device3_CreateColorMatrixEffect,
+    device3_CreateShadowEffect,
+    device3_CreateHueRotationEffect,
+    device3_CreateSaturationEffect,
+    device3_CreateTurbulenceEffect,
+    device3_CreateLinearTransferEffect,
+    device3_CreateTableTransferEffect,
+    device3_CreateCompositeEffect,
+    device3_CreateBlendEffect,
+    device3_CreateArithmeticCompositeEffect,
+    device3_CreateAffineTransform2DEffect,
+};
+
 static HRESULT create_device(IUnknown *rendering_device, unsigned int version, REFIID iid, void **out)
 {
     struct dcomp_device *device;
@@ -2667,6 +2892,7 @@ static HRESULT create_device(IUnknown *rendering_device, unsigned int version, R
     if (!IsEqualGUID(iid, &IID_IUnknown) && !IsEqualGUID(iid, &IID_IDCompositionDevice)
             && !(version >= 2 && (IsEqualGUID(iid, &IID_IDCompositionDevice2)
             || IsEqualGUID(iid, &IID_IDCompositionDesktopDevice)
+            || IsEqualGUID(iid, &IID_IDCompositionDevice3)
 #ifdef __x86_64__
             || IsEqualGUID(iid, &IID_IDCompositionDesktopDevicePartner6)
             || IsEqualGUID(iid, &IID_IDCompositionBatchDevice)
@@ -2683,6 +2909,7 @@ static HRESULT create_device(IUnknown *rendering_device, unsigned int version, R
     if (FAILED(hr = acquire_system(&device->system))) goto failed;
     device->IDCompositionDevice_iface.lpVtbl = &device_vtbl;
     device->IDCompositionDesktopDevice_iface.lpVtbl = &device2_vtbl.base;
+    device->IDCompositionDevice3_iface.lpVtbl = &device3_vtbl;
 #ifdef __x86_64__
     device->IDCompositionDeviceInternal2_iface.lpVtbl = &device_internal2_vtbl.base;
 #endif

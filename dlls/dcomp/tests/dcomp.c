@@ -652,9 +652,10 @@ static void test_device2(IDXGIDevice *dxgi_device)
     ID2D1Device *d2d_device = NULL;
     IDCompositionDevice *device = NULL, *empty = NULL;
     IDCompositionDevice2 *device2 = NULL, *empty2 = NULL;
+    IDCompositionDevice3 *device3 = NULL;
     IDCompositionSurfaceFactory *surface_factory = NULL;
     IDCompositionSurface *surface = NULL, *dxgi_surface = NULL;
-    IDCompositionVisual2 *visual = NULL;
+    IDCompositionVisual2 *visual = NULL, *visual3 = NULL;
     ID2D1DeviceContext *context = NULL;
     POINT offset;
     HRESULT hr;
@@ -676,7 +677,16 @@ static void test_device2(IDXGIDevice *dxgi_device)
     if (FAILED(hr) || !device) goto done;
     check_identity(device, &IID_IDCompositionDevice);
     check_identity(device, &IID_IDCompositionDevice2);
+    check_identity(device, &IID_IDCompositionDevice3);
     check_identity(device, &IID_IDCompositionDesktopDevice);
+    hr = IDCompositionDevice_QueryInterface(device, &IID_IDCompositionDevice3, (void **)&device3);
+    ok(hr == S_OK && device3, "Device3 interface returned %#lx, %p.\n", hr, device3);
+    if (device3)
+    {
+        hr = IDCompositionDevice3_CreateVisual(device3, &visual3);
+        ok(hr == S_OK && visual3, "Device3 visual returned %#lx, %p.\n", hr, visual3);
+        if (visual3) check_identity(visual3, &IID_IDCompositionVisual2);
+    }
     hr = IDCompositionDevice_QueryInterface(device, &IID_IDCompositionDevice2, (void **)&device2);
     ok(hr == S_OK && device2, "Device2 interface returned %#lx, %p.\n", hr, device2);
     if (!device2) goto done;
@@ -737,9 +747,11 @@ done:
     if (surface) IDCompositionSurface_Release(surface);
     if (dxgi_surface) IDCompositionSurface_Release(dxgi_surface);
     if (surface_factory) IDCompositionSurfaceFactory_Release(surface_factory);
+    if (visual3) IDCompositionVisual2_Release(visual3);
     if (visual) IDCompositionVisual2_Release(visual);
     if (empty2) IDCompositionDevice2_Release(empty2);
     if (empty) IDCompositionDevice_Release(empty);
+    if (device3) IDCompositionDevice3_Release(device3);
     if (device2) IDCompositionDevice2_Release(device2);
     if (device) IDCompositionDevice_Release(device);
     if (d2d_device) ID2D1Device_Release(d2d_device);
