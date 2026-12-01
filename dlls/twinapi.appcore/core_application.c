@@ -82,6 +82,7 @@ struct event_registration
 struct factory
 {
     IActivationFactory IActivationFactory_iface;
+    ICoreApplication ICoreApplication_iface;
     ICoreApplicationPrivate ICoreApplicationPrivate_iface;
     IPropertySet *properties;
     SRWLOCK event_lock;
@@ -100,6 +101,11 @@ static inline struct factory *impl_from_ICoreApplicationPrivate( ICoreApplicatio
     return CONTAINING_RECORD( iface, struct factory, ICoreApplicationPrivate_iface );
 }
 
+static inline struct factory *impl_from_ICoreApplication( ICoreApplication *iface )
+{
+    return CONTAINING_RECORD( iface, struct factory, ICoreApplication_iface );
+}
+
 static HRESULT WINAPI activation_factory_QueryInterface( IActivationFactory *iface, REFIID iid, void **out )
 {
     struct factory *impl = impl_from_IActivationFactory( iface );
@@ -115,6 +121,8 @@ static HRESULT WINAPI activation_factory_QueryInterface( IActivationFactory *ifa
         *out = &impl->IActivationFactory_iface;
     else if (IsEqualGUID( iid, &IID_ICoreApplicationPrivate ))
         *out = &impl->ICoreApplicationPrivate_iface;
+    else if (IsEqualGUID( iid, &IID_ICoreApplication ))
+        *out = &impl->ICoreApplication_iface;
     else
     {
         FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
@@ -217,6 +225,120 @@ static HRESULT factory_get_property_set( IPropertySet **storage, IPropertySet **
     IPropertySet_AddRef( *value );
     return S_OK;
 }
+
+static HRESULT WINAPI core_application_QueryInterface( ICoreApplication *iface, REFIID iid, void **out )
+{
+    struct factory *impl = impl_from_ICoreApplication( iface );
+    return IActivationFactory_QueryInterface( &impl->IActivationFactory_iface, iid, out );
+}
+
+static ULONG WINAPI core_application_AddRef( ICoreApplication *iface )
+{
+    struct factory *impl = impl_from_ICoreApplication( iface );
+    return IActivationFactory_AddRef( &impl->IActivationFactory_iface );
+}
+
+static ULONG WINAPI core_application_Release( ICoreApplication *iface )
+{
+    struct factory *impl = impl_from_ICoreApplication( iface );
+    return IActivationFactory_Release( &impl->IActivationFactory_iface );
+}
+
+static HRESULT WINAPI core_application_GetIids( ICoreApplication *iface, ULONG *iid_count, IID **iids )
+{
+    struct factory *impl = impl_from_ICoreApplication( iface );
+    return IActivationFactory_GetIids( &impl->IActivationFactory_iface, iid_count, iids );
+}
+
+static HRESULT WINAPI core_application_GetRuntimeClassName( ICoreApplication *iface, HSTRING *class_name )
+{
+    struct factory *impl = impl_from_ICoreApplication( iface );
+    return IActivationFactory_GetRuntimeClassName( &impl->IActivationFactory_iface, class_name );
+}
+
+static HRESULT WINAPI core_application_GetTrustLevel( ICoreApplication *iface, TrustLevel *trust_level )
+{
+    struct factory *impl = impl_from_ICoreApplication( iface );
+    return IActivationFactory_GetTrustLevel( &impl->IActivationFactory_iface, trust_level );
+}
+
+static HRESULT WINAPI core_application_get_Id( ICoreApplication *iface, HSTRING *value )
+{
+    if (!value) return E_POINTER;
+    *value = NULL;
+    return S_OK;
+}
+
+static HRESULT WINAPI core_application_add_event( ICoreApplication *iface,
+                                                  __FIEventHandler_1_Windows__CApplicationModel__CSuspendingEventArgs *handler,
+                                                  EventRegistrationToken *token )
+{
+    if (!token) return E_POINTER;
+    token->value = 0;
+    FIXME( "iface %p, handler %p, token %p stub!\n", iface, handler, token );
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI core_application_add_resuming( ICoreApplication *iface,
+                                                     __FIEventHandler_1_IInspectable *handler,
+                                                     EventRegistrationToken *token )
+{
+    if (!token) return E_POINTER;
+    token->value = 0;
+    FIXME( "iface %p, handler %p, token %p stub!\n", iface, handler, token );
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI core_application_remove_event( ICoreApplication *iface, EventRegistrationToken token )
+{
+    FIXME( "iface %p, token %s stub!\n", iface, wine_dbgstr_longlong( token.value ) );
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI core_application_get_Properties( ICoreApplication *iface, IPropertySet **value )
+{
+    struct factory *impl = impl_from_ICoreApplication( iface );
+    return factory_get_property_set( &impl->properties, value );
+}
+
+static HRESULT WINAPI core_application_GetCurrentView( ICoreApplication *iface, ICoreApplicationView **value )
+{
+    if (!value) return E_POINTER;
+    *value = NULL;
+    return HRESULT_FROM_WIN32( ERROR_NOT_FOUND );
+}
+
+static HRESULT WINAPI core_application_Run( ICoreApplication *iface, IFrameworkViewSource *view_source )
+{
+    FIXME( "iface %p, view_source %p stub!\n", iface, view_source );
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI core_application_RunWithActivationFactories( ICoreApplication *iface,
+                                                                   IGetActivationFactory *callback )
+{
+    FIXME( "iface %p, callback %p stub!\n", iface, callback );
+    return E_NOTIMPL;
+}
+
+static const ICoreApplicationVtbl core_application_vtbl =
+{
+    core_application_QueryInterface,
+    core_application_AddRef,
+    core_application_Release,
+    core_application_GetIids,
+    core_application_GetRuntimeClassName,
+    core_application_GetTrustLevel,
+    core_application_get_Id,
+    core_application_add_event,
+    core_application_remove_event,
+    core_application_add_resuming,
+    core_application_remove_event,
+    core_application_get_Properties,
+    core_application_GetCurrentView,
+    core_application_Run,
+    core_application_RunWithActivationFactories,
+};
 
 static HRESULT WINAPI core_application_private_QueryInterface( ICoreApplicationPrivate *iface, REFIID iid,
                                                                 void **out )
@@ -399,6 +521,7 @@ static const ICoreApplicationPrivateVtbl core_application_private_vtbl =
 static struct factory factory =
 {
     .IActivationFactory_iface = {&activation_factory_vtbl},
+    .ICoreApplication_iface = {&core_application_vtbl},
     .ICoreApplicationPrivate_iface = {&core_application_private_vtbl},
     .event_lock = SRWLOCK_INIT,
     .ref = 1,
