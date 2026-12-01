@@ -39,6 +39,115 @@
 WINE_DEFAULT_DEBUG_CHANNEL(sync);
 WINE_DECLARE_DEBUG_CHANNEL(relay);
 
+#define WNF_PO_MODERN_STANDBY_EXIT_INITIATED 0x41c6013da3bcb875ULL
+
+struct wnf_subscription
+{
+    struct list entry;
+    ULONG64 state_name;
+    ULONG change_stamp;
+    void *callback;
+    void *context;
+    ULONG serialization_group;
+    ULONG unknown;
+};
+
+static RTL_CRITICAL_SECTION wnf_subscription_section;
+static RTL_CRITICAL_SECTION_DEBUG wnf_subscription_debug =
+{
+    0, 0, &wnf_subscription_section,
+    { &wnf_subscription_debug.ProcessLocksList, &wnf_subscription_debug.ProcessLocksList },
+      0, 0, { (DWORD_PTR)(__FILE__ ": wnf_subscription_section") }
+};
+static RTL_CRITICAL_SECTION wnf_subscription_section = { &wnf_subscription_debug, -1, 0, 0, 0, 0 };
+static struct list wnf_subscriptions = LIST_INIT( wnf_subscriptions );
+
+/***********************************************************************
+ *           NtQueryWnfStateData  (NTDLL.@)
+ */
+NTSTATUS WINAPI NtQueryWnfStateData( const ULONG64 *state_name, const GUID *type_id,
+        const void *explicit_scope, ULONG *change_stamp, void *buffer, ULONG *buffer_size )
+{
+    TRACE( "state_name %p/%s, type_id %p, explicit_scope %p, change_stamp %p, "
+           "buffer %p, buffer_size %p/%lu.\n", state_name,
+           state_name ? wine_dbgstr_longlong(*state_name) : "(null)", type_id, explicit_scope,
+           change_stamp, buffer, buffer_size, buffer_size ? *buffer_size : 0 );
+
+    if (!state_name || !change_stamp || !buffer_size) return STATUS_INVALID_PARAMETER;
+
+    /* Wine has no modern-standby state transition to report. Keep this
+     * well-known event quiescent rather than fabricating a notification. */
+    if (*state_name != WNF_PO_MODERN_STANDBY_EXIT_INITIATED || type_id || explicit_scope)
+        return STATUS_OBJECT_NAME_NOT_FOUND;
+
+    *change_stamp = 0;
+    *buffer_size = 0;
+    return STATUS_SUCCESS;
+}
+
+/***********************************************************************
+ *           RtlSubscribeWnfStateChangeNotification  (NTDLL.@)
+ */
+NTSTATUS WINAPI RtlSubscribeWnfStateChangeNotification( void **subscription, ULONG64 state_name,
+        ULONG change_stamp, void *callback, void *context, const GUID *type_id,
+        ULONG serialization_group, ULONG unknown )
+{
+    struct wnf_subscription *entry;
+
+    TRACE( "subscription %p, state_name %s, change_stamp %#lx, callback %p, context %p, "
+           "type_id %p, serialization_group %#lx, unknown %#lx.\n", subscription,
+           wine_dbgstr_longlong(state_name), change_stamp, callback, context, type_id,
+           serialization_group, unknown );
+
+    if (!subscription || !callback) return STATUS_INVALID_PARAMETER;
+    *subscription = NULL;
+    if (state_name != WNF_PO_MODERN_STANDBY_EXIT_INITIATED || type_id)
+        return STATUS_OBJECT_NAME_NOT_FOUND;
+
+    if (!(entry = RtlAllocateHeap( GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*entry) )))
+        return STATUS_NO_MEMORY;
+
+    entry->state_name = state_name;
+    entry->change_stamp = change_stamp;
+    entry->callback = callback;
+    entry->context = context;
+    entry->serialization_group = serialization_group;
+    entry->unknown = unknown;
+
+    RtlEnterCriticalSection( &wnf_subscription_section );
+    list_add_tail( &wnf_subscriptions, &entry->entry );
+    RtlLeaveCriticalSection( &wnf_subscription_section );
+
+    *subscription = entry;
+    return STATUS_SUCCESS;
+}
+
+/***********************************************************************
+ *           RtlUnsubscribeWnfStateChangeNotification  (NTDLL.@)
+ */
+NTSTATUS WINAPI RtlUnsubscribeWnfStateChangeNotification( void *subscription )
+{
+    struct wnf_subscription *entry, *found = NULL;
+
+    TRACE( "subscription %p.\n", subscription );
+
+    if (!subscription) return STATUS_INVALID_PARAMETER;
+
+    RtlEnterCriticalSection( &wnf_subscription_section );
+    LIST_FOR_EACH_ENTRY( entry, &wnf_subscriptions, struct wnf_subscription, entry )
+    {
+        if (entry != subscription) continue;
+        list_remove( &entry->entry );
+        found = entry;
+        break;
+    }
+    RtlLeaveCriticalSection( &wnf_subscription_section );
+
+    if (!found) return STATUS_INVALID_PARAMETER;
+    RtlFreeHeap( GetProcessHeap(), 0, found );
+    return STATUS_SUCCESS;
+}
+
 static const char *debugstr_timeout( const LARGE_INTEGER *timeout )
 {
     if (!timeout) return "(infinite)";
