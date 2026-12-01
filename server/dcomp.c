@@ -15,6 +15,7 @@
 #include "request.h"
 #include "security.h"
 #include "thread.h"
+#include "user.h"
 #include "wine/dcomp_shared.h"
 
 static const WCHAR composition_name[] = {'C','o','m','p','o','s','i','t','i','o','n'};
@@ -30,13 +31,22 @@ struct composition_input_sink
 {
     struct object obj;
     struct luid luid;
+    struct process *process;
     unsigned char records[4 * 0x38];
 };
+
+static void composition_input_sink_destroy( struct object *obj )
+{
+    struct composition_input_sink *sink = (struct composition_input_sink *)obj;
+
+    release_object( sink->process );
+}
 
 static const struct object_ops composition_input_sink_ops =
 {
     .size = sizeof(struct composition_input_sink),
     .type = &composition_type,
+    .destroy = composition_input_sink_destroy,
 };
 
 DECL_HANDLER(composition_input_sink_create)
@@ -50,6 +60,7 @@ DECL_HANDLER(composition_input_sink_create)
     }
     if (!(sink = alloc_object( &composition_input_sink_ops ))) return;
     allocate_luid( &sink->luid );
+    sink->process = (struct process *)grab_object( current->process );
     memcpy( sink->records, get_req_data(), sizeof(sink->records) );
     reply->handle = alloc_handle( current->process, sink, READ_CONTROL | 3, 0 );
     release_object( sink );
@@ -63,6 +74,187 @@ DECL_HANDLER(composition_input_sink_query_luid)
             req->handle, 1, &composition_input_sink_ops ))) return;
     reply->luid = sink->luid;
     release_object( sink );
+}
+
+DECL_HANDLER(dcomp_input_sink_retain)
+{
+    struct composition_input_sink *sink;
+
+    if (!(sink = (struct composition_input_sink *)get_handle_obj( current->process,
+            req->handle, 1, &composition_input_sink_ops ))) return;
+    if (sink->process != current->process)
+    {
+        release_object( sink );
+        set_error( STATUS_ACCESS_DENIED );
+        return;
+    }
+    reply->retained = alloc_handle( current->process, sink, READ_CONTROL | 3, 0 );
+    release_object( sink );
+}
+
+struct dcomp_input_entry
+{
+    struct composition_input_sink *sink;
+    struct rectangle bounds;
+    unsigned int scale[2], offset[2];
+};
+
+struct dcomp_input_target
+{
+    struct object obj;
+    struct list entry;
+    struct process *process;
+    user_handle_t hwnd;
+    unsigned int topmost, count;
+    struct dcomp_input_entry *regions;
+};
+
+static struct list dcomp_input_targets = LIST_INIT(dcomp_input_targets);
+
+static void dcomp_input_entries_free( struct dcomp_input_entry *regions, unsigned int count )
+{
+    unsigned int i;
+
+    for (i = 0; i < count; ++i) if (regions[i].sink) release_object( regions[i].sink );
+    free( regions );
+}
+
+static void dcomp_input_target_destroy( struct object *obj )
+{
+    struct dcomp_input_target *target = (struct dcomp_input_target *)obj;
+
+    list_remove( &target->entry );
+    dcomp_input_entries_free( target->regions, target->count );
+    release_object( target->process );
+}
+
+static const struct object_ops dcomp_input_target_ops =
+{
+    .size = sizeof(struct dcomp_input_target),
+    .type = &no_type,
+    .destroy = dcomp_input_target_destroy,
+};
+
+DECL_HANDLER(dcomp_input_regions_set)
+{
+    const struct dcomp_input_region *wire = get_req_data();
+    struct dcomp_input_entry *regions = NULL;
+    struct dcomp_input_target *target = NULL;
+    struct thread *thread;
+    unsigned int count, i, j;
+
+    if (get_req_data_size() % sizeof(*wire) || req->topmost > 1
+            || get_req_data_size() / sizeof(*wire) > WINE_DCOMP_INPUT_MAX_REGIONS)
+    {
+        set_error( STATUS_INVALID_PARAMETER );
+        return;
+    }
+    count = get_req_data_size() / sizeof(*wire);
+    if (!(thread = get_window_thread( req->hwnd )))
+    {
+        set_error( STATUS_INVALID_HANDLE );
+        return;
+    }
+    if (thread->process != current->process)
+    {
+        release_object( thread );
+        set_error( STATUS_ACCESS_DENIED );
+        return;
+    }
+    release_object( thread );
+    if (req->handle)
+    {
+        if (!(target = (struct dcomp_input_target *)get_handle_obj( current->process,
+                req->handle, 0, &dcomp_input_target_ops ))) return;
+        if (target->process != current->process || target->hwnd != req->hwnd
+                || target->topmost != req->topmost)
+        {
+            set_error( target->process != current->process ? STATUS_ACCESS_DENIED : STATUS_INVALID_PARAMETER );
+            goto done;
+        }
+    }
+    if (count && !(regions = mem_alloc( count * sizeof(*regions) ))) goto done;
+    if (regions) memset( regions, 0, count * sizeof(*regions) );
+    for (i = 0; i < count; ++i)
+    {
+        if (wire[i].bounds.left > wire[i].bounds.right || wire[i].bounds.top > wire[i].bounds.bottom)
+        {
+            set_error( STATUS_INVALID_PARAMETER );
+            goto done;
+        }
+        for (j = 0; j < 2; ++j)
+        {
+            if ((wire[i].scale[j] & 0x7f800000) == 0x7f800000 ||
+                (wire[i].offset[j] & 0x7f800000) == 0x7f800000 ||
+                wire[i].scale[j] > 0x80000000)
+            {
+                set_error( STATUS_INVALID_PARAMETER );
+                goto done;
+            }
+        }
+        if (!(regions[i].sink = (struct composition_input_sink *)get_handle_obj( current->process,
+                wire[i].sink, 1, &composition_input_sink_ops ))) goto done;
+        if (regions[i].sink->process != current->process)
+        {
+            set_error( STATUS_ACCESS_DENIED );
+            goto done;
+        }
+        regions[i].bounds = wire[i].bounds;
+        memcpy( regions[i].scale, wire[i].scale, sizeof(regions[i].scale) );
+        memcpy( regions[i].offset, wire[i].offset, sizeof(regions[i].offset) );
+    }
+    if (!target)
+    {
+        if (!(target = alloc_object( &dcomp_input_target_ops ))) goto done;
+        list_init( &target->entry );
+        target->process = (struct process *)grab_object( current->process );
+        target->hwnd = req->hwnd;
+        target->topmost = req->topmost;
+        target->regions = NULL;
+        target->count = 0;
+        if (!(reply->retained = alloc_handle( current->process, target, STANDARD_RIGHTS_ALL, 0 ))) goto done;
+        if (target->topmost) list_add_head( &dcomp_input_targets, &target->entry );
+        else list_add_tail( &dcomp_input_targets, &target->entry );
+    }
+    else reply->retained = req->handle;
+    dcomp_input_entries_free( target->regions, target->count );
+    target->regions = regions;
+    target->count = count;
+    regions = NULL;
+done:
+    if (regions) dcomp_input_entries_free( regions, count );
+    if (target) release_object( target );
+}
+
+user_handle_t dcomp_input_window_from_point( user_handle_t scope, int x, int y, int *matched )
+{
+    struct dcomp_input_target *target;
+    unsigned int i, type;
+    client_ptr_t hwnd;
+    int cx, cy;
+
+    *matched = 0;
+    if (!scope) return 0;
+    LIST_FOR_EACH_ENTRY(target, &dcomp_input_targets, struct dcomp_input_target, entry)
+    {
+        if (target->hwnd != scope && !is_child_window( target->hwnd, scope )) continue;
+        cx = x;
+        cy = y;
+        if (!dcomp_window_client_point( target->hwnd, &cx, &cy )) continue;
+        for (i = target->count; i; --i)
+        {
+            struct dcomp_input_entry *region = &target->regions[i - 1];
+
+            if (cx < region->bounds.left || cy < region->bounds.top
+                    || cx >= region->bounds.right || cy >= region->bounds.bottom) continue;
+            memcpy( &type, region->sink->records, sizeof(type) );
+            if (type != 2) continue;
+            memcpy( &hwnd, region->sink->records + 8, sizeof(hwnd) );
+            *matched = 1;
+            return dcomp_input_sink_window_valid( hwnd, target->process ) ? hwnd : 0;
+        }
+    }
+    return 0;
 }
 
 struct dcomp_shared_resource;

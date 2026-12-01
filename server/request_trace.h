@@ -3907,6 +3907,29 @@ static void dump_composition_input_sink_query_luid_reply( const struct compositi
     dump_luid( " luid=", &req->luid );
 }
 
+static void dump_dcomp_input_sink_retain_request( const struct dcomp_input_sink_retain_request *req )
+{
+    fprintf( stderr, " handle=%04x", req->handle );
+}
+
+static void dump_dcomp_input_sink_retain_reply( const struct dcomp_input_sink_retain_reply *req )
+{
+    fprintf( stderr, " retained=%04x", req->retained );
+}
+
+static void dump_dcomp_input_regions_set_request( const struct dcomp_input_regions_set_request *req )
+{
+    fprintf( stderr, " handle=%04x", req->handle );
+    fprintf( stderr, ", hwnd=%08x", req->hwnd );
+    fprintf( stderr, ", topmost=%08x", req->topmost );
+    dump_varargs_bytes( ", regions=", cur_size );
+}
+
+static void dump_dcomp_input_regions_set_reply( const struct dcomp_input_regions_set_reply *req )
+{
+    fprintf( stderr, " retained=%04x", req->retained );
+}
+
 typedef void (*dump_func)( const void *req );
 
 static const dump_func req_dumpers[REQ_NB_REQUESTS] =
@@ -4247,6 +4270,8 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_window_destroy_state_request,
     (dump_func)dump_composition_input_sink_create_request,
     (dump_func)dump_composition_input_sink_query_luid_request,
+    (dump_func)dump_dcomp_input_sink_retain_request,
+    (dump_func)dump_dcomp_input_regions_set_request,
 };
 
 static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
@@ -4587,6 +4612,8 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_window_destroy_state_reply,
     (dump_func)dump_composition_input_sink_create_reply,
     (dump_func)dump_composition_input_sink_query_luid_reply,
+    (dump_func)dump_dcomp_input_sink_retain_reply,
+    (dump_func)dump_dcomp_input_regions_set_reply,
 };
 
 static const char * const req_names[REQ_NB_REQUESTS] =
@@ -4927,6 +4954,8 @@ static const char * const req_names[REQ_NB_REQUESTS] =
     "window_destroy_state",
     "composition_input_sink_create",
     "composition_input_sink_query_luid",
+    "dcomp_input_sink_retain",
+    "dcomp_input_regions_set",
 };
 
 static const struct

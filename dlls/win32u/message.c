@@ -2603,7 +2603,7 @@ static WORD pointer_buttons_from_mouse_buttons( WORD mouse_flags )
  * returns TRUE if the contents of 'msg' should be passed to the application
  */
 static BOOL process_mouse_message( MSG *msg, UINT hw_id, ULONG_PTR extra_info, HWND hwnd_filter,
-                                   UINT first, UINT last, BOOL remove )
+                                   UINT first, UINT last, BOOL remove, BOOL composition )
 {
     static MSG clk_msg;
 
@@ -2625,6 +2625,7 @@ static BOOL process_mouse_message( MSG *msg, UINT hw_id, ULONG_PTR extra_info, H
         hittest = HTCLIENT;
         msg->hwnd = info.hwndCapture;
     }
+    else if (composition) hittest = HTCLIENT;
     else
     {
         HWND orig = msg->hwnd;
@@ -2905,7 +2906,8 @@ static BOOL process_hardware_message( MSG *msg, UINT hw_id, const struct hardwar
     else if (is_keyboard_message( msg->message ))
         ret = process_keyboard_message( msg, hw_id, hwnd_filter, first, last, remove );
     else if (is_mouse_message( msg->message ))
-        ret = process_mouse_message( msg, hw_id, msg_data->info, hwnd_filter, first, last, remove );
+        ret = process_mouse_message( msg, hw_id, msg_data->info, hwnd_filter, first, last, remove,
+                msg_data->composition );
     else if (msg->message >= WM_POINTERUPDATE && msg->message <= WM_POINTERLEAVE)
         ret = process_pointer_message( msg, hw_id, msg_data );
     else if (msg->message == WM_WINE_CLIPCURSOR)
