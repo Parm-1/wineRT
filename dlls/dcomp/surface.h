@@ -39,7 +39,7 @@ struct dcomp_rendering_device
 
 struct dcomp_surface_device
 {
-    struct list surfaces;
+    struct list surfaces, atlases;
     struct dcomp_surface *active;
 };
 

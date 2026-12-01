@@ -26,14 +26,39 @@
 #include "d3d11.h"
 #include "d2d1_1.h"
 
+#define ATLAS_MAX_DIMENSION 2048
+/* Both supported formats use four bytes per pixel. Limit each page to 4 MiB. */
+#define ATLAS_MAX_PIXELS (1024 * 1024)
+#define ATLAS_GUTTER 1
+#define ATLAS_PEER_SCAN_LIMIT 16
+
+struct atlas_region
+{
+    struct list entry;
+    struct atlas_page *page;
+    unsigned int x, y, width, height;
+};
+
+struct atlas_page
+{
+    struct list entry, free_regions;
+    ID3D11Device *graphics;
+    ID3D11Texture2D *texture;
+    DXGI_FORMAT format;
+    unsigned int used;
+};
+
 struct surface_update
 {
     struct list entry;
     LONG refs;
     ID3D11Texture2D *texture;
+    ID3D11Texture2D *snapshot;
     ID2D1DeviceContext *context;
+    struct atlas_region *region;
     RECT rect;
-    POINT destination;
+    POINT source, destination;
+    BOOL atlas_compatible;
 };
 
 struct dcomp_surface_frame
@@ -58,7 +83,7 @@ struct dcomp_surface
     DXGI_FORMAT format;
     DXGI_ALPHA_MODE alpha;
     enum { DRAW_IDLE, DRAW_BEGINNING, DRAW_ACTIVE, DRAW_SUSPENDED, DRAW_ENDING } state;
-    BOOL initialized;
+    BOOL initialized, atlas_supported, detaching;
     struct surface_update *drawing;
     struct dcomp_surface_frame *committed;
 };
@@ -105,12 +130,118 @@ static HRESULT update_end_drawing(struct surface_update *update)
     return hr;
 }
 
+static void atlas_page_destroy(struct atlas_page *page)
+{
+    struct atlas_region *region, *next;
+
+    LIST_FOR_EACH_ENTRY_SAFE(region, next, &page->free_regions, struct atlas_region, entry)
+    {
+        list_remove(&region->entry);
+        free(region);
+    }
+    if (page->texture) ID3D11Texture2D_Release(page->texture);
+    ID3D11Device_Release(page->graphics);
+    free(page);
+}
+
+static BOOL atlas_merge_regions(struct atlas_region *region, const struct atlas_region *other)
+{
+    if (region->y == other->y && region->height == other->height
+            && (region->x + region->width == other->x || other->x + other->width == region->x))
+    {
+        region->x = min(region->x, other->x);
+        region->width += other->width;
+        return TRUE;
+    }
+    if (region->x == other->x && region->width == other->width
+            && (region->y + region->height == other->y || other->y + other->height == region->y))
+    {
+        region->y = min(region->y, other->y);
+        region->height += other->height;
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static void atlas_region_release(struct atlas_region *region)
+{
+    struct atlas_page *page = region->page;
+    struct atlas_region *other;
+    BOOL destroy, merged;
+
+    AcquireSRWLockExclusive(&dcomp_graph_lock);
+    /* An exposed texture can hold caller-provided COM references. Drop the
+     * page when its last reservation retires to avoid an idle reference cycle. */
+    if ((destroy = !--page->used)) list_remove(&page->entry);
+    else
+    {
+        do
+        {
+            merged = FALSE;
+            LIST_FOR_EACH_ENTRY(other, &page->free_regions, struct atlas_region, entry)
+            {
+                if (!atlas_merge_regions(region, other)) continue;
+                list_remove(&other->entry);
+                free(other);
+                merged = TRUE;
+                break;
+            }
+        } while (merged);
+    }
+    list_add_head(&page->free_regions, &region->entry);
+    ReleaseSRWLockExclusive(&dcomp_graph_lock);
+    if (destroy) atlas_page_destroy(page);
+}
+
 static void update_release(struct surface_update *update)
 {
     if (!update || InterlockedDecrement(&update->refs)) return;
     update_end_drawing(update);
-    if (update->texture) ID3D11Texture2D_Release(update->texture);
+    if (update->region) atlas_region_release(update->region);
+    else if (update->texture) ID3D11Texture2D_Release(update->texture);
+    if (update->snapshot) ID3D11Texture2D_Release(update->snapshot);
     free(update);
+}
+
+static BOOL surface_has_detachable_update(const struct dcomp_surface *surface)
+{
+    const struct surface_update *update;
+
+    LIST_FOR_EACH_ENTRY(update, &surface->updates, const struct surface_update, entry)
+        if (update->refs == 1 && update->region && update->snapshot) return TRUE;
+    return FALSE;
+}
+
+static struct atlas_region *surface_detach_one_update(struct dcomp_surface *surface)
+{
+    struct surface_update *update;
+    struct atlas_region *region;
+
+    LIST_FOR_EACH_ENTRY(update, &surface->updates, struct surface_update, entry)
+    {
+        if (update->refs != 1 || !update->region || !update->snapshot) continue;
+        region = update->region;
+        update->region = NULL;
+        update->texture = update->snapshot;
+        update->snapshot = NULL;
+        update->source = (POINT){0, 0};
+        return region;
+    }
+    return NULL;
+}
+
+static void surface_detach_pending_updates(struct dcomp_surface *surface)
+{
+    struct atlas_region *region;
+
+    for (;;)
+    {
+        AcquireSRWLockExclusive(&dcomp_graph_lock);
+        region = surface_detach_one_update(surface);
+        ReleaseSRWLockExclusive(&dcomp_graph_lock);
+        if (!region) return;
+        atlas_region_release(region);
+    }
 }
 
 static void frame_release(struct dcomp_surface_frame *frame)
@@ -126,9 +257,10 @@ ULONG dcomp_surface_addref(struct dcomp_surface *surface)
     return InterlockedIncrement(&surface->refs);
 }
 
-ULONG dcomp_surface_release(struct dcomp_surface *surface)
+static ULONG dcomp_surface_release_impl(struct dcomp_surface *surface, BOOL allow_detach)
 {
     struct surface_update *update, *next;
+    BOOL detach = FALSE;
     ULONG refs;
 
     /* Removal and the final decrement share the capture lock, so a capture
@@ -139,7 +271,23 @@ ULONG dcomp_surface_release(struct dcomp_surface *surface)
         list_remove(&surface->entry);
         if (surface->device->active == surface) surface->device->active = NULL;
     }
+    else if (allow_detach && refs == 1 && !surface->detaching && surface_has_detachable_update(surface))
+    {
+        /* A shared draw texture may hold this surface in its private data.
+         * Keep the surface alive while its uncaptured updates leave the page. */
+        surface->detaching = TRUE;
+        InterlockedIncrement(&surface->refs);
+        detach = TRUE;
+    }
     ReleaseSRWLockExclusive(&dcomp_graph_lock);
+    if (detach)
+    {
+        surface_detach_pending_updates(surface);
+        AcquireSRWLockExclusive(&dcomp_graph_lock);
+        surface->detaching = FALSE;
+        ReleaseSRWLockExclusive(&dcomp_graph_lock);
+        return dcomp_surface_release_impl(surface, FALSE);
+    }
     if (refs) return refs;
     LIST_FOR_EACH_ENTRY_SAFE(update, next, &surface->updates, struct surface_update, entry)
         update_release(update);
@@ -152,6 +300,11 @@ ULONG dcomp_surface_release(struct dcomp_surface *surface)
     IDCompositionDevice_Release(surface->owner);
     free(surface);
     return 0;
+}
+
+ULONG dcomp_surface_release(struct dcomp_surface *surface)
+{
+    return dcomp_surface_release_impl(surface, FALSE);
 }
 
 static HRESULT WINAPI surface_QueryInterface(IDCompositionSurface *iface, REFIID iid, void **out)
@@ -172,7 +325,7 @@ static ULONG WINAPI surface_AddRef(IDCompositionSurface *iface)
 
 static ULONG WINAPI surface_Release(IDCompositionSurface *iface)
 {
-    return dcomp_surface_release(impl_from_IDCompositionSurface(iface));
+    return dcomp_surface_release_impl(impl_from_IDCompositionSurface(iface), TRUE);
 }
 
 static HRESULT create_texture(struct dcomp_surface *surface, unsigned int width,
@@ -187,6 +340,173 @@ static HRESULT create_texture(struct dcomp_surface *surface, unsigned int width,
     desc.Usage = D3D11_USAGE_DEFAULT;
     desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
     return ID3D11Device_CreateTexture2D(surface->graphics, &desc, NULL, out);
+}
+
+/* Split an unused rectangle into the reservation and two disjoint remainders.
+ * Allocate both remainders before changing the page's free list. */
+static struct atlas_region *atlas_take_region(struct atlas_region *region, unsigned int width, unsigned int height)
+{
+    struct atlas_region *right = NULL, *bottom = NULL;
+    struct atlas_page *page = region->page;
+
+    if (region->width > width && !(right = malloc(sizeof(*right)))) return NULL;
+    if (region->height > height && !(bottom = malloc(sizeof(*bottom))))
+    {
+        free(right);
+        return NULL;
+    }
+    if (right)
+    {
+        *right = (struct atlas_region){.page = page, .x = region->x + width, .y = region->y,
+                .width = region->width - width, .height = height};
+        list_add_tail(&page->free_regions, &right->entry);
+    }
+    if (bottom)
+    {
+        *bottom = (struct atlas_region){.page = page, .x = region->x, .y = region->y + height,
+                .width = region->width, .height = region->height - height};
+        list_add_tail(&page->free_regions, &bottom->entry);
+    }
+    list_remove(&region->entry);
+    region->width = width;
+    region->height = height;
+    ++page->used;
+    return region;
+}
+
+static BOOL atlas_page_matches(const struct atlas_page *page, const struct dcomp_surface *surface)
+{
+    return page->graphics == surface->graphics && page->format == surface->format;
+}
+
+/* Caller holds dcomp_graph_lock. A queued draw that would fit beside the
+ * new draw indicates a batch that could share a page. Existing draws keep
+ * their original textures and reservations. */
+static BOOL atlas_has_pending_peer(const struct dcomp_surface *surface, unsigned int width, unsigned int height,
+        unsigned int page_width, unsigned int page_height)
+{
+    unsigned int remaining = ATLAS_PEER_SCAN_LIMIT, peer_width, peer_height;
+    const struct dcomp_surface *peer;
+    const struct surface_update *update;
+
+    LIST_FOR_EACH_ENTRY_REV(peer, &surface->device->surfaces, struct dcomp_surface, entry)
+    {
+        if (!remaining) return FALSE;
+        --remaining;
+        if (peer->graphics != surface->graphics || peer->format != surface->format) continue;
+
+        LIST_FOR_EACH_ENTRY_REV(update, &peer->updates, struct surface_update, entry)
+        {
+            if (!remaining) return FALSE;
+            --remaining;
+            if (!update->atlas_compatible) continue;
+            peer_width = update->rect.right - update->rect.left + 2 * ATLAS_GUTTER;
+            peer_height = update->rect.bottom - update->rect.top + 2 * ATLAS_GUTTER;
+            if ((peer_width <= page_width - width && peer_height <= height)
+                    || (peer_width <= page_width && peer_height <= page_height - height)) return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+static struct atlas_region *atlas_reserve(struct dcomp_surface *surface, unsigned int width, unsigned int height)
+{
+    struct dcomp_surface_device *device = surface->device;
+    unsigned int page_width = 1, page_height = 1;
+    struct atlas_region *region, *reserved;
+    struct atlas_page *page;
+    BOOL has_peer;
+
+    if (width > ATLAS_MAX_DIMENSION - 2 * ATLAS_GUTTER || height > ATLAS_MAX_DIMENSION - 2 * ATLAS_GUTTER)
+        return NULL;
+    width += 2 * ATLAS_GUTTER;
+    height += 2 * ATLAS_GUTTER;
+    while (page_width < width) page_width *= 2;
+    while (page_height < height) page_height *= 2;
+    /* Round up to fit the update and double one axis to leave room for a peer. */
+    if (page_width <= page_height) page_width *= 2;
+    else page_height *= 2;
+    if (page_width > ATLAS_MAX_DIMENSION || page_height > ATLAS_MAX_DIMENSION
+            || page_width * page_height > ATLAS_MAX_PIXELS) return NULL;
+    AcquireSRWLockExclusive(&dcomp_graph_lock);
+    LIST_FOR_EACH_ENTRY(page, &device->atlases, struct atlas_page, entry)
+    {
+        if (!atlas_page_matches(page, surface)) continue;
+        LIST_FOR_EACH_ENTRY(region, &page->free_regions, struct atlas_region, entry)
+        {
+            if (region->width < width || region->height < height) continue;
+            reserved = atlas_take_region(region, width, height);
+            ReleaseSRWLockExclusive(&dcomp_graph_lock);
+            return reserved;
+        }
+    }
+    has_peer = atlas_has_pending_peer(surface, width, height, page_width, page_height);
+    ReleaseSRWLockExclusive(&dcomp_graph_lock);
+    if (!has_peer) return NULL;
+
+    if (!(page = calloc(1, sizeof(*page)))) return NULL;
+    if (!(region = calloc(1, sizeof(*region))))
+    {
+        free(page);
+        return NULL;
+    }
+    page->format = surface->format;
+    page->graphics = surface->graphics;
+    ID3D11Device_AddRef(page->graphics);
+    region->page = page;
+    region->width = page_width;
+    region->height = page_height;
+    list_init(&page->free_regions);
+    list_add_head(&page->free_regions, &region->entry);
+    if (FAILED(create_texture(surface, page_width, page_height, &page->texture))
+            || !(reserved = atlas_take_region(region, width, height)))
+    {
+        atlas_page_destroy(page);
+        return NULL;
+    }
+    AcquireSRWLockExclusive(&dcomp_graph_lock);
+    list_add_tail(&device->atlases, &page->entry);
+    ReleaseSRWLockExclusive(&dcomp_graph_lock);
+    return reserved;
+}
+
+static HRESULT create_update_texture(struct dcomp_surface *surface, struct surface_update *update, REFIID iid)
+{
+    unsigned int width = update->rect.right - update->rect.left;
+    unsigned int height = update->rect.bottom - update->rect.top;
+    struct atlas_region *region;
+
+    /* Texture callers draw only within the returned update rectangle. Keep
+     * a dedicated target for Direct2D operations that cover the entire target. */
+    update->atlas_compatible = surface->atlas_supported
+            && (IsEqualGUID(iid, &IID_IDXGISurface) || IsEqualGUID(iid, &IID_ID3D11Texture2D));
+    if (update->atlas_compatible && (region = atlas_reserve(surface, width, height)))
+    {
+        /* A queued update and every captured reference keep the region reserved. */
+        update->region = region;
+        update->texture = region->page->texture;
+        update->source = (POINT){region->x + ATLAS_GUTTER, region->y + ATLAS_GUTTER};
+        return S_OK;
+    }
+    return create_texture(surface, width, height, &update->texture);
+}
+
+static HRESULT snapshot_atlas_update(struct dcomp_surface *surface, struct surface_update *update)
+{
+    const unsigned int width = update->rect.right - update->rect.left;
+    const unsigned int height = update->rect.bottom - update->rect.top;
+    D3D11_BOX source = {update->source.x, update->source.y, 0,
+            update->source.x + width, update->source.y + height, 1};
+    ID3D11DeviceContext *context;
+    HRESULT hr;
+
+    if (!update->region) return S_OK;
+    if (FAILED(hr = create_texture(surface, width, height, &update->snapshot))) return hr;
+    ID3D11Device_GetImmediateContext(surface->graphics, &context);
+    ID3D11DeviceContext_CopySubresourceRegion(context, (ID3D11Resource *)update->snapshot, 0,
+            0, 0, 0, (ID3D11Resource *)update->texture, 0, &source);
+    ID3D11DeviceContext_Release(context);
+    return S_OK;
 }
 
 static HRESULT create_drawing_context(struct dcomp_surface *surface, struct surface_update *update, void **out)
@@ -254,7 +574,7 @@ static HRESULT WINAPI surface_BeginDraw(IDCompositionSurface *iface, const RECT 
     {
         update->refs = 1;
         update->rect = rect;
-        if (SUCCEEDED(hr = create_texture(surface, rect.right - rect.left, rect.bottom - rect.top, &update->texture)))
+        if (SUCCEEDED(hr = create_update_texture(surface, update, iid)))
         {
             if (IsEqualGUID(iid, &IID_ID2D1DeviceContext)) hr = create_drawing_context(surface, update, out);
             else hr = ID3D11Texture2D_QueryInterface(update->texture, iid, out);
@@ -265,6 +585,7 @@ static HRESULT WINAPI surface_BeginDraw(IDCompositionSurface *iface, const RECT 
     {
         surface->drawing = update;
         surface->state = DRAW_ACTIVE;
+        *offset = update->source;
     }
     else
     {
@@ -297,7 +618,7 @@ static HRESULT WINAPI surface_EndDraw(IDCompositionSurface *iface)
 
     /* D2D submits its batch and reports deferred errors here. Its callbacks
      * must see a reserved draw, not a published update or an unlocked owner. */
-    hr = update_end_drawing(update);
+    if (SUCCEEDED(hr = update_end_drawing(update))) hr = snapshot_atlas_update(surface, update);
     AcquireSRWLockExclusive(&dcomp_graph_lock);
     if (surface->device->active == surface) surface->device->active = NULL;
     surface->drawing = NULL;
@@ -396,6 +717,7 @@ static const IDCompositionSurfaceVtbl surface_vtbl =
 void dcomp_surfaces_init(struct dcomp_surface_device *device)
 {
     list_init(&device->surfaces);
+    list_init(&device->atlases);
     device->active = NULL;
 }
 
@@ -437,6 +759,7 @@ HRESULT dcomp_surface_create(IDCompositionDevice *owner, struct dcomp_rendering_
     surface->width = width; surface->height = height;
     surface->format = format;
     surface->alpha = alpha;
+    surface->atlas_supported = level >= D3D_FEATURE_LEVEL_10_0;
     list_init(&surface->updates);
     AcquireSRWLockExclusive(&dcomp_graph_lock);
     list_add_tail(&state->surfaces, &surface->entry);
@@ -527,7 +850,9 @@ static HRESULT prepare_surface(struct dcomp_surface_capture *capture)
     for (i = 0; i < capture->update_count; ++i)
     {
         update = capture->updates[i];
-        box = (D3D11_BOX){0, 0, 0, update->rect.right - update->rect.left, update->rect.bottom - update->rect.top, 1};
+        box = (D3D11_BOX){update->source.x, update->source.y, 0,
+                update->source.x + update->rect.right - update->rect.left,
+                update->source.y + update->rect.bottom - update->rect.top, 1};
         if (update->texture)
             ID3D11DeviceContext_CopySubresourceRegion(context, (ID3D11Resource *)frame->texture, 0,
                     update->rect.left, update->rect.top, 0, (ID3D11Resource *)update->texture, 0, &box);
