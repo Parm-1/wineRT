@@ -25,6 +25,7 @@ struct uri
 {
     IUriRuntimeClass IUriRuntimeClass_iface;
     IUriRuntimeClassWithAbsoluteCanonicalUri IUriRuntimeClassWithAbsoluteCanonicalUri_iface;
+    IStringable IStringable_iface;
     IUri *uri;
     LONG ref;
 };
@@ -52,6 +53,14 @@ static HRESULT STDMETHODCALLTYPE uri_QueryInterface(IUriRuntimeClass *iface, REF
 
         IUriRuntimeClass_AddRef(iface);
         *out = &impl->IUriRuntimeClassWithAbsoluteCanonicalUri_iface;
+        return S_OK;
+    }
+    if (IsEqualGUID(iid, &IID_IStringable))
+    {
+        struct uri *impl = impl_from_IUriRuntimeClass(iface);
+
+        IUriRuntimeClass_AddRef(iface);
+        *out = &impl->IStringable_iface;
         return S_OK;
     }
 
@@ -321,6 +330,26 @@ static const struct IUriRuntimeClassVtbl uri_vtbl =
 };
 
 DEFINE_IINSPECTABLE(uri_canonical, IUriRuntimeClassWithAbsoluteCanonicalUri, struct uri, IUriRuntimeClass_iface)
+DEFINE_IINSPECTABLE(uri_stringable, IStringable, struct uri, IUriRuntimeClass_iface)
+
+static HRESULT WINAPI uri_stringable_ToString(IStringable *iface, HSTRING *value)
+{
+    struct uri *impl = impl_from_IStringable(iface);
+
+    if (!value) return E_POINTER;
+    return uri_AbsoluteUri(&impl->IUriRuntimeClass_iface, value);
+}
+
+static const IStringableVtbl uri_stringable_vtbl =
+{
+    uri_stringable_QueryInterface,
+    uri_stringable_AddRef,
+    uri_stringable_Release,
+    uri_stringable_GetIids,
+    uri_stringable_GetRuntimeClassName,
+    uri_stringable_GetTrustLevel,
+    uri_stringable_ToString,
+};
 
 static BOOL uri_ascii_hex(unsigned char c)
 {
@@ -540,6 +569,7 @@ static HRESULT STDMETHODCALLTYPE uri_factory_CreateUri(IUriRuntimeClassFactory *
 
     uri_impl->IUriRuntimeClass_iface.lpVtbl = &uri_vtbl;
     uri_impl->IUriRuntimeClassWithAbsoluteCanonicalUri_iface.lpVtbl = &uri_canonical_vtbl;
+    uri_impl->IStringable_iface.lpVtbl = &uri_stringable_vtbl;
     uri_impl->uri = uri;
     uri_impl->ref = 1;
 
