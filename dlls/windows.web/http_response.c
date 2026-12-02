@@ -1,4 +1,4 @@
-/* WinRT response and buffered content from a completed HTTP transaction.
+/* WinRT HTTP responses and buffered content.
  * SPDX-License-Identifier: LGPL-2.1-or-later
  */
 
@@ -15,7 +15,8 @@ struct buffered_content
     IClosable IClosable_iface;
     LONG ref, closed;
     IHttpContentHeaderCollection *headers;
-    UINT32 length;
+    IAgileReference *source;
+    UINT32 offset, length;
     BYTE bytes[];
 };
 
@@ -50,7 +51,8 @@ static ULONG WINAPI content_Release( IHttpContent *iface )
 
     if (!ref)
     {
-        IHttpContentHeaderCollection_Release( impl->headers );
+        if (impl->source) IAgileReference_Release( impl->source );
+        if (impl->headers) IHttpContentHeaderCollection_Release( impl->headers );
         free( impl );
     }
     return ref;
@@ -76,9 +78,9 @@ static HRESULT WINAPI content_GetIids( IHttpContent *iface, ULONG *size, IID **o
 
 static HRESULT WINAPI content_GetRuntimeClassName( IHttpContent *iface, HSTRING *out )
 {
-    static const WCHAR name[] = L"Windows.Web.Http.HttpBufferContent";
     if (!out) return E_POINTER;
-    return WindowsCreateString( name, ARRAY_SIZE(name) - 1, out );
+    return WindowsCreateString( RuntimeClass_Windows_Web_Http_HttpBufferContent,
+                                ARRAY_SIZE(RuntimeClass_Windows_Web_Http_HttpBufferContent) - 1, out );
 }
 
 static HRESULT WINAPI content_GetTrustLevel( IHttpContent *iface, TrustLevel *out )
@@ -149,6 +151,51 @@ static HRESULT make_buffer( const BYTE *data, UINT32 length, IBuffer **out )
     return hr;
 }
 
+static HRESULT source_bytes( struct buffered_content *impl, IBuffer *source, IBufferByteAccess **access,
+                             BYTE **bytes )
+{
+    UINT32 capacity;
+    HRESULT hr;
+
+    *access = NULL;
+    *bytes = NULL;
+    if (!impl->length) return S_OK;
+    if (FAILED(hr = IBuffer_get_Capacity( source, &capacity ))) return hr;
+    if (impl->offset > capacity || impl->length > capacity - impl->offset) return E_INVALIDARG;
+    if (FAILED(hr = IBuffer_QueryInterface( source, &IID_IBufferByteAccess, (void **)access ))) return hr;
+    if (FAILED(hr = IBufferByteAccess_Buffer( *access, bytes ))) return hr;
+    if (!*bytes) return E_UNEXPECTED;
+    *bytes += impl->offset;
+    return S_OK;
+}
+
+static HRESULT content_read_buffer( struct buffered_content *impl, IBuffer **out )
+{
+    IBufferByteAccess *access = NULL;
+    IBuffer *source;
+    UINT32 length;
+    BYTE *bytes;
+    HRESULT hr;
+
+    if (!impl->source) return make_buffer( impl->bytes, impl->length, out );
+    *out = NULL;
+    if (FAILED(hr = IAgileReference_Resolve( impl->source, &IID_IBuffer, (void **)&source ))) return hr;
+    if (SUCCEEDED(hr = IBuffer_get_Length( source, &length )))
+    {
+        /* The range is fixed at construction, even if the source Length changes. */
+        if (!impl->offset && length == impl->length)
+        {
+            *out = source;
+            return S_OK;
+        }
+        if (SUCCEEDED(hr = source_bytes( impl, source, &access, &bytes )))
+            hr = make_buffer( bytes, impl->length, out );
+    }
+    if (access) IBufferByteAccess_Release( access );
+    IBuffer_Release( source );
+    return hr;
+}
+
 static HRESULT WINAPI content_ReadAsBufferAsync( IHttpContent *iface, IAsyncOperationWithProgress_IBuffer_UINT64 **out )
 {
     struct buffered_content *impl = content_from_iface( iface );
@@ -158,7 +205,7 @@ static HRESULT WINAPI content_ReadAsBufferAsync( IHttpContent *iface, IAsyncOper
     if (!out) return E_POINTER;
     *out = NULL;
     if (content_closed( impl )) return RO_E_CLOSED;
-    if (SUCCEEDED(hr = make_buffer( impl->bytes, impl->length, &buffer )))
+    if (SUCCEEDED(hr = content_read_buffer( impl, &buffer )))
     {
         hr = http_async_buffer( buffer, out );
         IBuffer_Release( buffer );
@@ -226,9 +273,8 @@ static UINT content_charset( IHttpContentHeaderCollection *headers )
     return cp;
 }
 
-static HRESULT decode_content( struct buffered_content *impl, HSTRING *out )
+static HRESULT decode_content( struct buffered_content *impl, const BYTE *data, HSTRING *out )
 {
-    const BYTE *data = impl->bytes;
     UINT32 len = impl->length, count, i;
     UINT cp = content_charset( impl->headers );
     HSTRING_BUFFER buffer;
@@ -238,6 +284,7 @@ static HRESULT decode_content( struct buffered_content *impl, HSTRING *out )
 
     *out = NULL;
     if (!len) return S_OK;
+    if (len > INT_MAX) return E_OUTOFMEMORY;
     if (len >= 3 && data[0] == 0xef && data[1] == 0xbb && data[2] == 0xbf) data += 3, len -= 3, cp = CP_UTF8;
     else if (len >= 2 && data[0] == 0xff && data[1] == 0xfe) data += 2, len -= 2, cp = 1200;
     else if (len >= 2 && data[0] == 0xfe && data[1] == 0xff) data += 2, len -= 2, cp = 1201;
@@ -271,13 +318,24 @@ static HRESULT decode_content( struct buffered_content *impl, HSTRING *out )
 static HRESULT WINAPI content_ReadAsStringAsync( IHttpContent *iface, IAsyncOperationWithProgress_HSTRING_UINT64 **out )
 {
     struct buffered_content *impl = content_from_iface( iface );
+    IBufferByteAccess *access = NULL;
+    IBuffer *source;
+    BYTE *bytes;
     HSTRING value;
     HRESULT hr;
 
     if (!out) return E_POINTER;
     *out = NULL;
     if (content_closed( impl )) return RO_E_CLOSED;
-    if (SUCCEEDED(hr = decode_content( impl, &value )))
+    if (!impl->source) hr = decode_content( impl, impl->bytes, &value );
+    else if (SUCCEEDED(hr = IAgileReference_Resolve( impl->source, &IID_IBuffer, (void **)&source )))
+    {
+        if (SUCCEEDED(hr = source_bytes( impl, source, &access, &bytes )))
+            hr = decode_content( impl, bytes, &value );
+        if (access) IBufferByteAccess_Release( access );
+        IBuffer_Release( source );
+    }
+    if (SUCCEEDED(hr))
     {
         hr = http_async_string( value, out );
         WindowsDeleteString( value );
@@ -316,6 +374,133 @@ static const IHttpContentVtbl content_vtbl =
     content_GetTrustLevel, content_get_Headers, content_BufferAllAsync, content_ReadAsBufferAsync,
     content_ReadAsInputStreamAsync, content_ReadAsStringAsync, content_TryComputeLength, content_WriteToStreamAsync,
 };
+
+static struct buffered_content *content_alloc( UINT32 size )
+{
+    struct buffered_content *impl;
+
+    if (!(impl = calloc( 1, sizeof(*impl) + size ))) return NULL;
+    impl->IHttpContent_iface.lpVtbl = &content_vtbl;
+    impl->IClosable_iface.lpVtbl = &content_close_vtbl;
+    impl->ref = 1;
+    return impl;
+}
+
+struct buffer_content_factory
+{
+    IActivationFactory IActivationFactory_iface;
+    IHttpBufferContentFactory IHttpBufferContentFactory_iface;
+    LONG ref;
+};
+
+static struct buffer_content_factory *factory_from_activation( IActivationFactory *iface )
+{
+    return CONTAINING_RECORD( iface, struct buffer_content_factory, IActivationFactory_iface );
+}
+
+static HRESULT WINAPI factory_QueryInterface( IActivationFactory *iface, REFIID iid, void **out )
+{
+    struct buffer_content_factory *impl = factory_from_activation( iface );
+
+    if (!out) return E_POINTER;
+    *out = NULL;
+    if (IsEqualIID( iid, &IID_IUnknown ) || IsEqualIID( iid, &IID_IInspectable ) ||
+        IsEqualIID( iid, &IID_IActivationFactory ) || IsEqualIID( iid, &IID_IAgileObject )) *out = iface;
+    else if (IsEqualIID( iid, &IID_IHttpBufferContentFactory )) *out = &impl->IHttpBufferContentFactory_iface;
+    else return E_NOINTERFACE;
+    IActivationFactory_AddRef( iface );
+    return S_OK;
+}
+
+static ULONG WINAPI factory_AddRef( IActivationFactory *iface )
+{
+    return InterlockedIncrement( &factory_from_activation( iface )->ref );
+}
+
+static ULONG WINAPI factory_Release( IActivationFactory *iface )
+{
+    return InterlockedDecrement( &factory_from_activation( iface )->ref );
+}
+
+static HRESULT WINAPI factory_GetIids( IActivationFactory *iface, ULONG *count, IID **iids )
+{
+    static const IID *const types[] = {&IID_IActivationFactory, &IID_IHttpBufferContentFactory};
+    return copy_iids( types, ARRAY_SIZE(types), count, iids );
+}
+
+static HRESULT WINAPI factory_GetRuntimeClassName( IActivationFactory *iface, HSTRING *out )
+{
+    if (!out) return E_POINTER;
+    return WindowsCreateString( RuntimeClass_Windows_Web_Http_HttpBufferContent,
+                                ARRAY_SIZE(RuntimeClass_Windows_Web_Http_HttpBufferContent) - 1, out );
+}
+
+static HRESULT WINAPI factory_GetTrustLevel( IActivationFactory *iface, TrustLevel *out )
+{
+    if (!out) return E_POINTER;
+    *out = BaseTrust;
+    return S_OK;
+}
+
+static HRESULT WINAPI factory_ActivateInstance( IActivationFactory *iface, IInspectable **out )
+{
+    if (!out) return E_POINTER;
+    *out = NULL;
+    return E_NOTIMPL;
+}
+
+DEFINE_IINSPECTABLE_( buffered_factory, IHttpBufferContentFactory, struct buffer_content_factory,
+                      factory_from_buffered, IHttpBufferContentFactory_iface, &impl->IActivationFactory_iface )
+
+static HRESULT create_buffer_content( IBuffer *source, BOOL whole, UINT32 offset, UINT32 count, IHttpContent **out )
+{
+    struct buffered_content *impl;
+    UINT32 length;
+    HRESULT hr;
+
+    if (!out) return E_POINTER;
+    *out = NULL;
+    if (!source) return E_INVALIDARG;
+    if (FAILED(hr = IBuffer_get_Length( source, &length ))) return hr;
+    if (whole) count = length;
+    if (offset > length || count > length - offset) return E_INVALIDARG;
+    if (!(impl = content_alloc( 0 ))) return E_OUTOFMEMORY;
+    impl->offset = offset;
+    impl->length = count;
+    if (SUCCEEDED(hr = http_content_headers_create( &impl->headers )))
+        hr = RoGetAgileReference( AGILEREFERENCE_DEFAULT, &IID_IBuffer, (IUnknown *)source, &impl->source );
+    if (SUCCEEDED(hr)) *out = &impl->IHttpContent_iface;
+    else IHttpContent_Release( &impl->IHttpContent_iface );
+    return hr;
+}
+
+static HRESULT WINAPI buffered_factory_CreateFromBuffer( IHttpBufferContentFactory *iface, IBuffer *source,
+                                                         IHttpContent **out )
+{
+    return create_buffer_content( source, TRUE, 0, 0, out );
+}
+
+static HRESULT WINAPI buffered_factory_CreateFromBufferWithOffset( IHttpBufferContentFactory *iface, IBuffer *source,
+                                                                   UINT32 offset, UINT32 count, IHttpContent **out )
+{
+    return create_buffer_content( source, FALSE, offset, count, out );
+}
+
+static const IActivationFactoryVtbl factory_vtbl =
+{
+    factory_QueryInterface, factory_AddRef, factory_Release, factory_GetIids, factory_GetRuntimeClassName,
+    factory_GetTrustLevel, factory_ActivateInstance,
+};
+
+static const IHttpBufferContentFactoryVtbl buffered_factory_vtbl =
+{
+    buffered_factory_QueryInterface, buffered_factory_AddRef, buffered_factory_Release, buffered_factory_GetIids,
+    buffered_factory_GetRuntimeClassName, buffered_factory_GetTrustLevel, buffered_factory_CreateFromBuffer,
+    buffered_factory_CreateFromBufferWithOffset,
+};
+
+static struct buffer_content_factory buffer_factory = {{&factory_vtbl}, {&buffered_factory_vtbl}, 1};
+IActivationFactory *http_buffer_content_factory = &buffer_factory.IActivationFactory_iface;
 
 struct http_response
 {
@@ -634,15 +819,11 @@ HRESULT http_response_create( const struct http_wire_response *wire, IAgileRefer
 
     if (wire->reason && FAILED(hr = WindowsCreateString( wire->reason, wcslen( wire->reason ), &impl->reason ))) goto done;
     if (FAILED(hr = http_response_headers_create( wire->headers, wire->decompressed, &impl->headers, &headers ))) goto done;
-    if (!(content = malloc( sizeof(*content) + wire->body_size )))
+    if (!(content = content_alloc( wire->body_size )))
     {
         hr = E_OUTOFMEMORY;
         goto done;
     }
-    content->IHttpContent_iface.lpVtbl = &content_vtbl;
-    content->IClosable_iface.lpVtbl = &content_close_vtbl;
-    content->ref = 1;
-    content->closed = FALSE;
     content->headers = headers;
     headers = NULL;
     content->length = wire->body_size;

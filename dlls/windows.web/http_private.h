@@ -16,6 +16,7 @@
 #include "windows.web.http.h"
 
 extern IActivationFactory *http_base_protocol_filter_factory;
+extern IActivationFactory *http_buffer_content_factory;
 extern IActivationFactory *http_client_factory;
 extern IActivationFactory *http_method_factory;
 extern IActivationFactory *http_request_message_factory;
@@ -24,6 +25,7 @@ HRESULT http_base_protocol_filter_create( IHttpBaseProtocolFilter **out );
 HRESULT http_cache_control_create( IHttpCacheControl **out );
 HRESULT http_method_create( HSTRING method, IHttpMethod **out );
 HRESULT http_request_headers_create( IHttpRequestHeaderCollection **out );
+HRESULT http_content_headers_create( IHttpContentHeaderCollection **out );
 HRESULT http_header_value_create( HSTRING text, IHttpNameValueHeaderValue **out );
 HSTRING http_header_value_text( IHttpNameValueHeaderValue *value );
 HRESULT http_media_type_parse( HSTRING text, IHttpMediaTypeHeaderValue **out );
