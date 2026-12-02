@@ -2805,10 +2805,53 @@ static HRESULT WINAPI fontfallback1_MapCharacters(IDWriteFontFallback1 *iface, I
     DWRITE_FONT_AXIS_VALUE const *axis_values, UINT32 values_count, UINT32 *mapped_length, FLOAT *scale,
     IDWriteFontFace5 **ret_fontface)
 {
-    FIXME("%p, %p, %u, %u, %p, %s, %p, %u, %p, %p, %p.\n", iface, source, position, length, basecollection,
+    DWRITE_FONT_STRETCH stretch = DWRITE_FONT_STRETCH_NORMAL;
+    DWRITE_FONT_WEIGHT weight = DWRITE_FONT_WEIGHT_NORMAL;
+    DWRITE_FONT_STYLE style = DWRITE_FONT_STYLE_NORMAL;
+    IDWriteFontFace5 *fontface5 = NULL;
+    IDWriteFontResource *resource = NULL;
+    IDWriteFontFace *fontface = NULL;
+    IDWriteFont *font = NULL;
+    HRESULT hr;
+
+    TRACE("%p, %p, %u, %u, %p, %s, %p, %u, %p, %p, %p.\n", iface, source, position, length, basecollection,
             debugstr_w(basefamily), axis_values, values_count, mapped_length, scale, ret_fontface);
 
-    return E_NOTIMPL;
+    *mapped_length = 0;
+    *scale = 1.0f;
+    *ret_fontface = NULL;
+
+    if (values_count && !axis_values)
+        return E_INVALIDARG;
+
+    /* The legacy fallback matcher can rank weight, width, and style only.
+     * Forward the complete list to font resource face creation below. */
+    font_axis_values_to_style(axis_values, values_count, &weight, &stretch, &style);
+    hr = fontfallback_MapCharacters(iface, source, position, length, basecollection, basefamily,
+            weight, style, stretch, mapped_length, &font, scale);
+    if (FAILED(hr) || !font)
+        goto done;
+
+    hr = IDWriteFont_CreateFontFace(font, &fontface);
+    if (SUCCEEDED(hr))
+        hr = IDWriteFontFace_QueryInterface(fontface, &IID_IDWriteFontFace5, (void **)&fontface5);
+    if (SUCCEEDED(hr))
+        hr = IDWriteFontFace5_GetFontResource(fontface5, &resource);
+    if (SUCCEEDED(hr))
+        hr = IDWriteFontResource_CreateFontFace(resource, IDWriteFont_GetSimulations(font),
+                axis_values, values_count, ret_fontface);
+
+done:
+    if (resource)
+        IDWriteFontResource_Release(resource);
+    if (fontface5)
+        IDWriteFontFace5_Release(fontface5);
+    if (fontface)
+        IDWriteFontFace_Release(fontface);
+    if (font)
+        IDWriteFont_Release(font);
+
+    return hr;
 }
 
 static const IDWriteFontFallback1Vtbl fontfallbackvtbl =
