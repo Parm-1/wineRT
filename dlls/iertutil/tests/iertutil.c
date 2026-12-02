@@ -372,8 +372,90 @@ static void test_IUriRuntimeClass(void)
 }
 
 
+static void test_canonical_uri(void)
+{
+    static const WCHAR class_name[] = L"Windows.Foundation.Uri";
+    static const struct
+    {
+        const WCHAR *input, *canonical;
+    }
+    tests[] =
+    {
+        {L"https://example.test/a?x=a b&y=%2F#part", L"https://example.test/a?x=a%20b&y=%2F#part"},
+        {L"https://example.test/caf\u00e9?q=\U0001f3b5", L"https://example.test/caf%C3%A9?q=%F0%9F%8E%B5"},
+        {L"https://b\u00fc" L"cher.example/caf\u00e9", L"https://xn--bcher-kva.example/caf%C3%A9"},
+    };
+    IUriRuntimeClassWithAbsoluteCanonicalUri *canonical, *again;
+    IUriRuntimeClassFactory *factory = NULL;
+    IUriRuntimeClass *uri = NULL;
+    IUnknown *identity, *other;
+    HSTRING name, input, value;
+    unsigned int i;
+    HRESULT hr;
+
+    hr = RoInitialize(RO_INIT_MULTITHREADED);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = WindowsCreateString(class_name, ARRAY_SIZE(class_name) - 1, &name);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = RoGetActivationFactory(name, &IID_IUriRuntimeClassFactory, (void **)&factory);
+    WindowsDeleteString(name);
+    ok(hr == S_OK || broken(hr == REGDB_E_CLASSNOTREG), "Got unexpected hr %#lx.\n", hr);
+    if (FAILED(hr)) goto done;
+
+    for (i = 0; i < ARRAY_SIZE(tests); ++i)
+    {
+        winetest_push_context("Case %u", i);
+        hr = WindowsCreateString(tests[i].input, wcslen(tests[i].input), &input);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        hr = IUriRuntimeClassFactory_CreateUri(factory, input, &uri);
+        WindowsDeleteString(input);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        if (FAILED(hr)) goto next;
+        hr = IUriRuntimeClass_QueryInterface(uri, &IID_IUriRuntimeClassWithAbsoluteCanonicalUri,
+                (void **)&canonical);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        if (FAILED(hr))
+        {
+            IUriRuntimeClass_Release(uri);
+            goto next;
+        }
+        identity = other = NULL;
+        hr = IUriRuntimeClass_QueryInterface(uri, &IID_IUnknown, (void **)&identity);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        hr = IUriRuntimeClassWithAbsoluteCanonicalUri_QueryInterface(canonical, &IID_IUnknown, (void **)&other);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        ok(identity == other, "Got identities %p and %p.\n", identity, other);
+        if (other) IUnknown_Release(other);
+        if (identity) IUnknown_Release(identity);
+        again = NULL;
+        hr = IUriRuntimeClassWithAbsoluteCanonicalUri_QueryInterface(canonical,
+                &IID_IUriRuntimeClassWithAbsoluteCanonicalUri, (void **)&again);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        ok(canonical == again, "Got interfaces %p and %p.\n", canonical, again);
+        if (again) IUriRuntimeClassWithAbsoluteCanonicalUri_Release(again);
+        IUriRuntimeClass_Release(uri);
+
+        hr = IUriRuntimeClassWithAbsoluteCanonicalUri_get_AbsoluteCanonicalUri(canonical, &value);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        if (SUCCEEDED(hr))
+        {
+            const WCHAR *buffer = WindowsGetStringRawBuffer(value, NULL);
+
+            ok(!wcscmp(buffer, tests[i].canonical), "Got canonical URI %s.\n", wine_dbgstr_w(buffer));
+            WindowsDeleteString(value);
+        }
+        IUriRuntimeClassWithAbsoluteCanonicalUri_Release(canonical);
+    next:
+        winetest_pop_context();
+    }
+    IUriRuntimeClassFactory_Release(factory);
+done:
+    RoUninitialize();
+}
+
 START_TEST(iertutil)
 {
     test_IUriRuntimeClassFactory();
     test_IUriRuntimeClass();
+    test_canonical_uri();
 }
