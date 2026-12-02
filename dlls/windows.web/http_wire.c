@@ -95,7 +95,8 @@ static HRESULT query_string( HINTERNET request, DWORD query, WCHAR **out )
     *out = NULL;
     if (WinHttpQueryHeaders( request, query, NULL, NULL, &length, NULL )) return E_UNEXPECTED;
     err = GetLastError();
-    if (err == ERROR_WINHTTP_HEADER_NOT_FOUND && query == WINHTTP_QUERY_STATUS_TEXT) return S_OK;
+    if (err == ERROR_WINHTTP_HEADER_NOT_FOUND &&
+        (query == WINHTTP_QUERY_STATUS_TEXT || query == WINHTTP_QUERY_CONTENT_ENCODING)) return S_OK;
     if (err != ERROR_INSUFFICIENT_BUFFER || length < sizeof(WCHAR) || length % sizeof(WCHAR))
         return HRESULT_FROM_WIN32(err);
     if (!(buf = malloc( length ))) return E_OUTOFMEMORY;
@@ -147,7 +148,7 @@ HRESULT http_wire_send( HINTERNET session, const struct http_wire_request *input
     struct http_wire_wait wait = {0};
     HINTERNET connection = NULL, request = NULL;
     URL_COMPONENTS parts = {0};
-    WCHAR *host = NULL, *path = NULL;
+    WCHAR *host = NULL, *path = NULL, *encoding = NULL;
     DWORD disable, size, amount, reserve = 0;
     DWORD_PTR context = (DWORD_PTR)&wait;
     BOOL callback_bound = FALSE;
@@ -165,7 +166,7 @@ HRESULT http_wire_send( HINTERNET session, const struct http_wire_request *input
     CHECK_WINHTTP( wait.ready = CreateEventW( NULL, FALSE, FALSE, NULL ) );
     CHECK_WINHTTP( wait.closed = CreateEventW( NULL, TRUE, FALSE, NULL ) );
     CHECK_WINHTTP( connection = WinHttpConnect( session, host, parts.nPort, 0 ) );
-    CHECK_WINHTTP( request = WinHttpOpenRequest( connection, input->method, path, NULL, NULL, NULL,
+    CHECK_WINHTTP( request = WinHttpOpenRequest( connection, input->method, path, options->version, NULL, NULL,
             parts.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0 ) );
     CHECK_WINHTTP( WinHttpSetTimeouts( request, options->timeout, options->timeout, options->timeout, options->timeout ) );
     if (WinHttpSetStatusCallback( request, wire_callback,
@@ -200,6 +201,8 @@ HRESULT http_wire_send( HINTERNET session, const struct http_wire_request *input
     if (FAILED(hr = query_string( request, WINHTTP_QUERY_STATUS_TEXT, &response->reason )) ||
         FAILED(hr = query_string( request, WINHTTP_QUERY_VERSION, &response->version )) ||
         FAILED(hr = query_string( request, WINHTTP_QUERY_RAW_HEADERS_CRLF, &response->headers ))) goto done;
+    if (options->decompression && FAILED(hr = query_string( request, WINHTTP_QUERY_CONTENT_ENCODING, &encoding )))
+        goto done;
 
     for (;;)
     {
@@ -235,6 +238,8 @@ HRESULT http_wire_send( HINTERNET session, const struct http_wire_request *input
         if (!wait.length) break;
         response->body_size += wait.length;
     }
+    if (response->body_size && encoding && (!wcsicmp( encoding, L"gzip" ) || !wcsicmp( encoding, L"deflate" )))
+        response->decompressed = TRUE;
     hr = S_OK;
 
 done:
@@ -249,6 +254,7 @@ done:
     if (wait.ready) CloseHandle( wait.ready );
     free( path );
     free( host );
+    free( encoding );
     if (FAILED(hr)) http_wire_response_clear( response );
     return hr;
 }

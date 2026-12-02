@@ -9,6 +9,7 @@
  * version 2.1 of the License, or (at your option) any later version.
  */
 
+#define WIDL_using_Windows_Storage_Streams
 #include "private.h"
 #include "http_private.h"
 
@@ -53,9 +54,14 @@ struct header_entry
     HSTRING value;
 };
 
+enum header_kind { request_headers, response_headers, content_headers };
+
 struct http_request_headers
 {
     IHttpRequestHeaderCollection IHttpRequestHeaderCollection_iface;
+    IHttpResponseHeaderCollection IHttpResponseHeaderCollection_iface;
+    IHttpContentHeaderCollection IHttpContentHeaderCollection_iface;
+    enum header_kind kind;
     IIterable_IKeyValuePair_HSTRING_HSTRING IIterable_IKeyValuePair_HSTRING_HSTRING_iface;
     IMap_HSTRING_HSTRING IMap_HSTRING_HSTRING_iface;
     IMapView_HSTRING_HSTRING IMapView_HSTRING_HSTRING_iface;
@@ -93,11 +99,13 @@ static inline struct http_request_headers *impl_from_IHttpRequestHeaderCollectio
     return CONTAINING_RECORD( iface, struct http_request_headers, IHttpRequestHeaderCollection_iface );
 }
 
-static HRESULT headers_get_class_name( HSTRING *class_name )
+static HRESULT headers_get_class_name( const struct http_request_headers *impl, HSTRING *class_name )
 {
+    const WCHAR *name = impl->kind == response_headers ? RuntimeClass_Windows_Web_Http_Headers_HttpResponseHeaderCollection :
+                        impl->kind == content_headers ? RuntimeClass_Windows_Web_Http_Headers_HttpContentHeaderCollection :
+                        RuntimeClass_Windows_Web_Http_Headers_HttpRequestHeaderCollection;
     if (!class_name) return E_POINTER;
-    return WindowsCreateString( RuntimeClass_Windows_Web_Http_Headers_HttpRequestHeaderCollection,
-            wcslen( RuntimeClass_Windows_Web_Http_Headers_HttpRequestHeaderCollection ), class_name );
+    return WindowsCreateString( name, wcslen( name ), class_name );
 }
 
 static HRESULT WINAPI headers_QueryInterface( IHttpRequestHeaderCollection *iface, REFIID iid, void **out )
@@ -106,9 +114,17 @@ static HRESULT WINAPI headers_QueryInterface( IHttpRequestHeaderCollection *ifac
 
     TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
     if (!out) return E_POINTER;
-    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
-        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IHttpRequestHeaderCollection ))
-        *out = &impl->IHttpRequestHeaderCollection_iface;
+    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ))
+    {
+        if (impl->kind == response_headers) *out = &impl->IHttpResponseHeaderCollection_iface;
+        else if (impl->kind == content_headers) *out = &impl->IHttpContentHeaderCollection_iface;
+        else *out = iface;
+    }
+    else if (impl->kind == request_headers && IsEqualGUID( iid, &IID_IHttpRequestHeaderCollection )) *out = iface;
+    else if (impl->kind == response_headers && IsEqualGUID( iid, &IID_IHttpResponseHeaderCollection ))
+        *out = &impl->IHttpResponseHeaderCollection_iface;
+    else if (impl->kind == content_headers && IsEqualGUID( iid, &IID_IHttpContentHeaderCollection ))
+        *out = &impl->IHttpContentHeaderCollection_iface;
     else if (IsEqualGUID( iid, &IID_IIterable_IKeyValuePair_HSTRING_HSTRING ))
         *out = &impl->IIterable_IKeyValuePair_HSTRING_HSTRING_iface;
     else if (IsEqualGUID( iid, &IID_IMap_HSTRING_HSTRING ))
@@ -174,6 +190,7 @@ static ULONG WINAPI headers_Release( IHttpRequestHeaderCollection *iface )
 
 static HRESULT WINAPI headers_GetIids( IHttpRequestHeaderCollection *iface, ULONG *iid_count, IID **iids )
 {
+    struct http_request_headers *impl = impl_from_IHttpRequestHeaderCollection( iface );
     static const IID supported_iids[] =
     {
         {0xaf40329b, 0xb544, 0x469b, {0x86,0xb9,0xac,0x3d,0x46,0x6f,0xea,0x36}},
@@ -188,13 +205,15 @@ static HRESULT WINAPI headers_GetIids( IHttpRequestHeaderCollection *iface, ULON
     *iids = NULL;
     if (!(*iids = CoTaskMemAlloc( sizeof(supported_iids) ))) return E_OUTOFMEMORY;
     memcpy( *iids, supported_iids, sizeof(supported_iids) );
+    if (impl->kind == response_headers) **iids = IID_IHttpResponseHeaderCollection;
+    if (impl->kind == content_headers) **iids = IID_IHttpContentHeaderCollection;
     *iid_count = ARRAY_SIZE( supported_iids );
     return S_OK;
 }
 
 static HRESULT WINAPI headers_GetRuntimeClassName( IHttpRequestHeaderCollection *iface, HSTRING *class_name )
 {
-    return headers_get_class_name( class_name );
+    return headers_get_class_name( impl_from_IHttpRequestHeaderCollection( iface ), class_name );
 }
 
 static HRESULT WINAPI headers_GetTrustLevel( IHttpRequestHeaderCollection *iface, TrustLevel *trust_level )
@@ -412,7 +431,7 @@ static const IHttpRequestHeaderCollectionVtbl headers_vtbl =
     static HRESULT WINAPI prefix##_GetIids( type *iface, ULONG *count, IID **iids ) \
     { return headers_GetIids( &impl_from_##type( iface )->IHttpRequestHeaderCollection_iface, count, iids ); } \
     static HRESULT WINAPI prefix##_GetRuntimeClassName( type *iface, HSTRING *name ) \
-    { return headers_get_class_name( name ); } \
+    { return headers_get_class_name( impl_from_##type( iface ), name ); } \
     static HRESULT WINAPI prefix##_GetTrustLevel( type *iface, TrustLevel *level ) \
     { if (!level) return E_POINTER; *level = BaseTrust; return S_OK; }
 
@@ -1187,7 +1206,7 @@ DEFINE_HEADERS_TEAROFF( headers_stringable, IStringable, IStringable_iface )
 
 static HRESULT WINAPI headers_stringable_ToString( IStringable *iface, HSTRING *value )
 {
-    return headers_get_class_name( value );
+    return headers_get_class_name( impl_from_IStringable( iface ), value );
 }
 
 static const IStringableVtbl headers_stringable_vtbl =
@@ -1197,14 +1216,94 @@ static const IStringableVtbl headers_stringable_vtbl =
     headers_stringable_GetTrustLevel, headers_stringable_ToString,
 };
 
-HRESULT http_request_headers_create( IHttpRequestHeaderCollection **value )
+DEFINE_HEADERS_TEAROFF( response_header, IHttpResponseHeaderCollection, IHttpResponseHeaderCollection_iface )
+DEFINE_HEADERS_TEAROFF( content_header, IHttpContentHeaderCollection, IHttpContentHeaderCollection_iface )
+
+#define DEFINE_HEADER_ACCESS(prefix, type) \
+    static HRESULT WINAPI prefix##_Append( type *iface, HSTRING name, HSTRING value ) \
+    { return set_entry( impl_from_##type( iface ), name, value, NULL ); } \
+    static HRESULT WINAPI prefix##_TryAppendWithoutValidation( type *iface, HSTRING name, HSTRING value, boolean *out ) \
+    { return headers_TryAppendWithoutValidation( &impl_from_##type( iface )->IHttpRequestHeaderCollection_iface, name, value, out ); }
+
+DEFINE_HEADER_ACCESS( response_header, IHttpResponseHeaderCollection )
+DEFINE_HEADER_ACCESS( content_header, IHttpContentHeaderCollection )
+
+#define UNSUPPORTED_HEADER_GET(prefix, type, name, value_type) \
+    static HRESULT WINAPI prefix##_get_##name( type *iface, value_type **out ) \
+    { if (!out) return E_POINTER; *out = NULL; return E_NOTIMPL; }
+#define UNSUPPORTED_HEADER_PUT(prefix, type, name, value_type) \
+    static HRESULT WINAPI prefix##_put_##name( type *iface, value_type *value ) { return E_NOTIMPL; }
+#define UNSUPPORTED_RESPONSE_GET(name, value) UNSUPPORTED_HEADER_GET( response_header, IHttpResponseHeaderCollection, name, value )
+#define UNSUPPORTED_RESPONSE_PUT(name, value) UNSUPPORTED_HEADER_PUT( response_header, IHttpResponseHeaderCollection, name, value )
+#define UNSUPPORTED_CONTENT_GET(name, value) UNSUPPORTED_HEADER_GET( content_header, IHttpContentHeaderCollection, name, value )
+#define UNSUPPORTED_CONTENT_PUT(name, value) UNSUPPORTED_HEADER_PUT( content_header, IHttpContentHeaderCollection, name, value )
+
+UNSUPPORTED_RESPONSE_GET( Age, IInspectable )
+UNSUPPORTED_RESPONSE_PUT( Age, IInspectable )
+UNSUPPORTED_RESPONSE_GET( Allow, IInspectable )
+UNSUPPORTED_RESPONSE_GET( CacheControl, IInspectable )
+UNSUPPORTED_RESPONSE_GET( Connection, IInspectable )
+UNSUPPORTED_RESPONSE_GET( Date, IInspectable )
+UNSUPPORTED_RESPONSE_PUT( Date, IInspectable )
+UNSUPPORTED_RESPONSE_GET( Location, IUriRuntimeClass )
+UNSUPPORTED_RESPONSE_PUT( Location, IUriRuntimeClass )
+UNSUPPORTED_RESPONSE_GET( ProxyAuthenticate, IInspectable )
+UNSUPPORTED_RESPONSE_GET( RetryAfter, IInspectable )
+UNSUPPORTED_RESPONSE_PUT( RetryAfter, IInspectable )
+UNSUPPORTED_RESPONSE_GET( TransferEncoding, IInspectable )
+UNSUPPORTED_RESPONSE_GET( WwwAuthenticate, IInspectable )
+UNSUPPORTED_CONTENT_GET( ContentDisposition, IInspectable )
+UNSUPPORTED_CONTENT_PUT( ContentDisposition, IInspectable )
+UNSUPPORTED_CONTENT_GET( ContentEncoding, IInspectable )
+UNSUPPORTED_CONTENT_GET( ContentLanguage, IInspectable )
+UNSUPPORTED_CONTENT_GET( ContentLength, IReference_UINT64 )
+UNSUPPORTED_CONTENT_PUT( ContentLength, IReference_UINT64 )
+UNSUPPORTED_CONTENT_GET( ContentLocation, IUriRuntimeClass )
+UNSUPPORTED_CONTENT_PUT( ContentLocation, IUriRuntimeClass )
+UNSUPPORTED_CONTENT_GET( ContentMD5, IBuffer )
+UNSUPPORTED_CONTENT_PUT( ContentMD5, IBuffer )
+UNSUPPORTED_CONTENT_GET( ContentRange, IInspectable )
+UNSUPPORTED_CONTENT_PUT( ContentRange, IInspectable )
+UNSUPPORTED_CONTENT_GET( ContentType, IInspectable )
+UNSUPPORTED_CONTENT_PUT( ContentType, IInspectable )
+UNSUPPORTED_CONTENT_GET( Expires, IInspectable )
+UNSUPPORTED_CONTENT_PUT( Expires, IInspectable )
+UNSUPPORTED_CONTENT_GET( LastModified, IInspectable )
+UNSUPPORTED_CONTENT_PUT( LastModified, IInspectable )
+
+static const IHttpResponseHeaderCollectionVtbl response_header_vtbl =
+{
+    response_header_QueryInterface, response_header_AddRef, response_header_Release,
+    response_header_GetIids, response_header_GetRuntimeClassName, response_header_GetTrustLevel,
+    response_header_get_Age, response_header_put_Age, response_header_get_Allow, response_header_get_CacheControl,
+    response_header_get_Connection, response_header_get_Date, response_header_put_Date, response_header_get_Location,
+    response_header_put_Location, response_header_get_ProxyAuthenticate, response_header_get_RetryAfter,
+    response_header_put_RetryAfter, response_header_get_TransferEncoding, response_header_get_WwwAuthenticate,
+    response_header_Append, response_header_TryAppendWithoutValidation,
+};
+
+static const IHttpContentHeaderCollectionVtbl content_header_vtbl =
+{
+    content_header_QueryInterface, content_header_AddRef, content_header_Release,
+    content_header_GetIids, content_header_GetRuntimeClassName, content_header_GetTrustLevel,
+    content_header_get_ContentDisposition, content_header_put_ContentDisposition, content_header_get_ContentEncoding,
+    content_header_get_ContentLanguage, content_header_get_ContentLength, content_header_put_ContentLength,
+    content_header_get_ContentLocation, content_header_put_ContentLocation, content_header_get_ContentMD5,
+    content_header_put_ContentMD5, content_header_get_ContentRange, content_header_put_ContentRange,
+    content_header_get_ContentType, content_header_put_ContentType, content_header_get_Expires,
+    content_header_put_Expires, content_header_get_LastModified, content_header_put_LastModified,
+    content_header_Append, content_header_TryAppendWithoutValidation,
+};
+
+static struct http_request_headers *headers_create( enum header_kind kind )
 {
     struct http_request_headers *impl;
 
-    if (!value) return E_POINTER;
-    *value = NULL;
-    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
+    if (!(impl = calloc( 1, sizeof(*impl) ))) return NULL;
+    impl->kind = kind;
     impl->IHttpRequestHeaderCollection_iface.lpVtbl = &headers_vtbl;
+    impl->IHttpResponseHeaderCollection_iface.lpVtbl = &response_header_vtbl;
+    impl->IHttpContentHeaderCollection_iface.lpVtbl = &content_header_vtbl;
     impl->IIterable_IKeyValuePair_HSTRING_HSTRING_iface.lpVtbl = &headers_iterable_vtbl;
     impl->IMap_HSTRING_HSTRING_iface.lpVtbl = &headers_map_vtbl;
     impl->IMapView_HSTRING_HSTRING_iface.lpVtbl = &headers_view_vtbl;
@@ -1214,6 +1313,83 @@ HRESULT http_request_headers_create( IHttpRequestHeaderCollection **value )
     impl->cache_IStringable_iface.lpVtbl = &cache_stringable_vtbl;
     impl->lock = (SRWLOCK)SRWLOCK_INIT;
     impl->ref = 1;
+    return impl;
+}
+
+HRESULT http_request_headers_create( IHttpRequestHeaderCollection **value )
+{
+    struct http_request_headers *impl;
+
+    if (!value) return E_POINTER;
+    *value = NULL;
+    if (!(impl = headers_create( request_headers ))) return E_OUTOFMEMORY;
     *value = &impl->IHttpRequestHeaderCollection_iface;
     return S_OK;
+}
+
+static HRESULT import_headers( const WCHAR *raw, BOOL decompressed,
+                               struct http_request_headers *general, struct http_request_headers *content )
+{
+    const WCHAR *p, *end, *colon, *value, *last;
+    struct http_request_headers *target;
+    HSTRING name, str, combined, sep, prefix;
+    HSTRING_HEADER sep_ref;
+    HRESULT hr = S_OK;
+    int existing;
+
+    if (!raw || !(p = wcsstr( raw, L"\r\n" ))) return E_UNEXPECTED;
+    WindowsCreateStringReference( L", ", 2, &sep_ref, &sep );
+    for (p += 2; *p; p = end + 2)
+    {
+        if (!(end = wcsstr( p, L"\r\n" ))) return E_UNEXPECTED;
+        if (end == p) break;
+        for (colon = p; colon < end && *colon != ':'; ++colon);
+        if (colon == p || colon == end) return E_UNEXPECTED;
+        if (decompressed && ((colon - p == 14 && !wcsnicmp( p, L"Content-Length", 14 )) ||
+                             (colon - p == 16 && !wcsnicmp( p, L"Content-Encoding", 16 )))) continue;
+        value = colon + 1;
+        last = end;
+        while (value < last && (*value == ' ' || *value == '\t')) ++value;
+        while (value < last && (last[-1] == ' ' || last[-1] == '\t')) --last;
+        target = (colon - p > 8 && !wcsnicmp( p, L"Content-", 8 )) ||
+                 (colon - p == 7 && !wcsnicmp( p, L"Expires", 7 )) ||
+                 (colon - p == 13 && !wcsnicmp( p, L"Last-Modified", 13 )) ? content : general;
+        name = str = combined = prefix = NULL;
+        if (SUCCEEDED(hr = WindowsCreateString( p, colon - p, &name )) &&
+            SUCCEEDED(hr = WindowsCreateString( value, last - value, &str )))
+        {
+            if ((existing = find_entry( target, name )) >= 0)
+            {
+                if (SUCCEEDED(hr = WindowsConcatString( target->entries[existing].value, sep, &prefix )) &&
+                    SUCCEEDED(hr = WindowsConcatString( prefix, str, &combined )))
+                    hr = set_entry( target, name, combined, NULL );
+            }
+            else hr = set_entry( target, name, str, NULL );
+        }
+        WindowsDeleteString( prefix );
+        WindowsDeleteString( combined );
+        WindowsDeleteString( str );
+        WindowsDeleteString( name );
+        if (FAILED(hr)) return hr;
+    }
+    return S_OK;
+}
+
+HRESULT http_response_headers_create( const WCHAR *raw, BOOL decompressed, IHttpResponseHeaderCollection **headers,
+                                      IHttpContentHeaderCollection **body_headers )
+{
+    struct http_request_headers *general = headers_create( response_headers ), *content = headers_create( content_headers );
+    HRESULT hr = E_OUTOFMEMORY;
+
+    *headers = NULL;
+    *body_headers = NULL;
+    if (general && content && SUCCEEDED(hr = import_headers( raw, decompressed, general, content )))
+    {
+        *headers = &general->IHttpResponseHeaderCollection_iface;
+        *body_headers = &content->IHttpContentHeaderCollection_iface;
+        return S_OK;
+    }
+    if (general) headers_Release( &general->IHttpRequestHeaderCollection_iface );
+    if (content) headers_Release( &content->IHttpRequestHeaderCollection_iface );
+    return hr;
 }

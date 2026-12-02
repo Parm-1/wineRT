@@ -16,6 +16,7 @@ struct http_wire_request
 struct http_wire_options
 {
     BOOL redirect, decompression, cookies;
+    const WCHAR *version;
     DWORD timeout;
     SIZE_T body_limit;
     HANDLE cancel;
@@ -27,6 +28,7 @@ struct http_wire_response
     WCHAR *reason, *version, *headers;
     BYTE *body;
     SIZE_T body_size;
+    BOOL decompressed;
 };
 
 /* Inputs remain owned by the caller until the final WinHTTP callback retires. */
