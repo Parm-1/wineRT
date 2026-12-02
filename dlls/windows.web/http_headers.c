@@ -1523,6 +1523,16 @@ HRESULT http_request_headers_create( IHttpRequestHeaderCollection **value )
     return S_OK;
 }
 
+HRESULT http_content_headers_create( IHttpContentHeaderCollection **out )
+{
+    struct http_request_headers *impl;
+
+    *out = NULL;
+    if (!(impl = headers_create( content_headers ))) return E_OUTOFMEMORY;
+    *out = &impl->IHttpContentHeaderCollection_iface;
+    return S_OK;
+}
+
 static HRESULT import_headers( const WCHAR *raw, BOOL decompressed,
                                struct http_request_headers *general, struct http_request_headers *content )
 {

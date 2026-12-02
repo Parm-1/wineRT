@@ -172,6 +172,7 @@ namespace Windows.Web.Http {
     typedef struct HttpProgress HttpProgress;
 
     interface IHttpContent;
+    interface IHttpBufferContentFactory;
     interface IHttpCookieManager;
     interface IHttpMethod;
     interface IHttpMethodFactory;
@@ -188,6 +189,7 @@ namespace Windows.Web.Http {
     runtimeclass HttpRequestResult;
     runtimeclass HttpResponseMessage;
     runtimeclass HttpMethod;
+    runtimeclass HttpBufferContent;
     runtimeclass HttpTransportInformation;
 }
 
@@ -537,6 +539,20 @@ namespace Windows.Web.Http {
 
     [
         contract(Windows.Foundation.UniversalApiContract, 1.0),
+        exclusiveto(Windows.Web.Http.HttpBufferContent),
+        uuid(bc20c193-c41f-4ff7-9123-6435736eadc2)
+    ]
+    interface IHttpBufferContentFactory : IInspectable
+    {
+        HRESULT CreateFromBuffer([in] Windows.Storage.Streams.IBuffer *content,
+                                 [out, retval] Windows.Web.Http.HttpBufferContent **value);
+        HRESULT CreateFromBufferWithOffset([in] Windows.Storage.Streams.IBuffer *content,
+                                           [in] UINT32 offset, [in] UINT32 count,
+                                           [out, retval] Windows.Web.Http.HttpBufferContent **value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
         exclusiveto(Windows.Web.Http.HttpClient),
         uuid(7fda1151-3574-4880-a8ba-e6b1e0061f3d)
     ]
@@ -854,6 +870,19 @@ namespace Windows.Web.Http {
     {
         [default] interface Windows.Web.Http.IHttpMethod;
         [contract(Windows.Foundation.UniversalApiContract, 1.0)] interface Windows.Foundation.IStringable;
+    }
+
+    [
+        activatable(Windows.Web.Http.IHttpBufferContentFactory, Windows.Foundation.UniversalApiContract, 1.0),
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        marshaling_behavior(agile),
+        threading(both)
+    ]
+    runtimeclass HttpBufferContent
+    {
+        [default] interface Windows.Web.Http.IHttpContent;
+        interface Windows.Foundation.IClosable;
+        interface Windows.Foundation.IStringable;
     }
 
     [

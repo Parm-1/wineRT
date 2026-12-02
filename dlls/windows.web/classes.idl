@@ -32,6 +32,7 @@ namespace Windows.Data.Json {
 
 namespace Windows.Web.Http
 {
+    runtimeclass HttpBufferContent;
     runtimeclass HttpClient;
     runtimeclass HttpMethod;
     runtimeclass HttpRequestMessage;
