@@ -5302,6 +5302,10 @@ static void test_MapCharacters(void)
     IDWriteFontFileLoader *resource_loader;
     IDWriteFontCollection *collection;
     IDWriteLocalizedStrings *strings;
+    DWRITE_FONT_AXIS_VALUE axis_value;
+    IDWriteFontFallback1 *fallback1;
+    IDWriteFontFace5 *fontface5;
+    IDWriteFontResource *resource;
     UINT32 mappedlength, vs_length;
     IDWriteFontFallback *fallback;
     IDWriteFactory2 *factory2;
@@ -5425,6 +5429,45 @@ static void test_MapCharacters(void)
     ok(!lstrcmpW(buffW, L"Tahoma"), "Unexpected string %s.\n", wine_dbgstr_w(buffW));
     IDWriteLocalizedStrings_Release(strings);
     IDWriteFont_Release(font);
+
+    hr = IDWriteFontFallback_QueryInterface(fallback, &IID_IDWriteFontFallback1, (void **)&fallback1);
+    if (SUCCEEDED(hr))
+    {
+        mappedlength = 1;
+        scale = 0.0f;
+        fontface5 = (void *)0xdeadbeef;
+        hr = IDWriteFontFallback1_MapCharacters(fallback1, &analysissource, 0, 1, &fallbackcollection,
+                g_blahfontW, NULL, 1, &mappedlength, &scale, &fontface5);
+        ok(hr == E_INVALIDARG, "Unexpected hr %#lx.\n", hr);
+        ok(mappedlength == 0, "got %u\n", mappedlength);
+        ok(scale == 1.0f, "got %f\n", scale);
+        ok(fontface5 == NULL, "got %p\n", fontface5);
+
+        axis_value.axisTag = DWRITE_FONT_AXIS_TAG_WEIGHT;
+        axis_value.value = 400.0f;
+        mappedlength = 0;
+        scale = 0.0f;
+        fontface5 = NULL;
+        hr = IDWriteFontFallback1_MapCharacters(fallback1, &analysissource, 0, 1, &fallbackcollection,
+                g_blahfontW, &axis_value, 1, &mappedlength, &scale, &fontface5);
+        ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+        ok(mappedlength == 1, "got %u\n", mappedlength);
+        ok(scale == 1.0f, "got %f\n", scale);
+        ok(fontface5 != NULL, "got %p\n", fontface5);
+        if (fontface5)
+        {
+            resource = NULL;
+            hr = IDWriteFontFace5_GetFontResource(fontface5, &resource);
+            ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+            ok(resource != NULL, "got %p\n", resource);
+            if (resource)
+                IDWriteFontResource_Release(resource);
+            IDWriteFontFace5_Release(fontface5);
+        }
+        IDWriteFontFallback1_Release(fallback1);
+    }
+    else
+        win_skip("IDWriteFontFallback1 is not supported.\n");
 
     /* 2. Hiragana character, force Tahoma font does not support Japanese */
     g_source = str2W;
