@@ -56,6 +56,7 @@ struct header_entry
 struct http_request_headers
 {
     IHttpRequestHeaderCollection IHttpRequestHeaderCollection_iface;
+    IIterable_IKeyValuePair_HSTRING_HSTRING IIterable_IKeyValuePair_HSTRING_HSTRING_iface;
     IMap_HSTRING_HSTRING IMap_HSTRING_HSTRING_iface;
     IMapView_HSTRING_HSTRING IMapView_HSTRING_HSTRING_iface;
     IStringable IStringable_iface;
@@ -67,6 +68,7 @@ struct http_request_headers
     struct header_entry *entries;
     UINT32 size;
     UINT32 capacity;
+    UINT64 serial;
     IInspectable *authorization;
     IInspectable *date;
     IInspectable *host;
@@ -107,6 +109,8 @@ static HRESULT WINAPI headers_QueryInterface( IHttpRequestHeaderCollection *ifac
     if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
         IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IHttpRequestHeaderCollection ))
         *out = &impl->IHttpRequestHeaderCollection_iface;
+    else if (IsEqualGUID( iid, &IID_IIterable_IKeyValuePair_HSTRING_HSTRING ))
+        *out = &impl->IIterable_IKeyValuePair_HSTRING_HSTRING_iface;
     else if (IsEqualGUID( iid, &IID_IMap_HSTRING_HSTRING ))
         *out = &impl->IMap_HSTRING_HSTRING_iface;
     else if (IsEqualGUID( iid, &IID_IMapView_HSTRING_HSTRING ))
@@ -173,6 +177,7 @@ static HRESULT WINAPI headers_GetIids( IHttpRequestHeaderCollection *iface, ULON
     static const IID supported_iids[] =
     {
         {0xaf40329b, 0xb544, 0x469b, {0x86,0xb9,0xac,0x3d,0x46,0x6f,0xea,0x36}},
+        {0xe9bdaaf0, 0xcbf6, 0x5c72, {0xbe,0x90,0x29,0xcb,0xf3,0xa1,0x31,0x9b}},
         {0xf6d1f700, 0x49c2, 0x52ae, {0x81,0x54,0x82,0x6f,0x99,0x08,0x77,0x3c}},
         {0xac7f26f2, 0xfeb7, 0x5b2a, {0x8a,0xc4,0x34,0x5b,0xc6,0x2c,0xae,0xde}},
         {0x96369f54, 0x8eb6, 0x48f0, {0xab,0xce,0xc1,0xb2,0x11,0xe6,0x27,0xc3}},
@@ -357,6 +362,7 @@ static HRESULT set_entry( struct http_request_headers *impl, HSTRING name, HSTRI
         ++impl->size;
         if (replaced) *replaced = FALSE;
     }
+    ++impl->serial;
     ReleaseSRWLockExclusive( &impl->lock );
     return S_OK;
 }
@@ -479,6 +485,7 @@ static HRESULT WINAPI headers_map_Remove( IMap_HSTRING_HSTRING *iface, HSTRING k
     memmove( &impl->entries[index], &impl->entries[index + 1],
             (impl->size - index - 1) * sizeof(*impl->entries) );
     --impl->size;
+    ++impl->serial;
     ReleaseSRWLockExclusive( &impl->lock );
     return S_OK;
 }
@@ -494,6 +501,7 @@ static HRESULT WINAPI headers_map_Clear( IMap_HSTRING_HSTRING *iface )
         WindowsDeleteString( impl->entries[i].name );
         WindowsDeleteString( impl->entries[i].value );
     }
+    if (impl->size) ++impl->serial;
     impl->size = 0;
     ReleaseSRWLockExclusive( &impl->lock );
     return S_OK;
@@ -505,6 +513,239 @@ static const IMap_HSTRING_HSTRINGVtbl headers_map_vtbl =
     headers_map_GetRuntimeClassName, headers_map_GetTrustLevel, headers_map_Lookup,
     headers_map_get_Size, headers_map_HasKey, headers_map_GetView, headers_map_Insert,
     headers_map_Remove, headers_map_Clear,
+};
+
+struct header_pair
+{
+    IKeyValuePair_HSTRING_HSTRING iface;
+    LONG ref;
+    struct header_entry entry;
+};
+
+struct header_iterator
+{
+    IIterator_IKeyValuePair_HSTRING_HSTRING iface;
+    LONG ref;
+    struct http_request_headers *headers;
+    UINT64 serial;
+    UINT32 index;
+};
+
+static void pair_destroy( struct header_pair *pair )
+{
+    WindowsDeleteString( pair->entry.name );
+    WindowsDeleteString( pair->entry.value );
+    free( pair );
+}
+
+static void iterator_destroy( struct header_iterator *iter )
+{
+    headers_Release( &iter->headers->IHttpRequestHeaderCollection_iface );
+    free( iter );
+}
+
+#define DEFINE_HEADER_ENUM_INSPECTABLE(prefix, type, obj) \
+    static ULONG WINAPI prefix##_AddRef( type *iface ) \
+    { return InterlockedIncrement( &CONTAINING_RECORD( iface, struct obj, iface )->ref ); } \
+    static ULONG WINAPI prefix##_Release( type *iface ) \
+    { \
+        struct obj *impl = CONTAINING_RECORD( iface, struct obj, iface ); \
+        ULONG ref = InterlockedDecrement( &impl->ref ); \
+        if (!ref) prefix##_destroy( impl ); \
+        return ref; \
+    } \
+    static HRESULT WINAPI prefix##_QueryInterface( type *iface, REFIID iid, void **out ) \
+    { \
+        if (!out) return E_POINTER; \
+        *out = NULL; \
+        if (!IsEqualGUID( iid, &IID_IUnknown ) && !IsEqualGUID( iid, &IID_IInspectable ) && \
+            !IsEqualGUID( iid, &IID_IAgileObject ) && !IsEqualGUID( iid, &IID_##type )) return E_NOINTERFACE; \
+        prefix##_AddRef( iface ); \
+        *out = iface; \
+        return S_OK; \
+    } \
+    static HRESULT WINAPI prefix##_GetIids( type *iface, ULONG *count, IID **iids ) \
+    { \
+        if (!count || !iids) return E_POINTER; \
+        *count = 0; \
+        if (!(*iids = CoTaskMemAlloc( sizeof(**iids) ))) return E_OUTOFMEMORY; \
+        **iids = IID_##type; \
+        *count = 1; \
+        return S_OK; \
+    } \
+    static HRESULT WINAPI prefix##_GetRuntimeClassName( type *iface, HSTRING *name ) \
+    { \
+        if (!name) return E_POINTER; \
+        *name = NULL; \
+        return S_OK; \
+    } \
+    static HRESULT WINAPI prefix##_GetTrustLevel( type *iface, TrustLevel *level ) \
+    { \
+        if (!level) return E_POINTER; \
+        *level = BaseTrust; \
+        return S_OK; \
+    }
+
+DEFINE_HEADER_ENUM_INSPECTABLE( pair, IKeyValuePair_HSTRING_HSTRING, header_pair )
+DEFINE_HEADER_ENUM_INSPECTABLE( iterator, IIterator_IKeyValuePair_HSTRING_HSTRING, header_iterator )
+
+static HRESULT WINAPI pair_get_Key( IKeyValuePair_HSTRING_HSTRING *iface, HSTRING *out )
+{
+    struct header_pair *pair = CONTAINING_RECORD( iface, struct header_pair, iface );
+
+    if (!out) return E_POINTER;
+    return WindowsDuplicateString( pair->entry.name, out );
+}
+
+static HRESULT WINAPI pair_get_Value( IKeyValuePair_HSTRING_HSTRING *iface, HSTRING *out )
+{
+    struct header_pair *pair = CONTAINING_RECORD( iface, struct header_pair, iface );
+
+    if (!out) return E_POINTER;
+    return WindowsDuplicateString( pair->entry.value, out );
+}
+
+static const IKeyValuePair_HSTRING_HSTRINGVtbl pair_vtbl =
+{
+    pair_QueryInterface, pair_AddRef, pair_Release, pair_GetIids,
+    pair_GetRuntimeClassName, pair_GetTrustLevel, pair_get_Key, pair_get_Value,
+};
+
+static HRESULT pair_create( const struct header_entry *entry, IKeyValuePair_HSTRING_HSTRING **out )
+{
+    struct header_pair *pair;
+    HRESULT hr;
+
+    *out = NULL;
+    if (!(pair = calloc( 1, sizeof(*pair) ))) return E_OUTOFMEMORY;
+    pair->iface.lpVtbl = &pair_vtbl;
+    pair->ref = 1;
+    if (FAILED(hr = WindowsDuplicateString( entry->name, &pair->entry.name )) ||
+        FAILED(hr = WindowsDuplicateString( entry->value, &pair->entry.value )))
+    {
+        pair_destroy( pair );
+        return hr;
+    }
+    *out = &pair->iface;
+    return S_OK;
+}
+
+static HRESULT WINAPI iterator_get_Current( IIterator_IKeyValuePair_HSTRING_HSTRING *iface,
+        IKeyValuePair_HSTRING_HSTRING **out )
+{
+    struct header_iterator *iter = CONTAINING_RECORD( iface, struct header_iterator, iface );
+    struct http_request_headers *headers = iter->headers;
+    HRESULT hr;
+
+    if (!out) return E_POINTER;
+    *out = NULL;
+    AcquireSRWLockShared( &headers->lock );
+    if (iter->serial != headers->serial) hr = E_CHANGED_STATE;
+    else if (iter->index >= headers->size) hr = E_BOUNDS;
+    else hr = pair_create( &headers->entries[iter->index], out );
+    ReleaseSRWLockShared( &headers->lock );
+    return hr;
+}
+
+static HRESULT WINAPI iterator_get_HasCurrent( IIterator_IKeyValuePair_HSTRING_HSTRING *iface, boolean *out )
+{
+    struct header_iterator *iter = CONTAINING_RECORD( iface, struct header_iterator, iface );
+    struct http_request_headers *headers = iter->headers;
+    HRESULT hr = S_OK;
+
+    if (!out) return E_POINTER;
+    *out = FALSE;
+    AcquireSRWLockShared( &headers->lock );
+    if (iter->serial != headers->serial) hr = E_CHANGED_STATE;
+    else *out = iter->index < headers->size;
+    ReleaseSRWLockShared( &headers->lock );
+    return hr;
+}
+
+static HRESULT WINAPI iterator_MoveNext( IIterator_IKeyValuePair_HSTRING_HSTRING *iface, boolean *out )
+{
+    struct header_iterator *iter = CONTAINING_RECORD( iface, struct header_iterator, iface );
+    struct http_request_headers *headers = iter->headers;
+    HRESULT hr = S_OK;
+
+    if (!out) return E_POINTER;
+    *out = FALSE;
+    AcquireSRWLockExclusive( &headers->lock );
+    if (iter->serial != headers->serial) hr = E_CHANGED_STATE;
+    else if (iter->index < headers->size) *out = ++iter->index < headers->size;
+    ReleaseSRWLockExclusive( &headers->lock );
+    return hr;
+}
+
+static HRESULT WINAPI iterator_GetMany( IIterator_IKeyValuePair_HSTRING_HSTRING *iface, UINT32 capacity,
+        IKeyValuePair_HSTRING_HSTRING **out, UINT32 *count )
+{
+    struct header_iterator *iter = CONTAINING_RECORD( iface, struct header_iterator, iface );
+    struct http_request_headers *headers = iter->headers;
+    UINT32 i, available;
+    HRESULT hr = S_OK;
+
+    if (!count) return E_POINTER;
+    *count = 0;
+    if (capacity && !out) return E_POINTER;
+    AcquireSRWLockExclusive( &headers->lock );
+    if (iter->serial != headers->serial)
+    {
+        ReleaseSRWLockExclusive( &headers->lock );
+        return E_CHANGED_STATE;
+    }
+
+    available = min( capacity, headers->size - iter->index );
+    for (i = 0; i < available; ++i)
+        if (FAILED(hr = pair_create( &headers->entries[iter->index + i], out + i ))) break;
+    if (SUCCEEDED(hr)) iter->index += (*count = i);
+    ReleaseSRWLockExclusive( &headers->lock );
+
+    if (FAILED(hr))
+        while (i)
+        {
+            --i;
+            IKeyValuePair_HSTRING_HSTRING_Release( out[i] );
+            out[i] = NULL;
+        }
+    return hr;
+}
+
+static const IIterator_IKeyValuePair_HSTRING_HSTRINGVtbl iterator_vtbl =
+{
+    iterator_QueryInterface, iterator_AddRef, iterator_Release, iterator_GetIids,
+    iterator_GetRuntimeClassName, iterator_GetTrustLevel, iterator_get_Current,
+    iterator_get_HasCurrent, iterator_MoveNext, iterator_GetMany,
+};
+
+DEFINE_HEADERS_TEAROFF( headers_iterable, IIterable_IKeyValuePair_HSTRING_HSTRING,
+        IIterable_IKeyValuePair_HSTRING_HSTRING_iface )
+
+static HRESULT WINAPI headers_iterable_First( IIterable_IKeyValuePair_HSTRING_HSTRING *iface,
+        IIterator_IKeyValuePair_HSTRING_HSTRING **out )
+{
+    struct http_request_headers *headers = impl_from_IIterable_IKeyValuePair_HSTRING_HSTRING( iface );
+    struct header_iterator *iter;
+
+    if (!out) return E_POINTER;
+    *out = NULL;
+    if (!(iter = calloc( 1, sizeof(*iter) ))) return E_OUTOFMEMORY;
+    iter->iface.lpVtbl = &iterator_vtbl;
+    iter->ref = 1;
+    iter->headers = headers;
+    headers_AddRef( &headers->IHttpRequestHeaderCollection_iface );
+    AcquireSRWLockShared( &headers->lock );
+    iter->serial = headers->serial;
+    ReleaseSRWLockShared( &headers->lock );
+    *out = &iter->iface;
+    return S_OK;
+}
+
+static const IIterable_IKeyValuePair_HSTRING_HSTRINGVtbl headers_iterable_vtbl =
+{
+    headers_iterable_QueryInterface, headers_iterable_AddRef, headers_iterable_Release,
+    headers_iterable_GetIids, headers_iterable_GetRuntimeClassName, headers_iterable_GetTrustLevel,
+    headers_iterable_First,
 };
 
 static inline struct http_request_headers *impl_from_cache(
@@ -964,6 +1205,7 @@ HRESULT http_request_headers_create( IHttpRequestHeaderCollection **value )
     *value = NULL;
     if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
     impl->IHttpRequestHeaderCollection_iface.lpVtbl = &headers_vtbl;
+    impl->IIterable_IKeyValuePair_HSTRING_HSTRING_iface.lpVtbl = &headers_iterable_vtbl;
     impl->IMap_HSTRING_HSTRING_iface.lpVtbl = &headers_map_vtbl;
     impl->IMapView_HSTRING_HSTRING_iface.lpVtbl = &headers_view_vtbl;
     impl->IStringable_iface.lpVtbl = &headers_stringable_vtbl;
