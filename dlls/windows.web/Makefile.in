@@ -11,6 +11,7 @@ SOURCES = \
 	http_headers.c \
 	http_method.c \
 	http_request_message.c \
+	http_try_send.c \
 	json_array.c \
 	json_object.c \
 	json_value.c \

@@ -24,5 +24,7 @@ HRESULT http_base_protocol_filter_create( IHttpBaseProtocolFilter **out );
 HRESULT http_cache_control_create( IHttpCacheControl **out );
 HRESULT http_method_create( HSTRING method, IHttpMethod **out );
 HRESULT http_request_headers_create( IHttpRequestHeaderCollection **out );
+HRESULT http_try_send( IHttpFilter *filter, IHttpRequestMessage *request,
+        IAsyncOperationWithProgress_HttpRequestResult_HttpProgress **out );
 
 #endif
