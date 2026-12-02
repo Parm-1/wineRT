@@ -4,6 +4,7 @@ EXTRADEFS = -DWINDOWS_FOUNDATION_UNIVERSALAPICONTRACT_VERSION=0xf0000
 PARENTSRC = ../geolocation
 
 SOURCES = \
+	http_async.c \
 	classes.idl \
 	http_base_protocol_filter.c \
 	http_cache_control.c \
@@ -12,6 +13,7 @@ SOURCES = \
 	http_method.c \
 	http_request_message.c \
 	http_request_wire.c \
+	http_response.c \
 	http_try_send.c \
 	http_wire.c \
 	json_array.c \

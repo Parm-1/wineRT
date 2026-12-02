@@ -24,7 +24,20 @@ HRESULT http_base_protocol_filter_create( IHttpBaseProtocolFilter **out );
 HRESULT http_cache_control_create( IHttpCacheControl **out );
 HRESULT http_method_create( HSTRING method, IHttpMethod **out );
 HRESULT http_request_headers_create( IHttpRequestHeaderCollection **out );
+HRESULT http_response_headers_create( const WCHAR *raw, BOOL decompressed, IHttpResponseHeaderCollection **headers,
+                                      IHttpContentHeaderCollection **content );
 HRESULT http_try_send( IHttpFilter *filter, IHttpRequestMessage *request,
         IAsyncOperationWithProgress_HttpRequestResult_HttpProgress **out );
+
+typedef IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress http_response_op;
+typedef HRESULT (*http_response_work)( void *context, HANDLE cancel, IHttpResponseMessage **out );
+HRESULT http_async_response( http_response_work work, void *context, void (*destroy)(void *),
+                             http_response_op **out );
+HRESULT http_async_buffer( __x_ABI_CWindows_CStorage_CStreams_CIBuffer *buffer,
+                           IAsyncOperationWithProgress_IBuffer_UINT64 **out );
+HRESULT http_async_string( HSTRING string, IAsyncOperationWithProgress_HSTRING_UINT64 **out );
+HRESULT http_async_size( UINT64 size, IAsyncOperationWithProgress_UINT64_UINT64 **out );
+struct http_wire_response;
+HRESULT http_response_create( const struct http_wire_response *wire, IAgileReference *request, IHttpResponseMessage **out );
 
 #endif

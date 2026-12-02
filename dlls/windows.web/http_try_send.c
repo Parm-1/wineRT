@@ -427,7 +427,7 @@ static HRESULT WINAPI try_GetResults( try_op *iface, IHttpRequestResult **out )
     if (!out) return E_POINTER;
     *out = NULL;
     AcquireSRWLockShared( &impl->lock );
-    if (impl->status == Error) hr = impl->error;
+    if (impl->status == Error || (impl->status == Canceled && FAILED(impl->error))) hr = impl->error;
     else if (impl->status == Completed)
     {
         IHttpRequestResult_AddRef( (*out = impl->result) );
@@ -612,16 +612,17 @@ static HRESULT WINAPI relay_completed_Invoke( response_completed *iface, respons
         hr = inner->lpVtbl->GetResults( inner, &response );
         if (SUCCEEDED(hr) && !response) hr = E_UNEXPECTED;
     }
-    else if (status == Error)
+    else if (status == Error || status == Canceled)
     {
-        HRESULT error = E_FAIL;
+        HRESULT error = status == Error ? E_FAIL : S_OK;
 
         if (SUCCEEDED(hr = inner->lpVtbl->QueryInterface( inner, &IID_IAsyncInfo, (void **)&info )))
         {
             hr = IAsyncInfo_get_ErrorCode( info, &error );
             IAsyncInfo_Release( info );
         }
-        if (SUCCEEDED(hr)) hr = FAILED(error) ? error : E_FAIL;
+        if (status == Canceled) hr = SUCCEEDED(hr) ? error : S_OK;
+        else if (SUCCEEDED(hr)) hr = FAILED(error) ? error : E_FAIL;
     }
     else if (status != Canceled) hr = E_UNEXPECTED;
 

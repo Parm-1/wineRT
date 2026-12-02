@@ -40,6 +40,8 @@ namespace Windows.Web.Http.Headers {
     interface IHttpContentHeaderCollection;
 
     runtimeclass HttpRequestHeaderCollection;
+    runtimeclass HttpResponseHeaderCollection;
+    runtimeclass HttpContentHeaderCollection;
 }
 
 namespace Windows.Networking.Sockets {
@@ -188,6 +190,74 @@ namespace Windows.Web.Http {
 }
 
 namespace Windows.Web.Http.Headers {
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        exclusiveto(Windows.Web.Http.Headers.HttpResponseHeaderCollection),
+        uuid(7a990969-fa3f-41ed-aac6-bf957975c16b)
+    ]
+    interface IHttpResponseHeaderCollection : IInspectable
+    {
+        [propget] HRESULT Age([out, retval] IInspectable **value);
+        [propput] HRESULT Age([in] IInspectable *value);
+        [propget] HRESULT Allow([out, retval] IInspectable **value);
+        [propget] HRESULT CacheControl([out, retval] IInspectable **value);
+        [propget] HRESULT Connection([out, retval] IInspectable **value);
+        [propget] HRESULT Date([out, retval] IInspectable **value);
+        [propput] HRESULT Date([in] IInspectable *value);
+        [propget] HRESULT Location([out, retval] Windows.Foundation.Uri **value);
+        [propput] HRESULT Location([in] Windows.Foundation.Uri *value);
+        [propget] HRESULT ProxyAuthenticate([out, retval] IInspectable **value);
+        [propget] HRESULT RetryAfter([out, retval] IInspectable **value);
+        [propput] HRESULT RetryAfter([in] IInspectable *value);
+        [propget] HRESULT TransferEncoding([out, retval] IInspectable **value);
+        [propget] HRESULT WwwAuthenticate([out, retval] IInspectable **value);
+        HRESULT Append([in] HSTRING name, [in] HSTRING value);
+        HRESULT TryAppendWithoutValidation([in] HSTRING name, [in] HSTRING value, [out, retval] boolean *result);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        exclusiveto(Windows.Web.Http.Headers.HttpContentHeaderCollection),
+        uuid(40612a44-47ae-4b7e-9124-69628b64aa18)
+    ]
+    interface IHttpContentHeaderCollection : IInspectable
+    {
+        [propget] HRESULT ContentDisposition([out, retval] IInspectable **value);
+        [propput] HRESULT ContentDisposition([in] IInspectable *value);
+        [propget] HRESULT ContentEncoding([out, retval] IInspectable **value);
+        [propget] HRESULT ContentLanguage([out, retval] IInspectable **value);
+        [propget] HRESULT ContentLength([out, retval] Windows.Foundation.IReference<UINT64> **value);
+        [propput] HRESULT ContentLength([in] Windows.Foundation.IReference<UINT64> *value);
+        [propget] HRESULT ContentLocation([out, retval] Windows.Foundation.Uri **value);
+        [propput] HRESULT ContentLocation([in] Windows.Foundation.Uri *value);
+        [propget] HRESULT ContentMD5([out, retval] Windows.Storage.Streams.IBuffer **value);
+        [propput] HRESULT ContentMD5([in] Windows.Storage.Streams.IBuffer *value);
+        [propget] HRESULT ContentRange([out, retval] IInspectable **value);
+        [propput] HRESULT ContentRange([in] IInspectable *value);
+        [propget] HRESULT ContentType([out, retval] IInspectable **value);
+        [propput] HRESULT ContentType([in] IInspectable *value);
+        [propget] HRESULT Expires([out, retval] IInspectable **value);
+        [propput] HRESULT Expires([in] IInspectable *value);
+        [propget] HRESULT LastModified([out, retval] IInspectable **value);
+        [propput] HRESULT LastModified([in] IInspectable *value);
+        HRESULT Append([in] HSTRING name, [in] HSTRING value);
+        HRESULT TryAppendWithoutValidation([in] HSTRING name, [in] HSTRING value, [out, retval] boolean *result);
+    }
+
+    [contract(Windows.Foundation.UniversalApiContract, 1.0), marshaling_behavior(agile)]
+    runtimeclass HttpResponseHeaderCollection
+    {
+        [default] interface Windows.Web.Http.Headers.IHttpResponseHeaderCollection;
+        interface Windows.Foundation.IStringable;
+    }
+
+    [contract(Windows.Foundation.UniversalApiContract, 1.0), marshaling_behavior(agile)]
+    runtimeclass HttpContentHeaderCollection
+    {
+        [default] interface Windows.Web.Http.Headers.IHttpContentHeaderCollection;
+        interface Windows.Foundation.IStringable;
+    }
+
     [
         contract(Windows.Foundation.UniversalApiContract, 1.0),
         exclusiveto(Windows.Web.Http.Headers.HttpRequestHeaderCollection),
@@ -762,6 +832,8 @@ namespace Windows.Web.Http {
     runtimeclass HttpResponseMessage
     {
         [default] interface Windows.Web.Http.IHttpResponseMessage;
+        interface Windows.Foundation.IClosable;
+        interface Windows.Foundation.IStringable;
     }
 
     [
