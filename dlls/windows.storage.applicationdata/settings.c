@@ -34,6 +34,7 @@ enum setting_type
     SETTING_BOOLEAN = 1,
     SETTING_STRING,
     SETTING_UINT32,
+    SETTING_DATETIME,
 };
 
 struct setting_record
@@ -44,8 +45,12 @@ struct setting_record
         BYTE boolean_value;
         UINT32 uint32_value;
         WCHAR string_value[SETTING_DATA_MAX / sizeof(WCHAR)];
+        /* Use bytes so the 64-bit value does not realign the registry record. */
+        BYTE datetime_value[sizeof(DateTime)];
     } data;
 };
+
+C_ASSERT( offsetof(struct setting_record, data) == sizeof(DWORD) );
 
 struct settings_values
 {
@@ -138,6 +143,17 @@ static HRESULT encode_value( IInspectable *value, struct setting_record *record,
                 *size = offsetof(struct setting_record, data) + sizeof(record->data.uint32_value);
             }
         }
+        else if (type == PropertyType_DateTime)
+        {
+            DateTime value;
+
+            if (SUCCEEDED(hr = IPropertyValue_GetDateTime( property, &value )))
+            {
+                record->type = SETTING_DATETIME;
+                memcpy( record->data.datetime_value, &value, sizeof(value) );
+                *size = offsetof(struct setting_record, data) + sizeof(value);
+            }
+        }
         else if (type == PropertyType_String)
         {
             HSTRING value;
@@ -169,6 +185,7 @@ static BOOL valid_record( const struct setting_record *record, DWORD type, DWORD
     bytes -= offsetof(struct setting_record, data);
     if (record->type == SETTING_BOOLEAN) return bytes == sizeof(BYTE) && record->data.boolean_value <= 1;
     if (record->type == SETTING_UINT32) return bytes == sizeof(record->data.uint32_value);
+    if (record->type == SETTING_DATETIME) return bytes == sizeof(record->data.datetime_value);
     return record->type == SETTING_STRING && !(bytes % sizeof(WCHAR)) && bytes <= SETTING_DATA_MAX;
 }
 
@@ -200,6 +217,13 @@ static HRESULT box_value( const struct setting_record *record, DWORD size, IInsp
         hr = IPropertyValueStatics_CreateBoolean( statics, record->data.boolean_value, result );
     else if (record->type == SETTING_UINT32)
         hr = IPropertyValueStatics_CreateUInt32( statics, record->data.uint32_value, result );
+    else if (record->type == SETTING_DATETIME)
+    {
+        DateTime value;
+
+        memcpy( &value, record->data.datetime_value, sizeof(value) );
+        hr = IPropertyValueStatics_CreateDateTime( statics, value, result );
+    }
     else if (SUCCEEDED(hr = WindowsCreateString( record->data.string_value, size / sizeof(WCHAR), &text )))
     {
         hr = IPropertyValueStatics_CreateString( statics, text, result );
