@@ -12,6 +12,7 @@
 #define WIDL_using_Windows_Storage_Streams
 #include "private.h"
 #include "http_private.h"
+#include <limits.h>
 
 #include "wine/debug.h"
 
@@ -930,26 +931,22 @@ static HRESULT WINAPI cache_GetTrustLevel( IHttpCacheDirectiveHeaderValueCollect
     { return get_inspectable( impl_from_cache( iface )->member, value ); } \
     static HRESULT WINAPI cache_put_##name( IHttpCacheDirectiveHeaderValueCollection *iface, \
             IInspectable *value ) \
-    { return put_inspectable( &impl_from_cache( iface )->member, value ); }
+    { \
+        struct http_request_headers *impl = impl_from_cache( iface ); \
+        return impl->kind == response_headers ? E_NOTIMPL : put_inspectable( &impl->member, value ); \
+    }
 
 DEFINE_CACHE_PROPERTY( MaxAge, max_age )
 DEFINE_CACHE_PROPERTY( MaxStale, max_stale )
 DEFINE_CACHE_PROPERTY( MinFresh, min_fresh )
 DEFINE_CACHE_PROPERTY( SharedMaxAge, shared_max_age )
 
-static HRESULT WINAPI cache_TryParseAdd( IHttpCacheDirectiveHeaderValueCollection *iface,
-        HSTRING input, boolean *result )
+static HRESULT cache_append_directive( struct http_request_headers *impl, HSTRING input )
 {
-    struct http_request_headers *impl = impl_from_cache( iface );
     IHttpNameValueHeaderValue *entry, **directives;
-    UINT32 len;
     HRESULT hr;
 
-    if (!result) return E_POINTER;
-    *result = FALSE;
-    WindowsGetStringRawBuffer( input, &len );
-    if (!len) return S_OK;
-    if (FAILED(hr = http_header_value_create( input, &entry ))) return hr == E_INVALIDARG ? S_OK : hr;
+    if (FAILED(hr = http_header_value_create( input, &entry ))) return hr;
 
     AcquireSRWLockExclusive( &impl->lock );
     if (impl->cache_size == impl->cache_capacity)
@@ -966,6 +963,19 @@ static HRESULT WINAPI cache_TryParseAdd( IHttpCacheDirectiveHeaderValueCollectio
     }
     impl->cache_directives[impl->cache_size++] = entry;
     ReleaseSRWLockExclusive( &impl->lock );
+    return S_OK;
+}
+
+static HRESULT WINAPI cache_TryParseAdd( IHttpCacheDirectiveHeaderValueCollection *iface,
+        HSTRING input, boolean *result )
+{
+    struct http_request_headers *impl = impl_from_cache( iface );
+    HRESULT hr;
+
+    if (!result) return E_POINTER;
+    *result = FALSE;
+    if (impl->kind == response_headers) return E_NOTIMPL;
+    if (FAILED(hr = cache_append_directive( impl, input ))) return hr == E_INVALIDARG ? S_OK : hr;
 
     if (FAILED(hr = cache_sync_header( impl ))) return hr;
     *result = TRUE;
@@ -1118,6 +1128,7 @@ static HRESULT WINAPI cache_vector_Clear( IVector_IInspectable *iface )
     struct http_request_headers *impl = impl_from_cache_vector( iface );
     UINT32 i;
 
+    if (impl->kind == response_headers) return E_NOTIMPL;
     AcquireSRWLockExclusive( &impl->lock );
     for (i = 0; i < impl->cache_size; ++i)
         IHttpNameValueHeaderValue_Release( impl->cache_directives[i] );
@@ -1286,7 +1297,6 @@ DEFINE_HEADER_ACCESS( content_header, IHttpContentHeaderCollection )
 UNSUPPORTED_RESPONSE_GET( Age, IInspectable )
 UNSUPPORTED_RESPONSE_PUT( Age, IInspectable )
 UNSUPPORTED_RESPONSE_GET( Allow, IInspectable )
-UNSUPPORTED_RESPONSE_GET( CacheControl, IInspectable )
 UNSUPPORTED_RESPONSE_GET( Connection, IInspectable )
 UNSUPPORTED_RESPONSE_GET( Date, IInspectable )
 UNSUPPORTED_RESPONSE_PUT( Date, IInspectable )
@@ -1314,6 +1324,127 @@ UNSUPPORTED_CONTENT_GET( Expires, IInspectable )
 UNSUPPORTED_CONTENT_PUT( Expires, IInspectable )
 UNSUPPORTED_CONTENT_GET( LastModified, IInspectable )
 UNSUPPORTED_CONTENT_PUT( LastModified, IInspectable )
+
+static struct http_request_headers *headers_create( enum header_kind kind );
+
+static BOOL cache_ows( WCHAR ch )
+{
+    return ch == ' ' || ch == '\t';
+}
+
+static BOOL cache_parse_max_age( const WCHAR *start, const WCHAR *end, TimeSpan *span )
+{
+    static const WCHAR name[] = L"max-age";
+    static const LONGLONG ticks_per_sec = 10000000;
+    const LONGLONG max_seconds = LLONG_MAX / ticks_per_sec;
+    LONGLONG seconds = 0;
+
+    if (end - start <= ARRAY_SIZE(name) - 1 || wcsnicmp( start, name, ARRAY_SIZE(name) - 1 )) return FALSE;
+    start += ARRAY_SIZE(name) - 1;
+    while (start < end && cache_ows( *start )) ++start;
+    if (start == end || *start++ != '=') return FALSE;
+    while (start < end && cache_ows( *start )) ++start;
+    if (start < end && *start == '"')
+    {
+        if (end[-1] != '"') return FALSE;
+        ++start;
+        --end;
+    }
+    if (start >= end) return FALSE;
+
+    while (start < end)
+    {
+        int digit = *start++ - '0';
+        if (digit < 0 || digit > 9 || seconds > (max_seconds - digit) / 10) return FALSE;
+        seconds = seconds * 10 + digit;
+    }
+    span->Duration = seconds * ticks_per_sec;
+    return TRUE;
+}
+
+static HRESULT cache_box_timespan( TimeSpan span, IInspectable **out )
+{
+    static const WCHAR class_name[] = L"Windows.Foundation.PropertyValue";
+    IPropertyValueStatics *factory;
+    IInspectable *property = NULL;
+    HSTRING_HEADER ref;
+    HSTRING name;
+    HRESULT hr;
+
+    if (FAILED(hr = WindowsCreateStringReference( class_name, ARRAY_SIZE(class_name) - 1, &ref, &name ))) return hr;
+    if (FAILED(hr = RoGetActivationFactory( name, &IID_IPropertyValueStatics, (void **)&factory ))) return hr;
+    hr = IPropertyValueStatics_CreateTimeSpan( factory, span, &property );
+    IPropertyValueStatics_Release( factory );
+    if (SUCCEEDED(hr)) hr = IInspectable_QueryInterface( property, &IID_IReference_TimeSpan, (void **)out );
+    if (property) IInspectable_Release( property );
+    return hr;
+}
+
+static HRESULT cache_parse_response( struct http_request_headers *snapshot, HSTRING raw )
+{
+    const WCHAR *p, *end, *start, *last;
+    UINT32 length;
+    HSTRING directive;
+    HRESULT hr;
+    BOOL quote;
+    TimeSpan span;
+
+    p = WindowsGetStringRawBuffer( raw, &length );
+    end = p + length;
+    while (p < end)
+    {
+        while (p < end && (cache_ows( *p ) || *p == ',')) ++p;
+        if (p == end) break;
+        start = p;
+        quote = FALSE;
+        for (; p < end && (*p != ',' || quote); ++p)
+        {
+            if (*p == '"' && !quote) quote = TRUE;
+            else if (quote && *p == '"') quote = FALSE;
+            else if (quote && *p == '\\')
+            {
+                if (++p == end) break;
+            }
+            if ((*p < ' ' && !cache_ows( *p )) || *p == 0x7f) return S_OK;
+        }
+        if (quote) break;
+        last = p;
+        while (last > start && cache_ows( last[-1] )) --last;
+        if (FAILED(hr = WindowsCreateString( start, last - start, &directive ))) return hr;
+        hr = cache_append_directive( snapshot, directive );
+        WindowsDeleteString( directive );
+        if (FAILED(hr) && hr != E_INVALIDARG) return hr;
+        if (!snapshot->max_age && cache_parse_max_age( start, last, &span ) &&
+            FAILED(hr = cache_box_timespan( span, &snapshot->max_age ))) return hr;
+    }
+    return S_OK;
+}
+
+static HRESULT WINAPI response_header_get_CacheControl( IHttpResponseHeaderCollection *iface, IInspectable **out )
+{
+    struct http_request_headers *impl = impl_from_IHttpResponseHeaderCollection( iface ), *snapshot;
+    HSTRING_HEADER key_ref;
+    HSTRING key, raw = NULL;
+    HRESULT hr;
+
+    if (!out) return E_POINTER;
+    *out = NULL;
+    WindowsCreateStringReference( L"Cache-Control", 13, &key_ref, &key );
+    hr = headers_map_Lookup( &impl->IMap_HSTRING_HSTRING_iface, key, &raw );
+    if (FAILED(hr) && hr != E_BOUNDS) return hr;
+    if (!(snapshot = headers_create( response_headers )))
+    {
+        WindowsDeleteString( raw );
+        return E_OUTOFMEMORY;
+    }
+
+    /* The caller's projection survives subsequent replacement of the raw response header. */
+    hr = cache_parse_response( snapshot, raw );
+    WindowsDeleteString( raw );
+    if (SUCCEEDED(hr)) *out = (IInspectable *)&snapshot->IHttpCacheDirectiveHeaderValueCollection_iface;
+    else headers_Release( &snapshot->IHttpRequestHeaderCollection_iface );
+    return hr;
+}
 
 static HRESULT WINAPI content_header_get_ContentType( IHttpContentHeaderCollection *iface,
         IHttpMediaTypeHeaderValue **out )
