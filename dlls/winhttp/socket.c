@@ -163,12 +163,24 @@ HINTERNET WINAPI WinHttpWebSocketCompleteUpgrade( HINTERNET hrequest, DWORD_PTR 
     InitializeSRWLock( &socket->send_lock );
     init_queue( &socket->send_q );
     init_queue( &socket->recv_q );
+    AcquireSRWLockExclusive( &request->netconn_lock );
+    if (request->closing || !request->netconn)
+    {
+        ReleaseSRWLockExclusive( &request->netconn_lock );
+        free( socket->read_buffer );
+        free( socket );
+        release_object( &request->hdr );
+        SetLastError( ERROR_WINHTTP_OPERATION_CANCELLED );
+        return NULL;
+    }
     netconn_addref( request->netconn );
     socket->netconn = request->netconn;
+    if ((hsocket = alloc_handle( &socket->hdr ))) request->connection_upgraded = TRUE;
+    ReleaseSRWLockExclusive( &request->netconn_lock );
 
     netconn_set_timeout( socket->netconn, FALSE, socket->keepalive_interval );
 
-    if ((hsocket = alloc_handle( &socket->hdr )))
+    if (hsocket)
     {
         send_callback( &request->hdr, WINHTTP_CALLBACK_STATUS_HANDLE_CREATED, &hsocket, sizeof(hsocket) );
     }
