@@ -33,6 +33,7 @@ enum setting_type
 {
     SETTING_BOOLEAN = 1,
     SETTING_STRING,
+    SETTING_UINT32,
 };
 
 struct setting_record
@@ -41,6 +42,7 @@ struct setting_record
     union
     {
         BYTE boolean_value;
+        UINT32 uint32_value;
         WCHAR string_value[SETTING_DATA_MAX / sizeof(WCHAR)];
     } data;
 };
@@ -128,6 +130,14 @@ static HRESULT encode_value( IInspectable *value, struct setting_record *record,
                 *size = offsetof(struct setting_record, data) + sizeof(BYTE);
             }
         }
+        else if (type == PropertyType_UInt32)
+        {
+            if (SUCCEEDED(hr = IPropertyValue_GetUInt32( property, &record->data.uint32_value )))
+            {
+                record->type = SETTING_UINT32;
+                *size = offsetof(struct setting_record, data) + sizeof(record->data.uint32_value);
+            }
+        }
         else if (type == PropertyType_String)
         {
             HSTRING value;
@@ -158,6 +168,7 @@ static BOOL valid_record( const struct setting_record *record, DWORD type, DWORD
     if (type != REG_BINARY || bytes < offsetof(struct setting_record, data)) return FALSE;
     bytes -= offsetof(struct setting_record, data);
     if (record->type == SETTING_BOOLEAN) return bytes == sizeof(BYTE) && record->data.boolean_value <= 1;
+    if (record->type == SETTING_UINT32) return bytes == sizeof(record->data.uint32_value);
     return record->type == SETTING_STRING && !(bytes % sizeof(WCHAR)) && bytes <= SETTING_DATA_MAX;
 }
 
@@ -187,6 +198,8 @@ static HRESULT box_value( const struct setting_record *record, DWORD size, IInsp
     if (FAILED(hr = RoGetActivationFactory( clsid, &IID_IPropertyValueStatics, (void **)&statics ))) return hr;
     if (record->type == SETTING_BOOLEAN)
         hr = IPropertyValueStatics_CreateBoolean( statics, record->data.boolean_value, result );
+    else if (record->type == SETTING_UINT32)
+        hr = IPropertyValueStatics_CreateUInt32( statics, record->data.uint32_value, result );
     else if (SUCCEEDED(hr = WindowsCreateString( record->data.string_value, size / sizeof(WCHAR), &text )))
     {
         hr = IPropertyValueStatics_CreateString( statics, text, result );
