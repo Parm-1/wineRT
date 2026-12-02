@@ -389,7 +389,8 @@ static void test_canonical_uri(void)
     IUriRuntimeClassFactory *factory = NULL;
     IUriRuntimeClass *uri = NULL;
     IUnknown *identity, *other;
-    HSTRING name, input, value;
+    IStringable *stringable, *string_again;
+    HSTRING name, input, value, absolute;
     unsigned int i;
     HRESULT hr;
 
@@ -419,6 +420,13 @@ static void test_canonical_uri(void)
             IUriRuntimeClass_Release(uri);
             goto next;
         }
+        absolute = NULL;
+        hr = IUriRuntimeClass_get_AbsoluteUri(uri, &absolute);
+        ok(hr == S_OK, "Got unexpected AbsoluteUri hr %#lx.\n", hr);
+        stringable = NULL;
+        hr = IUriRuntimeClassWithAbsoluteCanonicalUri_QueryInterface(canonical, &IID_IStringable,
+                (void **)&stringable);
+        ok(hr == S_OK, "Got unexpected IStringable hr %#lx.\n", hr);
         identity = other = NULL;
         hr = IUriRuntimeClass_QueryInterface(uri, &IID_IUnknown, (void **)&identity);
         ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
@@ -426,6 +434,24 @@ static void test_canonical_uri(void)
         ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
         ok(identity == other, "Got identities %p and %p.\n", identity, other);
         if (other) IUnknown_Release(other);
+        if (stringable)
+        {
+            other = NULL;
+            hr = IStringable_QueryInterface(stringable, &IID_IUnknown, (void **)&other);
+            ok(hr == S_OK && identity == other, "Got IStringable identity %p, expected %p, hr %#lx.\n",
+                    other, identity, hr);
+            if (other) IUnknown_Release(other);
+
+            string_again = NULL;
+            hr = IUriRuntimeClass_QueryInterface(uri, &IID_IStringable, (void **)&string_again);
+            ok(hr == S_OK && stringable == string_again, "Got IStringable %p, expected %p, hr %#lx.\n",
+                    string_again, stringable, hr);
+            if (string_again) IStringable_Release(string_again);
+
+            hr = IStringable_QueryInterface(stringable, &IID_IUriRuntimeClass, (void **)&other);
+            ok(hr == S_OK && (void *)other == uri, "Got URI %p, expected %p, hr %#lx.\n", other, uri, hr);
+            if (SUCCEEDED(hr)) IUnknown_Release(other);
+        }
         if (identity) IUnknown_Release(identity);
         again = NULL;
         hr = IUriRuntimeClassWithAbsoluteCanonicalUri_QueryInterface(canonical,
@@ -445,6 +471,17 @@ static void test_canonical_uri(void)
             WindowsDeleteString(value);
         }
         IUriRuntimeClassWithAbsoluteCanonicalUri_Release(canonical);
+        if (stringable)
+        {
+            value = NULL;
+            hr = IStringable_ToString(stringable, &value);
+            ok(hr == S_OK && !wcscmp(WindowsGetStringRawBuffer(value, NULL),
+                    WindowsGetStringRawBuffer(absolute, NULL)), "Got ToString hr %#lx, string %s, expected %s.\n",
+                    hr, wine_dbgstr_hstring(value), wine_dbgstr_hstring(absolute));
+            WindowsDeleteString(value);
+            IStringable_Release(stringable);
+        }
+        WindowsDeleteString(absolute);
     next:
         winetest_pop_context();
     }
