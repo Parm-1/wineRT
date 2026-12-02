@@ -37,6 +37,8 @@ namespace Windows.Security.Credentials {
 namespace Windows.Web.Http.Headers {
     interface IHttpRequestHeaderCollection;
     interface IHttpResponseHeaderCollection;
+
+    runtimeclass HttpRequestHeaderCollection;
 }
 
 namespace Windows.Networking.Sockets {
@@ -167,6 +169,10 @@ namespace Windows.Web.Http {
     interface IHttpContent;
     interface IHttpCookieManager;
     interface IHttpMethod;
+    interface IHttpMethodFactory;
+    interface IHttpMethodStatics;
+    interface IHttpRequestMessage2;
+    interface IHttpRequestMessageFactory;
     interface IHttpTransportInformation;
 
     runtimeclass HttpClient;
@@ -176,6 +182,59 @@ namespace Windows.Web.Http {
     runtimeclass HttpRequestMessage;
     runtimeclass HttpRequestResult;
     runtimeclass HttpResponseMessage;
+    runtimeclass HttpMethod;
+    runtimeclass HttpTransportInformation;
+}
+
+namespace Windows.Web.Http.Headers {
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        exclusiveto(Windows.Web.Http.Headers.HttpRequestHeaderCollection),
+        uuid(af40329b-b544-469b-86b9-ac3d466fea36)
+    ]
+    interface IHttpRequestHeaderCollection : IInspectable
+    {
+        [propget] HRESULT Accept([out, retval] IInspectable **value);
+        [propget] HRESULT AcceptEncoding([out, retval] IInspectable **value);
+        [propget] HRESULT AcceptLanguage([out, retval] IInspectable **value);
+        [propget] HRESULT Authorization([out, retval] IInspectable **value);
+        [propput] HRESULT Authorization([in] IInspectable *value);
+        [propget] HRESULT CacheControl([out, retval] IInspectable **value);
+        [propget] HRESULT Connection([out, retval] IInspectable **value);
+        [propget] HRESULT Cookie([out, retval] IInspectable **value);
+        [propget] HRESULT Date([out, retval] IInspectable **value);
+        [propput] HRESULT Date([in] IInspectable *value);
+        [propget] HRESULT Expect([out, retval] IInspectable **value);
+        [propget] HRESULT From([out, retval] HSTRING *value);
+        [propput] HRESULT From([in] HSTRING value);
+        [propget] HRESULT Host([out, retval] IInspectable **value);
+        [propput] HRESULT Host([in] IInspectable *value);
+        [propget] HRESULT IfModifiedSince([out, retval] IInspectable **value);
+        [propput] HRESULT IfModifiedSince([in] IInspectable *value);
+        [propget] HRESULT IfUnmodifiedSince([out, retval] IInspectable **value);
+        [propput] HRESULT IfUnmodifiedSince([in] IInspectable *value);
+        [propget] HRESULT MaxForwards([out, retval] IInspectable **value);
+        [propput] HRESULT MaxForwards([in] IInspectable *value);
+        [propget] HRESULT ProxyAuthorization([out, retval] IInspectable **value);
+        [propput] HRESULT ProxyAuthorization([in] IInspectable *value);
+        [propget] HRESULT Referer([out, retval] Windows.Foundation.Uri **value);
+        [propput] HRESULT Referer([in] Windows.Foundation.Uri *value);
+        [propget] HRESULT TransferEncoding([out, retval] IInspectable **value);
+        [propget] HRESULT UserAgent([out, retval] IInspectable **value);
+        HRESULT Append([in] HSTRING name, [in] HSTRING value);
+        HRESULT TryAppendWithoutValidation([in] HSTRING name, [in] HSTRING value,
+                                           [out, retval] boolean *result);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        marshaling_behavior(agile)
+    ]
+    runtimeclass HttpRequestHeaderCollection
+    {
+        [default] interface Windows.Web.Http.Headers.IHttpRequestHeaderCollection;
+        interface Windows.Foundation.IStringable;
+    }
 }
 
 namespace Windows.Web.Http.Filters {
@@ -427,6 +486,42 @@ namespace Windows.Web.Http {
 
     [
         contract(Windows.Foundation.UniversalApiContract, 1.0),
+        exclusiveto(Windows.Web.Http.HttpMethod),
+        uuid(728d4022-700d-4fe0-afa5-40299c58dbfd)
+    ]
+    interface IHttpMethod : IInspectable
+    {
+        [propget] HRESULT Method([out, retval] HSTRING *value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        exclusiveto(Windows.Web.Http.HttpMethod),
+        uuid(3c51d10d-36d7-40f8-a86d-e759caf2f83f)
+    ]
+    interface IHttpMethodFactory : IInspectable
+    {
+        HRESULT Create([in] HSTRING method, [out, retval] Windows.Web.Http.HttpMethod **value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        exclusiveto(Windows.Web.Http.HttpMethod),
+        uuid(64d171f0-d99a-4153-8dc6-d68cc4cce317)
+    ]
+    interface IHttpMethodStatics : IInspectable
+    {
+        [propget] HRESULT Delete([out, retval] Windows.Web.Http.HttpMethod **value);
+        [propget] HRESULT Get([out, retval] Windows.Web.Http.HttpMethod **value);
+        [propget] HRESULT Head([out, retval] Windows.Web.Http.HttpMethod **value);
+        [propget] HRESULT Options([out, retval] Windows.Web.Http.HttpMethod **value);
+        [propget] HRESULT Patch([out, retval] Windows.Web.Http.HttpMethod **value);
+        [propget] HRESULT Post([out, retval] Windows.Web.Http.HttpMethod **value);
+        [propget] HRESULT Put([out, retval] Windows.Web.Http.HttpMethod **value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
         exclusiveto(Windows.Web.Http.HttpRequestMessage),
         uuid(f5762b3c-74d4-4811-b5dc-9f8b4e2f9abf)
     ]
@@ -441,6 +536,42 @@ namespace Windows.Web.Http {
         [propget] HRESULT RequestUri([out, retval] Windows.Foundation.Uri **value);
         [propput] HRESULT RequestUri([in] Windows.Foundation.Uri *value);
         [propget] HRESULT TransportInformation([out, retval] Windows.Web.Http.IHttpTransportInformation **value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 15.0),
+        exclusiveto(Windows.Web.Http.HttpRequestMessage),
+        uuid(c3c60489-62c2-4a3f-9554-226e7c60bd96)
+    ]
+    interface IHttpRequestMessage2 : IInspectable
+    {
+        [propget] HRESULT PrivacyAnnotation([out, retval] HSTRING *value);
+        [propput] HRESULT PrivacyAnnotation([in] HSTRING value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        exclusiveto(Windows.Web.Http.HttpRequestMessage),
+        uuid(5bac994e-3886-412e-aec3-52ec7f25616f)
+    ]
+    interface IHttpRequestMessageFactory : IInspectable
+    {
+        HRESULT Create([in] Windows.Web.Http.HttpMethod *method,
+                       [in] Windows.Foundation.Uri *uri,
+                       [out, retval] Windows.Web.Http.HttpRequestMessage **value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        exclusiveto(Windows.Web.Http.HttpTransportInformation),
+        uuid(70127198-c6a7-4ed0-833a-83fd8b8f178d)
+    ]
+    interface IHttpTransportInformation : IInspectable
+    {
+        [propget] HRESULT ServerCertificate([out, retval] Windows.Security.Cryptography.Certificates.Certificate **value);
+        [propget] HRESULT ServerCertificateErrorSeverity([out, retval] Windows.Networking.Sockets.SocketSslErrorSeverity *value);
+        [propget] HRESULT ServerCertificateErrors([out, retval] Windows.Foundation.Collections.IVectorView<Windows.Security.Cryptography.Certificates.ChainValidationResult> **value);
+        [propget] HRESULT ServerIntermediateCertificates([out, retval] Windows.Foundation.Collections.IVectorView<Windows.Security.Cryptography.Certificates.Certificate *> **value);
     }
 
     [
@@ -559,12 +690,42 @@ namespace Windows.Web.Http {
     }
 
     [
+        activatable(Windows.Foundation.UniversalApiContract, 1.0),
+        activatable(Windows.Web.Http.IHttpRequestMessageFactory, Windows.Foundation.UniversalApiContract, 1.0),
         contract(Windows.Foundation.UniversalApiContract, 1.0),
-        marshaling_behavior(agile)
+        marshaling_behavior(agile),
+        threading(both)
     ]
     runtimeclass HttpRequestMessage
     {
         [default] interface Windows.Web.Http.IHttpRequestMessage;
+        [contract(Windows.Foundation.UniversalApiContract, 15.0)] interface Windows.Web.Http.IHttpRequestMessage2;
+        [contract(Windows.Foundation.UniversalApiContract, 1.0)] interface Windows.Foundation.IClosable;
+        [contract(Windows.Foundation.UniversalApiContract, 1.0)] interface Windows.Foundation.IStringable;
+    }
+
+    [
+        activatable(Windows.Web.Http.IHttpMethodFactory, Windows.Foundation.UniversalApiContract, 1.0),
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        marshaling_behavior(agile),
+        static(Windows.Web.Http.IHttpMethodStatics, Windows.Foundation.UniversalApiContract, 1.0),
+        threading(both)
+    ]
+    runtimeclass HttpMethod
+    {
+        [default] interface Windows.Web.Http.IHttpMethod;
+        [contract(Windows.Foundation.UniversalApiContract, 1.0)] interface Windows.Foundation.IStringable;
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        marshaling_behavior(agile),
+        threading(both)
+    ]
+    runtimeclass HttpTransportInformation
+    {
+        [default] interface Windows.Web.Http.IHttpTransportInformation;
+        [contract(Windows.Foundation.UniversalApiContract, 1.0)] interface Windows.Foundation.IStringable;
     }
 
     [

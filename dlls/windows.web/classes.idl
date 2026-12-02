@@ -33,6 +33,8 @@ namespace Windows.Data.Json {
 namespace Windows.Web.Http
 {
     runtimeclass HttpClient;
+    runtimeclass HttpMethod;
+    runtimeclass HttpRequestMessage;
 }
 
 namespace Windows.Web.Http.Filters
