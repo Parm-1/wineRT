@@ -3355,7 +3355,10 @@ BOOL WINAPI WinHttpReceiveResponse( HINTERNET hrequest, LPVOID reserved )
         return FALSE;
     }
 
-    ret = receive_response( request );
+    if ((request->connect->hdr.flags & WINHTTP_FLAG_ASYNC) && request->state == REQUEST_STATE_REQUEST_SENT)
+        ret = queue_receive_response( request );
+    else
+        ret = receive_response( request );
 
     release_object( &request->hdr );
     SetLastError( ret );
