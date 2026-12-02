@@ -1671,10 +1671,10 @@ static HRESULT STDMETHODCALLTYPE property_value_statics_CreateString(IPropertyVa
     HSTRING value;
     HRESULT hr;
 
-    TRACE("iface %p, value %s, property_value %p.\n", iface, debugstr_hstring(value_str), property_value);
-
     if (!property_value)
         return E_POINTER;
+
+    TRACE("iface %p, value %s, property_value %p.\n", iface, debugstr_hstring(value_str), property_value);
 
     if (FAILED(hr = WindowsDuplicateString(value_str, &value)))
     {
