@@ -84,7 +84,7 @@ struct http_request_headers
     IInspectable *proxy_authorization;
     IUriRuntimeClass *referer;
     HSTRING from;
-    HSTRING *cache_directives;
+    IHttpNameValueHeaderValue **cache_directives;
     UINT32 cache_size;
     UINT32 cache_capacity;
     IInspectable *max_age;
@@ -177,7 +177,7 @@ static ULONG WINAPI headers_Release( IHttpRequestHeaderCollection *iface )
         if (impl->referer) IUriRuntimeClass_Release( impl->referer );
         WindowsDeleteString( impl->from );
         for (i = 0; i < impl->cache_size; ++i)
-            WindowsDeleteString( impl->cache_directives[i] );
+            IHttpNameValueHeaderValue_Release( impl->cache_directives[i] );
         free( impl->cache_directives );
         release_inspectable( &impl->max_age );
         release_inspectable( &impl->max_stale );
@@ -843,7 +843,7 @@ static HRESULT cache_build_value( struct http_request_headers *impl, HSTRING *va
     AcquireSRWLockShared( &impl->lock );
     for (i = 0; i < impl->cache_size; ++i)
     {
-        WindowsGetStringRawBuffer( impl->cache_directives[i], &directive_len );
+        WindowsGetStringRawBuffer( http_header_value_text( impl->cache_directives[i] ), &directive_len );
         len += directive_len + (i ? 2 : 0);
     }
     if (!(buffer = malloc( (len + 1) * sizeof(*buffer) )))
@@ -853,7 +853,7 @@ static HRESULT cache_build_value( struct http_request_headers *impl, HSTRING *va
     }
     for (i = 0; i < impl->cache_size; ++i)
     {
-        directive = WindowsGetStringRawBuffer( impl->cache_directives[i], &directive_len );
+        directive = WindowsGetStringRawBuffer( http_header_value_text( impl->cache_directives[i] ), &directive_len );
         if (i)
         {
             buffer[offset++] = ',';
@@ -941,7 +941,7 @@ static HRESULT WINAPI cache_TryParseAdd( IHttpCacheDirectiveHeaderValueCollectio
         HSTRING input, boolean *result )
 {
     struct http_request_headers *impl = impl_from_cache( iface );
-    HSTRING copy = NULL, *directives;
+    IHttpNameValueHeaderValue *entry, **directives;
     UINT32 len;
     HRESULT hr;
 
@@ -949,7 +949,7 @@ static HRESULT WINAPI cache_TryParseAdd( IHttpCacheDirectiveHeaderValueCollectio
     *result = FALSE;
     WindowsGetStringRawBuffer( input, &len );
     if (!len) return S_OK;
-    if (FAILED(hr = WindowsDuplicateString( input, &copy ))) return hr;
+    if (FAILED(hr = http_header_value_create( input, &entry ))) return hr == E_INVALIDARG ? S_OK : hr;
 
     AcquireSRWLockExclusive( &impl->lock );
     if (impl->cache_size == impl->cache_capacity)
@@ -958,13 +958,13 @@ static HRESULT WINAPI cache_TryParseAdd( IHttpCacheDirectiveHeaderValueCollectio
         if (!(directives = realloc( impl->cache_directives, capacity * sizeof(*directives) )))
         {
             ReleaseSRWLockExclusive( &impl->lock );
-            WindowsDeleteString( copy );
+            IHttpNameValueHeaderValue_Release( entry );
             return E_OUTOFMEMORY;
         }
         impl->cache_directives = directives;
         impl->cache_capacity = capacity;
     }
-    impl->cache_directives[impl->cache_size++] = copy;
+    impl->cache_directives[impl->cache_size++] = entry;
     ReleaseSRWLockExclusive( &impl->lock );
 
     if (FAILED(hr = cache_sync_header( impl ))) return hr;
@@ -1025,9 +1025,20 @@ static HRESULT WINAPI cache_vector_GetTrustLevel( IVector_IInspectable *iface, T
 static HRESULT WINAPI cache_vector_GetAt( IVector_IInspectable *iface, UINT32 index,
         IInspectable **value )
 {
+    struct http_request_headers *impl = impl_from_cache_vector( iface );
+    HRESULT hr = E_BOUNDS;
+
     if (!value) return E_POINTER;
     *value = NULL;
-    return E_BOUNDS;
+    AcquireSRWLockShared( &impl->lock );
+    if (index < impl->cache_size)
+    {
+        IHttpNameValueHeaderValue_AddRef( impl->cache_directives[index] );
+        *value = (IInspectable *)impl->cache_directives[index];
+        hr = S_OK;
+    }
+    ReleaseSRWLockShared( &impl->lock );
+    return hr;
 }
 
 static HRESULT WINAPI cache_vector_get_Size( IVector_IInspectable *iface, UINT32 *value )
@@ -1052,9 +1063,26 @@ static HRESULT WINAPI cache_vector_GetView( IVector_IInspectable *iface,
 static HRESULT WINAPI cache_vector_IndexOf( IVector_IInspectable *iface, IInspectable *value,
         UINT32 *index, boolean *found )
 {
+    struct http_request_headers *impl = impl_from_cache_vector( iface );
+    IUnknown *identity;
+    HRESULT hr;
+    UINT32 i;
+
     if (!index || !found) return E_POINTER;
     *index = 0;
     *found = FALSE;
+    if (!value) return S_OK;
+    if (FAILED(hr = IInspectable_QueryInterface( value, &IID_IUnknown, (void **)&identity ))) return hr;
+    AcquireSRWLockShared( &impl->lock );
+    for (i = 0; i < impl->cache_size; ++i)
+    {
+        if ((IUnknown *)impl->cache_directives[i] != identity) continue;
+        *index = i;
+        *found = TRUE;
+        break;
+    }
+    ReleaseSRWLockShared( &impl->lock );
+    IUnknown_Release( identity );
     return S_OK;
 }
 
@@ -1092,7 +1120,7 @@ static HRESULT WINAPI cache_vector_Clear( IVector_IInspectable *iface )
 
     AcquireSRWLockExclusive( &impl->lock );
     for (i = 0; i < impl->cache_size; ++i)
-        WindowsDeleteString( impl->cache_directives[i] );
+        IHttpNameValueHeaderValue_Release( impl->cache_directives[i] );
     impl->cache_size = 0;
     ReleaseSRWLockExclusive( &impl->lock );
     return cache_sync_header( impl );
@@ -1101,9 +1129,26 @@ static HRESULT WINAPI cache_vector_Clear( IVector_IInspectable *iface )
 static HRESULT WINAPI cache_vector_GetMany( IVector_IInspectable *iface, UINT32 start,
         UINT32 capacity, IInspectable **items, UINT32 *count )
 {
+    struct http_request_headers *impl = impl_from_cache_vector( iface );
+    HRESULT hr = S_OK;
+    UINT32 i;
+
     if (!count) return E_POINTER;
     *count = 0;
-    return start ? E_BOUNDS : S_OK;
+    if (capacity && !items) return E_POINTER;
+    AcquireSRWLockShared( &impl->lock );
+    if (start > impl->cache_size) hr = E_BOUNDS;
+    else
+    {
+        *count = min( capacity, impl->cache_size - start );
+        for (i = 0; i < *count; ++i)
+        {
+            IHttpNameValueHeaderValue_AddRef( impl->cache_directives[start + i] );
+            items[i] = (IInspectable *)impl->cache_directives[start + i];
+        }
+    }
+    ReleaseSRWLockShared( &impl->lock );
+    return hr;
 }
 
 static HRESULT WINAPI cache_vector_ReplaceAll( IVector_IInspectable *iface, UINT32 count,

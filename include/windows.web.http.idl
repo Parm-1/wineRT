@@ -42,6 +42,7 @@ namespace Windows.Web.Http.Headers {
     runtimeclass HttpRequestHeaderCollection;
     runtimeclass HttpResponseHeaderCollection;
     runtimeclass HttpContentHeaderCollection;
+    runtimeclass HttpNameValueHeaderValue;
 }
 
 namespace Windows.Networking.Sockets {
@@ -190,6 +191,25 @@ namespace Windows.Web.Http {
 }
 
 namespace Windows.Web.Http.Headers {
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        exclusiveto(Windows.Web.Http.Headers.HttpNameValueHeaderValue),
+        uuid(d8ba7463-5b9a-4d1b-93f9-aa5b44ecfddf)
+    ]
+    interface IHttpNameValueHeaderValue : IInspectable
+    {
+        [propget] HRESULT Name([out, retval] HSTRING *value);
+        [propget] HRESULT Value([out, retval] HSTRING *value);
+        [propput] HRESULT Value([in] HSTRING value);
+    }
+
+    [contract(Windows.Foundation.UniversalApiContract, 1.0), marshaling_behavior(agile)]
+    runtimeclass HttpNameValueHeaderValue
+    {
+        [default] interface Windows.Web.Http.Headers.IHttpNameValueHeaderValue;
+        interface Windows.Foundation.IStringable;
+    }
+
     [
         contract(Windows.Foundation.UniversalApiContract, 1.0),
         exclusiveto(Windows.Web.Http.Headers.HttpResponseHeaderCollection),
