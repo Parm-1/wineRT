@@ -26,6 +26,7 @@ HRESULT http_method_create( HSTRING method, IHttpMethod **out );
 HRESULT http_request_headers_create( IHttpRequestHeaderCollection **out );
 HRESULT http_header_value_create( HSTRING text, IHttpNameValueHeaderValue **out );
 HSTRING http_header_value_text( IHttpNameValueHeaderValue *value );
+HRESULT http_media_type_parse( HSTRING text, IHttpMediaTypeHeaderValue **out );
 HRESULT http_response_headers_create( const WCHAR *raw, BOOL decompressed, IHttpResponseHeaderCollection **headers,
                                       IHttpContentHeaderCollection **content );
 HRESULT http_try_send( IHttpFilter *filter, IHttpRequestMessage *request,

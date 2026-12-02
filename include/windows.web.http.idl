@@ -43,6 +43,7 @@ namespace Windows.Web.Http.Headers {
     runtimeclass HttpResponseHeaderCollection;
     runtimeclass HttpContentHeaderCollection;
     runtimeclass HttpNameValueHeaderValue;
+    runtimeclass HttpMediaTypeHeaderValue;
 }
 
 namespace Windows.Networking.Sockets {
@@ -212,6 +213,27 @@ namespace Windows.Web.Http.Headers {
 
     [
         contract(Windows.Foundation.UniversalApiContract, 1.0),
+        exclusiveto(Windows.Web.Http.Headers.HttpMediaTypeHeaderValue),
+        uuid(16b28533-e728-4fcb-bdb0-08a431a14844)
+    ]
+    interface IHttpMediaTypeHeaderValue : IInspectable
+    {
+        [propget] HRESULT CharSet([out, retval] HSTRING *value);
+        [propput] HRESULT CharSet([in] HSTRING value);
+        [propget] HRESULT MediaType([out, retval] HSTRING *value);
+        [propput] HRESULT MediaType([in] HSTRING value);
+        [propget] HRESULT Parameters([out, retval] IInspectable **value);
+    }
+
+    [contract(Windows.Foundation.UniversalApiContract, 1.0), marshaling_behavior(agile)]
+    runtimeclass HttpMediaTypeHeaderValue
+    {
+        [default] interface Windows.Web.Http.Headers.IHttpMediaTypeHeaderValue;
+        interface Windows.Foundation.IStringable;
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
         exclusiveto(Windows.Web.Http.Headers.HttpResponseHeaderCollection),
         uuid(7a990969-fa3f-41ed-aac6-bf957975c16b)
     ]
@@ -254,8 +276,8 @@ namespace Windows.Web.Http.Headers {
         [propput] HRESULT ContentMD5([in] Windows.Storage.Streams.IBuffer *value);
         [propget] HRESULT ContentRange([out, retval] IInspectable **value);
         [propput] HRESULT ContentRange([in] IInspectable *value);
-        [propget] HRESULT ContentType([out, retval] IInspectable **value);
-        [propput] HRESULT ContentType([in] IInspectable *value);
+        [propget] HRESULT ContentType([out, retval] Windows.Web.Http.Headers.HttpMediaTypeHeaderValue **value);
+        [propput] HRESULT ContentType([in] Windows.Web.Http.Headers.HttpMediaTypeHeaderValue *value);
         [propget] HRESULT Expires([out, retval] IInspectable **value);
         [propput] HRESULT Expires([in] IInspectable *value);
         [propget] HRESULT LastModified([out, retval] IInspectable **value);

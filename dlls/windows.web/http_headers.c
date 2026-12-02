@@ -1309,12 +1309,32 @@ UNSUPPORTED_CONTENT_GET( ContentMD5, IBuffer )
 UNSUPPORTED_CONTENT_PUT( ContentMD5, IBuffer )
 UNSUPPORTED_CONTENT_GET( ContentRange, IInspectable )
 UNSUPPORTED_CONTENT_PUT( ContentRange, IInspectable )
-UNSUPPORTED_CONTENT_GET( ContentType, IInspectable )
-UNSUPPORTED_CONTENT_PUT( ContentType, IInspectable )
+UNSUPPORTED_CONTENT_PUT( ContentType, IHttpMediaTypeHeaderValue )
 UNSUPPORTED_CONTENT_GET( Expires, IInspectable )
 UNSUPPORTED_CONTENT_PUT( Expires, IInspectable )
 UNSUPPORTED_CONTENT_GET( LastModified, IInspectable )
 UNSUPPORTED_CONTENT_PUT( LastModified, IInspectable )
+
+static HRESULT WINAPI content_header_get_ContentType( IHttpContentHeaderCollection *iface,
+        IHttpMediaTypeHeaderValue **out )
+{
+    struct http_request_headers *impl = impl_from_IHttpContentHeaderCollection( iface );
+    HSTRING_HEADER key_ref;
+    HSTRING key, raw = NULL;
+    HRESULT hr;
+
+    if (!out) return E_POINTER;
+    *out = NULL;
+    WindowsCreateStringReference( L"Content-Type", 12, &key_ref, &key );
+    hr = headers_map_Lookup( &impl->IMap_HSTRING_HSTRING_iface, key, &raw );
+    if (hr == E_BOUNDS) return S_OK;
+    if (FAILED(hr)) return hr;
+
+    /* Parse a snapshot, leaving both the raw entry and existing typed values alone. */
+    hr = http_media_type_parse( raw, out );
+    WindowsDeleteString( raw );
+    return hr == E_INVALIDARG ? S_OK : hr;
+}
 
 static const IHttpResponseHeaderCollectionVtbl response_header_vtbl =
 {
