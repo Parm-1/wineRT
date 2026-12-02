@@ -85,6 +85,8 @@ static void test_IUriRuntimeClassFactory(void)
 
     hr = IUriRuntimeClassFactory_CreateUri(uri_factory, uri, &uri_class);
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = IUriRuntimeClass_get_Suspicious(uri_class, NULL);
+    ok(hr == E_POINTER, "Got unexpected hr %#lx.\n", hr);
     IUriRuntimeClass_Release(uri_class);
 
     WindowsDeleteString(uri);
@@ -246,6 +248,7 @@ static void test_IUriRuntimeClass(void)
     IInspectable *inspectable = NULL;
     IPropertyValue *prop_value;
     const WCHAR *buffer;
+    boolean suspicious;
     INT32 int32_value;
     HSTRING str, uri;
     unsigned int i;
@@ -348,6 +351,12 @@ static void test_IUriRuntimeClass(void)
         TEST_HSTRING(SchemeName)
         TEST_HSTRING(UserName)
         TEST_INT32(Port)
+
+        suspicious = 0xcc;
+        hr = IUriRuntimeClass_get_Suspicious(uri_class, &suspicious);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        ok(suspicious == !tests[i].AbsoluteUri, "Expected suspicious %u, got %u.\n",
+           !tests[i].AbsoluteUri, suspicious);
 
 #undef TEST_INT32
 #undef TEST_HSTRING

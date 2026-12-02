@@ -254,8 +254,18 @@ static HRESULT STDMETHODCALLTYPE uri_Port(IUriRuntimeClass *iface, INT32 *value)
 
 static HRESULT STDMETHODCALLTYPE uri_Suspicious(IUriRuntimeClass *iface, boolean *value)
 {
-    FIXME("iface %p, value %p stub!\n", iface, value);
-    return E_NOTIMPL;
+    struct uri *impl = impl_from_IUriRuntimeClass(iface);
+    BSTR absolute_uri = NULL;
+    HRESULT hr;
+
+    TRACE("iface %p, value %p.\n", iface, value);
+
+    if (!value) return E_POINTER;
+    if (FAILED(hr = IUri_GetAbsoluteUri(impl->uri, &absolute_uri))) return hr;
+
+    *value = hr == S_FALSE || !SysStringLen(absolute_uri);
+    SysFreeString(absolute_uri);
+    return S_OK;
 }
 
 static HRESULT STDMETHODCALLTYPE uri_Equals(IUriRuntimeClass *iface, IUriRuntimeClass *uri,
