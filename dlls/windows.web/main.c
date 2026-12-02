@@ -50,6 +50,12 @@ HRESULT WINAPI DllGetActivationFactory( HSTRING classid, IActivationFactory **fa
         IActivationFactory_QueryInterface( http_base_protocol_filter_factory, &IID_IActivationFactory, (void **)factory );
     if (!wcscmp( buffer, RuntimeClass_Windows_Web_Http_HttpClient ))
         IActivationFactory_QueryInterface( http_client_factory, &IID_IActivationFactory, (void **)factory );
+    if (!wcscmp( buffer, RuntimeClass_Windows_Web_Http_HttpMethod ))
+        IActivationFactory_QueryInterface( http_method_factory, &IID_IActivationFactory,
+                                           (void **)factory );
+    if (!wcscmp( buffer, RuntimeClass_Windows_Web_Http_HttpRequestMessage ))
+        IActivationFactory_QueryInterface( http_request_message_factory, &IID_IActivationFactory,
+                                           (void **)factory );
 
     if (*factory) return S_OK;
     return CLASS_E_CLASSNOTAVAILABLE;

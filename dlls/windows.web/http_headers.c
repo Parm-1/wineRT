@@ -1,0 +1,977 @@
+/*
+ * Windows.Web.Http.Headers.HttpRequestHeaderCollection implementation
+ *
+ * Copyright 2026
+ *
+ * This library is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ */
+
+#include "private.h"
+#include "http_private.h"
+
+#include "wine/debug.h"
+
+WINE_DEFAULT_DEBUG_CHANNEL(web);
+
+static const IID IID_IHttpCacheDirectiveHeaderValueCollection =
+    {0x9a586b89, 0xd5d0, 0x4fbe, {0xbd,0x9d,0xb5,0xb3,0x63,0x68,0x11,0xb4}};
+static const IID IID_IVector_HttpNameValueHeaderValue =
+    {0x2cf800d4, 0x35d0, 0x545c, {0xab,0x82,0xf6,0x79,0x3b,0xe7,0x4c,0xba}};
+
+typedef struct IHttpCacheDirectiveHeaderValueCollection IHttpCacheDirectiveHeaderValueCollection;
+typedef struct IHttpCacheDirectiveHeaderValueCollectionVtbl
+{
+    HRESULT (WINAPI *QueryInterface)( IHttpCacheDirectiveHeaderValueCollection *, REFIID, void ** );
+    ULONG (WINAPI *AddRef)( IHttpCacheDirectiveHeaderValueCollection * );
+    ULONG (WINAPI *Release)( IHttpCacheDirectiveHeaderValueCollection * );
+    HRESULT (WINAPI *GetIids)( IHttpCacheDirectiveHeaderValueCollection *, ULONG *, IID ** );
+    HRESULT (WINAPI *GetRuntimeClassName)( IHttpCacheDirectiveHeaderValueCollection *, HSTRING * );
+    HRESULT (WINAPI *GetTrustLevel)( IHttpCacheDirectiveHeaderValueCollection *, TrustLevel * );
+    HRESULT (WINAPI *get_MaxAge)( IHttpCacheDirectiveHeaderValueCollection *, IInspectable ** );
+    HRESULT (WINAPI *put_MaxAge)( IHttpCacheDirectiveHeaderValueCollection *, IInspectable * );
+    HRESULT (WINAPI *get_MaxStale)( IHttpCacheDirectiveHeaderValueCollection *, IInspectable ** );
+    HRESULT (WINAPI *put_MaxStale)( IHttpCacheDirectiveHeaderValueCollection *, IInspectable * );
+    HRESULT (WINAPI *get_MinFresh)( IHttpCacheDirectiveHeaderValueCollection *, IInspectable ** );
+    HRESULT (WINAPI *put_MinFresh)( IHttpCacheDirectiveHeaderValueCollection *, IInspectable * );
+    HRESULT (WINAPI *get_SharedMaxAge)( IHttpCacheDirectiveHeaderValueCollection *, IInspectable ** );
+    HRESULT (WINAPI *put_SharedMaxAge)( IHttpCacheDirectiveHeaderValueCollection *, IInspectable * );
+    HRESULT (WINAPI *ParseAdd)( IHttpCacheDirectiveHeaderValueCollection *, HSTRING );
+    HRESULT (WINAPI *TryParseAdd)( IHttpCacheDirectiveHeaderValueCollection *, HSTRING, boolean * );
+} IHttpCacheDirectiveHeaderValueCollectionVtbl;
+
+struct IHttpCacheDirectiveHeaderValueCollection
+{
+    const IHttpCacheDirectiveHeaderValueCollectionVtbl *lpVtbl;
+};
+
+struct header_entry
+{
+    HSTRING name;
+    HSTRING value;
+};
+
+struct http_request_headers
+{
+    IHttpRequestHeaderCollection IHttpRequestHeaderCollection_iface;
+    IMap_HSTRING_HSTRING IMap_HSTRING_HSTRING_iface;
+    IMapView_HSTRING_HSTRING IMapView_HSTRING_HSTRING_iface;
+    IStringable IStringable_iface;
+    IHttpCacheDirectiveHeaderValueCollection IHttpCacheDirectiveHeaderValueCollection_iface;
+    IVector_IInspectable IVector_HttpNameValueHeaderValue_iface;
+    IStringable cache_IStringable_iface;
+    LONG ref;
+    SRWLOCK lock;
+    struct header_entry *entries;
+    UINT32 size;
+    UINT32 capacity;
+    IInspectable *authorization;
+    IInspectable *date;
+    IInspectable *host;
+    IInspectable *if_modified_since;
+    IInspectable *if_unmodified_since;
+    IInspectable *max_forwards;
+    IInspectable *proxy_authorization;
+    IUriRuntimeClass *referer;
+    HSTRING from;
+    HSTRING *cache_directives;
+    UINT32 cache_size;
+    UINT32 cache_capacity;
+    IInspectable *max_age;
+    IInspectable *max_stale;
+    IInspectable *min_fresh;
+    IInspectable *shared_max_age;
+};
+
+static inline struct http_request_headers *impl_from_IHttpRequestHeaderCollection(
+        IHttpRequestHeaderCollection *iface )
+{
+    return CONTAINING_RECORD( iface, struct http_request_headers, IHttpRequestHeaderCollection_iface );
+}
+
+static HRESULT headers_get_class_name( HSTRING *class_name )
+{
+    if (!class_name) return E_POINTER;
+    return WindowsCreateString( RuntimeClass_Windows_Web_Http_Headers_HttpRequestHeaderCollection,
+            wcslen( RuntimeClass_Windows_Web_Http_Headers_HttpRequestHeaderCollection ), class_name );
+}
+
+static HRESULT WINAPI headers_QueryInterface( IHttpRequestHeaderCollection *iface, REFIID iid, void **out )
+{
+    struct http_request_headers *impl = impl_from_IHttpRequestHeaderCollection( iface );
+
+    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
+    if (!out) return E_POINTER;
+    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
+        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IHttpRequestHeaderCollection ))
+        *out = &impl->IHttpRequestHeaderCollection_iface;
+    else if (IsEqualGUID( iid, &IID_IMap_HSTRING_HSTRING ))
+        *out = &impl->IMap_HSTRING_HSTRING_iface;
+    else if (IsEqualGUID( iid, &IID_IMapView_HSTRING_HSTRING ))
+        *out = &impl->IMapView_HSTRING_HSTRING_iface;
+    else if (IsEqualGUID( iid, &IID_IStringable ))
+        *out = &impl->IStringable_iface;
+    else
+    {
+        *out = NULL;
+        return E_NOINTERFACE;
+    }
+    InterlockedIncrement( &impl->ref );
+    return S_OK;
+}
+
+static ULONG WINAPI headers_AddRef( IHttpRequestHeaderCollection *iface )
+{
+    return InterlockedIncrement( &impl_from_IHttpRequestHeaderCollection( iface )->ref );
+}
+
+static void release_inspectable( IInspectable **value )
+{
+    if (*value) IInspectable_Release( *value );
+    *value = NULL;
+}
+
+static ULONG WINAPI headers_Release( IHttpRequestHeaderCollection *iface )
+{
+    struct http_request_headers *impl = impl_from_IHttpRequestHeaderCollection( iface );
+    ULONG ref = InterlockedDecrement( &impl->ref );
+    UINT32 i;
+
+    if (!ref)
+    {
+        for (i = 0; i < impl->size; ++i)
+        {
+            WindowsDeleteString( impl->entries[i].name );
+            WindowsDeleteString( impl->entries[i].value );
+        }
+        free( impl->entries );
+        release_inspectable( &impl->authorization );
+        release_inspectable( &impl->date );
+        release_inspectable( &impl->host );
+        release_inspectable( &impl->if_modified_since );
+        release_inspectable( &impl->if_unmodified_since );
+        release_inspectable( &impl->max_forwards );
+        release_inspectable( &impl->proxy_authorization );
+        if (impl->referer) IUriRuntimeClass_Release( impl->referer );
+        WindowsDeleteString( impl->from );
+        for (i = 0; i < impl->cache_size; ++i)
+            WindowsDeleteString( impl->cache_directives[i] );
+        free( impl->cache_directives );
+        release_inspectable( &impl->max_age );
+        release_inspectable( &impl->max_stale );
+        release_inspectable( &impl->min_fresh );
+        release_inspectable( &impl->shared_max_age );
+        free( impl );
+    }
+    return ref;
+}
+
+static HRESULT WINAPI headers_GetIids( IHttpRequestHeaderCollection *iface, ULONG *iid_count, IID **iids )
+{
+    static const IID supported_iids[] =
+    {
+        {0xaf40329b, 0xb544, 0x469b, {0x86,0xb9,0xac,0x3d,0x46,0x6f,0xea,0x36}},
+        {0xf6d1f700, 0x49c2, 0x52ae, {0x81,0x54,0x82,0x6f,0x99,0x08,0x77,0x3c}},
+        {0xac7f26f2, 0xfeb7, 0x5b2a, {0x8a,0xc4,0x34,0x5b,0xc6,0x2c,0xae,0xde}},
+        {0x96369f54, 0x8eb6, 0x48f0, {0xab,0xce,0xc1,0xb2,0x11,0xe6,0x27,0xc3}},
+    };
+
+    if (!iid_count || !iids) return E_POINTER;
+    *iid_count = 0;
+    *iids = NULL;
+    if (!(*iids = CoTaskMemAlloc( sizeof(supported_iids) ))) return E_OUTOFMEMORY;
+    memcpy( *iids, supported_iids, sizeof(supported_iids) );
+    *iid_count = ARRAY_SIZE( supported_iids );
+    return S_OK;
+}
+
+static HRESULT WINAPI headers_GetRuntimeClassName( IHttpRequestHeaderCollection *iface, HSTRING *class_name )
+{
+    return headers_get_class_name( class_name );
+}
+
+static HRESULT WINAPI headers_GetTrustLevel( IHttpRequestHeaderCollection *iface, TrustLevel *trust_level )
+{
+    if (!trust_level) return E_POINTER;
+    *trust_level = BaseTrust;
+    return S_OK;
+}
+
+static HRESULT return_null_inspectable( IInspectable **value )
+{
+    if (!value) return E_POINTER;
+    *value = NULL;
+    return S_OK;
+}
+
+static HRESULT get_inspectable( IInspectable *stored, IInspectable **value )
+{
+    if (!value) return E_POINTER;
+    *value = stored;
+    if (*value) IInspectable_AddRef( *value );
+    return S_OK;
+}
+
+static HRESULT put_inspectable( IInspectable **stored, IInspectable *value )
+{
+    if (value) IInspectable_AddRef( value );
+    if (*stored) IInspectable_Release( *stored );
+    *stored = value;
+    return S_OK;
+}
+
+#define DEFINE_NULL_GETTER(name) \
+    static HRESULT WINAPI headers_get_##name( IHttpRequestHeaderCollection *iface, IInspectable **value ) \
+    { return return_null_inspectable( value ); }
+
+DEFINE_NULL_GETTER( Accept )
+DEFINE_NULL_GETTER( AcceptEncoding )
+DEFINE_NULL_GETTER( AcceptLanguage )
+DEFINE_NULL_GETTER( Connection )
+DEFINE_NULL_GETTER( Cookie )
+DEFINE_NULL_GETTER( Expect )
+DEFINE_NULL_GETTER( TransferEncoding )
+DEFINE_NULL_GETTER( UserAgent )
+
+static HRESULT WINAPI headers_get_CacheControl( IHttpRequestHeaderCollection *iface, IInspectable **value )
+{
+    struct http_request_headers *impl = impl_from_IHttpRequestHeaderCollection( iface );
+
+    if (!value) return E_POINTER;
+    *value = (IInspectable *)&impl->IHttpCacheDirectiveHeaderValueCollection_iface;
+    InterlockedIncrement( &impl->ref );
+    return S_OK;
+}
+
+#define DEFINE_INSPECTABLE_PROPERTY(name, member) \
+    static HRESULT WINAPI headers_get_##name( IHttpRequestHeaderCollection *iface, IInspectable **value ) \
+    { return get_inspectable( impl_from_IHttpRequestHeaderCollection( iface )->member, value ); } \
+    static HRESULT WINAPI headers_put_##name( IHttpRequestHeaderCollection *iface, IInspectable *value ) \
+    { return put_inspectable( &impl_from_IHttpRequestHeaderCollection( iface )->member, value ); }
+
+DEFINE_INSPECTABLE_PROPERTY( Authorization, authorization )
+DEFINE_INSPECTABLE_PROPERTY( Date, date )
+DEFINE_INSPECTABLE_PROPERTY( Host, host )
+DEFINE_INSPECTABLE_PROPERTY( IfModifiedSince, if_modified_since )
+DEFINE_INSPECTABLE_PROPERTY( IfUnmodifiedSince, if_unmodified_since )
+DEFINE_INSPECTABLE_PROPERTY( MaxForwards, max_forwards )
+DEFINE_INSPECTABLE_PROPERTY( ProxyAuthorization, proxy_authorization )
+
+static HRESULT WINAPI headers_get_From( IHttpRequestHeaderCollection *iface, HSTRING *value )
+{
+    if (!value) return E_POINTER;
+    return WindowsDuplicateString( impl_from_IHttpRequestHeaderCollection( iface )->from, value );
+}
+
+static HRESULT WINAPI headers_put_From( IHttpRequestHeaderCollection *iface, HSTRING value )
+{
+    struct http_request_headers *impl = impl_from_IHttpRequestHeaderCollection( iface );
+    HSTRING copy = NULL;
+    HRESULT hr;
+
+    if (FAILED(hr = WindowsDuplicateString( value, &copy ))) return hr;
+    WindowsDeleteString( impl->from );
+    impl->from = copy;
+    return S_OK;
+}
+
+static HRESULT WINAPI headers_get_Referer( IHttpRequestHeaderCollection *iface, IUriRuntimeClass **value )
+{
+    struct http_request_headers *impl = impl_from_IHttpRequestHeaderCollection( iface );
+    if (!value) return E_POINTER;
+    *value = impl->referer;
+    if (*value) IUriRuntimeClass_AddRef( *value );
+    return S_OK;
+}
+
+static HRESULT WINAPI headers_put_Referer( IHttpRequestHeaderCollection *iface, IUriRuntimeClass *value )
+{
+    struct http_request_headers *impl = impl_from_IHttpRequestHeaderCollection( iface );
+    if (value) IUriRuntimeClass_AddRef( value );
+    if (impl->referer) IUriRuntimeClass_Release( impl->referer );
+    impl->referer = value;
+    return S_OK;
+}
+
+static int find_entry( struct http_request_headers *impl, HSTRING name )
+{
+    const WCHAR *needle, *candidate;
+    UINT32 needle_len, candidate_len, i;
+
+    needle = WindowsGetStringRawBuffer( name, &needle_len );
+    for (i = 0; i < impl->size; ++i)
+    {
+        candidate = WindowsGetStringRawBuffer( impl->entries[i].name, &candidate_len );
+        if (needle_len == candidate_len && CompareStringOrdinal( needle, needle_len, candidate,
+                candidate_len, TRUE ) == CSTR_EQUAL)
+            return i;
+    }
+    return -1;
+}
+
+static HRESULT set_entry( struct http_request_headers *impl, HSTRING name, HSTRING value, boolean *replaced )
+{
+    struct header_entry *entries;
+    HSTRING name_copy = NULL, value_copy = NULL;
+    UINT32 name_len;
+    int index;
+    HRESULT hr;
+
+    WindowsGetStringRawBuffer( name, &name_len );
+    if (!name_len) return E_INVALIDARG;
+    if (FAILED(hr = WindowsDuplicateString( name, &name_copy ))) return hr;
+    if (FAILED(hr = WindowsDuplicateString( value, &value_copy )))
+    {
+        WindowsDeleteString( name_copy );
+        return hr;
+    }
+
+    AcquireSRWLockExclusive( &impl->lock );
+    index = find_entry( impl, name );
+    if (index >= 0)
+    {
+        WindowsDeleteString( impl->entries[index].value );
+        impl->entries[index].value = value_copy;
+        WindowsDeleteString( name_copy );
+        if (replaced) *replaced = TRUE;
+    }
+    else
+    {
+        if (impl->size == impl->capacity)
+        {
+            UINT32 capacity = impl->capacity ? impl->capacity * 2 : 8;
+            if (!(entries = realloc( impl->entries, capacity * sizeof(*entries) )))
+            {
+                ReleaseSRWLockExclusive( &impl->lock );
+                WindowsDeleteString( name_copy );
+                WindowsDeleteString( value_copy );
+                return E_OUTOFMEMORY;
+            }
+            impl->entries = entries;
+            impl->capacity = capacity;
+        }
+        impl->entries[impl->size].name = name_copy;
+        impl->entries[impl->size].value = value_copy;
+        ++impl->size;
+        if (replaced) *replaced = FALSE;
+    }
+    ReleaseSRWLockExclusive( &impl->lock );
+    return S_OK;
+}
+
+static HRESULT WINAPI headers_Append( IHttpRequestHeaderCollection *iface, HSTRING name, HSTRING value )
+{
+    return set_entry( impl_from_IHttpRequestHeaderCollection( iface ), name, value, NULL );
+}
+
+static HRESULT WINAPI headers_TryAppendWithoutValidation( IHttpRequestHeaderCollection *iface,
+        HSTRING name, HSTRING value, boolean *result )
+{
+    HRESULT hr;
+
+    if (!result) return E_POINTER;
+    *result = FALSE;
+    hr = set_entry( impl_from_IHttpRequestHeaderCollection( iface ), name, value, NULL );
+    if (hr == E_INVALIDARG) return S_OK;
+    if (SUCCEEDED(hr)) *result = TRUE;
+    return hr;
+}
+
+static const IHttpRequestHeaderCollectionVtbl headers_vtbl =
+{
+    headers_QueryInterface, headers_AddRef, headers_Release, headers_GetIids,
+    headers_GetRuntimeClassName, headers_GetTrustLevel, headers_get_Accept,
+    headers_get_AcceptEncoding, headers_get_AcceptLanguage, headers_get_Authorization,
+    headers_put_Authorization, headers_get_CacheControl, headers_get_Connection,
+    headers_get_Cookie, headers_get_Date, headers_put_Date, headers_get_Expect,
+    headers_get_From, headers_put_From, headers_get_Host, headers_put_Host,
+    headers_get_IfModifiedSince, headers_put_IfModifiedSince, headers_get_IfUnmodifiedSince,
+    headers_put_IfUnmodifiedSince, headers_get_MaxForwards, headers_put_MaxForwards,
+    headers_get_ProxyAuthorization, headers_put_ProxyAuthorization, headers_get_Referer,
+    headers_put_Referer, headers_get_TransferEncoding, headers_get_UserAgent,
+    headers_Append, headers_TryAppendWithoutValidation,
+};
+
+#define DEFINE_HEADERS_TEAROFF(prefix, type, member) \
+    static inline struct http_request_headers *impl_from_##type( type *iface ) \
+    { return CONTAINING_RECORD( iface, struct http_request_headers, member ); } \
+    static HRESULT WINAPI prefix##_QueryInterface( type *iface, REFIID iid, void **out ) \
+    { return headers_QueryInterface( &impl_from_##type( iface )->IHttpRequestHeaderCollection_iface, iid, out ); } \
+    static ULONG WINAPI prefix##_AddRef( type *iface ) \
+    { return headers_AddRef( &impl_from_##type( iface )->IHttpRequestHeaderCollection_iface ); } \
+    static ULONG WINAPI prefix##_Release( type *iface ) \
+    { return headers_Release( &impl_from_##type( iface )->IHttpRequestHeaderCollection_iface ); } \
+    static HRESULT WINAPI prefix##_GetIids( type *iface, ULONG *count, IID **iids ) \
+    { return headers_GetIids( &impl_from_##type( iface )->IHttpRequestHeaderCollection_iface, count, iids ); } \
+    static HRESULT WINAPI prefix##_GetRuntimeClassName( type *iface, HSTRING *name ) \
+    { return headers_get_class_name( name ); } \
+    static HRESULT WINAPI prefix##_GetTrustLevel( type *iface, TrustLevel *level ) \
+    { if (!level) return E_POINTER; *level = BaseTrust; return S_OK; }
+
+DEFINE_HEADERS_TEAROFF( headers_map, IMap_HSTRING_HSTRING, IMap_HSTRING_HSTRING_iface )
+
+static HRESULT WINAPI headers_map_Lookup( IMap_HSTRING_HSTRING *iface, HSTRING key, HSTRING *value )
+{
+    struct http_request_headers *impl = impl_from_IMap_HSTRING_HSTRING( iface );
+    int index;
+    HRESULT hr = E_BOUNDS;
+
+    if (!value) return E_POINTER;
+    *value = NULL;
+    AcquireSRWLockShared( &impl->lock );
+    if ((index = find_entry( impl, key )) >= 0)
+        hr = WindowsDuplicateString( impl->entries[index].value, value );
+    ReleaseSRWLockShared( &impl->lock );
+    return hr;
+}
+
+static HRESULT WINAPI headers_map_get_Size( IMap_HSTRING_HSTRING *iface, UINT32 *size )
+{
+    struct http_request_headers *impl = impl_from_IMap_HSTRING_HSTRING( iface );
+    if (!size) return E_POINTER;
+    AcquireSRWLockShared( &impl->lock );
+    *size = impl->size;
+    ReleaseSRWLockShared( &impl->lock );
+    return S_OK;
+}
+
+static HRESULT WINAPI headers_map_HasKey( IMap_HSTRING_HSTRING *iface, HSTRING key, boolean *found )
+{
+    struct http_request_headers *impl = impl_from_IMap_HSTRING_HSTRING( iface );
+    if (!found) return E_POINTER;
+    AcquireSRWLockShared( &impl->lock );
+    *found = find_entry( impl, key ) >= 0;
+    ReleaseSRWLockShared( &impl->lock );
+    return S_OK;
+}
+
+static HRESULT WINAPI headers_map_GetView( IMap_HSTRING_HSTRING *iface, IMapView_HSTRING_HSTRING **view )
+{
+    struct http_request_headers *impl = impl_from_IMap_HSTRING_HSTRING( iface );
+    if (!view) return E_POINTER;
+    *view = &impl->IMapView_HSTRING_HSTRING_iface;
+    InterlockedIncrement( &impl->ref );
+    return S_OK;
+}
+
+static HRESULT WINAPI headers_map_Insert( IMap_HSTRING_HSTRING *iface, HSTRING key, HSTRING value,
+        boolean *replaced )
+{
+    if (!replaced) return E_POINTER;
+    return set_entry( impl_from_IMap_HSTRING_HSTRING( iface ), key, value, replaced );
+}
+
+static HRESULT WINAPI headers_map_Remove( IMap_HSTRING_HSTRING *iface, HSTRING key )
+{
+    struct http_request_headers *impl = impl_from_IMap_HSTRING_HSTRING( iface );
+    int index;
+
+    AcquireSRWLockExclusive( &impl->lock );
+    if ((index = find_entry( impl, key )) < 0)
+    {
+        ReleaseSRWLockExclusive( &impl->lock );
+        return E_BOUNDS;
+    }
+    WindowsDeleteString( impl->entries[index].name );
+    WindowsDeleteString( impl->entries[index].value );
+    memmove( &impl->entries[index], &impl->entries[index + 1],
+            (impl->size - index - 1) * sizeof(*impl->entries) );
+    --impl->size;
+    ReleaseSRWLockExclusive( &impl->lock );
+    return S_OK;
+}
+
+static HRESULT WINAPI headers_map_Clear( IMap_HSTRING_HSTRING *iface )
+{
+    struct http_request_headers *impl = impl_from_IMap_HSTRING_HSTRING( iface );
+    UINT32 i;
+
+    AcquireSRWLockExclusive( &impl->lock );
+    for (i = 0; i < impl->size; ++i)
+    {
+        WindowsDeleteString( impl->entries[i].name );
+        WindowsDeleteString( impl->entries[i].value );
+    }
+    impl->size = 0;
+    ReleaseSRWLockExclusive( &impl->lock );
+    return S_OK;
+}
+
+static const IMap_HSTRING_HSTRINGVtbl headers_map_vtbl =
+{
+    headers_map_QueryInterface, headers_map_AddRef, headers_map_Release, headers_map_GetIids,
+    headers_map_GetRuntimeClassName, headers_map_GetTrustLevel, headers_map_Lookup,
+    headers_map_get_Size, headers_map_HasKey, headers_map_GetView, headers_map_Insert,
+    headers_map_Remove, headers_map_Clear,
+};
+
+static inline struct http_request_headers *impl_from_cache(
+        IHttpCacheDirectiveHeaderValueCollection *iface )
+{
+    return CONTAINING_RECORD( iface, struct http_request_headers,
+            IHttpCacheDirectiveHeaderValueCollection_iface );
+}
+
+static inline struct http_request_headers *impl_from_cache_vector( IVector_IInspectable *iface )
+{
+    return CONTAINING_RECORD( iface, struct http_request_headers, IVector_HttpNameValueHeaderValue_iface );
+}
+
+static inline struct http_request_headers *impl_from_cache_stringable( IStringable *iface )
+{
+    return CONTAINING_RECORD( iface, struct http_request_headers, cache_IStringable_iface );
+}
+
+static HRESULT cache_get_class_name( HSTRING *value )
+{
+    static const WCHAR class_name[] =
+            L"Windows.Web.Http.Headers.HttpCacheDirectiveHeaderValueCollection";
+
+    if (!value) return E_POINTER;
+    return WindowsCreateString( class_name, ARRAY_SIZE(class_name) - 1, value );
+}
+
+static HRESULT cache_query_interface( struct http_request_headers *impl, REFIID iid, void **out )
+{
+    if (!out) return E_POINTER;
+    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
+        IsEqualGUID( iid, &IID_IAgileObject ) ||
+        IsEqualGUID( iid, &IID_IHttpCacheDirectiveHeaderValueCollection ))
+        *out = &impl->IHttpCacheDirectiveHeaderValueCollection_iface;
+    else if (IsEqualGUID( iid, &IID_IVector_HttpNameValueHeaderValue ))
+        *out = &impl->IVector_HttpNameValueHeaderValue_iface;
+    else if (IsEqualGUID( iid, &IID_IStringable ))
+        *out = &impl->cache_IStringable_iface;
+    else
+    {
+        *out = NULL;
+        return E_NOINTERFACE;
+    }
+    InterlockedIncrement( &impl->ref );
+    return S_OK;
+}
+
+static HRESULT cache_get_iids( ULONG *count, IID **iids )
+{
+    static const IID supported[] =
+    {
+        {0x9a586b89,0xd5d0,0x4fbe,{0xbd,0x9d,0xb5,0xb3,0x63,0x68,0x11,0xb4}},
+        {0x2cf800d4,0x35d0,0x545c,{0xab,0x82,0xf6,0x79,0x3b,0xe7,0x4c,0xba}},
+        {0x96369f54,0x8eb6,0x48f0,{0xab,0xce,0xc1,0xb2,0x11,0xe6,0x27,0xc3}},
+    };
+
+    if (!count || !iids) return E_POINTER;
+    *count = 0;
+    *iids = NULL;
+    if (!(*iids = CoTaskMemAlloc( sizeof(supported) ))) return E_OUTOFMEMORY;
+    memcpy( *iids, supported, sizeof(supported) );
+    *count = ARRAY_SIZE(supported);
+    return S_OK;
+}
+
+static HRESULT cache_build_value( struct http_request_headers *impl, HSTRING *value )
+{
+    UINT32 i, len = 0, offset = 0, directive_len;
+    const WCHAR *directive;
+    WCHAR *buffer;
+    HRESULT hr;
+
+    if (!value) return E_POINTER;
+    *value = NULL;
+    AcquireSRWLockShared( &impl->lock );
+    for (i = 0; i < impl->cache_size; ++i)
+    {
+        WindowsGetStringRawBuffer( impl->cache_directives[i], &directive_len );
+        len += directive_len + (i ? 2 : 0);
+    }
+    if (!(buffer = malloc( (len + 1) * sizeof(*buffer) )))
+    {
+        ReleaseSRWLockShared( &impl->lock );
+        return E_OUTOFMEMORY;
+    }
+    for (i = 0; i < impl->cache_size; ++i)
+    {
+        directive = WindowsGetStringRawBuffer( impl->cache_directives[i], &directive_len );
+        if (i)
+        {
+            buffer[offset++] = ',';
+            buffer[offset++] = ' ';
+        }
+        memcpy( buffer + offset, directive, directive_len * sizeof(*buffer) );
+        offset += directive_len;
+    }
+    buffer[offset] = 0;
+    ReleaseSRWLockShared( &impl->lock );
+    hr = WindowsCreateString( buffer, len, value );
+    free( buffer );
+    return hr;
+}
+
+static HRESULT cache_sync_header( struct http_request_headers *impl )
+{
+    static const WCHAR cache_controlW[] = L"Cache-Control";
+    HSTRING_HEADER key_header;
+    HSTRING key, value = NULL;
+    HRESULT hr;
+
+    WindowsCreateStringReference( cache_controlW, ARRAY_SIZE(cache_controlW) - 1, &key_header, &key );
+    if (!impl->cache_size)
+    {
+        hr = headers_map_Remove( &impl->IMap_HSTRING_HSTRING_iface, key );
+        return hr == E_BOUNDS ? S_OK : hr;
+    }
+    if (FAILED(hr = cache_build_value( impl, &value ))) return hr;
+    hr = set_entry( impl, key, value, NULL );
+    WindowsDeleteString( value );
+    return hr;
+}
+
+static HRESULT WINAPI cache_QueryInterface( IHttpCacheDirectiveHeaderValueCollection *iface,
+        REFIID iid, void **out )
+{
+    return cache_query_interface( impl_from_cache( iface ), iid, out );
+}
+
+static ULONG WINAPI cache_AddRef( IHttpCacheDirectiveHeaderValueCollection *iface )
+{
+    return InterlockedIncrement( &impl_from_cache( iface )->ref );
+}
+
+static ULONG WINAPI cache_Release( IHttpCacheDirectiveHeaderValueCollection *iface )
+{
+    return headers_Release( &impl_from_cache( iface )->IHttpRequestHeaderCollection_iface );
+}
+
+static HRESULT WINAPI cache_GetIids( IHttpCacheDirectiveHeaderValueCollection *iface,
+        ULONG *count, IID **iids )
+{
+    return cache_get_iids( count, iids );
+}
+
+static HRESULT WINAPI cache_GetRuntimeClassName( IHttpCacheDirectiveHeaderValueCollection *iface,
+        HSTRING *value )
+{
+    return cache_get_class_name( value );
+}
+
+static HRESULT WINAPI cache_GetTrustLevel( IHttpCacheDirectiveHeaderValueCollection *iface,
+        TrustLevel *value )
+{
+    if (!value) return E_POINTER;
+    *value = BaseTrust;
+    return S_OK;
+}
+
+#define DEFINE_CACHE_PROPERTY(name, member) \
+    static HRESULT WINAPI cache_get_##name( IHttpCacheDirectiveHeaderValueCollection *iface, \
+            IInspectable **value ) \
+    { return get_inspectable( impl_from_cache( iface )->member, value ); } \
+    static HRESULT WINAPI cache_put_##name( IHttpCacheDirectiveHeaderValueCollection *iface, \
+            IInspectable *value ) \
+    { return put_inspectable( &impl_from_cache( iface )->member, value ); }
+
+DEFINE_CACHE_PROPERTY( MaxAge, max_age )
+DEFINE_CACHE_PROPERTY( MaxStale, max_stale )
+DEFINE_CACHE_PROPERTY( MinFresh, min_fresh )
+DEFINE_CACHE_PROPERTY( SharedMaxAge, shared_max_age )
+
+static HRESULT WINAPI cache_TryParseAdd( IHttpCacheDirectiveHeaderValueCollection *iface,
+        HSTRING input, boolean *result )
+{
+    struct http_request_headers *impl = impl_from_cache( iface );
+    HSTRING copy = NULL, *directives;
+    UINT32 len;
+    HRESULT hr;
+
+    if (!result) return E_POINTER;
+    *result = FALSE;
+    WindowsGetStringRawBuffer( input, &len );
+    if (!len) return S_OK;
+    if (FAILED(hr = WindowsDuplicateString( input, &copy ))) return hr;
+
+    AcquireSRWLockExclusive( &impl->lock );
+    if (impl->cache_size == impl->cache_capacity)
+    {
+        UINT32 capacity = impl->cache_capacity ? impl->cache_capacity * 2 : 4;
+        if (!(directives = realloc( impl->cache_directives, capacity * sizeof(*directives) )))
+        {
+            ReleaseSRWLockExclusive( &impl->lock );
+            WindowsDeleteString( copy );
+            return E_OUTOFMEMORY;
+        }
+        impl->cache_directives = directives;
+        impl->cache_capacity = capacity;
+    }
+    impl->cache_directives[impl->cache_size++] = copy;
+    ReleaseSRWLockExclusive( &impl->lock );
+
+    if (FAILED(hr = cache_sync_header( impl ))) return hr;
+    *result = TRUE;
+    return S_OK;
+}
+
+static HRESULT WINAPI cache_ParseAdd( IHttpCacheDirectiveHeaderValueCollection *iface, HSTRING input )
+{
+    boolean result;
+    HRESULT hr;
+
+    if (FAILED(hr = cache_TryParseAdd( iface, input, &result ))) return hr;
+    return result ? S_OK : E_INVALIDARG;
+}
+
+static const IHttpCacheDirectiveHeaderValueCollectionVtbl cache_vtbl =
+{
+    cache_QueryInterface, cache_AddRef, cache_Release, cache_GetIids,
+    cache_GetRuntimeClassName, cache_GetTrustLevel,
+    cache_get_MaxAge, cache_put_MaxAge, cache_get_MaxStale, cache_put_MaxStale,
+    cache_get_MinFresh, cache_put_MinFresh, cache_get_SharedMaxAge, cache_put_SharedMaxAge,
+    cache_ParseAdd, cache_TryParseAdd,
+};
+
+static HRESULT WINAPI cache_vector_QueryInterface( IVector_IInspectable *iface, REFIID iid, void **out )
+{
+    return cache_query_interface( impl_from_cache_vector( iface ), iid, out );
+}
+
+static ULONG WINAPI cache_vector_AddRef( IVector_IInspectable *iface )
+{
+    return InterlockedIncrement( &impl_from_cache_vector( iface )->ref );
+}
+
+static ULONG WINAPI cache_vector_Release( IVector_IInspectable *iface )
+{
+    return headers_Release( &impl_from_cache_vector( iface )->IHttpRequestHeaderCollection_iface );
+}
+
+static HRESULT WINAPI cache_vector_GetIids( IVector_IInspectable *iface, ULONG *count, IID **iids )
+{
+    return cache_get_iids( count, iids );
+}
+
+static HRESULT WINAPI cache_vector_GetRuntimeClassName( IVector_IInspectable *iface, HSTRING *value )
+{
+    return cache_get_class_name( value );
+}
+
+static HRESULT WINAPI cache_vector_GetTrustLevel( IVector_IInspectable *iface, TrustLevel *value )
+{
+    if (!value) return E_POINTER;
+    *value = BaseTrust;
+    return S_OK;
+}
+
+static HRESULT WINAPI cache_vector_GetAt( IVector_IInspectable *iface, UINT32 index,
+        IInspectable **value )
+{
+    if (!value) return E_POINTER;
+    *value = NULL;
+    return E_BOUNDS;
+}
+
+static HRESULT WINAPI cache_vector_get_Size( IVector_IInspectable *iface, UINT32 *value )
+{
+    struct http_request_headers *impl = impl_from_cache_vector( iface );
+
+    if (!value) return E_POINTER;
+    AcquireSRWLockShared( &impl->lock );
+    *value = impl->cache_size;
+    ReleaseSRWLockShared( &impl->lock );
+    return S_OK;
+}
+
+static HRESULT WINAPI cache_vector_GetView( IVector_IInspectable *iface,
+        IVectorView_IInspectable **value )
+{
+    if (!value) return E_POINTER;
+    *value = NULL;
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI cache_vector_IndexOf( IVector_IInspectable *iface, IInspectable *value,
+        UINT32 *index, boolean *found )
+{
+    if (!index || !found) return E_POINTER;
+    *index = 0;
+    *found = FALSE;
+    return S_OK;
+}
+
+static HRESULT WINAPI cache_vector_SetAt( IVector_IInspectable *iface, UINT32 index,
+        IInspectable *value )
+{
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI cache_vector_InsertAt( IVector_IInspectable *iface, UINT32 index,
+        IInspectable *value )
+{
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI cache_vector_RemoveAt( IVector_IInspectable *iface, UINT32 index )
+{
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI cache_vector_Append( IVector_IInspectable *iface, IInspectable *value )
+{
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI cache_vector_RemoveAtEnd( IVector_IInspectable *iface )
+{
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI cache_vector_Clear( IVector_IInspectable *iface )
+{
+    struct http_request_headers *impl = impl_from_cache_vector( iface );
+    UINT32 i;
+
+    AcquireSRWLockExclusive( &impl->lock );
+    for (i = 0; i < impl->cache_size; ++i)
+        WindowsDeleteString( impl->cache_directives[i] );
+    impl->cache_size = 0;
+    ReleaseSRWLockExclusive( &impl->lock );
+    return cache_sync_header( impl );
+}
+
+static HRESULT WINAPI cache_vector_GetMany( IVector_IInspectable *iface, UINT32 start,
+        UINT32 capacity, IInspectable **items, UINT32 *count )
+{
+    if (!count) return E_POINTER;
+    *count = 0;
+    return start ? E_BOUNDS : S_OK;
+}
+
+static HRESULT WINAPI cache_vector_ReplaceAll( IVector_IInspectable *iface, UINT32 count,
+        IInspectable **items )
+{
+    if (count) return E_NOTIMPL;
+    return cache_vector_Clear( iface );
+}
+
+static const IVector_IInspectableVtbl cache_vector_vtbl =
+{
+    cache_vector_QueryInterface, cache_vector_AddRef, cache_vector_Release,
+    cache_vector_GetIids, cache_vector_GetRuntimeClassName, cache_vector_GetTrustLevel,
+    cache_vector_GetAt, cache_vector_get_Size, cache_vector_GetView, cache_vector_IndexOf,
+    cache_vector_SetAt, cache_vector_InsertAt, cache_vector_RemoveAt, cache_vector_Append,
+    cache_vector_RemoveAtEnd, cache_vector_Clear, cache_vector_GetMany, cache_vector_ReplaceAll,
+};
+
+static HRESULT WINAPI cache_stringable_QueryInterface( IStringable *iface, REFIID iid, void **out )
+{
+    return cache_query_interface( impl_from_cache_stringable( iface ), iid, out );
+}
+
+static ULONG WINAPI cache_stringable_AddRef( IStringable *iface )
+{
+    return InterlockedIncrement( &impl_from_cache_stringable( iface )->ref );
+}
+
+static ULONG WINAPI cache_stringable_Release( IStringable *iface )
+{
+    return headers_Release( &impl_from_cache_stringable( iface )->IHttpRequestHeaderCollection_iface );
+}
+
+static HRESULT WINAPI cache_stringable_GetIids( IStringable *iface, ULONG *count, IID **iids )
+{
+    return cache_get_iids( count, iids );
+}
+
+static HRESULT WINAPI cache_stringable_GetRuntimeClassName( IStringable *iface, HSTRING *value )
+{
+    return cache_get_class_name( value );
+}
+
+static HRESULT WINAPI cache_stringable_GetTrustLevel( IStringable *iface, TrustLevel *value )
+{
+    if (!value) return E_POINTER;
+    *value = BaseTrust;
+    return S_OK;
+}
+
+static HRESULT WINAPI cache_stringable_ToString( IStringable *iface, HSTRING *value )
+{
+    return cache_build_value( impl_from_cache_stringable( iface ), value );
+}
+
+static const IStringableVtbl cache_stringable_vtbl =
+{
+    cache_stringable_QueryInterface, cache_stringable_AddRef, cache_stringable_Release,
+    cache_stringable_GetIids, cache_stringable_GetRuntimeClassName,
+    cache_stringable_GetTrustLevel, cache_stringable_ToString,
+};
+
+DEFINE_HEADERS_TEAROFF( headers_view, IMapView_HSTRING_HSTRING, IMapView_HSTRING_HSTRING_iface )
+
+static HRESULT WINAPI headers_view_Lookup( IMapView_HSTRING_HSTRING *iface, HSTRING key, HSTRING *value )
+{
+    return headers_map_Lookup( &impl_from_IMapView_HSTRING_HSTRING( iface )->IMap_HSTRING_HSTRING_iface,
+            key, value );
+}
+
+static HRESULT WINAPI headers_view_get_Size( IMapView_HSTRING_HSTRING *iface, UINT32 *size )
+{
+    return headers_map_get_Size( &impl_from_IMapView_HSTRING_HSTRING( iface )->IMap_HSTRING_HSTRING_iface,
+            size );
+}
+
+static HRESULT WINAPI headers_view_HasKey( IMapView_HSTRING_HSTRING *iface, HSTRING key, boolean *found )
+{
+    return headers_map_HasKey( &impl_from_IMapView_HSTRING_HSTRING( iface )->IMap_HSTRING_HSTRING_iface,
+            key, found );
+}
+
+static HRESULT WINAPI headers_view_Split( IMapView_HSTRING_HSTRING *iface, IMapView_HSTRING_HSTRING **first,
+        IMapView_HSTRING_HSTRING **second )
+{
+    if (!first || !second) return E_POINTER;
+    *first = NULL;
+    *second = NULL;
+    return S_OK;
+}
+
+static const IMapView_HSTRING_HSTRINGVtbl headers_view_vtbl =
+{
+    headers_view_QueryInterface, headers_view_AddRef, headers_view_Release, headers_view_GetIids,
+    headers_view_GetRuntimeClassName, headers_view_GetTrustLevel, headers_view_Lookup,
+    headers_view_get_Size, headers_view_HasKey, headers_view_Split,
+};
+
+DEFINE_HEADERS_TEAROFF( headers_stringable, IStringable, IStringable_iface )
+
+static HRESULT WINAPI headers_stringable_ToString( IStringable *iface, HSTRING *value )
+{
+    return headers_get_class_name( value );
+}
+
+static const IStringableVtbl headers_stringable_vtbl =
+{
+    headers_stringable_QueryInterface, headers_stringable_AddRef, headers_stringable_Release,
+    headers_stringable_GetIids, headers_stringable_GetRuntimeClassName,
+    headers_stringable_GetTrustLevel, headers_stringable_ToString,
+};
+
+HRESULT http_request_headers_create( IHttpRequestHeaderCollection **value )
+{
+    struct http_request_headers *impl;
+
+    if (!value) return E_POINTER;
+    *value = NULL;
+    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
+    impl->IHttpRequestHeaderCollection_iface.lpVtbl = &headers_vtbl;
+    impl->IMap_HSTRING_HSTRING_iface.lpVtbl = &headers_map_vtbl;
+    impl->IMapView_HSTRING_HSTRING_iface.lpVtbl = &headers_view_vtbl;
+    impl->IStringable_iface.lpVtbl = &headers_stringable_vtbl;
+    impl->IHttpCacheDirectiveHeaderValueCollection_iface.lpVtbl = &cache_vtbl;
+    impl->IVector_HttpNameValueHeaderValue_iface.lpVtbl = &cache_vector_vtbl;
+    impl->cache_IStringable_iface.lpVtbl = &cache_stringable_vtbl;
+    impl->lock = (SRWLOCK)SRWLOCK_INIT;
+    impl->ref = 1;
+    *value = &impl->IHttpRequestHeaderCollection_iface;
+    return S_OK;
+}

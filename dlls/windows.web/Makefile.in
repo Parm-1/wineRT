@@ -8,6 +8,9 @@ SOURCES = \
 	http_base_protocol_filter.c \
 	http_cache_control.c \
 	http_client.c \
+	http_headers.c \
+	http_method.c \
+	http_request_message.c \
 	json_array.c \
 	json_object.c \
 	json_value.c \
