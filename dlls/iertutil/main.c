@@ -221,8 +221,18 @@ static HRESULT STDMETHODCALLTYPE uri_Query(IUriRuntimeClass *iface, HSTRING *val
 static HRESULT STDMETHODCALLTYPE uri_QueryParsed(IUriRuntimeClass *iface,
                                                  IWwwFormUrlDecoderRuntimeClass **decoder)
 {
-    FIXME("iface %p, decoder %p stub!\n", iface, decoder);
-    return E_NOTIMPL;
+    struct uri *impl = impl_from_IUriRuntimeClass(iface);
+    HSTRING query = NULL;
+    HRESULT hr;
+
+    TRACE("iface %p, decoder %p.\n", iface, decoder);
+
+    if (!decoder) return E_POINTER;
+    *decoder = NULL;
+    if (FAILED(hr = uri_prop_to_hstring(impl->uri, Uri_PROPERTY_QUERY, &query))) return hr;
+    hr = www_form_url_decoder_create(query, decoder);
+    WindowsDeleteString(query);
+    return hr;
 }
 
 static HRESULT STDMETHODCALLTYPE uri_RawUri(IUriRuntimeClass *iface, HSTRING *value)
