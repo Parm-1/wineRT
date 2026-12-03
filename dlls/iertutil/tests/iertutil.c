@@ -25,6 +25,7 @@
 #include "wine/test.h"
 
 #define WIDL_using_Windows_Foundation
+#define WIDL_using_Windows_Foundation_Collections
 #include "windows.foundation.h"
 
 static void test_IUriRuntimeClassFactory(void)
@@ -490,9 +491,160 @@ done:
     RoUninitialize();
 }
 
+static void test_uri_query_parsed(void)
+{
+    static const WCHAR class_name[] = L"Windows.Foundation.Uri";
+    static const WCHAR uri_text[] =
+            L"https://example.test/path?name=first+value&encoded=%E2%99%AB&name=second&empty=";
+    IVectorView_IWwwFormUrlDecoderEntry *view = NULL;
+    IIterable_IWwwFormUrlDecoderEntry *iterable = NULL;
+    IIterator_IWwwFormUrlDecoderEntry *iterator = NULL;
+    IWwwFormUrlDecoderRuntimeClass *decoder = NULL;
+    IWwwFormUrlDecoderEntry *entry = NULL, *items[2] = {NULL, NULL};
+    IUriRuntimeClassFactory *factory = NULL;
+    IUriRuntimeClass *uri = NULL;
+    IUnknown *identity = NULL, *other = NULL;
+    HSTRING class, input, name, value = NULL;
+    boolean has_current;
+    UINT32 count, size;
+    HRESULT hr;
+
+    hr = RoInitialize(RO_INIT_MULTITHREADED);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = WindowsCreateString(class_name, ARRAY_SIZE(class_name) - 1, &class);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = RoGetActivationFactory(class, &IID_IUriRuntimeClassFactory, (void **)&factory);
+    WindowsDeleteString(class);
+    ok(hr == S_OK || broken(hr == REGDB_E_CLASSNOTREG), "Got unexpected hr %#lx.\n", hr);
+    if (FAILED(hr)) goto done;
+
+    hr = WindowsCreateString(uri_text, ARRAY_SIZE(uri_text) - 1, &input);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = IUriRuntimeClassFactory_CreateUri(factory, input, &uri);
+    WindowsDeleteString(input);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    if (FAILED(hr)) goto done;
+
+    hr = IUriRuntimeClass_get_QueryParsed(uri, NULL);
+    ok(hr == E_POINTER, "Got unexpected null-output hr %#lx.\n", hr);
+    decoder = (void *)0xdeadbeef;
+    hr = IUriRuntimeClass_get_QueryParsed(uri, &decoder);
+    ok(hr == S_OK, "QueryParsed failed, hr %#lx.\n", hr);
+    ok(!!decoder && decoder != (void *)0xdeadbeef, "Expected a query decoder.\n");
+    if (FAILED(hr)) goto done;
+
+    hr = IWwwFormUrlDecoderRuntimeClass_QueryInterface(decoder, &IID_IUnknown, (void **)&identity);
+    ok(hr == S_OK, "IUnknown query failed, hr %#lx.\n", hr);
+    hr = IWwwFormUrlDecoderRuntimeClass_QueryInterface(decoder,
+            &IID_IVectorView_IWwwFormUrlDecoderEntry, (void **)&view);
+    ok(hr == S_OK, "IVectorView query failed, hr %#lx.\n", hr);
+    hr = IVectorView_IWwwFormUrlDecoderEntry_QueryInterface(view, &IID_IUnknown, (void **)&other);
+    ok(hr == S_OK && identity == other, "Got identities %p and %p, hr %#lx.\n", identity, other, hr);
+    if (other) IUnknown_Release(other);
+    other = NULL;
+    hr = IVectorView_IWwwFormUrlDecoderEntry_get_Size(view, &size);
+    ok(hr == S_OK && size == 4, "Got size %u, hr %#lx.\n", size, hr);
+    count = 0xdeadbeef;
+    hr = IVectorView_IWwwFormUrlDecoderEntry_GetMany(view, size, 0, NULL, &count);
+    ok(hr == E_BOUNDS, "Got count %u, hr %#lx.\n", count, hr);
+
+    hr = WindowsCreateString(L"name", 4, &name);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = IWwwFormUrlDecoderRuntimeClass_GetFirstValueByName(decoder, name, &value);
+    WindowsDeleteString(name);
+    ok(hr == S_OK && !wcscmp(WindowsGetStringRawBuffer(value, NULL), L"first value"),
+            "Got value %s, hr %#lx.\n", wine_dbgstr_hstring(value), hr);
+    WindowsDeleteString(value);
+    value = NULL;
+
+    hr = IVectorView_IWwwFormUrlDecoderEntry_GetAt(view, 1, &entry);
+    ok(hr == S_OK, "GetAt failed, hr %#lx.\n", hr);
+    hr = IWwwFormUrlDecoderEntry_get_Name(entry, NULL);
+    ok(hr == E_POINTER, "Got unexpected null-name hr %#lx.\n", hr);
+    value = (void *)0xdeadbeef;
+    hr = IWwwFormUrlDecoderEntry_get_Name(entry, &value);
+    ok(hr == S_OK && value != (void *)0xdeadbeef, "Got name %p, hr %#lx.\n", value, hr);
+    if (value != (void *)0xdeadbeef)
+    {
+        ok(!wcscmp(WindowsGetStringRawBuffer(value, NULL), L"encoded"),
+                "Got name %s.\n", wine_dbgstr_hstring(value));
+        WindowsDeleteString(value);
+    }
+    value = NULL;
+    hr = IWwwFormUrlDecoderEntry_get_Value(entry, NULL);
+    ok(hr == E_POINTER, "Got unexpected null-value hr %#lx.\n", hr);
+    value = (void *)0xdeadbeef;
+    hr = IWwwFormUrlDecoderEntry_get_Value(entry, &value);
+    ok(hr == S_OK && value != (void *)0xdeadbeef, "Got value %p, hr %#lx.\n", value, hr);
+    if (value != (void *)0xdeadbeef)
+    {
+        ok(!wcscmp(WindowsGetStringRawBuffer(value, NULL), L"\x266b"),
+                "Got value %s.\n", wine_dbgstr_hstring(value));
+        WindowsDeleteString(value);
+    }
+    value = NULL;
+    IWwwFormUrlDecoderEntry_Release(entry);
+    entry = NULL;
+
+    hr = IWwwFormUrlDecoderRuntimeClass_QueryInterface(decoder,
+            &IID_IIterable_IWwwFormUrlDecoderEntry, (void **)&iterable);
+    ok(hr == S_OK, "IIterable query failed, hr %#lx.\n", hr);
+    hr = IIterable_IWwwFormUrlDecoderEntry_QueryInterface(iterable, &IID_IUnknown, (void **)&other);
+    ok(hr == S_OK && identity == other, "Got identities %p and %p, hr %#lx.\n", identity, other, hr);
+    if (other) IUnknown_Release(other);
+    other = NULL;
+    hr = IIterable_IWwwFormUrlDecoderEntry_First(iterable, &iterator);
+    ok(hr == S_OK, "First failed, hr %#lx.\n", hr);
+
+    IUnknown_Release(identity);
+    identity = NULL;
+    IIterable_IWwwFormUrlDecoderEntry_Release(iterable);
+    iterable = NULL;
+    IVectorView_IWwwFormUrlDecoderEntry_Release(view);
+    view = NULL;
+    IWwwFormUrlDecoderRuntimeClass_Release(decoder);
+    decoder = NULL;
+
+    hr = IIterator_IWwwFormUrlDecoderEntry_get_HasCurrent(iterator, &has_current);
+    ok(hr == S_OK && has_current, "Got HasCurrent %u, hr %#lx.\n", has_current, hr);
+    count = 0xdeadbeef;
+    hr = IIterator_IWwwFormUrlDecoderEntry_GetMany(iterator, 2, items, &count);
+    ok(hr == S_OK && count == 2, "Got count %u, hr %#lx.\n", count, hr);
+    if (items[0]) IWwwFormUrlDecoderEntry_Release(items[0]);
+    if (items[1]) IWwwFormUrlDecoderEntry_Release(items[1]);
+    items[0] = items[1] = NULL;
+    hr = IIterator_IWwwFormUrlDecoderEntry_get_Current(iterator, &entry);
+    ok(hr == S_OK, "Current after GetMany failed, hr %#lx.\n", hr);
+    if (entry)
+    {
+        hr = IWwwFormUrlDecoderEntry_get_Value(entry, &value);
+        ok(hr == S_OK && !wcscmp(WindowsGetStringRawBuffer(value, NULL), L"second"),
+                "Got value %s, hr %#lx.\n", wine_dbgstr_hstring(value), hr);
+        WindowsDeleteString(value);
+        value = NULL;
+        IWwwFormUrlDecoderEntry_Release(entry);
+        entry = NULL;
+    }
+
+done:
+    if (identity) IUnknown_Release(identity);
+    if (other) IUnknown_Release(other);
+    if (entry) IWwwFormUrlDecoderEntry_Release(entry);
+    if (items[0]) IWwwFormUrlDecoderEntry_Release(items[0]);
+    if (items[1]) IWwwFormUrlDecoderEntry_Release(items[1]);
+    if (iterator) IIterator_IWwwFormUrlDecoderEntry_Release(iterator);
+    if (iterable) IIterable_IWwwFormUrlDecoderEntry_Release(iterable);
+    if (view) IVectorView_IWwwFormUrlDecoderEntry_Release(view);
+    if (decoder) IWwwFormUrlDecoderRuntimeClass_Release(decoder);
+    if (uri) IUriRuntimeClass_Release(uri);
+    if (factory) IUriRuntimeClassFactory_Release(factory);
+    RoUninitialize();
+}
+
 START_TEST(iertutil)
 {
     test_IUriRuntimeClassFactory();
     test_IUriRuntimeClass();
     test_canonical_uri();
+    test_uri_query_parsed();
 }
