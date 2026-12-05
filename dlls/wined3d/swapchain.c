@@ -171,6 +171,10 @@ ULONG CDECL wined3d_swapchain_decref(struct wined3d_swapchain *swapchain)
     {
         struct wined3d_device *device;
 
+        /* The command stream worker may already be gone during process teardown. */
+        if (RtlDllShutdownInProgress())
+            return 0;
+
         wined3d_mutex_lock();
 
         device = swapchain->device;

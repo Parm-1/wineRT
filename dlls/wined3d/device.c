@@ -259,6 +259,10 @@ ULONG CDECL wined3d_device_decref(struct wined3d_device *device)
 
     if (!refcount)
     {
+        /* Process teardown can release the device after its command worker is gone. */
+        if (RtlDllShutdownInProgress())
+            return 0;
+
         wined3d_mutex_lock();
         device->adapter->adapter_ops->adapter_destroy_device(device);
         TRACE("Destroyed device %p.\n", device);
