@@ -1,5 +1,5 @@
 MODULE    = w4amregister.exe
-IMPORTS   = combase
+IMPORTS   = combase advapi32 ntdll
 
 EXTRADLLFLAGS = -mconsole -municode
 

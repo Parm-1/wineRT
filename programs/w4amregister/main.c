@@ -10,8 +10,11 @@
 #include "windows.h"
 #include "initguid.h"
 #include "roapi.h"
+#include "winternl.h"
 #include "winstring.h"
 #include "wine/appmodel.h"
+#include "wine/appx_loose.h"
+#include "wine/server.h"
 
 #define WIDL_using_Windows_ApplicationModel
 #define WIDL_using_Windows_Foundation
@@ -190,24 +193,111 @@ static BOOL is_package_full_name( const WCHAR *name )
            !PackageFullNameFromId( &parsed.id, &length, canonical ) && !wcsicmp( name, canonical );
 }
 
-int __cdecl wmain( int argc, WCHAR **argv )
+static int deploy( IPackageManager *manager, BOOL remove, const WCHAR *value )
 {
     deployment_async *operation = NULL;
-    IPackageManager *manager = NULL;
     HSTRING argument;
-    BOOL remove;
+    HRESULT hr;
+    int status = 1;
+
+    if (FAILED(hr = WindowsCreateString( value, wcslen( value ), &argument )))
+    {
+        print_error( "Deployment argument creation", hr );
+        return 1;
+    }
+    hr = remove ? remove_package( manager, argument, &operation ) : register_package( manager, argument, &operation );
+    WindowsDeleteString( argument );
+    if (FAILED(hr))
+        print_error( remove ? "RemovePackageWithOptionsAsync submission" : "RegisterPackageAsync submission", hr );
+    else if (!operation)
+        fputs( "Deployment submission returned no operation.\n", stderr );
+    else
+        status = wait_deployment( operation );
+    if (operation) IAsyncOperationWithProgress_DeploymentResult_DeploymentProgress_Release( operation );
+    return status;
+}
+
+/* Only the managed controller uses this command, on its disposable stage.
+ * Get the identity and directory from the old receipt, even though the
+ * receipt's file identities no longer match the copy. */
+static int rebind_loose( IPackageManager *manager, const WCHAR *app_id )
+{
+    static const WCHAR root[] = L"C:\\w4am-layout\\";
+    static const WCHAR uri_root[] = L"file:///C:/w4am-layout/";
+    static const WCHAR directory_chars[] = L"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-.";
+    static const WCHAR manifest[] = L"AppxManifest.xml";
+    WCHAR family[PACKAGE_FAMILY_NAME_MAX_LENGTH + 1], uri[MAX_PATH];
+    const WCHAR *id = wcschr( app_id, '!' ), *path, *directory, *filename;
+    struct wine_loose_package package;
+    unsigned int i, root_len = ARRAY_SIZE(root) - 1;
+    int status = 1;
+    LONG error;
+
+    if (!id || id == app_id || id - app_id >= ARRAY_SIZE(family) || !id[1] ||
+        wcslen( id + 1 ) > PACKAGE_RELATIVE_APPLICATION_ID_MAX_LENGTH)
+    {
+        fputs( "Expected a package application user model ID.\n", stderr );
+        return status;
+    }
+    memcpy( family, app_id, (id - app_id) * sizeof(WCHAR) );
+    family[id - app_id] = 0;
+    ++id;
+    if ((error = wine_appx_query_current_loose( APPX_LOOSE_MATCH_FAMILY, family, &package )))
+    {
+        print_error( "Read staged loose registration", HRESULT_FROM_WIN32( error ) );
+        return status;
+    }
+    path = wine_package_string( package.data, package.data->path );
+    for (i = 0; i < package.data->application_count; ++i)
+    {
+        const struct wine_package_application *application = &package.data->applications[i];
+
+        if (wine_package_names_equal( id, wine_package_string( package.data, application->id ) ) &&
+            !wcscmp( wine_package_string( package.data, application->entry_point ), L"Windows.FullTrustApplication" ))
+            break;
+    }
+    if (i == package.data->application_count || _wcsnicmp( path, root, root_len ))
+    {
+        fputs( "Registration does not select a managed full-trust application.\n", stderr );
+        goto done;
+    }
+    directory = path + root_len;
+    filename = wine_package_manifest_filename( package.data );
+    if (!*directory || *directory == '.' || directory[wcsspn( directory, directory_chars )] ||
+        !filename || wcscmp( filename, manifest ) ||
+        swprintf( uri, ARRAY_SIZE(uri), L"%s%s/%s", uri_root, directory, manifest ) < 0)
+    {
+        fputs( "Registration does not have a supported managed manifest path.\n", stderr );
+        goto done;
+    }
+    if (!deploy( manager, TRUE, package.name ) && !deploy( manager, FALSE, uri ))
+    {
+        if (wprintf( L"%s\n", package.name ) >= 0 && !fflush( stdout )) status = 0;
+    }
+done:
+    HeapFree( GetProcessHeap(), 0, package.data );
+    return status;
+}
+
+int __cdecl wmain( int argc, WCHAR **argv )
+{
+    IPackageManager *manager = NULL;
+    BOOL remove, rebind;
     HRESULT hr;
     int status = 1;
 
     if (argc != 3 || !argv[2][0] ||
-        (wcscmp( argv[1], L"register" ) && wcscmp( argv[1], L"remove-preserve" )))
+        (wcscmp( argv[1], L"register" ) && wcscmp( argv[1], L"remove-preserve" ) &&
+         wcscmp( argv[1], L"rebind-loose" )))
     {
         fputs( "Usage: w4amregister.exe register FILE_URI\n"
-               "       w4amregister.exe remove-preserve PACKAGE_FULL_NAME\n", stderr );
+               "       w4amregister.exe remove-preserve PACKAGE_FULL_NAME\n"
+               "       w4amregister.exe rebind-loose APP_USER_MODEL_ID\n", stderr );
         return 2;
     }
     remove = !wcscmp( argv[1], L"remove-preserve" );
-    if (remove ? !is_package_full_name( argv[2] ) : !is_local_file_uri( argv[2] ))
+    rebind = !wcscmp( argv[1], L"rebind-loose" );
+    if (!rebind && (remove ? !is_package_full_name( argv[2] ) : !is_local_file_uri( argv[2] )))
     {
         fputs( remove ? "Expected a package full name.\n" : "Expected a local file URI (file:///C:/...).\n", stderr );
         return 2;
@@ -223,23 +313,9 @@ int __cdecl wmain( int argc, WCHAR **argv )
         print_error( "PackageManager activation", hr );
         goto done;
     }
-    if (FAILED(hr = WindowsCreateString( argv[2], wcslen( argv[2] ), &argument )))
-    {
-        print_error( "Deployment argument creation", hr );
-        goto done;
-    }
-
-    hr = remove ? remove_package( manager, argument, &operation ) : register_package( manager, argument, &operation );
-    WindowsDeleteString( argument );
-    if (FAILED(hr))
-        print_error( remove ? "RemovePackageWithOptionsAsync submission" : "RegisterPackageAsync submission", hr );
-    else if (!operation)
-        fputs( "Deployment submission returned no operation.\n", stderr );
-    else
-        status = wait_deployment( operation );
+    status = rebind ? rebind_loose( manager, argv[2] ) : deploy( manager, remove, argv[2] );
 
 done:
-    if (operation) IAsyncOperationWithProgress_DeploymentResult_DeploymentProgress_Release( operation );
     if (manager) IPackageManager_Release( manager );
     RoUninitialize();
     return status;
