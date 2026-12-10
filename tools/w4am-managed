@@ -1090,13 +1090,23 @@ def select_generation(root, raw, release, count):
     return active_generation(root, raw, release)
 
 
+def profile_request(args):
+    if args[:1] != ["--profile"]:
+        return "wine-w4am-managed", args
+    if (len(args) < 3 or not re.fullmatch(r"[a-z][a-z0-9-]{0,31}", args[1])
+            or args[2] not in ("--app-id", "--setup-loose")):
+        raise ManagedError("--profile requires a profile name and --app-id or --setup-loose")
+    return f"wine-w4am-managed-{args[1]}", args[2:]
+
+
 def service(data, desktop, args):
     count = verify_controller()
     if not data.is_absolute() or set(desktop) - set(DESKTOP_ENV):
         raise ManagedError("Invalid managed launch request")
     raw, release = installed_release()
     data = data.resolve()
-    root = data / "wine-w4am-managed"
+    directory, args = profile_request(args)
+    root = data / directory
     app_launch = args[:1] == ["--app-id"]
     if app_launch:
         if len(args) != 2 or not args[1]:
@@ -1147,6 +1157,7 @@ def desktop_environment():
 
 
 def launch(args):
+    _, action = profile_request(args)
     data = Path(os.environ.get("XDG_DATA_HOME", ""))
     if not data.is_absolute():
         data = Path(os.environ["HOME"]) / ".local/share"
@@ -1165,7 +1176,7 @@ def launch(args):
                "--property=Delegate=no", "--property=UMask=0077",
                "--property=StandardInput=null",
                "--property=StandardOutput=journal", "--property=StandardError=journal"]
-    if args[:1] == ["--setup-loose"]:
+    if action[:1] == ["--setup-loose"]:
         # WinRT status/cancellation and Wine shutdown can block in another process.
         command.extend(("--property=RuntimeMaxSec=300s", "--property=TimeoutStopSec=10s"))
     command.extend([
@@ -1188,14 +1199,15 @@ def main():
             return 0
         if args == ["--help"]:
             print(__doc__ + "\nUsage: wine-w4am-managed [WINDOWS_PROGRAM [ARG ...]]"
-                  "\n       wine-w4am-managed --app-id AUMID"
-                  "\n       wine-w4am-managed --setup-loose LAYOUT MANIFEST [MANIFEST ...]")
+                  "\n       wine-w4am-managed [--profile NAME] --app-id AUMID"
+                  "\n       wine-w4am-managed [--profile NAME] --setup-loose LAYOUT MANIFEST [MANIFEST ...]")
             return 0
-        if args[:1] == ["--app-id"]:
-            if len(args) != 2 or not args[1]:
+        _, action = profile_request(args)
+        if action[:1] == ["--app-id"]:
+            if len(action) != 2 or not action[1]:
                 raise ManagedError("--app-id requires exactly one nonempty AUMID")
-        if args[:1] == ["--setup-loose"]:
-            loose_setup_request(args[1:])
+        if action[:1] == ["--setup-loose"]:
+            loose_setup_request(action[1:])
         return launch(args)
     except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError) as error:
         print(f"Managed Wine: {error}", file=sys.stderr)
