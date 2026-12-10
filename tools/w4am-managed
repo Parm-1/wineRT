@@ -33,6 +33,10 @@ PREDECESSOR_RELEASES = {
         "11.22.r1795261229.gfb24c4c19a72-1", "fb24c4c19a72437e8fb83c3bb9add874c95811b9"),
     "c2ae731cf115620a33ae872c9a5366a16728081de33d02636a5adf1a54901641": (
         "11.22.r1795872937.g626e3d9b4e76-1", "626e3d9b4e76d3e9339b3217d63fa054c72c5c14"),
+    "0ea0007456d1d41915a1c57a2703c68c361ab1213c0e750718c3e5bdcb96b5a1": (
+        "11.22.r1796896838.gd431096c719c-1", "d431096c719c102d14856e3ed1e83369fb1860b6"),
+    "7525c6efa7f8a0bab05695980e9ebb369f74bcb37352009b9b6af9a7727218c8": (
+        "11.22.r1796902259.g1e81adc2f013-1", "1e81adc2f0136aab68bcf66084ba0dd2723d7b22"),
 }
 DESKTOP_ENV = ("DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR",
                "DBUS_SESSION_BUS_ADDRESS", "PULSE_SERVER", "LANG", "LC_ALL", "LC_CTYPE")
@@ -625,6 +629,7 @@ wine=$3
 stamp=$4
 retained=$5
 former_stamp=$6
+app_id=$7
 key='HKCU\Software\WineW4AM\ManagedActivation'
 test ! -e "$retained"
 test ! -L "$retained"
@@ -671,11 +676,20 @@ run cmd.exe /d /c "echo $replacement>C:\\.wine-w4am-ready" >/dev/null
 close_wine
 witness "$replacement"
 close_wine
+if test -n "$app_id"; then
+    programs="$runtime/lib/wine/x86_64-windows"
+    echo 'Rebinding the staged loose package registration.'
+    name=$(timeout -k 2s 80s "$wine" "$programs/w4amregister.exe" rebind-loose "$app_id" | tr -d '\r')
+    test -n "$name"
+    close_wine
+    timeout -k 2s 30s "$wine" "$programs/w4amactivate.exe" --check-loose "$app_id" "$name"
+    close_wine
+fi
 test "$(tr -d '\r' < "$WINEPREFIX/.update-timestamp")" = "$stamp"
 """
 
 
-def refresh_migration_stage(predecessor, stage, count):
+def refresh_migration_stage(predecessor, stage, count, app_id):
     """Refresh a closed private clone. The caller owns status and stage cleanup."""
     uid, gid = os.getuid(), os.getgid()
     if (stage == predecessor or not stage.is_absolute() or stage.parent != predecessor.parent
@@ -726,10 +740,11 @@ def refresh_migration_stage(predecessor, stage, count):
         for name, value in env.items():
             command.extend(("--setenv", name, value))
         command.extend(("--", "/usr/bin/bash", "-c", MIGRATION_STAGE_SCRIPT, "w4am-refresh",
-                        former, replacement, stage / "runtime/bin/wine", str(stamp), predecessor, str(former_stamp)))
+                        former, replacement, stage / "runtime/bin/wine", str(stamp), predecessor,
+                        str(former_stamp), app_id))
         try:
             subprocess.run(command, env=SYSTEM_ENV, stdin=subprocess.DEVNULL,
-                           pass_fds=(passwd.fileno(), group.fileno()), timeout=240, check=True)
+                           pass_fds=(passwd.fileno(), group.fileno()), timeout=360, check=True)
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
             raise ManagedError("Isolated managed Wine refresh failed") from error
         finally:
@@ -1030,9 +1045,16 @@ def recover_migration(root, raw, release, count):
     finish_migration_intent(root, pending, owner)
 
 
-def migrate_generation(root, raw, release, count, route_raw, old_pair, predecessor):
+def migrate_generation(root, raw, release, count, route_raw, old_pair, predecessor, app_id):
     verify_runtime(INSTALLED, release, 0, installed=True)
     verify_closed_predecessor(predecessor, count)
+    layout = predecessor / "prefix/drive_c/w4am-layout"
+    if os.path.lexists(layout):
+        require_directory(layout, os.getuid(), private=True)
+        if not app_id:
+            raise ManagedError("Open the registered application to migrate its managed profile")
+    elif app_id:
+        raise ManagedError("Managed application layout is missing. Preserve the profile for recovery.")
     stage = root / f"generation-{uuid.uuid4().hex}"
     pending, owner, replacement = migration_paths(root, stage.name)
     if os.path.lexists(stage):
@@ -1049,7 +1071,7 @@ def migrate_generation(root, raw, release, count, route_raw, old_pair, predecess
         verify_runtime(stage / "runtime", release, os.getuid())
         if installed_release()[0] != raw:
             raise ManagedError("Installed release changed during migration staging")
-        refresh_migration_stage(predecessor, stage, count)
+        refresh_migration_stage(predecessor, stage, count, app_id)
         verify_closed_predecessor(predecessor, count)
         verify_profile(stage)
         verify_runtime(INSTALLED, release, 0, installed=True)
@@ -1073,7 +1095,7 @@ def migrate_generation(root, raw, release, count, route_raw, old_pair, predecess
     return stage
 
 
-def select_generation(root, raw, release, count):
+def select_generation(root, raw, release, count, app_id):
     recover_migration(root, raw, release, count)
     route = root / "route.json"
     if os.path.lexists(route):
@@ -1086,7 +1108,7 @@ def select_generation(root, raw, release, count):
             if isinstance(active, dict) and active.get("release_sha256") != sha256(raw):
                 predecessor = verify_predecessor(root, route_raw, active)
                 if predecessor is not None:
-                    return migrate_generation(root, raw, release, count, route_raw, active, predecessor[0])
+                    return migrate_generation(root, raw, release, count, route_raw, active, predecessor[0], app_id)
     return active_generation(root, raw, release)
 
 
@@ -1126,7 +1148,7 @@ def service(data, desktop, args):
     setup = loose_setup_request(args[1:]) if args[:1] == ["--setup-loose"] else None
     if setup is not None and os.path.lexists(root / "route.json"):
         raise ManagedError("Loose setup requires a fresh managed profile")
-    generation = select_generation(root, raw, release, count)
+    generation = select_generation(root, raw, release, count, args[1] if app_launch else "")
     if setup is not None:
         if generation is not None:
             raise ManagedError("Loose setup requires a fresh managed profile")
