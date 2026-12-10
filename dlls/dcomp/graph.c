@@ -1654,6 +1654,8 @@ struct scene_input
     unsigned int content_count;
     struct target_backend *backend;
     struct dcomp_target *target;
+    HWND hwnd;
+    BOOL topmost;
     struct dcomp_input_frame input;
 };
 struct scene_inputs
@@ -1841,7 +1843,7 @@ static HRESULT resolve_visual_layout(struct dcomp_scene_node *node, const struct
     return S_OK;
 }
 
-/* graph_lock is held. Only internal references are taken here. */
+/* input_publish_lock and dcomp_graph_lock are held, in that order. */
 static HRESULT capture_transaction(struct dcomp_device *device, struct transaction *tx, struct scene_inputs *inputs)
 {
     struct dcomp_visual *visual, *root;
@@ -1854,12 +1856,25 @@ static HRESULT capture_transaction(struct dcomp_device *device, struct transacti
     float root_size[2];
     unsigned int node_count = 0, visual_count = 0, scene_target_count = 0, target_count = 0;
     unsigned int i, j, index, count, depth;
+    BOOL retired = FALSE;
     HRESULT hr = E_OUTOFMEMORY;
 
     memset(tx, 0, sizeof(*tx));
     list_init(&tx->entry);
     memset(inputs, 0, sizeof(*inputs));
     tx->epoch = graph_epoch;
+    if (graph_epoch == ~(UINT64)0) return HRESULT_FROM_WIN32(ERROR_ARITHMETIC_OVERFLOW);
+    LIST_FOR_EACH_ENTRY(target, &targets, struct dcomp_target, entry)
+    {
+        if (!target->backend || !target->hwnd || IsWindow(target->hwnd)) continue;
+
+        /* The public target and its visual tree can outlive the window. */
+        if (target->input_regions) CloseHandle(target->input_regions);
+        target->input_regions = NULL;
+        target->hwnd = NULL;
+        retired = TRUE;
+    }
+    if (retired) tx->epoch = ++graph_epoch;
     if (graph_epoch == ~(UINT64)0) return HRESULT_FROM_WIN32(ERROR_ARITHMETIC_OVERFLOW);
     if (FAILED(hr = dcomp_objects_capture(&device->IDCompositionDevice_iface, &tx->objects, &tx->object_count))) return hr;
     if (FAILED(hr = dcomp_surfaces_capture(&device->surfaces, &tx->surfaces, &tx->surface_count))) return hr;
@@ -1874,7 +1889,7 @@ static HRESULT capture_transaction(struct dcomp_device *device, struct transacti
     {
         if (target_count == UINT_MAX) return E_OUTOFMEMORY;
         ++target_count;
-        if (target->backend)
+        if (target->backend && target->hwnd)
         {
             if (scene_target_count == UINT_MAX) return E_OUTOFMEMORY;
             ++scene_target_count;
@@ -1912,11 +1927,13 @@ static HRESULT capture_transaction(struct dcomp_device *device, struct transacti
     index = 0;
     LIST_FOR_EACH_ENTRY(target, &targets, struct dcomp_target, entry)
     {
-        if (!target->backend) continue;
+        if (!target->backend || !target->hwnd) continue;
         scene = &inputs->scenes[index];
         binding = &inputs->bindings[index++];
         scene->backend = target->backend;
         scene->target = target;
+        scene->hwnd = target->hwnd;
+        scene->topmost = target->topmost;
         InterlockedIncrement(&scene->backend->refs);
         binding->target = (IWineDXGICompositionTarget *)scene->backend->target;
         root = target->device == device ? target->pending : target->committed;
@@ -2004,23 +2021,23 @@ done:
 static HRESULT prepare_input_updates(struct scene_inputs *inputs)
 {
     struct dcomp_input_frame *frame;
+    const struct scene_input *scene;
     struct wine_dcomp_input_update *request;
-    struct dcomp_target *target;
     SIZE_T size;
     unsigned int i;
 
     for (i = 0; i < inputs->count; ++i)
     {
         frame = &inputs->scenes[i].input;
-        target = inputs->scenes[i].target;
+        scene = &inputs->scenes[i];
         if (!frame->count) continue;
         size = sizeof(*request) + frame->count * sizeof(*frame->regions);
         if (size > UINT_MAX || !(request = calloc(1, size))) return E_OUTOFMEMORY;
         request->version = WINE_DCOMP_INPUT_VERSION;
         request->operation = WINE_DCOMP_INPUT_REGIONS;
-        request->hwnd = (UINT_PTR)target->hwnd;
+        request->hwnd = (UINT_PTR)scene->hwnd;
         request->count = frame->count;
-        request->topmost = target->topmost;
+        request->topmost = scene->topmost;
         memcpy(request + 1, frame->regions, frame->count * sizeof(*frame->regions));
         frame->request = request;
         frame->request_size = size;
@@ -2143,9 +2160,11 @@ static HRESULT WINAPI device_Commit(IDCompositionDevice *iface)
         batch = displaced = NULL;
         published = FALSE;
         input_locked = FALSE;
+        AcquireSRWLockExclusive(&input_publish_lock);
         AcquireSRWLockExclusive(&dcomp_graph_lock);
         hr = capture_transaction(device, &tx, &inputs);
         ReleaseSRWLockExclusive(&dcomp_graph_lock);
+        ReleaseSRWLockExclusive(&input_publish_lock);
         if (SUCCEEDED(hr)) hr = prepare_input_updates(&inputs);
         if (SUCCEEDED(hr)) hr = dcomp_surfaces_prepare(tx.surfaces, tx.surface_count);
         if (SUCCEEDED(hr))
