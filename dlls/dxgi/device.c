@@ -18,6 +18,7 @@
  */
 
 #include "dxgi_private.h"
+#include "winternl.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(dxgi);
 
@@ -324,11 +325,107 @@ static HRESULT STDMETHODCALLTYPE dxgi_device_ReclaimResources(IWineDXGIDevice *i
     return E_NOTIMPL;
 }
 
+struct dxgi_queued_event
+{
+    struct dxgi_device *device;
+    struct wined3d_query *query;
+    HANDLE event;
+};
+
+static void dxgi_queued_event_destroy(struct dxgi_queued_event *completion, BOOL signal)
+{
+    if (completion->query) wined3d_query_decref(completion->query);
+    if (completion->device) dxgi_device_Release(&completion->device->IWineDXGIDevice_iface);
+    /* The waiter may exit the process as soon as the event is signaled. */
+    if (signal)
+    {
+        TRACE("Signaling queued event %p after releasing graphics resources.\n", completion->event);
+        SetEvent(completion->event);
+    }
+    CloseHandle(completion->event);
+    free(completion);
+}
+
+static DWORD WINAPI dxgi_queued_event_complete(void *arg)
+{
+    struct dxgi_queued_event *completion = arg;
+    BOOL complete;
+    HRESULT hr;
+
+    do
+    {
+        complete = FALSE;
+        wined3d_mutex_lock();
+        hr = wined3d_query_get_data(completion->query, &complete, sizeof(complete), WINED3DGETDATA_FLUSH);
+        wined3d_mutex_unlock();
+        if (FAILED(hr) || (hr == S_OK && complete)) break;
+        Sleep(1);
+    } while (1);
+
+    if (FAILED(hr))
+        WARN("Completion query failed, hr %#lx.\n", hr);
+    dxgi_queued_event_destroy(completion, hr == S_OK && complete);
+    return 0;
+}
+
 static HRESULT STDMETHODCALLTYPE dxgi_device_EnqueueSetEvent(IWineDXGIDevice *iface, HANDLE event)
 {
-    FIXME("iface %p, event %p stub!\n", iface, event);
+    static const UNICODE_STRING event_type = RTL_CONSTANT_STRING(L"Event");
+    struct dxgi_device *device = impl_from_IWineDXGIDevice(iface);
+    struct { OBJECT_TYPE_INFORMATION info; WCHAR name[32]; } type;
+    struct dxgi_queued_event *completion;
+    OBJECT_BASIC_INFORMATION basic;
+    HANDLE owned_event;
+    HRESULT hr;
 
-    return E_NOTIMPL;
+    TRACE("iface %p, event %p.\n", iface, event);
+
+    /* Duplicate first so validation and asynchronous completion share one identity. */
+    if (!event || NtDuplicateObject(GetCurrentProcess(), event, GetCurrentProcess(),
+            &owned_event, 0, 0, DUPLICATE_SAME_ACCESS))
+        return E_INVALIDARG;
+    if (NtQueryObject(owned_event, ObjectTypeInformation, &type, sizeof(type), NULL)
+            || !RtlEqualUnicodeString(&type.info.TypeName, &event_type, FALSE)
+            || NtQueryObject(owned_event, ObjectBasicInformation, &basic, sizeof(basic), NULL))
+    {
+        CloseHandle(owned_event);
+        return E_INVALIDARG;
+    }
+    /* Native rejects every tested reduced-rights event with E_ACCESSDENIED. */
+    if ((basic.GrantedAccess & EVENT_ALL_ACCESS) != EVENT_ALL_ACCESS)
+    {
+        CloseHandle(owned_event);
+        return E_ACCESSDENIED;
+    }
+    if (!(completion = calloc(1, sizeof(*completion))))
+    {
+        CloseHandle(owned_event);
+        return E_OUTOFMEMORY;
+    }
+    completion->event = owned_event;
+    completion->device = device;
+    dxgi_device_AddRef(iface);
+    wined3d_mutex_lock();
+    hr = wined3d_query_create(device->wined3d_device, WINED3D_QUERY_TYPE_EVENT,
+            NULL, &dxgi_null_wined3d_parent_ops, &completion->query);
+    if (SUCCEEDED(hr))
+    {
+        hr = wined3d_query_issue(completion->query, WINED3DISSUE_END);
+        wined3d_device_context_flush(wined3d_device_get_immediate_context(device->wined3d_device));
+    }
+    wined3d_mutex_unlock();
+    if (FAILED(hr))
+    {
+        dxgi_queued_event_destroy(completion, FALSE);
+        return hr;
+    }
+    if (!QueueUserWorkItem(dxgi_queued_event_complete, completion, WT_EXECUTELONGFUNCTION))
+    {
+        hr = HRESULT_FROM_WIN32(GetLastError());
+        dxgi_queued_event_destroy(completion, FALSE);
+        return hr;
+    }
+    return S_OK;
 }
 
 static void STDMETHODCALLTYPE dxgi_device_Trim(IWineDXGIDevice *iface)
