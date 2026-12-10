@@ -56,7 +56,7 @@ BOOL WINAPI GetSystemPowerStatus(LPSYSTEM_POWER_STATUS ps)
 
     status = NtPowerInformation(SystemBatteryState, NULL, 0, &bs, sizeof(bs));
     if (status == STATUS_NOT_IMPLEMENTED) return TRUE;
-    if (FAILED(status)) return FALSE;
+    if (FAILED(status)) return set_ntstatus(status);
 
     ps->ACLineStatus = bs.AcOnLine;
 
