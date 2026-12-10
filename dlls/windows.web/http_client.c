@@ -180,8 +180,6 @@ CLIENT_UNSUPPORTED( client2, TryPostAsync, IHttpClient2,
                     IUriRuntimeClass *uri, http_content *content, request_result_operation **value )
 CLIENT_UNSUPPORTED( client2, TryPutAsync, IHttpClient2,
                     IUriRuntimeClass *uri, http_content *content, request_result_operation **value )
-CLIENT_UNSUPPORTED( client2, TrySendRequestAsync2, IHttpClient2,
-                    IHttpRequestMessage *request, HttpCompletionOption option, request_result_operation **value )
 
 CLIENT_UNSUPPORTED( client3, get_DefaultPrivacyAnnotation, IHttpClient3,
                     HSTRING *value )
@@ -209,6 +207,19 @@ static HRESULT WINAPI client2_TrySendRequestAsync( IHttpClient2 *iface, IHttpReq
     if (!request) return E_INVALIDARG;
     if (InterlockedCompareExchange( &impl->closed, 0, 0 )) return RO_E_CLOSED;
     return http_try_send( impl->filter, request, value );
+}
+
+static HRESULT WINAPI client2_TrySendRequestAsync2( IHttpClient2 *iface, IHttpRequestMessage *request,
+        HttpCompletionOption option, request_result_operation **value )
+{
+    if (option == HttpCompletionOption_ResponseContentRead)
+        return client2_TrySendRequestAsync( iface, request, value );
+
+    if (!value) return E_POINTER;
+    *value = NULL;
+    if (option != HttpCompletionOption_ResponseHeadersRead) return E_INVALIDARG;
+    FIXME( "ResponseHeadersRead is not supported.\n" );
+    return E_NOTIMPL;
 }
 
 static HRESULT WINAPI client3_put_DefaultPrivacyAnnotation( IHttpClient3 *iface, HSTRING value )
