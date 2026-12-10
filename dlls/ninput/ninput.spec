@@ -6,19 +6,19 @@
 @ stub GetCrossSlideParameterInteractionContext
 @ stub GetInertiaParameterInteractionContext
 @ stdcall GetInteractionConfigurationInteractionContext(ptr long ptr)
-@ stub GetMouseWheelParameterInteractionContext
+@ stdcall GetMouseWheelParameterInteractionContext(ptr long ptr)
 @ stdcall GetPropertyInteractionContext(ptr long ptr)
 @ stdcall GetStateInteractionContext(ptr ptr ptr)
 @ stdcall ProcessBufferedPacketsInteractionContext(ptr)
 @ stdcall ProcessInertiaInteractionContext(ptr)
-@ stub ProcessPointerFramesInteractionContext
+@ stdcall ProcessPointerFramesInteractionContext(ptr long long ptr)
 @ stdcall RegisterOutputCallbackInteractionContext(ptr ptr ptr)
 @ stub RemovePointerInteractionContext
-@ stub ResetInteractionContext
+@ stdcall ResetInteractionContext(ptr)
 @ stub SetCrossSlideParametersInteractionContext
 @ stub SetInertiaParameterInteractionContext
 @ stdcall SetInteractionConfigurationInteractionContext(ptr long ptr)
-@ stub SetMouseWheelParameterInteractionContext
+@ stdcall SetMouseWheelParameterInteractionContext(ptr long float)
 @ stub SetPivotInteractionContext
 @ stdcall SetPropertyInteractionContext(ptr long long)
 @ stub StopInteractionContext
@@ -28,5 +28,5 @@
 2502 stdcall @(ptr ptr ptr) NINPUT_2502
 2503 stub @
 2504 stub @
-2505 stub @
+2505 stdcall @(ptr int64 int64 int64 int64 ptr) NINPUT_2505
 2506 stub @

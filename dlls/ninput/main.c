@@ -17,6 +17,7 @@
  */
 
 #include <stdarg.h>
+#include <limits.h>
 
 #include "windef.h"
 #include "winbase.h"
@@ -30,8 +31,31 @@ struct interaction_context
 {
     BOOL filter_pointers;
     BOOL ui_feedback;
+    UINT32 measurement_units;
     INTERACTION_CONFIGURATION_FLAGS config_flags[INTERACTION_ID_CROSS_SLIDE];
+    float mouse_wheel_parameters[MOUSE_WHEEL_PARAMETER_PAGE_TRANSLATION_Y];
+    INTERACTION_CONTEXT_OUTPUT_CALLBACK callback;
+    void *callback_data;
+    BOOL processing;
 };
+
+static void reset_context(struct interaction_context *context)
+{
+    static const float default_mouse_wheel_parameters[] =
+    {
+        16.0f, 16.0f, 1.1f, 0.2617994f, 16.0f, 16.0f,
+    };
+
+    context->filter_pointers = TRUE;
+    context->ui_feedback = TRUE;
+    context->measurement_units = 1;
+    memset(context->config_flags, 0, sizeof(context->config_flags));
+    memcpy(context->mouse_wheel_parameters, default_mouse_wheel_parameters,
+            sizeof(context->mouse_wheel_parameters));
+    context->callback = NULL;
+    context->callback_data = NULL;
+    context->processing = FALSE;
+}
 
 static struct interaction_context *context_from_handle(HINTERACTIONCONTEXT handle)
 {
@@ -65,8 +89,7 @@ HRESULT WINAPI CreateInteractionContext(HINTERACTIONCONTEXT *handle)
     if (!(context = calloc(1, sizeof(*context))))
         return E_OUTOFMEMORY;
 
-    context->filter_pointers = TRUE;
-    context->ui_feedback = TRUE;
+    reset_context(context);
 
     TRACE("Created context %p.\n", context);
 
@@ -103,9 +126,8 @@ HRESULT WINAPI GetPropertyInteractionContext(HINTERACTIONCONTEXT handle,
     switch (property)
     {
         case INTERACTION_CONTEXT_PROPERTY_MEASUREMENT_UNITS:
-            FIXME("Unhandled property %#x.\n", property);
-            *value = 0;
-            return E_NOTIMPL;
+            *value = context->measurement_units;
+            return S_OK;
 
         case INTERACTION_CONTEXT_PROPERTY_INTERACTION_UI_FEEDBACK:
             *value = context->ui_feedback;
@@ -119,6 +141,25 @@ HRESULT WINAPI GetPropertyInteractionContext(HINTERACTIONCONTEXT handle,
             WARN("Invalid property %#x.\n", property);
             return E_INVALIDARG;
     }
+}
+
+HRESULT WINAPI GetMouseWheelParameterInteractionContext(HINTERACTIONCONTEXT handle,
+        MOUSE_WHEEL_PARAMETER parameter, float *value)
+{
+    struct interaction_context *context = context_from_handle(handle);
+
+    TRACE("context %p, parameter %#x, value %p.\n", context, parameter, value);
+
+    if (!context)
+        return E_HANDLE;
+    if (!value)
+        return E_POINTER;
+    if (parameter < MOUSE_WHEEL_PARAMETER_CHAR_TRANSLATION_X ||
+            parameter > MOUSE_WHEEL_PARAMETER_PAGE_TRANSLATION_Y)
+        return E_INVALIDARG;
+
+    *value = context->mouse_wheel_parameters[parameter - 1];
+    return S_OK;
 }
 
 HRESULT WINAPI GetStateInteractionContext(HINTERACTIONCONTEXT context,
@@ -148,8 +189,10 @@ HRESULT WINAPI SetPropertyInteractionContext(HINTERACTIONCONTEXT handle,
     switch (property)
     {
         case INTERACTION_CONTEXT_PROPERTY_MEASUREMENT_UNITS:
-            FIXME("Unhandled property %#x.\n", property);
-            return E_NOTIMPL;
+            if (value > 1)
+                return E_INVALIDARG;
+            context->measurement_units = value;
+            return S_OK;
 
         case INTERACTION_CONTEXT_PROPERTY_INTERACTION_UI_FEEDBACK:
             if (value != FALSE && value != TRUE)
@@ -167,6 +210,26 @@ HRESULT WINAPI SetPropertyInteractionContext(HINTERACTIONCONTEXT handle,
             WARN("Invalid property %#x.\n", property);
             return E_INVALIDARG;
     }
+}
+
+HRESULT WINAPI SetMouseWheelParameterInteractionContext(HINTERACTIONCONTEXT handle,
+        MOUSE_WHEEL_PARAMETER parameter, float value)
+{
+    struct interaction_context *context = context_from_handle(handle);
+
+    TRACE("context %p, parameter %#x, value %.8e.\n", context, parameter, value);
+
+    if (!context)
+        return E_HANDLE;
+    if (parameter < MOUSE_WHEEL_PARAMETER_CHAR_TRANSLATION_X ||
+            parameter > MOUSE_WHEEL_PARAMETER_PAGE_TRANSLATION_Y)
+        return E_INVALIDARG;
+    if ((parameter == MOUSE_WHEEL_PARAMETER_DELTA_SCALE && value <= 1.0f) ||
+            (parameter != MOUSE_WHEEL_PARAMETER_DELTA_SCALE && value <= 0.0f))
+        return E_INVALIDARG;
+
+    context->mouse_wheel_parameters[parameter - 1] = value;
+    return S_OK;
 }
 
 HRESULT WINAPI SetInteractionConfigurationInteractionContext(HINTERACTIONCONTEXT handle,
@@ -234,11 +297,32 @@ HRESULT WINAPI RegisterOutputCallbackInteractionContext(HINTERACTIONCONTEXT hand
 {
     struct interaction_context *context = context_from_handle(handle);
 
-    FIXME("context %p, callback %p, data %p: stub!.\n", context, callback, data);
+    TRACE("context %p, callback %p, data %p.\n", context, callback, data);
 
     if (!context)
         return E_HANDLE;
+    if (!callback)
+        return E_POINTER;
+    if (context->processing)
+        return 0x80400001;
 
+    context->callback = callback;
+    context->callback_data = data;
+    return S_OK;
+}
+
+HRESULT WINAPI ResetInteractionContext(HINTERACTIONCONTEXT handle)
+{
+    struct interaction_context *context = context_from_handle(handle);
+
+    TRACE("context %p.\n", context);
+
+    if (!context)
+        return E_HANDLE;
+    if (context->processing)
+        return 0x80400001;
+
+    reset_context(context);
     return S_OK;
 }
 
@@ -248,6 +332,103 @@ HRESULT WINAPI ProcessBufferedPacketsInteractionContext(HINTERACTIONCONTEXT cont
 
     if (!context)
         return E_HANDLE;
+
+    return S_OK;
+}
+
+HRESULT WINAPI ProcessPointerFramesInteractionContext(HINTERACTIONCONTEXT context,
+        UINT32 entries_count, UINT32 pointer_count, const POINTER_INFO *pointer_info)
+{
+    struct interaction_context *impl = context_from_handle(context);
+    INTERACTION_CONFIGURATION_FLAGS config;
+    INTERACTION_CONTEXT_OUTPUT output = {0};
+    UINT scroll_amount;
+    float translation;
+    BOOL horizontal;
+
+    TRACE("context %p, entries_count %u, pointer_count %u, pointer_info %p.\n",
+            context, entries_count, pointer_count, pointer_info);
+
+    if (!impl)
+        return E_HANDLE;
+    if (!entries_count || !pointer_count)
+        return E_INVALIDARG;
+    if (!pointer_info)
+        return E_POINTER;
+    if (impl->processing)
+        return 0x80400001;
+    if (entries_count != 1 || pointer_count != 1 || pointer_info->pointerType != PT_MOUSE ||
+            !(pointer_info->pointerFlags & (POINTER_FLAG_WHEEL | POINTER_FLAG_HWHEEL)))
+        return E_NOTIMPL;
+    if (impl->filter_pointers)
+        return S_OK;
+
+    horizontal = !!(pointer_info->pointerFlags & POINTER_FLAG_HWHEEL);
+    config = impl->config_flags[INTERACTION_ID_MANIPULATION - 1];
+    if (!(config & INTERACTION_CONFIGURATION_FLAG_MANIPULATION) ||
+            !(config & (horizontal ? INTERACTION_CONFIGURATION_FLAG_MANIPULATION_TRANSLATION_X :
+                    INTERACTION_CONFIGURATION_FLAG_MANIPULATION_TRANSLATION_Y)) || !impl->callback)
+        return S_OK;
+
+    if (!SystemParametersInfoW(horizontal ? SPI_GETWHEELSCROLLCHARS : SPI_GETWHEELSCROLLLINES,
+            0, &scroll_amount, 0))
+        return HRESULT_FROM_WIN32(GetLastError());
+    if (scroll_amount == WHEEL_PAGESCROLL)
+        return E_NOTIMPL;
+
+    translation = (float)pointer_info->InputData * (float)scroll_amount *
+            impl->mouse_wheel_parameters[(horizontal ? MOUSE_WHEEL_PARAMETER_CHAR_TRANSLATION_X :
+                    MOUSE_WHEEL_PARAMETER_CHAR_TRANSLATION_Y) - 1] / WHEEL_DELTA;
+    if (horizontal)
+        translation = -translation;
+
+    output.interactionId = INTERACTION_ID_MANIPULATION;
+    output.inputType = pointer_info->pointerType;
+    if (impl->measurement_units)
+    {
+        output.x = pointer_info->ptPixelLocation.x;
+        output.y = pointer_info->ptPixelLocation.y;
+    }
+    else
+    {
+        output.x = pointer_info->ptHimetricLocation.x;
+        output.y = pointer_info->ptHimetricLocation.y;
+    }
+    output.arguments.manipulation.delta.scale = 1.0f;
+    output.arguments.manipulation.cumulative.scale = 1.0f;
+    output.arguments.manipulation.railsState = MANIPULATION_RAILS_STATE_FREE;
+
+    impl->processing = TRUE;
+    output.interactionFlags = INTERACTION_FLAG_BEGIN;
+    if (horizontal)
+        output.arguments.manipulation.veolcity.velocityX = translation / 125.0f;
+    else
+        output.arguments.manipulation.veolcity.velocityY = translation / 125.0f;
+    impl->callback(impl->callback_data, &output);
+
+    memset(&output.arguments.manipulation.veolcity, 0,
+            sizeof(output.arguments.manipulation.veolcity));
+    output.interactionFlags = INTERACTION_FLAG_NONE;
+    if (horizontal)
+    {
+        output.x += translation;
+        output.arguments.manipulation.delta.translationX = translation;
+        output.arguments.manipulation.cumulative.translationX = translation;
+    }
+    else
+    {
+        output.y += translation;
+        output.arguments.manipulation.delta.translationY = translation;
+        output.arguments.manipulation.cumulative.translationY = translation;
+    }
+    if (translation != 0.0f)
+        impl->callback(impl->callback_data, &output);
+
+    output.interactionFlags = INTERACTION_FLAG_END;
+    output.arguments.manipulation.delta.translationX = 0.0f;
+    output.arguments.manipulation.delta.translationY = 0.0f;
+    impl->callback(impl->callback_data, &output);
+    impl->processing = FALSE;
 
     return S_OK;
 }
@@ -266,5 +447,29 @@ HRESULT WINAPI NINPUT_2502(HINTERACTIONCONTEXT *context, void *p1, void *p2)
     if (!context)
         return E_HANDLE;
 
+    return S_OK;
+}
+
+/* Undocumented manipulation transform helper at ordinal 2505. */
+HRESULT WINAPI NINPUT_2505(HINTERACTIONCONTEXT handle, UINT64 frequency, UINT64 first,
+        UINT64 second, UINT64 current, MANIPULATION_TRANSFORM *transform)
+{
+    struct interaction_context *context = context_from_handle(handle);
+
+    TRACE("context %p, frequency %s, first %s, second %s, current %s, transform %p.\n",
+            context, wine_dbgstr_longlong(frequency), wine_dbgstr_longlong(first),
+            wine_dbgstr_longlong(second), wine_dbgstr_longlong(current), transform);
+
+    if (!context)
+        return E_HANDLE;
+    if (!transform)
+        return E_POINTER;
+    if (!frequency || current < max(first, second))
+        return E_INVALIDARG;
+    if (!context->processing)
+        return 0x8000000e;
+
+    memset(transform, 0, sizeof(*transform));
+    transform->scale = 1.0f;
     return S_OK;
 }

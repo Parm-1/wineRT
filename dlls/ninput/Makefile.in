@@ -1,5 +1,6 @@
 MODULE    = ninput.dll
 IMPORTLIB = ninput
+IMPORTS   = user32
 
 SOURCES = \
 	main.c
