@@ -1,0 +1,180 @@
+#!/usr/bin/env python3
+"""Focused regression checks for managed profile route lineage and recovery."""
+# SPDX-License-Identifier: LGPL-2.1-or-later
+
+import runpy
+from pathlib import Path
+import tempfile
+import unittest
+from unittest import mock
+
+
+managed = runpy.run_path(str(Path(__file__).with_name("w4am-managed")),
+                         run_name="metadata_only")
+ManagedError = managed["ManagedError"]
+encode = managed["encode"]
+sha256 = managed["sha256"]
+
+
+def route(active, rollback=None):
+    return encode({"format": 1, "active": active, "rollback": rollback})
+
+
+class ManagedRouteBoundary(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory(prefix="w4am-managed-test-")
+        self.root = Path(self.temporary.name) / "managed"
+        self.root.mkdir(mode=0o700)
+        self.count = self.root.parent / "count"
+        self.count.write_text("1\n")
+        self.allow = managed["PREDECESSOR_RELEASES"].copy()
+
+    def tearDown(self):
+        managed["PREDECESSOR_RELEASES"].clear()
+        managed["PREDECESSOR_RELEASES"].update(self.allow)
+        self.temporary.cleanup()
+
+    def generation(self, number, *, previous=None):
+        name = f"generation-{number:032x}"
+        home = self.root / name
+        (home / "runtime").mkdir(parents=True, mode=0o700)
+        home.chmod(0o700)
+        (home / "runtime" / "file").write_text(f"synthetic runtime {number}\n")
+        (home / "home").mkdir(mode=0o700)
+        prefix = home / "prefix"
+        prefix.mkdir(mode=0o700)
+        (prefix / "drive_c" / "users").mkdir(parents=True)
+        (prefix / "dosdevices").mkdir()
+        (prefix / "dosdevices" / "c:").symlink_to("../drive_c")
+        for hive in ("system.reg", "user.reg", "userdef.reg"):
+            (prefix / hive).write_bytes(b"WINE REGISTRY Version 2\n")
+        release = managed["release_record"](
+            f"synthetic-{number}", f"{number:040x}", managed["inventory"](home / "runtime"))
+        raw = encode(release)
+        pair = managed["pair_record"](name, raw, release)
+        (home / "release.json").write_bytes(raw)
+        (home / "ready.json").write_bytes(encode({"format": 1, "pair": pair}))
+        if previous is not None:
+            (home / "previous-route.json").write_bytes(previous)
+        managed["PREDECESSOR_RELEASES"][pair["release_sha256"]] = (
+            release["version"], release["revision"])
+        return home, pair, raw, release
+
+    def markers(self, stage, retained, *, wrong_owner=False):
+        pending, owner, replacement = managed["migration_paths"](self.root, stage.name)
+        pending.symlink_to(f"{sha256(retained)}:{stage.name}")
+        info = stage.lstat()
+        owner.symlink_to(f"{info.st_dev}:{info.st_ino + int(wrong_owner)}")
+        return pending, owner, replacement
+
+    def assert_rejected(self, action):
+        with self.assertRaises(ManagedError):
+            action()
+
+    def test_integrated_preview_receipt_is_exactly_admitted(self):
+        self.assertEqual(
+            managed["PREDECESSOR_RELEASES"][
+                "e1b592afbfb6e9f40ad1c61db769701a4a789476c2133af55eef79c9bbedab43"],
+            ("11.22.r1796908755.gb29118b0f98b-1",
+             "b29118b0f98b7a9c0779626cfd1014bde0f70392"))
+
+    def test_successive_route_reopens_and_selects_next_predecessor(self):
+        original, first_pair, _, _ = self.generation(1)
+        first, second_pair, _, _ = self.generation(2)
+        route_ab = route(second_pair, first_pair)
+        (self.root / "route.json").write_bytes(route_ab)
+        self.assertEqual(managed["verify_predecessor"](
+            self.root, route_ab, second_pair)[0], first)
+
+        second, third_pair, raw_third, release_third = self.generation(3, previous=route_ab)
+        route_bc = route(third_pair, second_pair)
+        (self.root / "route.json").write_bytes(route_bc)
+        self.assertEqual(managed["verify_predecessor"](
+            self.root, route_bc, third_pair)[0], second)
+
+        requested = []
+
+        def record_migration(root, raw, release, count, before, pair, predecessor, app_id):
+            requested.append((root, raw, release, count, before, pair, predecessor, app_id))
+            return predecessor
+
+        select = managed["select_generation"]
+        with mock.patch.dict(select.__globals__, {"migrate_generation": record_migration}):
+            self.assertEqual(select(self.root, raw_third, release_third,
+                                    self.count, "fixture!App"), second)
+            self.assertFalse(requested)
+            newer = managed["release_record"]("synthetic-4", "4" * 40, {})
+            raw_newer = encode(newer)
+            self.assertEqual(select(self.root, raw_newer, newer,
+                                    self.count, "fixture!App"), second)
+        self.assertEqual(requested, [(self.root, raw_newer, newer, self.count,
+                                      route_bc, third_pair, second, "fixture!App")])
+        self.assertTrue(original.is_dir() and first.is_dir() and second.is_dir())
+
+    def test_interrupted_second_update_removes_only_enrolled_stage(self):
+        original, first_pair, _, _ = self.generation(1)
+        first, second_pair, raw_second, release_second = self.generation(2)
+        retained = route(second_pair, first_pair)
+        (self.root / "route.json").write_bytes(retained)
+        stage = self.root / "generation-00000000000000000000000000000003"
+        stage.mkdir(mode=0o700)
+        (stage / "partial").write_bytes(b"fixture")
+        pending, owner, replacement = self.markers(stage, retained, wrong_owner=True)
+        replacement.write_bytes(retained)
+
+        self.assert_rejected(lambda: managed["recover_migration"](
+            self.root, raw_second, release_second, self.count))
+        self.assertTrue(stage.is_dir() and pending.is_symlink())
+        owner.unlink()
+        info = stage.lstat()
+        owner.symlink_to(f"{info.st_dev}:{info.st_ino}")
+        managed["recover_migration"](self.root, raw_second, release_second, self.count)
+
+        self.assertFalse(any(path.exists() or path.is_symlink()
+                             for path in (stage, pending, owner, replacement)))
+        self.assertEqual((self.root / "route.json").read_bytes(), retained)
+        self.assertTrue(original.is_dir() and first.is_dir())
+
+    def test_published_second_update_recovers_before_or_after_package_change(self):
+        original, first_pair, _, _ = self.generation(1)
+        first, second_pair, _, _ = self.generation(2)
+        former = route(second_pair, first_pair)
+        second, third_pair, raw_third, release_third = self.generation(3, previous=former)
+        published = route(third_pair, second_pair)
+        (self.root / "route.json").write_bytes(published)
+
+        pending, owner, _ = self.markers(second, former)
+        managed["recover_migration"](self.root, raw_third, release_third, self.count)
+        self.assertFalse(pending.is_symlink() or owner.is_symlink())
+        self.assertEqual(managed["verify_predecessor"](
+            self.root, published, third_pair)[0], second)
+
+        pending, owner, _ = self.markers(second, former)
+        newer = managed["release_record"]("synthetic-4", "4" * 40, {})
+        managed["recover_migration"](self.root, encode(newer), newer, self.count)
+        self.assertFalse(pending.is_symlink() or owner.is_symlink())
+        self.assertEqual((self.root / "route.json").read_bytes(), published)
+        self.assertTrue(original.is_dir() and first.is_dir() and second.is_dir())
+
+    def test_wrong_cyclic_and_incomplete_lineage_is_rejected(self):
+        original, first_pair, _, _ = self.generation(1)
+        first, second_pair, _, _ = self.generation(2)
+        former = route(second_pair, first_pair)
+        second, third_pair, _, _ = self.generation(3, previous=former)
+        published = route(third_pair, second_pair)
+        (self.root / "route.json").write_bytes(published)
+
+        (second / "previous-route.json").write_bytes(route(first_pair, second_pair))
+        self.assert_rejected(lambda: managed["verify_predecessor"](
+            self.root, published, third_pair))
+        (second / "previous-route.json").write_bytes(route(second_pair, third_pair))
+        self.assert_rejected(lambda: managed["verify_predecessor"](
+            self.root, published, third_pair))
+        (second / "previous-route.json").unlink()
+        self.assertIsNone(managed["verify_predecessor"](
+            self.root, published, third_pair))
+        self.assertTrue(original.is_dir() and first.is_dir() and second.is_dir())
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

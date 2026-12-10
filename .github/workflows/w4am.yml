@@ -23,6 +23,7 @@ jobs:
             sh -n "$script"
           done
           python3 tools/w4am-fetch-wine-tag-tests
+          python3 tools/w4am-managed-tests
           python3 tools/w4am-package-tests
 
   candidate:
