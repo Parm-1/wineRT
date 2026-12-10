@@ -323,8 +323,8 @@ static HRESULT launch_application_process( HANDLE token, const WCHAR *executable
     return hr;
 }
 
-static HRESULT WINAPI manager_ActivateApplication( IApplicationActivationManager *iface, const WCHAR *app_id,
-                                                  const WCHAR *arguments, ACTIVATEOPTIONS options, DWORD *pid )
+static HRESULT activate_application( const WCHAR *app_id, const WCHAR *arguments, ACTIVATEOPTIONS options,
+                                     DWORD *pid, const WCHAR *expected_loose_package )
 {
     WCHAR family[PACKAGE_FAMILY_NAME_MAX_LENGTH + 1], full_name[PACKAGE_FULL_NAME_MAX_LENGTH + 1];
     WCHAR directory[MAX_PATH], *executable = NULL, *command_line = NULL;
@@ -339,11 +339,10 @@ static HRESULT WINAPI manager_ActivateApplication( IApplicationActivationManager
     HRESULT hr;
     LONG status;
 
-    TRACE( "iface %p, app_id %s, arguments %s, options %#x, pid %p.\n",
-           iface, debugstr_w(app_id), debugstr_w(arguments), options, pid );
+    TRACE( "app_id %s, arguments %s, options %#x, pid %p, expected loose package %s.\n",
+           debugstr_w(app_id), debugstr_w(arguments), options, pid, debugstr_w(expected_loose_package) );
 
-    if (!pid) return E_POINTER;
-    *pid = 0;
+    if (pid) *pid = 0;
     if (!app_id || !(relative_id = wcschr( app_id, '!' )) || relative_id == app_id ||
         relative_id - app_id > PACKAGE_FAMILY_NAME_MAX_LENGTH) return E_INVALIDARG;
     ++relative_id;
@@ -359,10 +358,11 @@ static HRESULT WINAPI manager_ActivateApplication( IApplicationActivationManager
     if (!status) data = loose.data;
     else
     {
-        if (!wine_appx_loose_unavailable( status )) return HRESULT_FROM_WIN32( status );
+        if (expected_loose_package || !wine_appx_loose_unavailable( status )) return HRESULT_FROM_WIN32( status );
         if (FAILED(hr = read_activation_graph( family, full_name, &data, &graph, &graph_size ))) return hr;
     }
     hr = E_APPLICATION_NOT_REGISTERED;
+    if (expected_loose_package && wcscmp( loose.name, expected_loose_package )) goto done;
     if (wine_package_is_framework( data )) goto done;
     for (i = 0; i < data->application_count; ++i)
         if (!wcsicmp( relative_id, wine_package_string( data, data->applications[i].id ) )) break;
@@ -378,6 +378,12 @@ static HRESULT WINAPI manager_ActivateApplication( IApplicationActivationManager
     if (!wine_package_valid_executable( relative_exe ) || wcschr( path, '"' ))
     {
         hr = HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
+        goto done;
+    }
+    if (expected_loose_package)
+    {
+        /* Verify the same receipt and file identity as launch, then discard the unused token. */
+        hr = create_loose_activation_token( &loose, relative_id, path, relative_exe, &token, &image );
         goto done;
     }
     path_len = wcslen( path );
@@ -422,6 +428,19 @@ done:
     HeapFree( GetProcessHeap(), 0, data );
     HeapFree( GetProcessHeap(), 0, graph );
     return hr;
+}
+
+HRESULT WINAPI __wine_check_loose_package_activation( const WCHAR *app_id, const WCHAR *full_name )
+{
+    if (!full_name || !*full_name) return E_INVALIDARG;
+    return activate_application( app_id, NULL, AO_NONE, NULL, full_name );
+}
+
+static HRESULT WINAPI manager_ActivateApplication( IApplicationActivationManager *iface, const WCHAR *app_id,
+                                                  const WCHAR *arguments, ACTIVATEOPTIONS options, DWORD *pid )
+{
+    if (!pid) return E_POINTER;
+    return activate_application( app_id, arguments, options, pid, NULL );
 }
 
 static HRESULT WINAPI manager_ActivateForFile( IApplicationActivationManager *iface, const WCHAR *app_id,
