@@ -336,7 +336,7 @@ static int find_entry( struct http_request_headers *impl, HSTRING name )
     return -1;
 }
 
-static HRESULT set_entry( struct http_request_headers *impl, HSTRING name, HSTRING value, boolean *replaced )
+static HRESULT set_entry_locked( struct http_request_headers *impl, HSTRING name, HSTRING value, boolean *replaced )
 {
     struct header_entry *entries;
     HSTRING name_copy = NULL, value_copy = NULL;
@@ -353,7 +353,6 @@ static HRESULT set_entry( struct http_request_headers *impl, HSTRING name, HSTRI
         return hr;
     }
 
-    AcquireSRWLockExclusive( &impl->lock );
     index = find_entry( impl, name );
     if (index >= 0)
     {
@@ -366,16 +365,17 @@ static HRESULT set_entry( struct http_request_headers *impl, HSTRING name, HSTRI
     {
         if (impl->size == impl->capacity)
         {
-            UINT32 capacity = impl->capacity ? impl->capacity * 2 : 8;
-            if (!(entries = realloc( impl->entries, capacity * sizeof(*entries) )))
+            SIZE_T capacity = impl->capacity;
+
+            if (capacity > UINT_MAX / 2 || capacity > SIZE_MAX / sizeof(*entries) / 2 ||
+                !(entries = realloc( impl->entries, (capacity ? capacity * 2 : 8) * sizeof(*entries) )))
             {
-                ReleaseSRWLockExclusive( &impl->lock );
                 WindowsDeleteString( name_copy );
                 WindowsDeleteString( value_copy );
                 return E_OUTOFMEMORY;
             }
             impl->entries = entries;
-            impl->capacity = capacity;
+            impl->capacity = capacity ? capacity * 2 : 8;
         }
         impl->entries[impl->size].name = name_copy;
         impl->entries[impl->size].value = value_copy;
@@ -383,8 +383,17 @@ static HRESULT set_entry( struct http_request_headers *impl, HSTRING name, HSTRI
         if (replaced) *replaced = FALSE;
     }
     ++impl->serial;
-    ReleaseSRWLockExclusive( &impl->lock );
     return S_OK;
+}
+
+static HRESULT set_entry( struct http_request_headers *impl, HSTRING name, HSTRING value, boolean *replaced )
+{
+    HRESULT hr;
+
+    AcquireSRWLockExclusive( &impl->lock );
+    hr = set_entry_locked( impl, name, value, replaced );
+    ReleaseSRWLockExclusive( &impl->lock );
+    return hr;
 }
 
 static HRESULT WINAPI headers_Append( IHttpRequestHeaderCollection *iface, HSTRING name, HSTRING value )
@@ -489,25 +498,29 @@ static HRESULT WINAPI headers_map_Insert( IMap_HSTRING_HSTRING *iface, HSTRING k
     return set_entry( impl_from_IMap_HSTRING_HSTRING( iface ), key, value, replaced );
 }
 
-static HRESULT WINAPI headers_map_Remove( IMap_HSTRING_HSTRING *iface, HSTRING key )
+static HRESULT remove_entry_locked( struct http_request_headers *impl, HSTRING key )
 {
-    struct http_request_headers *impl = impl_from_IMap_HSTRING_HSTRING( iface );
     int index;
 
-    AcquireSRWLockExclusive( &impl->lock );
-    if ((index = find_entry( impl, key )) < 0)
-    {
-        ReleaseSRWLockExclusive( &impl->lock );
-        return E_BOUNDS;
-    }
+    if ((index = find_entry( impl, key )) < 0) return E_BOUNDS;
     WindowsDeleteString( impl->entries[index].name );
     WindowsDeleteString( impl->entries[index].value );
     memmove( &impl->entries[index], &impl->entries[index + 1],
             (impl->size - index - 1) * sizeof(*impl->entries) );
     --impl->size;
     ++impl->serial;
-    ReleaseSRWLockExclusive( &impl->lock );
     return S_OK;
+}
+
+static HRESULT WINAPI headers_map_Remove( IMap_HSTRING_HSTRING *iface, HSTRING key )
+{
+    struct http_request_headers *impl = impl_from_IMap_HSTRING_HSTRING( iface );
+    HRESULT hr;
+
+    AcquireSRWLockExclusive( &impl->lock );
+    hr = remove_entry_locked( impl, key );
+    ReleaseSRWLockExclusive( &impl->lock );
+    return hr;
 }
 
 static HRESULT WINAPI headers_map_Clear( IMap_HSTRING_HSTRING *iface )
@@ -832,26 +845,29 @@ static HRESULT cache_get_iids( ULONG *count, IID **iids )
     return S_OK;
 }
 
-static HRESULT cache_build_value( struct http_request_headers *impl, HSTRING *value )
+static const WCHAR cache_controlW[] = L"Cache-Control";
+
+static HRESULT cache_build_value_locked( struct http_request_headers *impl, HSTRING *value )
 {
-    UINT32 i, len = 0, offset = 0, directive_len;
+    UINT32 i, directive_len, separator;
+    SIZE_T len = 0, offset = 0;
     const WCHAR *directive;
     WCHAR *buffer;
     HRESULT hr;
 
     if (!value) return E_POINTER;
     *value = NULL;
-    AcquireSRWLockShared( &impl->lock );
     for (i = 0; i < impl->cache_size; ++i)
     {
         WindowsGetStringRawBuffer( http_header_value_text( impl->cache_directives[i] ), &directive_len );
-        len += directive_len + (i ? 2 : 0);
+        separator = i ? 2 : 0;
+        if (len > UINT_MAX - separator || directive_len > UINT_MAX - len - separator)
+            return E_OUTOFMEMORY;
+        len += directive_len + separator;
     }
-    if (!(buffer = malloc( (len + 1) * sizeof(*buffer) )))
-    {
-        ReleaseSRWLockShared( &impl->lock );
-        return E_OUTOFMEMORY;
-    }
+    if (len >= SIZE_MAX / sizeof(*buffer) ||
+        !(buffer = malloc( (len + 1) * sizeof(*buffer) ))) return E_OUTOFMEMORY;
+
     for (i = 0; i < impl->cache_size; ++i)
     {
         directive = WindowsGetStringRawBuffer( http_header_value_text( impl->cache_directives[i] ), &directive_len );
@@ -864,27 +880,20 @@ static HRESULT cache_build_value( struct http_request_headers *impl, HSTRING *va
         offset += directive_len;
     }
     buffer[offset] = 0;
-    ReleaseSRWLockShared( &impl->lock );
     hr = WindowsCreateString( buffer, len, value );
     free( buffer );
     return hr;
 }
 
-static HRESULT cache_sync_header( struct http_request_headers *impl )
+static HRESULT cache_sync_header_locked( struct http_request_headers *impl )
 {
-    static const WCHAR cache_controlW[] = L"Cache-Control";
     HSTRING_HEADER key_header;
-    HSTRING key, value = NULL;
+    HSTRING key, value;
     HRESULT hr;
 
     WindowsCreateStringReference( cache_controlW, ARRAY_SIZE(cache_controlW) - 1, &key_header, &key );
-    if (!impl->cache_size)
-    {
-        hr = headers_map_Remove( &impl->IMap_HSTRING_HSTRING_iface, key );
-        return hr == E_BOUNDS ? S_OK : hr;
-    }
-    if (FAILED(hr = cache_build_value( impl, &value ))) return hr;
-    hr = set_entry( impl, key, value, NULL );
+    if (FAILED(hr = cache_build_value_locked( impl, &value ))) return hr;
+    hr = set_entry_locked( impl, key, value, NULL );
     WindowsDeleteString( value );
     return hr;
 }
@@ -944,6 +953,7 @@ DEFINE_CACHE_PROPERTY( SharedMaxAge, shared_max_age )
 static HRESULT cache_append_directive( struct http_request_headers *impl, HSTRING input )
 {
     IHttpNameValueHeaderValue *entry, **directives;
+    SIZE_T capacity;
     HRESULT hr;
 
     if (FAILED(hr = http_header_value_create( input, &entry ))) return hr;
@@ -951,19 +961,31 @@ static HRESULT cache_append_directive( struct http_request_headers *impl, HSTRIN
     AcquireSRWLockExclusive( &impl->lock );
     if (impl->cache_size == impl->cache_capacity)
     {
-        UINT32 capacity = impl->cache_capacity ? impl->cache_capacity * 2 : 4;
+        capacity = impl->cache_capacity;
+        if (capacity > UINT_MAX / 2 || capacity > SIZE_MAX / sizeof(*directives) / 2)
+        {
+            hr = E_OUTOFMEMORY;
+            goto done;
+        }
+        capacity = capacity ? capacity * 2 : 4;
         if (!(directives = realloc( impl->cache_directives, capacity * sizeof(*directives) )))
         {
-            ReleaseSRWLockExclusive( &impl->lock );
-            IHttpNameValueHeaderValue_Release( entry );
-            return E_OUTOFMEMORY;
+            hr = E_OUTOFMEMORY;
+            goto done;
         }
         impl->cache_directives = directives;
         impl->cache_capacity = capacity;
     }
+
+    /* Keep the append private until the wire header has been updated. */
     impl->cache_directives[impl->cache_size++] = entry;
+    if (impl->kind == request_headers && FAILED(hr = cache_sync_header_locked( impl )))
+        --impl->cache_size;
+
+done:
     ReleaseSRWLockExclusive( &impl->lock );
-    return S_OK;
+    if (FAILED(hr)) IHttpNameValueHeaderValue_Release( entry );
+    return hr;
 }
 
 static HRESULT WINAPI cache_TryParseAdd( IHttpCacheDirectiveHeaderValueCollection *iface,
@@ -977,7 +999,6 @@ static HRESULT WINAPI cache_TryParseAdd( IHttpCacheDirectiveHeaderValueCollectio
     if (impl->kind == response_headers) return E_NOTIMPL;
     if (FAILED(hr = cache_append_directive( impl, input ))) return hr == E_INVALIDARG ? S_OK : hr;
 
-    if (FAILED(hr = cache_sync_header( impl ))) return hr;
     *result = TRUE;
     return S_OK;
 }
@@ -1126,15 +1147,23 @@ static HRESULT WINAPI cache_vector_RemoveAtEnd( IVector_IInspectable *iface )
 static HRESULT WINAPI cache_vector_Clear( IVector_IInspectable *iface )
 {
     struct http_request_headers *impl = impl_from_cache_vector( iface );
-    UINT32 i;
+    IHttpNameValueHeaderValue **directives;
+    HSTRING_HEADER key_header;
+    HSTRING key;
+    UINT32 size, i;
 
     if (impl->kind == response_headers) return E_NOTIMPL;
+    WindowsCreateStringReference( cache_controlW, ARRAY_SIZE(cache_controlW) - 1, &key_header, &key );
     AcquireSRWLockExclusive( &impl->lock );
-    for (i = 0; i < impl->cache_size; ++i)
-        IHttpNameValueHeaderValue_Release( impl->cache_directives[i] );
-    impl->cache_size = 0;
+    remove_entry_locked( impl, key );
+    directives = impl->cache_directives;
+    size = impl->cache_size;
+    impl->cache_directives = NULL;
+    impl->cache_size = impl->cache_capacity = 0;
     ReleaseSRWLockExclusive( &impl->lock );
-    return cache_sync_header( impl );
+    for (i = 0; i < size; ++i) IHttpNameValueHeaderValue_Release( directives[i] );
+    free( directives );
+    return S_OK;
 }
 
 static HRESULT WINAPI cache_vector_GetMany( IVector_IInspectable *iface, UINT32 start,
@@ -1212,7 +1241,13 @@ static HRESULT WINAPI cache_stringable_GetTrustLevel( IStringable *iface, TrustL
 
 static HRESULT WINAPI cache_stringable_ToString( IStringable *iface, HSTRING *value )
 {
-    return cache_build_value( impl_from_cache_stringable( iface ), value );
+    struct http_request_headers *impl = impl_from_cache_stringable( iface );
+    HRESULT hr;
+
+    AcquireSRWLockShared( &impl->lock );
+    hr = cache_build_value_locked( impl, value );
+    ReleaseSRWLockShared( &impl->lock );
+    return hr;
 }
 
 static const IStringableVtbl cache_stringable_vtbl =
