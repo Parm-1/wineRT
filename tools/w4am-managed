@@ -1097,6 +1097,14 @@ def service(data, desktop, args):
     raw, release = installed_release()
     data = data.resolve()
     root = data / "wine-w4am-managed"
+    app_launch = args[:1] == ["--app-id"]
+    if app_launch:
+        if len(args) != 2 or not args[1]:
+            raise ManagedError("--app-id requires exactly one nonempty AUMID")
+        if os.path.lexists(root):
+            require_directory(root, os.getuid(), private=True)
+        if not os.path.lexists(root / "route.json"):
+            raise ManagedError("No managed profile is ready. Complete app setup before launching.")
     if not os.path.lexists(root) or (not root.is_symlink() and root.is_dir() and
                                      "route.json" not in os.listdir(root)):
         check_legacy(data)
@@ -1115,10 +1123,12 @@ def service(data, desktop, args):
         prepare(root, raw, release, count, setup=setup)
         return
     if generation is None:
+        if app_launch:
+            raise ManagedError("No managed profile is ready. Complete app setup before launching.")
         generation = prepare(root, raw, release, count)
     env = wine_env(generation, desktop)
     try:
-        run_wine(generation, env, args)
+        run_wine(generation, env, ["w4amactivate.exe", args[1]] if app_launch else args)
     finally:
         drain(generation / "runtime", generation / "prefix", env, count)
 
@@ -1184,7 +1194,6 @@ def main():
         if args[:1] == ["--app-id"]:
             if len(args) != 2 or not args[1]:
                 raise ManagedError("--app-id requires exactly one nonempty AUMID")
-            args = ["w4amactivate.exe", args[1]]
         if args[:1] == ["--setup-loose"]:
             loose_setup_request(args[1:])
         return launch(args)
