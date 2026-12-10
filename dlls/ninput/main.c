@@ -106,6 +106,9 @@ HRESULT WINAPI DestroyInteractionContext(HINTERACTIONCONTEXT handle)
 
     if (!context)
         return E_HANDLE;
+    /* Output callbacks run synchronously while the dispatcher owns the context. */
+    if (context->processing)
+        return INPUT_E_REENTRANCY;
 
     free(context);
     return S_OK;
@@ -304,7 +307,7 @@ HRESULT WINAPI RegisterOutputCallbackInteractionContext(HINTERACTIONCONTEXT hand
     if (!callback)
         return E_POINTER;
     if (context->processing)
-        return 0x80400001;
+        return INPUT_E_REENTRANCY;
 
     context->callback = callback;
     context->callback_data = data;
@@ -320,7 +323,7 @@ HRESULT WINAPI ResetInteractionContext(HINTERACTIONCONTEXT handle)
     if (!context)
         return E_HANDLE;
     if (context->processing)
-        return 0x80400001;
+        return INPUT_E_REENTRANCY;
 
     reset_context(context);
     return S_OK;
@@ -356,7 +359,7 @@ HRESULT WINAPI ProcessPointerFramesInteractionContext(HINTERACTIONCONTEXT contex
     if (!pointer_info)
         return E_POINTER;
     if (impl->processing)
-        return 0x80400001;
+        return INPUT_E_REENTRANCY;
     if (entries_count != 1 || pointer_count != 1 || pointer_info->pointerType != PT_MOUSE ||
             !(pointer_info->pointerFlags & (POINTER_FLAG_WHEEL | POINTER_FLAG_HWHEEL)))
         return E_NOTIMPL;
@@ -467,7 +470,7 @@ HRESULT WINAPI NINPUT_2505(HINTERACTIONCONTEXT handle, UINT64 frequency, UINT64 
     if (!frequency || current < max(first, second))
         return E_INVALIDARG;
     if (!context->processing)
-        return 0x8000000e;
+        return E_ILLEGAL_METHOD_CALL;
 
     memset(transform, 0, sizeof(*transform));
     transform->scale = 1.0f;
