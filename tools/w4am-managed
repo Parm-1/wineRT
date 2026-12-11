@@ -167,10 +167,14 @@ def verify_runtime(root, release, uid, *, installed=False):
         raise ManagedError(f"Runtime inventory mismatch: {root}")
 
 
+def runtime_copy_reserve(release):
+    return (sum(entry[2] for entry in release["inventory"].values()
+                if entry[0] == "file") + 128 * 1024**2)
+
+
 def copy_runtime(release, target):
     entries = release["inventory"]
-    assume_copy = sum(entry[2] for entry in entries.values() if entry[0] == "file")
-    if shutil.disk_usage(target.parent).free < assume_copy + 128 * 1024**2:
+    if shutil.disk_usage(target.parent).free < runtime_copy_reserve(release):
         raise ManagedError("Insufficient space for the runtime and a fresh profile")
     target.mkdir(mode=0o700)
     cloning = True
@@ -775,9 +779,11 @@ def refresh_migration_stage(predecessor, stage, count, app_id):
     verify_profile(stage)
 
 
-def clone_profile(predecessor, stage):
+def clone_profile(predecessor, stage, *, reserve=0):
     """Copy closed profile data. Caller owns custody and failed-stage cleanup."""
     uid = os.getuid()
+    if (not isinstance(reserve, int) or reserve < 0):
+        raise ManagedError("Invalid managed profile space reservation")
     if (predecessor == stage or predecessor.parent != stage.parent or not stage.is_absolute()
             or stage.parent.resolve(strict=True) != stage.parent):
         raise ManagedError("Managed profile copies require distinct sibling directories")
@@ -792,6 +798,12 @@ def clone_profile(predecessor, stage):
 
     before = profile_copy_entries(predecessor, original.st_dev)
     replacements = profile_copy_links(before, predecessor, stage)
+    # Reflinks are an optimization, not an admission contract. Reserve the
+    # logical regular-file size so cp can safely fall back to a byte copy.
+    copy_size = sum(info.st_size for info, _, _ in before.values()
+                    if stat.S_ISREG(info.st_mode))
+    if shutil.disk_usage(stage.parent).free < copy_size + reserve:
+        raise ManagedError("Insufficient space for the migrated profile and runtime")
     subprocess.run(("/usr/bin/cp", "--recursive", "--no-dereference", "--one-file-system",
                     "--reflink=auto", "--preserve=mode,ownership,timestamps,xattr", "--",
                     predecessor / "prefix", predecessor / "home", stage),
@@ -1135,7 +1147,7 @@ def migrate_generation(root, raw, release, count, route_raw, old_pair, predecess
         identity = stage.lstat()
         owner.symlink_to(f"{identity.st_dev}:{identity.st_ino}")
         sync_directory(root)
-        clone_profile(predecessor, stage)
+        clone_profile(predecessor, stage, reserve=runtime_copy_reserve(release))
         copy_runtime(release, stage / "runtime")
         verify_runtime(stage / "runtime", release, os.getuid())
         if installed_release()[0] != raw:

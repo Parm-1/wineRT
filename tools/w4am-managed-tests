@@ -196,13 +196,31 @@ class ManagedRouteBoundary(unittest.TestCase):
             self.root, published, third_pair))
         self.assertTrue(first.is_dir() and second.is_dir())
 
+    def test_profile_copy_rejects_insufficient_space_before_copying(self):
+        predecessor, _, _, _ = self.generation(1)
+        stage = self.root / "generation-00000000000000000000000000000002"
+        stage.mkdir(mode=0o700)
+        copy = mock.Mock()
+        with (mock.patch.object(managed["shutil"], "disk_usage",
+                                return_value=mock.Mock(free=0)),
+              mock.patch.object(managed["subprocess"], "run", copy)):
+            self.assert_rejected(lambda: managed["clone_profile"](
+                predecessor, stage, reserve=128 * 1024**2))
+        copy.assert_not_called()
+        self.assertFalse(any(stage.iterdir()))
+
     def test_migration_producer_saves_each_predecessor_route(self):
         original, original_pair, _, _ = self.generation(1)
-        first_release = managed["release_record"]("producer-2", "2" * 40, {})
+        first_release = managed["release_record"](
+            "producer-2", "2" * 40,
+            {"runtime.bin": ["file", 0o644, 4096, "0" * 64]})
         first_raw = encode(first_release)
         installed = {"raw": first_raw, "release": first_release}
 
-        def clone_profile(_predecessor, stage):
+        reservations = []
+
+        def clone_profile(_predecessor, stage, *, reserve):
+            reservations.append(reserve)
             (stage / "home").mkdir(mode=0o700)
             (stage / "prefix").mkdir(mode=0o700)
 
@@ -228,13 +246,17 @@ class ManagedRouteBoundary(unittest.TestCase):
         self.assertEqual((first / "previous-route.json").read_bytes(), original_route)
 
         first_pair = json.loads(first_route)["active"]
-        second_release = managed["release_record"]("producer-3", "3" * 40, {})
+        second_release = managed["release_record"](
+            "producer-3", "3" * 40,
+            {"runtime.bin": ["file", 0o644, 8192, "1" * 64]})
         second_raw = encode(second_release)
         installed.update(raw=second_raw, release=second_release)
         with mock.patch.dict(migrate.__globals__, replacements):
             second = migrate(self.root, second_raw, second_release, self.count,
                              first_route, first_pair, first, "")
         self.assertEqual((second / "previous-route.json").read_bytes(), first_route)
+        self.assertEqual(reservations, [128 * 1024**2 + 4096,
+                                        128 * 1024**2 + 8192])
 
 
 if __name__ == "__main__":
