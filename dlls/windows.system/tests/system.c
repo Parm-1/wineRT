@@ -126,6 +126,8 @@ static void test_launcher_factory(void)
     IAgileObject *agile = NULL;
     HSTRING class_name = NULL;
     IInspectable *instance = (void *)0xdeadbeef;
+    WCHAR embedded_name[ARRAY_SIZE(RuntimeClass_Windows_System_Launcher) + 1];
+    HSTRING embedded_class = NULL;
     const WCHAR *actual_name;
     TrustLevel trust = FullTrust;
     ULONG count = 0;
@@ -156,6 +158,17 @@ static void test_launcher_factory(void)
     ok(hr == S_OK && trust == BaseTrust, "Got trust %u, hr %#lx.\n", trust, hr);
     hr = IActivationFactory_ActivateInstance(factory, &instance);
     ok(hr == E_NOTIMPL && !instance, "Got instance %p, hr %#lx.\n", instance, hr);
+
+    memcpy(embedded_name, RuntimeClass_Windows_System_Launcher,
+            sizeof(RuntimeClass_Windows_System_Launcher));
+    embedded_name[ARRAY_SIZE(RuntimeClass_Windows_System_Launcher) - 1] = 0;
+    embedded_name[ARRAY_SIZE(RuntimeClass_Windows_System_Launcher)] = 'x';
+    hr = WindowsCreateString(embedded_name, ARRAY_SIZE(embedded_name), &embedded_class);
+    ok(hr == S_OK, "WindowsCreateString failed, hr %#lx.\n", hr);
+    instance = (void *)0xdeadbeef;
+    hr = RoGetActivationFactory(embedded_class, &IID_IInspectable, (void **)&instance);
+    ok(hr == REGDB_E_CLASSNOTREG && !instance, "Got instance %p, hr %#lx.\n", instance, hr);
+    WindowsDeleteString(embedded_class);
 
     ILauncherStatics_Release(launcher);
     IActivationFactory_Release(factory);
