@@ -2794,6 +2794,13 @@ struct vkd3d_shader_dxbc_link_function
     unsigned int output_register_map_count;
 };
 
+struct vkd3d_shader_dxbc_link_output_copy
+{
+    unsigned int temporary_register;
+    unsigned int output_register;
+    unsigned int write_mask;
+};
+
 struct vkd3d_shader_dxbc_link_info
 {
     enum vkd3d_shader_structure_type type;
@@ -2810,6 +2817,8 @@ struct vkd3d_shader_dxbc_link_info
     unsigned int output_register_map_count;
     const struct vkd3d_shader_dxbc_link_function *functions;
     unsigned int function_count;
+    const struct vkd3d_shader_dxbc_link_output_copy *output_copies;
+    unsigned int output_copy_count;
 };
 
 #define VKD3D_SHADER_DXBC_LINK_UNUSED_REGISTER (~0u)
