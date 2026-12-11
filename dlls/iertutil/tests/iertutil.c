@@ -491,6 +491,159 @@ done:
     RoUninitialize();
 }
 
+#define QUERY_ITERATOR_ENTRY_COUNT 128
+#define QUERY_ITERATOR_THREAD_COUNT 8
+
+struct query_iterator_thread_context
+{
+    IIterator_IWwwFormUrlDecoderEntry *iterator;
+    HANDLE start_event;
+    LONG *seen;
+    LONG failures;
+};
+
+static UINT32 query_entry_index(HSTRING value)
+{
+    const WCHAR *buffer = WindowsGetStringRawBuffer(value, NULL);
+    UINT32 index = 0;
+
+    if (!*buffer) return ~0u;
+    while (*buffer)
+    {
+        if (*buffer < '0' || *buffer > '9') return ~0u;
+        index = index * 10 + *buffer++ - '0';
+        if (index >= QUERY_ITERATOR_ENTRY_COUNT) return ~0u;
+    }
+    return index;
+}
+
+static DWORD WINAPI query_iterator_thread(void *param)
+{
+    struct query_iterator_thread_context *context = param;
+    IWwwFormUrlDecoderEntry *entry;
+    HSTRING value;
+    UINT32 count, index;
+    HRESULT hr, init_hr;
+
+    init_hr = RoInitialize(RO_INIT_MULTITHREADED);
+    if (FAILED(init_hr)) InterlockedIncrement(&context->failures);
+    WaitForSingleObject(context->start_event, INFINITE);
+
+    if (SUCCEEDED(init_hr)) for (;;)
+    {
+        entry = NULL;
+        count = 0xdeadbeef;
+        hr = IIterator_IWwwFormUrlDecoderEntry_GetMany(context->iterator, 1, &entry, &count);
+        if (FAILED(hr) || count > 1 || (count && !entry))
+        {
+            InterlockedIncrement(&context->failures);
+            if (entry) IWwwFormUrlDecoderEntry_Release(entry);
+            break;
+        }
+        if (!count) break;
+
+        value = NULL;
+        hr = IWwwFormUrlDecoderEntry_get_Value(entry, &value);
+        index = SUCCEEDED(hr) ? query_entry_index(value) : ~0u;
+        if (index == ~0u || InterlockedIncrement(&context->seen[index]) != 1)
+            InterlockedIncrement(&context->failures);
+        WindowsDeleteString(value);
+        IWwwFormUrlDecoderEntry_Release(entry);
+    }
+
+    if (SUCCEEDED(init_hr)) RoUninitialize();
+    IIterator_IWwwFormUrlDecoderEntry_Release(context->iterator);
+    return 0;
+}
+
+static void test_query_iterator_concurrency(IUriRuntimeClassFactory *factory)
+{
+    IIterable_IWwwFormUrlDecoderEntry *iterable = NULL;
+    IIterator_IWwwFormUrlDecoderEntry *iterator = NULL;
+    IWwwFormUrlDecoderRuntimeClass *decoder = NULL;
+    IUriRuntimeClass *uri = NULL;
+    IAgileObject *agile = NULL;
+    struct query_iterator_thread_context context = {0};
+    HANDLE threads[QUERY_ITERATOR_THREAD_COUNT];
+    WCHAR query[4096];
+    HSTRING input;
+    UINT32 i, thread_count = 0;
+    int length, offset;
+    HRESULT hr;
+
+    offset = swprintf(query, ARRAY_SIZE(query), L"https://example.test/path?");
+    ok(offset > 0, "Failed to format query prefix.\n");
+    for (i = 0; i < QUERY_ITERATOR_ENTRY_COUNT && offset > 0; ++i)
+    {
+        length = swprintf(query + offset, ARRAY_SIZE(query) - offset,
+                i ? L"&item=%u" : L"item=%u", i);
+        if (length < 0) offset = -1;
+        else offset += length;
+    }
+    ok(offset > 0 && offset < ARRAY_SIZE(query), "Failed to format iterator query.\n");
+    if (offset <= 0 || offset >= ARRAY_SIZE(query)) return;
+
+    hr = WindowsCreateString(query, offset, &input);
+    ok(hr == S_OK, "WindowsCreateString failed, hr %#lx.\n", hr);
+    if (FAILED(hr)) return;
+    hr = IUriRuntimeClassFactory_CreateUri(factory, input, &uri);
+    WindowsDeleteString(input);
+    ok(hr == S_OK, "CreateUri failed, hr %#lx.\n", hr);
+    if (FAILED(hr)) return;
+    hr = IUriRuntimeClass_get_QueryParsed(uri, &decoder);
+    ok(hr == S_OK, "QueryParsed failed, hr %#lx.\n", hr);
+    if (FAILED(hr)) goto done;
+    hr = IWwwFormUrlDecoderRuntimeClass_QueryInterface(decoder,
+            &IID_IIterable_IWwwFormUrlDecoderEntry, (void **)&iterable);
+    ok(hr == S_OK, "IIterable query failed, hr %#lx.\n", hr);
+    if (FAILED(hr)) goto done;
+    hr = IIterable_IWwwFormUrlDecoderEntry_First(iterable, &iterator);
+    ok(hr == S_OK, "First failed, hr %#lx.\n", hr);
+    if (FAILED(hr)) goto done;
+    hr = IIterator_IWwwFormUrlDecoderEntry_QueryInterface(iterator,
+            &IID_IAgileObject, (void **)&agile);
+    ok(hr == S_OK, "Iterator is not agile, hr %#lx.\n", hr);
+    if (FAILED(hr)) goto done;
+    if (agile) IAgileObject_Release(agile);
+
+    context.iterator = iterator;
+    context.start_event = CreateEventW(NULL, TRUE, FALSE, NULL);
+    context.seen = calloc(QUERY_ITERATOR_ENTRY_COUNT, sizeof(*context.seen));
+    ok(!!context.start_event && !!context.seen, "Failed to allocate concurrency test state.\n");
+    if (!context.start_event || !context.seen) goto done;
+
+    for (i = 0; i < QUERY_ITERATOR_THREAD_COUNT; ++i)
+    {
+        IIterator_IWwwFormUrlDecoderEntry_AddRef(iterator);
+        threads[thread_count] = CreateThread(NULL, 0, query_iterator_thread, &context, 0, NULL);
+        if (!threads[thread_count])
+        {
+            IIterator_IWwwFormUrlDecoderEntry_Release(iterator);
+            ok(0, "Failed to create iterator thread %u.\n", i);
+            break;
+        }
+        ++thread_count;
+    }
+    SetEvent(context.start_event);
+    for (i = 0; i < thread_count; ++i)
+    {
+        ok(WaitForSingleObject(threads[i], INFINITE) == WAIT_OBJECT_0,
+                "Failed waiting for iterator thread %u.\n", i);
+        CloseHandle(threads[i]);
+    }
+    ok(!context.failures, "Got %ld iterator thread failures.\n", context.failures);
+    for (i = 0; i < QUERY_ITERATOR_ENTRY_COUNT; ++i)
+        ok(context.seen[i] == 1, "Entry %u was returned %ld times.\n", i, context.seen[i]);
+
+done:
+    free(context.seen);
+    if (context.start_event) CloseHandle(context.start_event);
+    if (iterator) IIterator_IWwwFormUrlDecoderEntry_Release(iterator);
+    if (iterable) IIterable_IWwwFormUrlDecoderEntry_Release(iterable);
+    if (decoder) IWwwFormUrlDecoderRuntimeClass_Release(decoder);
+    if (uri) IUriRuntimeClass_Release(uri);
+}
+
 static void test_uri_query_parsed(void)
 {
     static const WCHAR class_name[] = L"Windows.Foundation.Uri";
@@ -637,6 +790,7 @@ done:
     if (view) IVectorView_IWwwFormUrlDecoderEntry_Release(view);
     if (decoder) IWwwFormUrlDecoderRuntimeClass_Release(decoder);
     if (uri) IUriRuntimeClass_Release(uri);
+    if (factory) test_query_iterator_concurrency(factory);
     if (factory) IUriRuntimeClassFactory_Release(factory);
     RoUninitialize();
 }

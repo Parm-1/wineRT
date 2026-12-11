@@ -39,6 +39,7 @@ struct decoder_iterator
     IIterator_IWwwFormUrlDecoderEntry IIterator_iface;
     LONG ref;
     struct decoder *decoder;
+    SRWLOCK lock;
     UINT32 index;
 };
 
@@ -508,22 +509,31 @@ static HRESULT WINAPI iterator_get_Current(IIterator_IWwwFormUrlDecoderEntry *if
         IWwwFormUrlDecoderEntry **value)
 {
     struct decoder_iterator *iterator = iterator_from_iface(iface);
+    HRESULT hr = S_OK;
 
+    AcquireSRWLockShared(&iterator->lock);
     if (iterator->index >= iterator->decoder->size)
     {
         if (value) *value = NULL;
-        return E_BOUNDS;
+        hr = E_BOUNDS;
     }
-    if (!value) return E_POINTER;
-    IWwwFormUrlDecoderEntry_AddRef(*value = iterator->decoder->entries[iterator->index]);
-    return S_OK;
+    else if (!value)
+        hr = E_POINTER;
+    else
+        IWwwFormUrlDecoderEntry_AddRef(*value = iterator->decoder->entries[iterator->index]);
+    ReleaseSRWLockShared(&iterator->lock);
+    return hr;
 }
 
 static HRESULT WINAPI iterator_get_HasCurrent(IIterator_IWwwFormUrlDecoderEntry *iface,
         boolean *value)
 {
+    struct decoder_iterator *iterator = iterator_from_iface(iface);
+
     if (!value) return E_POINTER;
-    *value = iterator_from_iface(iface)->index < iterator_from_iface(iface)->decoder->size;
+    AcquireSRWLockShared(&iterator->lock);
+    *value = iterator->index < iterator->decoder->size;
+    ReleaseSRWLockShared(&iterator->lock);
     return S_OK;
 }
 
@@ -532,8 +542,10 @@ static HRESULT WINAPI iterator_MoveNext(IIterator_IWwwFormUrlDecoderEntry *iface
     struct decoder_iterator *iterator = iterator_from_iface(iface);
 
     if (!value) return E_POINTER;
+    AcquireSRWLockExclusive(&iterator->lock);
     if (iterator->index < iterator->decoder->size) ++iterator->index;
     *value = iterator->index < iterator->decoder->size;
+    ReleaseSRWLockExclusive(&iterator->lock);
     return S_OK;
 }
 
@@ -549,14 +561,17 @@ static HRESULT WINAPI iterator_GetMany(IIterator_IWwwFormUrlDecoderEntry *iface,
         *count = 0;
         return S_OK;
     }
+    AcquireSRWLockExclusive(&iterator->lock);
     if (iterator->index >= iterator->decoder->size)
     {
         *count = 0;
+        ReleaseSRWLockExclusive(&iterator->lock);
         return S_OK;
     }
     hr = vector_GetMany(&iterator->decoder->IVectorView_iface, iterator->index, capacity,
             items, count);
     if (SUCCEEDED(hr)) iterator->index += *count;
+    ReleaseSRWLockExclusive(&iterator->lock);
     return hr;
 }
 
@@ -623,6 +638,7 @@ static HRESULT WINAPI iterable_First(IIterable_IWwwFormUrlDecoderEntry *iface,
     if (!(iterator = calloc(1, sizeof(*iterator)))) return E_OUTOFMEMORY;
     iterator->IIterator_iface.lpVtbl = &iterator_vtbl;
     iterator->ref = 1;
+    InitializeSRWLock(&iterator->lock);
     decoder_AddRef(&decoder->IWwwFormUrlDecoderRuntimeClass_iface);
     iterator->decoder = decoder;
     *value = &iterator->IIterator_iface;
