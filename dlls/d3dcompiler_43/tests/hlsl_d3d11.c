@@ -1197,6 +1197,8 @@ static void test_D3DCreateFunctionLinkingGraph(void)
 
 static void test_function_linking_contracts(void)
 {
+    ID3D11ShaderReflection *reflection;
+    D3D11_SHADER_DESC shader_desc;
     /* Compiled as lib_5_0 from:
      * export float4 BlendFunction(float4 color, float opacity)
      * { return color * opacity; }
@@ -1391,6 +1393,23 @@ static void test_function_linking_contracts(void)
     ok(!error, "Got unexpected error blob %p.\n", error);
     if (error)
         ID3D10Blob_Release(error);
+    reflection = NULL;
+    if (shader)
+    {
+        hr = D3DReflect(ID3D10Blob_GetBufferPointer(shader), ID3D10Blob_GetBufferSize(shader),
+                &IID_ID3D11ShaderReflection, (void **)&reflection);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    }
+    if (reflection)
+    {
+        hr = reflection->lpVtbl->GetDesc(reflection, &shader_desc);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        ok(shader_desc.InputParameters == ARRAY_SIZE(input_parameters),
+                "Got %u input parameters.\n", shader_desc.InputParameters);
+        ok(shader_desc.OutputParameters == ARRAY_SIZE(output_parameters),
+                "Got %u output parameters.\n", shader_desc.OutputParameters);
+        reflection->lpVtbl->Release(reflection);
+    }
     if (shader)
         ID3D10Blob_Release(shader);
     if (graph_instance)
@@ -1446,6 +1465,23 @@ static void test_function_linking_contracts(void)
     ok(!error, "Got unexpected error blob %p.\n", error);
     if (error)
         ID3D10Blob_Release(error);
+    reflection = NULL;
+    if (shader)
+    {
+        hr = D3DReflect(ID3D10Blob_GetBufferPointer(shader), ID3D10Blob_GetBufferSize(shader),
+                &IID_ID3D11ShaderReflection, (void **)&reflection);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    }
+    if (reflection)
+    {
+        hr = reflection->lpVtbl->GetDesc(reflection, &shader_desc);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        ok(shader_desc.InputParameters == ARRAY_SIZE(multicall_input_parameters),
+                "Got %u input parameters.\n", shader_desc.InputParameters);
+        ok(shader_desc.OutputParameters == ARRAY_SIZE(multicall_output_parameters),
+                "Got %u output parameters.\n", shader_desc.OutputParameters);
+        reflection->lpVtbl->Release(reflection);
+    }
     if (shader)
         ID3D10Blob_Release(shader);
     if (graph_instance)

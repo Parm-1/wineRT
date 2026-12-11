@@ -386,6 +386,7 @@ static int dxbc_link_transform_function(struct vsir_program *program,
         unsigned int temp_offset, unsigned int intermediate_temp_base)
 {
     struct vkd3d_shader_instruction *ins;
+    bool found_return = false;
     unsigned int i, j;
     int ret;
 
@@ -398,6 +399,15 @@ static int dxbc_link_transform_function(struct vsir_program *program,
     for (i = 0; i < program->instructions.count; ++i)
     {
         ins = &program->instructions.elements[i];
+        if (ins->opcode == VSIR_OP_RETP || (found_return && ins->opcode != VSIR_OP_NOP))
+            return VKD3D_ERROR_NOT_IMPLEMENTED;
+        if (ins->opcode == VSIR_OP_RET)
+        {
+            if (found_return)
+                return VKD3D_ERROR_NOT_IMPLEMENTED;
+            found_return = true;
+            continue;
+        }
         if (dxbc_link_is_declaration(ins->opcode))
         {
             if (ins->opcode == VSIR_OP_DCL_INDEXABLE_TEMP)
@@ -418,7 +428,7 @@ static int dxbc_link_transform_function(struct vsir_program *program,
             return ret;
     }
 
-    return VKD3D_OK;
+    return found_return ? VKD3D_OK : VKD3D_ERROR_INVALID_ARGUMENT;
 }
 
 static int dxbc_link_intermediate_temp_count(
@@ -432,20 +442,20 @@ static int dxbc_link_intermediate_temp_count(
     {
         const struct vkd3d_shader_dxbc_link_function *function = &link_info->functions[i];
 
-        for (j = 0; function->input_register_types
+        for (j = 0; function->input_register_map && function->input_register_types
                 && j < function->input_register_map_count; ++j)
-            if (function->input_register_types[j] == VKD3D_SHADER_DXBC_LINK_REGISTER_TEMP
-                    && function->input_register_map[j] != VKD3D_SHADER_DXBC_LINK_UNUSED_REGISTER)
+            if (function->input_register_map[j] != VKD3D_SHADER_DXBC_LINK_UNUSED_REGISTER
+                    && function->input_register_types[j] == VKD3D_SHADER_DXBC_LINK_REGISTER_TEMP)
             {
                 register_index = function->input_register_map[j];
                 if (register_index == UINT_MAX)
                     return VKD3D_ERROR_INVALID_ARGUMENT;
                 *count = max(*count, register_index + 1);
             }
-        for (j = 0; function->output_register_types
+        for (j = 0; function->output_register_map && function->output_register_types
                 && j < function->output_register_map_count; ++j)
-            if (function->output_register_types[j] == VKD3D_SHADER_DXBC_LINK_REGISTER_TEMP
-                    && function->output_register_map[j] != VKD3D_SHADER_DXBC_LINK_UNUSED_REGISTER)
+            if (function->output_register_map[j] != VKD3D_SHADER_DXBC_LINK_UNUSED_REGISTER
+                    && function->output_register_types[j] == VKD3D_SHADER_DXBC_LINK_REGISTER_TEMP)
             {
                 register_index = function->output_register_map[j];
                 if (register_index == UINT_MAX)
