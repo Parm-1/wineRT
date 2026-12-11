@@ -26,6 +26,13 @@ WINE_DEFAULT_DEBUG_CHANNEL(d3dcompiler);
 #define GRAPH_SOURCE_IS_CALL(source) ((source) < GRAPH_SOURCE_UNBOUND)
 #define GRAPH_SOURCE_CALL_INDEX(source) ((unsigned int)(-(source) - 2))
 
+static void *realloc_array(void *ptr, size_t count, size_t size)
+{
+    if (size && count > ~(size_t)0 / size)
+        return NULL;
+    return realloc(ptr, count * size);
+}
+
 struct module_parameter
 {
     char *name;
@@ -1060,8 +1067,7 @@ static HRESULT WINAPI d3d11_function_linking_graph_CallFunction(ID3D11FunctionLi
                 p->first_in_component, p->first_out_register, p->first_out_component);
     }
     if (graph->call_count == UINT_MAX
-            || graph->call_count + 1 > SIZE_MAX / sizeof(*calls)
-            || !(calls = realloc(graph->calls, (graph->call_count + 1) * sizeof(*calls))))
+            || !(calls = realloc_array(graph->calls, graph->call_count + 1, sizeof(*calls))))
         return E_OUTOFMEMORY;
     graph->calls = calls;
     call = &graph->calls[graph->call_count];
@@ -1071,9 +1077,8 @@ static HRESULT WINAPI d3d11_function_linking_graph_CallFunction(ID3D11FunctionLi
     call->input_count = module->functions[function_index].input_count;
     call->output_destination = -1;
     call->output_temporary = -1;
-    if (call->input_count > SIZE_MAX / sizeof(*call->input_sources)
-            || (!(call->input_sources = malloc(call->input_count
-            * sizeof(*call->input_sources))) && call->input_count))
+    if (!(call->input_sources = calloc(call->input_count,
+            sizeof(*call->input_sources))) && call->input_count)
         return E_OUTOFMEMORY;
     for (i = 0; i < call->input_count; ++i)
         call->input_sources[i] = GRAPH_SOURCE_UNBOUND;
@@ -1501,14 +1506,10 @@ static HRESULT build_multicall_function(const struct d3d11_function_linking_grap
         return E_FAIL;
     output_count = return_parameter->first_out_register + 1;
 
-    if (input_count > SIZE_MAX / sizeof(*maps->inputs)
-            || input_count > SIZE_MAX / sizeof(*maps->input_types)
-            || output_count > SIZE_MAX / sizeof(*maps->outputs)
-            || output_count > SIZE_MAX / sizeof(*maps->output_types)
-            || (input_count && (!(maps->inputs = malloc(input_count * sizeof(*maps->inputs)))
-            || !(maps->input_types = malloc(input_count * sizeof(*maps->input_types)))))
-            || !(maps->outputs = malloc(output_count * sizeof(*maps->outputs)))
-            || !(maps->output_types = malloc(output_count * sizeof(*maps->output_types))))
+    if ((input_count && (!(maps->inputs = calloc(input_count, sizeof(*maps->inputs)))
+            || !(maps->input_types = calloc(input_count, sizeof(*maps->input_types)))))
+            || !(maps->outputs = calloc(output_count, sizeof(*maps->outputs)))
+            || !(maps->output_types = calloc(output_count, sizeof(*maps->output_types))))
         return E_OUTOFMEMORY;
     for (i = 0; i < input_count; ++i)
         maps->inputs[i] = VKD3D_SHADER_DXBC_LINK_UNUSED_REGISTER;
@@ -1703,10 +1704,8 @@ static HRESULT WINAPI d3d11_linker_Link(ID3D11Linker *iface, ID3D11ModuleInstanc
         return E_FAIL;
     output_map_count = return_parameter->first_out_register + 1;
 
-    if (input_map_count > SIZE_MAX / sizeof(*input_map)
-            || output_map_count > SIZE_MAX / sizeof(*output_map)
-            || (input_map_count && !(input_map = malloc(input_map_count * sizeof(*input_map))))
-            || !(output_map = malloc(output_map_count * sizeof(*output_map))))
+    if ((input_map_count && !(input_map = calloc(input_map_count, sizeof(*input_map))))
+            || !(output_map = calloc(output_map_count, sizeof(*output_map))))
     {
         hr = E_OUTOFMEMORY;
         goto done;
@@ -1795,9 +1794,8 @@ static HRESULT WINAPI d3d11_linker_UseLibrary(ID3D11Linker *iface, ID3D11ModuleI
         if (linker->libraries[i] == instance)
             return S_FALSE;
     if (linker->library_count == UINT_MAX
-            || linker->library_count + 1 > SIZE_MAX / sizeof(*libraries)
-            || !(libraries = realloc(linker->libraries,
-            (linker->library_count + 1) * sizeof(*libraries))))
+            || !(libraries = realloc_array(linker->libraries,
+            linker->library_count + 1, sizeof(*libraries))))
         return E_OUTOFMEMORY;
     linker->libraries = libraries;
     linker->libraries[linker->library_count++] = instance;
