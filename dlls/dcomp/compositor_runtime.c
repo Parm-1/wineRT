@@ -36,43 +36,6 @@ typedef struct desktop_interop_vtbl
 struct desktop_interop { const DesktopInteropVtbl *lpVtbl; };
 static const IID desktop_interop_iid={0x29e691fa,0x4567,0x4dca,{0xb3,0x19,0xd0,0xf2,0x07,0xeb,0x68,0x07}};
 
-static const IID shared_target_fallback_iid =
-    {0x4ba72ec1,0x8968,0x4103,{0x91,0x11,0x0d,0x70,0x57,0x5a,0xdd,0x0f}};
-static const IID shared_target_partner_iid =
-    {0x9cbd9312,0x070d,0x4588,{0x9b,0xf3,0xbb,0xf5,0x28,0xcf,0x3e,0x84}};
-
-#ifdef __x86_64__
-HRESULT dcomp_sprite_shared_target_create(ICompositor *, HANDLE, IUnknown **);
-
-struct shared_target_fallback;
-struct shared_target_fallback_vtbl
-{
-    HRESULT (WINAPI *QueryInterface)(struct shared_target_fallback *, REFIID, void **);
-    ULONG (WINAPI *AddRef)(struct shared_target_fallback *);
-    ULONG (WINAPI *Release)(struct shared_target_fallback *);
-    HRESULT (WINAPI *unknown[5])(struct shared_target_fallback *);
-    HRESULT (WINAPI *open_target)(struct shared_target_fallback *, HANDLE, IUnknown **);
-};
-struct shared_target_fallback
-{
-    const struct shared_target_fallback_vtbl *lpVtbl;
-};
-
-struct shared_target_partner;
-struct shared_target_partner_vtbl
-{
-    HRESULT (WINAPI *QueryInterface)(struct shared_target_partner *, REFIID, void **);
-    ULONG (WINAPI *AddRef)(struct shared_target_partner *);
-    ULONG (WINAPI *Release)(struct shared_target_partner *);
-    HRESULT (WINAPI *unknown[6])(struct shared_target_partner *);
-    HRESULT (WINAPI *open_target)(struct shared_target_partner *, HANDLE, IUnknown **);
-};
-struct shared_target_partner
-{
-    const struct shared_target_partner_vtbl *lpVtbl;
-};
-#endif
-
 struct compositor
 {
     ICompositor iface;
@@ -83,10 +46,6 @@ struct compositor
     SRWLOCK lock;
     BOOL closed;
     IDispatcherQueue *queue;
-#ifdef __x86_64__
-    struct shared_target_fallback shared_target_fallback;
-    struct shared_target_partner shared_target_partner;
-#endif
 };
 
 struct linear_easing
@@ -167,14 +126,6 @@ static ULONG compositor_release(struct compositor *compositor)
 static HRESULT compositor_query(struct compositor *compositor, REFIID iid, void **out)
 {
     TRACE("compositor %p, iid %s, out %p.\n", compositor, debugstr_guid(iid), out);
-    if (TRACE_ON(dcomp) && IsEqualGUID(iid, &shared_target_fallback_iid))
-    {
-        void *frames[8];
-        unsigned int i, count = CaptureStackBackTrace(0, ARRAY_SIZE(frames), frames, NULL);
-
-        for (i = 0; i < count; ++i)
-            TRACE("observed compositor IID frame %u at %p.\n", i, frames[i]);
-    }
     if (!out) return E_POINTER;
     *out = NULL;
     if (IsEqualGUID(iid, &IID_IUnknown) || IsEqualGUID(iid, &IID_IInspectable)
@@ -184,102 +135,11 @@ static HRESULT compositor_query(struct compositor *compositor, REFIID iid, void 
         *out = &compositor->desktop;
     else if (IsEqualGUID(iid, &IID_IClosable))
         *out = &compositor->closable;
-#ifdef __x86_64__
-    else if (compositor->shared_target_fallback.lpVtbl && IsEqualGUID(iid, &shared_target_fallback_iid))
-        *out = &compositor->shared_target_fallback;
-    else if (compositor->shared_target_partner.lpVtbl && IsEqualGUID(iid, &shared_target_partner_iid))
-        *out = &compositor->shared_target_partner;
-#endif
     else
         return E_NOINTERFACE;
     compositor_retain(compositor);
     return S_OK;
 }
-
-#ifdef __x86_64__
-static struct compositor *from_shared_target_fallback(struct shared_target_fallback *iface)
-{
-    return CONTAINING_RECORD(iface, struct compositor, shared_target_fallback);
-}
-
-static HRESULT WINAPI shared_target_fallback_QueryInterface(struct shared_target_fallback *iface,
-        REFIID iid, void **out)
-{
-    return compositor_query(from_shared_target_fallback(iface), iid, out);
-}
-
-static ULONG WINAPI shared_target_fallback_AddRef(struct shared_target_fallback *iface)
-{
-    return compositor_retain(from_shared_target_fallback(iface));
-}
-
-static ULONG WINAPI shared_target_fallback_Release(struct shared_target_fallback *iface)
-{
-    return compositor_release(from_shared_target_fallback(iface));
-}
-
-static HRESULT WINAPI shared_target_fallback_unknown(struct shared_target_fallback *iface)
-{
-    FIXME("Unmeasured method on diagnostic shared target interface %p.\n", iface);
-    return E_NOTIMPL;
-}
-
-static HRESULT WINAPI shared_target_fallback_open(struct shared_target_fallback *iface,
-        HANDLE handle, IUnknown **out)
-{
-    /* The diagnostic borrows the fixture handle; native custody is unverified. */
-    return dcomp_sprite_shared_target_create(&from_shared_target_fallback(iface)->iface, handle, out);
-}
-
-static const struct shared_target_fallback_vtbl shared_target_fallback_vtable =
-{
-    shared_target_fallback_QueryInterface, shared_target_fallback_AddRef, shared_target_fallback_Release,
-    {shared_target_fallback_unknown, shared_target_fallback_unknown, shared_target_fallback_unknown,
-        shared_target_fallback_unknown, shared_target_fallback_unknown},
-    shared_target_fallback_open,
-};
-
-static struct compositor *from_shared_target_partner(struct shared_target_partner *iface)
-{
-    return CONTAINING_RECORD(iface, struct compositor, shared_target_partner);
-}
-
-static HRESULT WINAPI shared_target_partner_QueryInterface(struct shared_target_partner *iface,
-        REFIID iid, void **out)
-{
-    return compositor_query(from_shared_target_partner(iface), iid, out);
-}
-
-static ULONG WINAPI shared_target_partner_AddRef(struct shared_target_partner *iface)
-{
-    return compositor_retain(from_shared_target_partner(iface));
-}
-
-static ULONG WINAPI shared_target_partner_Release(struct shared_target_partner *iface)
-{
-    return compositor_release(from_shared_target_partner(iface));
-}
-
-static HRESULT WINAPI shared_target_partner_unknown(struct shared_target_partner *iface)
-{
-    FIXME("Unmeasured method on diagnostic shared target partner %p.\n", iface);
-    return E_NOTIMPL;
-}
-
-static HRESULT WINAPI shared_target_partner_open(struct shared_target_partner *iface,
-        HANDLE handle, IUnknown **out)
-{
-    return dcomp_sprite_shared_target_create(&from_shared_target_partner(iface)->iface, handle, out);
-}
-
-static const struct shared_target_partner_vtbl shared_target_partner_vtable =
-{
-    shared_target_partner_QueryInterface, shared_target_partner_AddRef, shared_target_partner_Release,
-    {shared_target_partner_unknown, shared_target_partner_unknown, shared_target_partner_unknown,
-        shared_target_partner_unknown, shared_target_partner_unknown, shared_target_partner_unknown},
-    shared_target_partner_open,
-};
-#endif
 
 static HRESULT get_iids(ULONG *count, IID **out, const IID *ids, ULONG n)
 {
@@ -675,9 +535,6 @@ static HRESULT WINAPI factory_GetTrustLevel(IActivationFactory *iface, TrustLeve
 
 static HRESULT WINAPI factory_ActivateInstance(IActivationFactory *iface, IInspectable **out)
 {
-#ifdef __x86_64__
-    WCHAR enable_shared_target[2];
-#endif
     IDispatcherQueue *queue = NULL;
     struct compositor *compositor;
     HRESULT hr;
@@ -698,14 +555,6 @@ static HRESULT WINAPI factory_ActivateInstance(IActivationFactory *iface, IInspe
     compositor->thread_id = GetCurrentThreadId();
     compositor->refs = 1;
     compositor->queue = queue;
-#ifdef __x86_64__
-    if (GetEnvironmentVariableW(L"WINE_DCOMP_SHARED_TARGET_ABI_DIAGNOSTIC",
-            enable_shared_target, ARRAY_SIZE(enable_shared_target)) == 1 && enable_shared_target[0] == '1')
-    {
-        compositor->shared_target_fallback.lpVtbl = &shared_target_fallback_vtable;
-        compositor->shared_target_partner.lpVtbl = &shared_target_partner_vtable;
-    }
-#endif
     *out = (IInspectable *)&compositor->iface;
     return S_OK;
 }
