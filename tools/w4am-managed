@@ -846,6 +846,19 @@ def clone_profile(predecessor, stage, *, reserve=0):
 
 
 def loose_setup_request(args):
+    webview = None
+    if "--webview2-fixed" in args:
+        option = args.index("--webview2-fixed")
+        fixed = args[option + 1:]
+        args = args[:option]
+        if (not 2 <= len(fixed) <= 9
+                or not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}", fixed[0])
+                or len(set(fixed[1:])) != len(fixed[1:])
+                or any(not re.fullmatch(r"[A-Za-z0-9_.!+-]{1,128}", name)
+                       for name in fixed[1:])):
+            raise ManagedError(
+                "--webview2-fixed requires DIRECTORY and one to eight distinct policy names")
+        webview = fixed[0], tuple(fixed[1:])
     if not 2 <= len(args) <= 9:
         raise ManagedError("--setup-loose requires LAYOUT and one to eight ordered manifests")
     layout = Path(args[0])
@@ -854,17 +867,72 @@ def loose_setup_request(args):
             or any(not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9._-]*/AppxManifest\.xml", path)
                    for path in manifests)):
         raise ManagedError("Expected an absolute layout and distinct DIRECTORY/AppxManifest.xml paths")
-    return layout, manifests
+    return layout, manifests, webview
+
+
+def configure_webview2(generation, env, directory, names):
+    runtime = rf"C:\w4am-layout\{directory}"
+    data = r"C:\w4am-webview-data"
+    policy = r"HKLM\Software\Policies\Microsoft\Edge\WebView2"
+    for setting, value in (("BrowserExecutableFolder", runtime),
+                           ("UserDataFolder", data)):
+        key = policy + "\\" + setting
+        for name in names:
+            run_wine(generation, env, ("reg.exe", "add", key, "/v", name,
+                                      "/t", "REG_SZ", "/d", value, "/f"))
+            result = run_wine(generation, env, ("reg.exe", "query", key, "/v", name),
+                              readback=True)
+            expected = name.encode() + b" REG_SZ " + value.encode()
+            if expected not in [b" ".join(line.split()) for line in result.splitlines()]:
+                raise ManagedError(f"WebView2 policy did not reopen: {setting}/{name}")
+
+
+def verify_webview2_files(generation, directory):
+    root = generation / "prefix/drive_c/w4am-layout" / directory
+    for path in (root / "msedgewebview2.exe",
+                 root / "EBWebView/x64/EmbeddedBrowserWebView.dll"):
+        info = path.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_nlink != 1 or info.st_mode & 0o022):
+            raise ManagedError("Fixed WebView2 runtime is not safely retained in this profile")
+
+
+def verify_webview2(generation, count, webview, compatibility=None):
+    directory, names = webview
+    verify_webview2_files(generation, directory)
+    env = wine_env(generation, {}, compatibility)
+    runtime = rf"C:\w4am-layout\{directory}"
+    data = r"C:\w4am-webview-data"
+    policy = r"HKLM\Software\Policies\Microsoft\Edge\WebView2"
+    try:
+        for setting, value in (("BrowserExecutableFolder", runtime),
+                               ("UserDataFolder", data)):
+            key = policy + "\\" + setting
+            for name in names:
+                result = run_wine(generation, env, ("reg.exe", "query", key, "/v", name),
+                                  readback=True)
+                expected = name.encode() + b" REG_SZ " + value.encode()
+                if expected not in [b" ".join(line.split()) for line in result.splitlines()]:
+                    raise ManagedError(f"WebView2 policy does not match: {setting}/{name}")
+    finally:
+        drain(generation / "runtime", generation / "prefix", env, count)
 
 
 def register_loose_layout(generation, count, setup, compatibility=None):
-    layout, manifests = setup
+    layout, manifests, webview = setup
     uid = os.getuid()
     require_directory(layout, uid, private=True)
     expected = inventory(layout, uid=uid)
     if (any(entry[0] == "link" for entry in expected.values())
             or any(expected.get(path, [None])[0] != "file" for path in manifests)):
         raise ManagedError("Loose layout contains links or is missing a requested manifest")
+    if webview is not None:
+        directory, _ = webview
+        required = (f"{directory}/msedgewebview2.exe",
+                    f"{directory}/EBWebView/x64/EmbeddedBrowserWebView.dll")
+        if (expected.get(directory, [None])[0] != "dir"
+                or any(expected.get(path, [None])[0] != "file" for path in required)):
+            raise ManagedError("Fixed WebView2 runtime is missing required x64 files")
 
     target = generation / "prefix/drive_c/w4am-layout"
     shutil.copytree(layout, target, symlinks=True)
@@ -877,6 +945,8 @@ def register_loose_layout(generation, count, setup, compatibility=None):
         for path in manifests:
             uri = "file:///C:/w4am-layout/" + quote(path)
             run_wine(generation, env, (registrar, "register", uri), timeout=45)
+        if webview is not None:
+            configure_webview2(generation, env, *webview)
     finally:
         drain(generation / "runtime", generation / "prefix", env, count)
     verify_profile(generation)
@@ -1133,7 +1203,7 @@ def recover_migration(root, raw, release, count):
 
 
 def migrate_generation(root, raw, release, count, route_raw, old_pair, predecessor, app_id,
-                       compatibility=None):
+                       compatibility=None, required_webview=None):
     verify_runtime(INSTALLED, release, 0, installed=True)
     verify_closed_predecessor(predecessor, count, compatibility)
     layout = predecessor / "prefix/drive_c/w4am-layout"
@@ -1160,6 +1230,12 @@ def migrate_generation(root, raw, release, count, route_raw, old_pair, predecess
         if installed_release()[0] != raw:
             raise ManagedError("Installed release changed during migration staging")
         refresh_migration_stage(predecessor, stage, count, app_id, compatibility)
+        if required_webview is not None:
+            env = wine_env(stage, {}, compatibility)
+            try:
+                configure_webview2(stage, env, *required_webview)
+            finally:
+                drain(stage / "runtime", stage / "prefix", env, count)
         verify_closed_predecessor(predecessor, count, compatibility)
         verify_profile(stage)
         verify_runtime(INSTALLED, release, 0, installed=True)
@@ -1184,7 +1260,8 @@ def migrate_generation(root, raw, release, count, route_raw, old_pair, predecess
     return stage
 
 
-def select_generation(root, raw, release, count, app_id, compatibility=None):
+def select_generation(root, raw, release, count, app_id, compatibility=None,
+                      required_webview=None):
     recover_migration(root, raw, release, count)
     route = root / "route.json"
     if os.path.lexists(route):
@@ -1195,8 +1272,16 @@ def select_generation(root, raw, release, count, app_id, compatibility=None):
             if isinstance(active, dict) and active.get("release_sha256") != sha256(raw):
                 predecessor = verify_predecessor(root, route_raw, active)
                 if predecessor is not None:
+                    if required_webview is not None:
+                        try:
+                            verify_webview2_files(predecessor[0], required_webview[0])
+                        except (OSError, ValueError):
+                            raise ManagedError(
+                                "Predecessor profile lacks the required fixed WebView2 runtime; "
+                                "preserve it and perform fresh setup") from None
                     return migrate_generation(root, raw, release, count, route_raw, active,
-                                              predecessor[0], app_id, compatibility)
+                                              predecessor[0], app_id, compatibility,
+                                              required_webview)
             if record.get("rollback") is not None:
                 return open_migrated(root, raw, release, route_raw, record)
     return active_generation(root, raw, release)
@@ -1211,6 +1296,34 @@ def profile_request(args):
     return f"wine-w4am-managed-{args[1]}", args[2:]
 
 
+def app_launch_request(args):
+    if args[:1] != ["--app-id"] or len(args) < 2 or not args[1]:
+        raise ManagedError("--app-id requires exactly one nonempty AUMID")
+    webview = None
+    if len(args) > 2:
+        if args[2:3] != ["--require-webview2-fixed"]:
+            raise ManagedError("Unexpected managed app launch option")
+        fixed = args[3:]
+        if (not 2 <= len(fixed) <= 9
+                or not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}", fixed[0])
+                or len(set(fixed[1:])) != len(fixed[1:])
+                or any(not re.fullmatch(r"[A-Za-z0-9_.!+-]{1,128}", name)
+                       for name in fixed[1:])):
+            raise ManagedError(
+                "--require-webview2-fixed requires DIRECTORY and distinct policy names")
+        webview = fixed[0], tuple(fixed[1:])
+    return args[1], webview
+
+
+def managed_action(args):
+    if args[:1] == ["--app-id"]:
+        app_id, webview = app_launch_request(args)
+        return "app", app_id, webview
+    if args[:1] == ["--setup-loose"]:
+        return "setup", "", loose_setup_request(args[1:])
+    return "program", "", None
+
+
 def service(data, desktop, args):
     count = verify_controller()
     if (not data.is_absolute() or set(desktop) - {*DESKTOP_ENV, COMPATIBILITY_ENV}
@@ -1221,10 +1334,10 @@ def service(data, desktop, args):
     data = data.resolve()
     directory, args = profile_request(args)
     root = data / directory
-    app_launch = args[:1] == ["--app-id"]
+    kind, app_id, request = managed_action(args)
+    app_launch = kind == "app"
+    required_webview = request if app_launch else None
     if app_launch:
-        if len(args) != 2 or not args[1]:
-            raise ManagedError("--app-id requires exactly one nonempty AUMID")
         if os.path.lexists(root):
             require_directory(root, os.getuid(), private=True)
         if not os.path.lexists(root / "route.json"):
@@ -1237,11 +1350,11 @@ def service(data, desktop, args):
         root.mkdir(mode=0o700)
     require_directory(root, os.getuid(), private=True)
     sync_directory(data)
-    setup = loose_setup_request(args[1:]) if args[:1] == ["--setup-loose"] else None
+    setup = request if kind == "setup" else None
     if setup is not None and os.path.lexists(root / "route.json"):
         raise ManagedError("Loose setup requires a fresh managed profile")
     generation = select_generation(root, raw, release, count,
-                                   args[1] if app_launch else "", compatibility)
+                                   app_id, compatibility, required_webview)
     if setup is not None:
         if generation is not None:
             raise ManagedError("Loose setup requires a fresh managed profile")
@@ -1251,9 +1364,11 @@ def service(data, desktop, args):
         if app_launch:
             raise ManagedError("No managed profile is ready. Complete app setup before launching.")
         generation = prepare(root, raw, release, count, compatibility=compatibility)
+    if required_webview is not None:
+        verify_webview2(generation, count, required_webview, compatibility)
     env = wine_env(generation, desktop)
     try:
-        run_wine(generation, env, ["w4amactivate.exe", args[1]] if app_launch else args)
+        run_wine(generation, env, ["w4amactivate.exe", app_id] if app_launch else args)
     finally:
         drain(generation / "runtime", generation / "prefix", env, count)
 
@@ -1316,12 +1431,13 @@ def main():
         if args == ["--help"]:
             print(__doc__ + "\nUsage: wine-w4am-managed [WINDOWS_PROGRAM [ARG ...]]"
                   "\n       wine-w4am-managed [--profile NAME] --app-id AUMID"
-                  "\n       wine-w4am-managed [--profile NAME] --setup-loose LAYOUT MANIFEST [MANIFEST ...]")
+                  " [--require-webview2-fixed DIRECTORY POLICY_NAME [POLICY_NAME ...]]"
+                  "\n       wine-w4am-managed [--profile NAME] --setup-loose LAYOUT MANIFEST [MANIFEST ...]"
+                  " [--webview2-fixed DIRECTORY POLICY_NAME [POLICY_NAME ...]]")
             return 0
         _, action = profile_request(args)
         if action[:1] == ["--app-id"]:
-            if len(action) != 2 or not action[1]:
-                raise ManagedError("--app-id requires exactly one nonempty AUMID")
+            app_launch_request(action)
         if action[:1] == ["--setup-loose"]:
             loose_setup_request(action[1:])
         return launch(args)
