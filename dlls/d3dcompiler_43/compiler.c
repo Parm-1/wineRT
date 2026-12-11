@@ -492,7 +492,12 @@ end:
 
 HRESULT WINAPI D3DLoadModule(const void *data, SIZE_T size, ID3D11Module **module)
 {
+#if D3D_COMPILER_VERSION >= 47
     TRACE("data %p, size %Iu, module %p.\n", data, size, module);
 
     return d3d11_module_create(data, size, module);
+#else
+    FIXME("data %p, size %Iu, module %p stub!\n", data, size, module);
+    return E_NOTIMPL;
+#endif
 }
