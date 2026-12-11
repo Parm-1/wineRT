@@ -55,6 +55,8 @@ LEGACY_ROUTE_SNAPSHOT_OPTIONAL = frozenset({
 })
 DESKTOP_ENV = ("DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR",
                "DBUS_SESSION_BUS_ADDRESS", "PULSE_SERVER", "LANG", "LC_ALL", "LC_CTYPE")
+COMPATIBILITY_ENV = "WINE_WINRT_UNIVERSAL_API_CONTRACT_MAJOR"
+COMPATIBILITY_MAJOR = "12"
 SYSTEM_ENV = {"PATH": "/usr/bin", "LC_ALL": "C"}
 FICLONE = 0x40049409  # Linux FICLONE on x86_64.
 SHELL_FOLDERS = {"Desktop", "Documents", "Downloads", "Music", "Pictures", "Templates", "Videos"}
@@ -283,7 +285,7 @@ def drain(runtime, prefix, env, count):
     print("Wine cohort closed (one controller task).", flush=True)
 
 
-def wine_env(generation, desktop):
+def wine_env(generation, desktop, compatibility=None):
     home = generation / "home"
     env = {**SYSTEM_ENV, **desktop, "HOME": str(home),
            "XDG_CONFIG_HOME": str(home / ".config"), "XDG_DATA_HOME": str(home / ".local/share"),
@@ -292,6 +294,8 @@ def wine_env(generation, desktop):
            "WINESERVER": str(generation / "runtime/bin/wineserver"),
            "W4AM_MANAGED_RUNTIME": "1",
            "WINEDLLOVERRIDES": "mscoree,mshtml,winemenubuilder.exe=d"}
+    if compatibility is not None:
+        env[COMPATIBILITY_ENV] = compatibility
     return env
 
 
@@ -326,9 +330,9 @@ def verify_profile(generation):
                 raise ManagedError(f"Managed shell folder leaves this generation: {path}")
 
 
-def prepare_profile(generation, count):
+def prepare_profile(generation, count, compatibility=None):
     require_directory(generation / "home", os.getuid(), private=True)
-    env = wine_env(generation, {})
+    env = wine_env(generation, {}, compatibility)
     key = r"HKCU\Software\WineW4AM\ManagedActivation"
     token = generation.name
     args = ("reg.exe", "add", key, "/v", "Generation", "/t", "REG_SZ", "/d", token, "/f")
@@ -711,7 +715,7 @@ test "$(tr -d '\r' < "$WINEPREFIX/.update-timestamp")" = "$stamp"
 """
 
 
-def refresh_migration_stage(predecessor, stage, count, app_id):
+def refresh_migration_stage(predecessor, stage, count, app_id, compatibility=None):
     """Refresh a closed private clone. The caller owns status and stage cleanup."""
     uid, gid = os.getuid(), os.getgid()
     if (stage == predecessor or not stage.is_absolute() or stage.parent != predecessor.parent
@@ -741,7 +745,7 @@ def refresh_migration_stage(predecessor, stage, count, app_id):
     if not re.fullmatch(r"[A-Za-z0-9_.-]+", username):
         raise ManagedError("Unsupported account name for managed refresh")
 
-    env = {**wine_env(stage, {}), "XDG_RUNTIME_DIR": "/tmp/wine-runtime", "WINEDEBUG": "-all"}
+    env = {**wine_env(stage, {}, compatibility), "XDG_RUNTIME_DIR": "/tmp/wine-runtime", "WINEDEBUG": "-all"}
     replace_migration_bootstrap(predecessor, stage)
     with (os.fdopen(os.memfd_create("wine-refresh-passwd"), "w+b") as passwd,
           os.fdopen(os.memfd_create("wine-refresh-group"), "w+b") as group):
@@ -853,7 +857,7 @@ def loose_setup_request(args):
     return layout, manifests
 
 
-def register_loose_layout(generation, count, setup):
+def register_loose_layout(generation, count, setup, compatibility=None):
     layout, manifests = setup
     uid = os.getuid()
     require_directory(layout, uid, private=True)
@@ -867,7 +871,7 @@ def register_loose_layout(generation, count, setup):
     require_directory(target, uid, private=True)
     if inventory(target, uid=uid) != expected:
         raise ManagedError("Loose layout changed during staging")
-    env = wine_env(generation, {})
+    env = wine_env(generation, {}, compatibility)
     registrar = generation / "runtime/lib/wine/x86_64-windows/w4amregister.exe"
     try:
         for path in manifests:
@@ -878,7 +882,7 @@ def register_loose_layout(generation, count, setup):
     verify_profile(generation)
 
 
-def prepare(root, raw, release, count, *, setup=None):
+def prepare(root, raw, release, count, *, setup=None, compatibility=None):
     verify_runtime(INSTALLED, release, 0, installed=True)
     generation = root / f"generation-{uuid.uuid4().hex}"
     pending = root / "preparing-v1"
@@ -895,9 +899,9 @@ def prepare(root, raw, release, count, *, setup=None):
         verify_runtime(generation / "runtime", release, os.getuid())
         if installed_release()[0] != raw:
             raise ManagedError("Installed release changed during staging; retry after packaging is complete")
-        prepare_profile(generation, count)
+        prepare_profile(generation, count, compatibility)
         if setup is not None:
-            register_loose_layout(generation, count, setup)
+            register_loose_layout(generation, count, setup, compatibility)
         verify_runtime(INSTALLED, release, 0, installed=True)
         if installed_release()[0] != raw:
             raise ManagedError("Installed release changed during preparation; retry after packaging is complete")
@@ -994,14 +998,14 @@ def route_lineage(root, route_raw):
         route_raw = previous_route(generation, active, rollback)
 
 
-def verify_closed_predecessor(generation, count):
+def verify_closed_predecessor(generation, count, compatibility=None):
     if count.read_text().strip() != "1":
         raise ManagedError("Managed profile update requires a closed Wine session")
     # Keep the normal post-activation wait open-ended. Only this check of a
     # predecessor that should already be closed has a timeout.
     try:
         result = subprocess.run([generation / "runtime/bin/wineserver", "-w"],
-                                cwd=generation, env=wine_env(generation, {}),
+                                cwd=generation, env=wine_env(generation, {}, compatibility),
                                 stderr=subprocess.PIPE, check=True, timeout=5)
     except subprocess.TimeoutExpired as error:
         raise ManagedError("The previous Wine session is still open") from error
@@ -1128,9 +1132,10 @@ def recover_migration(root, raw, release, count):
     finish_migration_intent(root, pending, owner)
 
 
-def migrate_generation(root, raw, release, count, route_raw, old_pair, predecessor, app_id):
+def migrate_generation(root, raw, release, count, route_raw, old_pair, predecessor, app_id,
+                       compatibility=None):
     verify_runtime(INSTALLED, release, 0, installed=True)
-    verify_closed_predecessor(predecessor, count)
+    verify_closed_predecessor(predecessor, count, compatibility)
     layout = predecessor / "prefix/drive_c/w4am-layout"
     if os.path.lexists(layout):
         require_directory(layout, os.getuid(), private=True)
@@ -1154,8 +1159,8 @@ def migrate_generation(root, raw, release, count, route_raw, old_pair, predecess
         verify_runtime(stage / "runtime", release, os.getuid())
         if installed_release()[0] != raw:
             raise ManagedError("Installed release changed during migration staging")
-        refresh_migration_stage(predecessor, stage, count, app_id)
-        verify_closed_predecessor(predecessor, count)
+        refresh_migration_stage(predecessor, stage, count, app_id, compatibility)
+        verify_closed_predecessor(predecessor, count, compatibility)
         verify_profile(stage)
         verify_runtime(INSTALLED, release, 0, installed=True)
         if installed_release()[0] != raw or read_routing_record(root / "route.json") != route_raw:
@@ -1179,7 +1184,7 @@ def migrate_generation(root, raw, release, count, route_raw, old_pair, predecess
     return stage
 
 
-def select_generation(root, raw, release, count, app_id):
+def select_generation(root, raw, release, count, app_id, compatibility=None):
     recover_migration(root, raw, release, count)
     route = root / "route.json"
     if os.path.lexists(route):
@@ -1190,7 +1195,8 @@ def select_generation(root, raw, release, count, app_id):
             if isinstance(active, dict) and active.get("release_sha256") != sha256(raw):
                 predecessor = verify_predecessor(root, route_raw, active)
                 if predecessor is not None:
-                    return migrate_generation(root, raw, release, count, route_raw, active, predecessor[0], app_id)
+                    return migrate_generation(root, raw, release, count, route_raw, active,
+                                              predecessor[0], app_id, compatibility)
             if record.get("rollback") is not None:
                 return open_migrated(root, raw, release, route_raw, record)
     return active_generation(root, raw, release)
@@ -1207,9 +1213,11 @@ def profile_request(args):
 
 def service(data, desktop, args):
     count = verify_controller()
-    if not data.is_absolute() or set(desktop) - set(DESKTOP_ENV):
+    if (not data.is_absolute() or set(desktop) - {*DESKTOP_ENV, COMPATIBILITY_ENV}
+            or (COMPATIBILITY_ENV in desktop and desktop[COMPATIBILITY_ENV] != COMPATIBILITY_MAJOR)):
         raise ManagedError("Invalid managed launch request")
     raw, release = installed_release()
+    compatibility = desktop.get(COMPATIBILITY_ENV)
     data = data.resolve()
     directory, args = profile_request(args)
     root = data / directory
@@ -1232,16 +1240,17 @@ def service(data, desktop, args):
     setup = loose_setup_request(args[1:]) if args[:1] == ["--setup-loose"] else None
     if setup is not None and os.path.lexists(root / "route.json"):
         raise ManagedError("Loose setup requires a fresh managed profile")
-    generation = select_generation(root, raw, release, count, args[1] if app_launch else "")
+    generation = select_generation(root, raw, release, count,
+                                   args[1] if app_launch else "", compatibility)
     if setup is not None:
         if generation is not None:
             raise ManagedError("Loose setup requires a fresh managed profile")
-        prepare(root, raw, release, count, setup=setup)
+        prepare(root, raw, release, count, setup=setup, compatibility=compatibility)
         return
     if generation is None:
         if app_launch:
             raise ManagedError("No managed profile is ready. Complete app setup before launching.")
-        generation = prepare(root, raw, release, count)
+        generation = prepare(root, raw, release, count, compatibility=compatibility)
     env = wine_env(generation, desktop)
     try:
         run_wine(generation, env, ["w4amactivate.exe", args[1]] if app_launch else args)
@@ -1250,7 +1259,8 @@ def service(data, desktop, args):
 
 
 def desktop_environment():
-    desktop = {key: os.environ[key] for key in DESKTOP_ENV if key in os.environ}
+    desktop = {key: os.environ[key] for key in (*DESKTOP_ENV, COMPATIBILITY_ENV)
+               if key in os.environ}
     if desktop.get("DISPLAY"):
         # Xau looks in the caller's HOME by default. Wine itself uses a
         # generation-private HOME and a different working directory.
