@@ -893,6 +893,34 @@ static void test_IApiInformationStatics(void)
         WindowsDeleteString(str);
     }
 
+    if (!strcmp( winetest_platform, "wine" ))
+    {
+        static const WCHAR contract_name[] = L"Windows.Foundation.UniversalApiContract";
+        static const WCHAR env_name[] = L"WINE_WINRT_UNIVERSAL_API_CONTRACT_MAJOR";
+        unsigned int expected_major = 10;
+        WCHAR profile[6], *end;
+        DWORD len;
+
+        len = GetEnvironmentVariableW( env_name, profile, ARRAY_SIZE(profile) );
+        if (len && len < ARRAY_SIZE(profile))
+        {
+            unsigned long value = wcstoul( profile, &end, 10 );
+            if (profile[0] && !*end && value && value <= 19) expected_major = value;
+        }
+
+        hr = WindowsCreateString( contract_name, ARRAY_SIZE(contract_name) - 1, &str );
+        ok( hr == S_OK, "WindowsCreateString failed, hr %#lx.\n", hr );
+        for (i = 10; i <= 13; ++i)
+        {
+            ret = i > expected_major;
+            hr = IApiInformationStatics_IsApiContractPresentByMajor( statics, str, i, &ret );
+            ok( hr == S_OK, "Profile query %u returned hr %#lx.\n", i, hr );
+            ok( ret == (i <= expected_major), "Profile query %u returned %u, expected maximum %u.\n",
+                    i, ret, expected_major );
+        }
+        WindowsDeleteString( str );
+    }
+
     IApiInformationStatics_Release(statics);
     IAgileObject_Release(agile_object);
     IInspectable_Release(inspectable);

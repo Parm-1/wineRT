@@ -32,6 +32,13 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(wintypes);
 
+#define UNIVERSAL_API_CONTRACT_DEFAULT_MAJOR 10
+#define UNIVERSAL_API_CONTRACT_MAX_MAJOR 19
+
+static const WCHAR universal_api_contract[] = L"Windows.Foundation.UniversalApiContract";
+/* Keep the ordinary Wine profile conservative unless a runtime explicitly selects a newer contract. */
+static const WCHAR universal_api_contract_major_env[] = L"WINE_WINRT_UNIVERSAL_API_CONTRACT_MAJOR";
+
 static const struct
 {
     const WCHAR *name;
@@ -39,7 +46,7 @@ static const struct
 }
 present_contracts[] =
 {
-    { L"Windows.Foundation.UniversalApiContract", 10, },
+    { universal_api_contract, UNIVERSAL_API_CONTRACT_DEFAULT_MAJOR, },
 };
 
 static const WCHAR *present_types[] =
@@ -48,13 +55,47 @@ static const WCHAR *present_types[] =
     L"Windows.Foundation.UniversalApiContract",
 };
 
+static unsigned int get_universal_api_contract_major(void)
+{
+    WCHAR buffer[6], *end;
+    unsigned long value;
+    DWORD len;
+
+    if (!(len = GetEnvironmentVariableW( universal_api_contract_major_env, buffer, ARRAY_SIZE(buffer) )))
+        return UNIVERSAL_API_CONTRACT_DEFAULT_MAJOR;
+
+    if (len >= ARRAY_SIZE(buffer))
+    {
+        WARN("Ignoring overlong %s value.\n", debugstr_w(universal_api_contract_major_env));
+        return UNIVERSAL_API_CONTRACT_DEFAULT_MAJOR;
+    }
+
+    value = wcstoul( buffer, &end, 10 );
+    if (!buffer[0] || *end || !value || value > UNIVERSAL_API_CONTRACT_MAX_MAJOR)
+    {
+        WARN("Ignoring invalid %s value %s.\n", debugstr_w(universal_api_contract_major_env),
+                debugstr_w(buffer));
+        return UNIVERSAL_API_CONTRACT_DEFAULT_MAJOR;
+    }
+
+    TRACE("Using UniversalApiContract major %lu from %s.\n", value,
+            debugstr_w(universal_api_contract_major_env));
+    return value;
+}
+
 static BOOLEAN is_api_contract_present( const HSTRING hname, unsigned int version )
 {
     const WCHAR *name = WindowsGetStringRawBuffer( hname, NULL );
     unsigned int i;
 
     for (i = 0; i < ARRAY_SIZE(present_contracts); ++i)
-        if (!wcsicmp( name, present_contracts[i].name )) return version <= present_contracts[i].max_major;
+    {
+        unsigned int max_major = present_contracts[i].max_major;
+
+        if (wcsicmp( name, present_contracts[i].name )) continue;
+        if (present_contracts[i].name == universal_api_contract) max_major = get_universal_api_contract_major();
+        return version <= max_major;
+    }
 
     return FALSE;
 }
