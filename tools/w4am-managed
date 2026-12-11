@@ -40,6 +40,10 @@ PREDECESSOR_RELEASES = {
     "e1b592afbfb6e9f40ad1c61db769701a4a789476c2133af55eef79c9bbedab43": (
         "11.22.r1796908755.gb29118b0f98b-1", "b29118b0f98b7a9c0779626cfd1014bde0f70392"),
 }
+# These releases predate durable predecessor-route snapshots. Their first
+# migration can therefore be reconstructed from the route's rollback pair.
+# Every migration produced by this controller writes the snapshot instead.
+LEGACY_ROUTE_SNAPSHOT_OPTIONAL = frozenset(PREDECESSOR_RELEASES)
 DESKTOP_ENV = ("DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR",
                "DBUS_SESSION_BUS_ADDRESS", "PULSE_SERVER", "LANG", "LC_ALL", "LC_CTYPE")
 SYSTEM_ENV = {"PATH": "/usr/bin", "LC_ALL": "C"}
@@ -920,11 +924,15 @@ def old_route(pair):
     return encode({"format": FORMAT, "active": pair, "rollback": None})
 
 
-def previous_route(generation, rollback):
+def previous_route(generation, active, rollback):
     try:
         return read_routing_record(generation / "previous-route.json")
     except FileNotFoundError:
-        # An existing first migration can predate the saved route snapshot.
+        # Only a migration made by an explicitly pre-snapshot release can
+        # legitimately lack this record. Do not truncate a newer route chain
+        # after corruption or partial deletion.
+        if active.get("release_sha256") not in LEGACY_ROUTE_SNAPSHOT_OPTIONAL:
+            raise ManagedError("Migrated generation lacks its predecessor route") from None
         return old_route(rollback)
 
 
@@ -962,7 +970,7 @@ def route_lineage(root, route_raw):
         if not isinstance(rollback, dict):
             raise ManagedError("Unrecognized retained generation")
         expected = rollback
-        route_raw = previous_route(generation, rollback)
+        route_raw = previous_route(generation, active, rollback)
 
 
 def verify_closed_predecessor(generation, count):
@@ -1062,7 +1070,7 @@ def recover_migration(root, raw, release, count):
             if ({path.name for path in root.iterdir()} - {pending.name, owner.name}) != {"route.json"} | names:
                 raise ManagedError("Unexpected data beside the published migration")
             verify_predecessor_pair(root, active, migrated=True)
-        former_route = previous_route(stage, rollback)
+        former_route = previous_route(stage, active, rollback)
         if sha256(former_route) != digest:
             raise ManagedError("Published route does not match the migration intent")
         verify_predecessor_pair(root, rollback, migrated=json.loads(former_route)["rollback"] is not None)
@@ -1134,8 +1142,7 @@ def migrate_generation(root, raw, release, count, route_raw, old_pair, predecess
         pair = pair_record(stage.name, raw, release)
         write_bytes(stage / "release.json", raw)
         write_record(stage / "ready.json", {"format": FORMAT, "pair": pair})
-        if json.loads(route_raw)["rollback"] is not None:
-            write_bytes(stage / "previous-route.json", route_raw)
+        write_bytes(stage / "previous-route.json", route_raw)
         sync_generation(stage)
         write_record(replacement, {"format": FORMAT, "active": pair, "rollback": old_pair})
         sync_directory(root)

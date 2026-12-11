@@ -2,7 +2,9 @@
 """Focused regression checks for managed profile route lineage and recovery."""
 # SPDX-License-Identifier: LGPL-2.1-or-later
 
+import json
 import runpy
+import shutil
 from pathlib import Path
 import tempfile
 import unittest
@@ -27,14 +29,17 @@ class ManagedRouteBoundary(unittest.TestCase):
         self.root.mkdir(mode=0o700)
         self.count = self.root.parent / "count"
         self.count.write_text("1\n")
+        self.globals = managed["previous_route"].__globals__
         self.allow = managed["PREDECESSOR_RELEASES"].copy()
+        self.legacy = self.globals["LEGACY_ROUTE_SNAPSHOT_OPTIONAL"]
 
     def tearDown(self):
         managed["PREDECESSOR_RELEASES"].clear()
         managed["PREDECESSOR_RELEASES"].update(self.allow)
+        self.globals["LEGACY_ROUTE_SNAPSHOT_OPTIONAL"] = self.legacy
         self.temporary.cleanup()
 
-    def generation(self, number, *, previous=None):
+    def generation(self, number, *, previous=None, legacy_snapshot=False):
         name = f"generation-{number:032x}"
         home = self.root / name
         (home / "runtime").mkdir(parents=True, mode=0o700)
@@ -58,6 +63,8 @@ class ManagedRouteBoundary(unittest.TestCase):
             (home / "previous-route.json").write_bytes(previous)
         managed["PREDECESSOR_RELEASES"][pair["release_sha256"]] = (
             release["version"], release["revision"])
+        if legacy_snapshot:
+            self.globals["LEGACY_ROUTE_SNAPSHOT_OPTIONAL"] |= {pair["release_sha256"]}
         return home, pair, raw, release
 
     def markers(self, stage, retained, *, wrong_owner=False):
@@ -80,7 +87,7 @@ class ManagedRouteBoundary(unittest.TestCase):
 
     def test_successive_route_reopens_and_selects_next_predecessor(self):
         original, first_pair, _, _ = self.generation(1)
-        first, second_pair, _, _ = self.generation(2)
+        first, second_pair, _, _ = self.generation(2, legacy_snapshot=True)
         route_ab = route(second_pair, first_pair)
         (self.root / "route.json").write_bytes(route_ab)
         self.assertEqual(managed["verify_predecessor"](
@@ -113,7 +120,8 @@ class ManagedRouteBoundary(unittest.TestCase):
 
     def test_interrupted_second_update_removes_only_enrolled_stage(self):
         original, first_pair, _, _ = self.generation(1)
-        first, second_pair, raw_second, release_second = self.generation(2)
+        first, second_pair, raw_second, release_second = self.generation(
+            2, legacy_snapshot=True)
         retained = route(second_pair, first_pair)
         (self.root / "route.json").write_bytes(retained)
         stage = self.root / "generation-00000000000000000000000000000003"
@@ -137,7 +145,7 @@ class ManagedRouteBoundary(unittest.TestCase):
 
     def test_published_second_update_recovers_before_or_after_package_change(self):
         original, first_pair, _, _ = self.generation(1)
-        first, second_pair, _, _ = self.generation(2)
+        first, second_pair, _, _ = self.generation(2, legacy_snapshot=True)
         former = route(second_pair, first_pair)
         second, third_pair, raw_third, release_third = self.generation(3, previous=former)
         published = route(third_pair, second_pair)
@@ -158,7 +166,7 @@ class ManagedRouteBoundary(unittest.TestCase):
 
     def test_wrong_cyclic_and_incomplete_lineage_is_rejected(self):
         original, first_pair, _, _ = self.generation(1)
-        first, second_pair, _, _ = self.generation(2)
+        first, second_pair, _, _ = self.generation(2, legacy_snapshot=True)
         former = route(second_pair, first_pair)
         second, third_pair, _, _ = self.generation(3, previous=former)
         published = route(third_pair, second_pair)
@@ -171,9 +179,50 @@ class ManagedRouteBoundary(unittest.TestCase):
         self.assert_rejected(lambda: managed["verify_predecessor"](
             self.root, published, third_pair))
         (second / "previous-route.json").unlink()
-        self.assertIsNone(managed["verify_predecessor"](
+        shutil.rmtree(original)
+        self.assert_rejected(lambda: managed["verify_predecessor"](
             self.root, published, third_pair))
-        self.assertTrue(original.is_dir() and first.is_dir() and second.is_dir())
+        self.assertTrue(first.is_dir() and second.is_dir())
+
+    def test_migration_producer_saves_each_predecessor_route(self):
+        original, original_pair, _, _ = self.generation(1)
+        first_release = managed["release_record"]("producer-2", "2" * 40, {})
+        first_raw = encode(first_release)
+        installed = {"raw": first_raw, "release": first_release}
+
+        def clone_profile(_predecessor, stage):
+            (stage / "home").mkdir(mode=0o700)
+            (stage / "prefix").mkdir(mode=0o700)
+
+        def copy_runtime(_release, target):
+            target.mkdir(mode=0o700)
+
+        replacements = {
+            "clone_profile": clone_profile,
+            "copy_runtime": copy_runtime,
+            "installed_release": lambda: (installed["raw"], installed["release"]),
+            "refresh_migration_stage": lambda *_args: None,
+            "verify_closed_predecessor": lambda *_args: None,
+            "verify_profile": lambda *_args: None,
+            "verify_runtime": lambda *_args, **_kwargs: None,
+        }
+        migrate = managed["migrate_generation"]
+        original_route = route(original_pair)
+        (self.root / "route.json").write_bytes(original_route)
+        with mock.patch.dict(migrate.__globals__, replacements):
+            first = migrate(self.root, first_raw, first_release, self.count,
+                            original_route, original_pair, original, "")
+        first_route = (self.root / "route.json").read_bytes()
+        self.assertEqual((first / "previous-route.json").read_bytes(), original_route)
+
+        first_pair = json.loads(first_route)["active"]
+        second_release = managed["release_record"]("producer-3", "3" * 40, {})
+        second_raw = encode(second_release)
+        installed.update(raw=second_raw, release=second_release)
+        with mock.patch.dict(migrate.__globals__, replacements):
+            second = migrate(self.root, second_raw, second_release, self.count,
+                             first_route, first_pair, first, "")
+        self.assertEqual((second / "previous-route.json").read_bytes(), first_route)
 
 
 if __name__ == "__main__":
