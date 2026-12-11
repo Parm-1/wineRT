@@ -1264,73 +1264,190 @@ static void test_function_linking_contracts(void)
         {"opacity", "TEXCOORD", D3D_SVT_FLOAT, D3D_SVC_SCALAR, 1, 1,
                 D3D_INTERPOLATION_LINEAR, D3D_PF_IN, 0, 0, 0, 0},
     };
-    static const D3D11_PARAMETER_DESC output_parameters[] =
-    {
-        {"result", "SV_TARGET", D3D_SVT_FLOAT, D3D_SVC_VECTOR, 1, 4,
-                D3D_INTERPOLATION_UNDEFINED, D3D_PF_OUT, 0, 0, 0, 0},
-    };
     static const D3D11_PARAMETER_DESC bad_output_parameters[] =
     {
         {"result", "SV_TARGET", D3D_SVT_FLOAT, D3D_SVC_SCALAR, 1, 1,
                 D3D_INTERPOLATION_UNDEFINED, D3D_PF_OUT, 0, 0, 0, 0},
     };
+    static const D3D11_PARAMETER_DESC output_parameters[] =
+    {
+        {"result", "SV_TARGET", D3D_SVT_FLOAT, D3D_SVC_VECTOR, 1, 4,
+                D3D_INTERPOLATION_UNDEFINED, D3D_PF_OUT, 0, 0, 0, 0},
+    };
+    static const D3D11_PARAMETER_DESC multicall_input_parameters[] =
+    {
+        {"color", "COLOR", D3D_SVT_FLOAT, D3D_SVC_VECTOR, 1, 4,
+                D3D_INTERPOLATION_LINEAR, D3D_PF_IN, 0, 0, 0, 0},
+        {"opacity1", "TEXCOORD0", D3D_SVT_FLOAT, D3D_SVC_SCALAR, 1, 1,
+                D3D_INTERPOLATION_LINEAR, D3D_PF_IN, 0, 0, 0, 0},
+        {"opacity2", "TEXCOORD1", D3D_SVT_FLOAT, D3D_SVC_SCALAR, 1, 1,
+                D3D_INTERPOLATION_LINEAR, D3D_PF_IN, 0, 0, 0, 0},
+    };
     ID3D11LinkingNode *input_node = NULL, *call_node = (void *)0xdeadbeef;
-    ID3D11LinkingNode *output_node = NULL;
+    ID3D11LinkingNode *second_call_node = NULL, *output_node = NULL;
     ID3D11FunctionLinkingGraph *graph;
-    ID3D11ModuleInstance *instance;
+    ID3D11ModuleInstance *instance, *graph_instance;
+    ID3D11Linker *linker;
     ID3D11Module *module;
+    ID3DBlob *shader, *error;
     HRESULT hr;
 
     hr = D3DLoadModule(module_code, module_code[6], &module);
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
 
-    hr = ID3D11Module_CreateInstance(module, "", &instance);
+    hr = module->lpVtbl->CreateInstance(module, "", &instance);
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
     /* The fixture has no resource declarations. Availability is checked
      * before deciding whether a binding would require remapping. */
-    hr = ID3D11ModuleInstance_BindResource(instance, 0, 0, 1);
+    hr = instance->lpVtbl->BindResource(instance, 0, 0, 1);
     ok(hr == S_FALSE, "Got unexpected hr %#lx.\n", hr);
-    hr = ID3D11ModuleInstance_BindResource(instance, 0, 1, 1);
+    hr = instance->lpVtbl->BindResource(instance, 0, 1, 1);
     ok(hr == S_FALSE, "Got unexpected hr %#lx.\n", hr);
-    ID3D11ModuleInstance_Release(instance);
+    instance->lpVtbl->Release(instance);
 
     hr = D3DCreateFunctionLinkingGraph(0, &graph);
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
-    hr = ID3D11FunctionLinkingGraph_SetInputSignature(graph, bad_input_parameters,
+    hr = graph->lpVtbl->SetInputSignature(graph, bad_input_parameters,
             ARRAY_SIZE(bad_input_parameters), &input_node);
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
-    hr = ID3D11FunctionLinkingGraph_CallFunction(graph, NULL, module,
+    hr = graph->lpVtbl->CallFunction(graph, NULL, module,
             "BlendFunction", &call_node);
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
     ok(!!call_node, "Expected a call node.\n");
-    hr = ID3D11FunctionLinkingGraph_PassValue(graph, input_node, 0, call_node, 0);
+    hr = graph->lpVtbl->PassValue(graph, input_node, 0, call_node, 0);
     ok(hr == E_INVALIDARG, "Got unexpected hr %#lx.\n", hr);
-    ID3D11LinkingNode_Release(call_node);
-    ID3D11LinkingNode_Release(input_node);
-    ID3D11FunctionLinkingGraph_Release(graph);
+    call_node->lpVtbl->Release(call_node);
+    input_node->lpVtbl->Release(input_node);
+    graph->lpVtbl->Release(graph);
 
     hr = D3DCreateFunctionLinkingGraph(0, &graph);
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
-    hr = ID3D11FunctionLinkingGraph_SetInputSignature(graph, input_parameters,
+    hr = graph->lpVtbl->SetInputSignature(graph, input_parameters,
             ARRAY_SIZE(input_parameters), &input_node);
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
-    hr = ID3D11FunctionLinkingGraph_CallFunction(graph, NULL, module,
+    hr = graph->lpVtbl->CallFunction(graph, NULL, module,
             "BlendFunction", &call_node);
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
-    hr = ID3D11FunctionLinkingGraph_PassValue(graph, input_node, 0, call_node, 0);
+    hr = graph->lpVtbl->PassValue(graph, input_node, 0, call_node, 0);
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
-    hr = ID3D11FunctionLinkingGraph_PassValue(graph, input_node, 1, call_node, 1);
+    hr = graph->lpVtbl->PassValue(graph, input_node, 1, call_node, 1);
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
-    hr = ID3D11FunctionLinkingGraph_SetOutputSignature(graph, bad_output_parameters,
+    hr = graph->lpVtbl->SetOutputSignature(graph, bad_output_parameters,
             ARRAY_SIZE(bad_output_parameters), &output_node);
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
-    hr = ID3D11FunctionLinkingGraph_PassValue(graph, call_node, -1, output_node, 0);
+    hr = graph->lpVtbl->PassValue(graph, call_node, -1, output_node, 0);
     ok(hr == E_INVALIDARG, "Got unexpected hr %#lx.\n", hr);
-    ID3D11LinkingNode_Release(output_node);
-    ID3D11LinkingNode_Release(call_node);
-    ID3D11LinkingNode_Release(input_node);
-    ID3D11FunctionLinkingGraph_Release(graph);
-    ID3D11Module_Release(module);
+    output_node->lpVtbl->Release(output_node);
+    call_node->lpVtbl->Release(call_node);
+    input_node->lpVtbl->Release(input_node);
+    graph->lpVtbl->Release(graph);
+
+    hr = D3DCreateLinker(&linker);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = module->lpVtbl->CreateInstance(module, "", &instance);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = linker->lpVtbl->UseLibrary(linker, instance);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+
+    hr = D3DCreateFunctionLinkingGraph(0, &graph);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = graph->lpVtbl->SetInputSignature(graph, input_parameters,
+            ARRAY_SIZE(input_parameters), &input_node);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = graph->lpVtbl->CallFunction(graph, NULL, module,
+            "BlendFunction", &call_node);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = graph->lpVtbl->PassValue(graph, input_node, 0, call_node, 0);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = graph->lpVtbl->PassValue(graph, input_node, 1, call_node, 1);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = graph->lpVtbl->SetOutputSignature(graph, output_parameters,
+            ARRAY_SIZE(output_parameters), &output_node);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = graph->lpVtbl->PassValue(graph, call_node, -1, output_node, 0);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    error = NULL;
+    graph_instance = NULL;
+    hr = graph->lpVtbl->CreateModuleInstance(graph, &graph_instance, &error);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    ok(!error, "Got unexpected error blob %p.\n", error);
+    if (error)
+        ID3D10Blob_Release(error);
+    shader = NULL;
+    error = NULL;
+    if (graph_instance)
+        hr = linker->lpVtbl->Link(linker, graph_instance, "main", "ps_5_0", 0, &shader, &error);
+    else
+        hr = E_FAIL;
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    ok(!!shader, "Expected a linked shader.\n");
+    ok(!error, "Got unexpected error blob %p.\n", error);
+    if (error)
+        ID3D10Blob_Release(error);
+    if (shader)
+        ID3D10Blob_Release(shader);
+    if (graph_instance)
+        graph_instance->lpVtbl->Release(graph_instance);
+    output_node->lpVtbl->Release(output_node);
+    call_node->lpVtbl->Release(call_node);
+    input_node->lpVtbl->Release(input_node);
+    graph->lpVtbl->Release(graph);
+
+    hr = D3DCreateFunctionLinkingGraph(0, &graph);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = graph->lpVtbl->SetInputSignature(graph, multicall_input_parameters,
+            ARRAY_SIZE(multicall_input_parameters), &input_node);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = graph->lpVtbl->CallFunction(graph, NULL, module,
+            "BlendFunction", &call_node);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = graph->lpVtbl->CallFunction(graph, "", module,
+            "BlendFunction", &second_call_node);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = graph->lpVtbl->PassValue(graph, input_node, 0, call_node, 0);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = graph->lpVtbl->PassValue(graph, input_node, 1, call_node, 1);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = graph->lpVtbl->PassValue(graph, call_node, -1, second_call_node, 0);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = graph->lpVtbl->PassValue(graph, input_node, 2, second_call_node, 1);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = graph->lpVtbl->SetOutputSignature(graph, output_parameters,
+            ARRAY_SIZE(output_parameters), &output_node);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = graph->lpVtbl->PassValue(graph, second_call_node, -1, output_node, 0);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    error = NULL;
+    graph_instance = NULL;
+    hr = graph->lpVtbl->CreateModuleInstance(graph, &graph_instance, &error);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    ok(!error, "Got unexpected error blob %p.\n", error);
+    if (error)
+        ID3D10Blob_Release(error);
+    shader = NULL;
+    error = NULL;
+    if (graph_instance)
+        hr = linker->lpVtbl->Link(linker, graph_instance, "main", "ps_5_0", 0, &shader, &error);
+    else
+        hr = E_FAIL;
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    ok(!!shader, "Expected a linked shader.\n");
+    ok(!error, "Got unexpected error blob %p.\n", error);
+    if (error)
+        ID3D10Blob_Release(error);
+    if (shader)
+        ID3D10Blob_Release(shader);
+    if (graph_instance)
+        graph_instance->lpVtbl->Release(graph_instance);
+    output_node->lpVtbl->Release(output_node);
+    second_call_node->lpVtbl->Release(second_call_node);
+    call_node->lpVtbl->Release(call_node);
+    input_node->lpVtbl->Release(input_node);
+    graph->lpVtbl->Release(graph);
+
+    instance->lpVtbl->Release(instance);
+    linker->lpVtbl->Release(linker);
+    module->lpVtbl->Release(module);
 }
 
 #endif /* D3D_COMPILER_VERSION >= 47 */
