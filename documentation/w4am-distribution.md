@@ -61,10 +61,9 @@ focused, isolated Crypt32 component overlay matched the retained Windows
 comparison for four genuine timestamp tokens and rejected unrelated data with
 `NTE_BAD_HASH`. This verifies the public timestamp API path only; it does not
 establish APPX package trust, Store policy, package installation, or Apple Music
-compatibility. The exact local source and evidence record is
-`/home/parm/w4am-distribution/20261121/wine-11.22-timestamp-ess-r1/REPORT.md`.
-Independent review remains outstanding, and the candidate has not been
-released or pushed.
+compatibility. The exact source commit is identified above; the corresponding
+private evidence record is `wine-11.22-timestamp-ess-r1`. Independent review
+remains outstanding, and the candidate has not been released or pushed.
 
 ## Licensing and source
 
