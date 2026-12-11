@@ -3493,7 +3493,7 @@ static void CALLBACK deployment_callback( TP_CALLBACK_INSTANCE *instance, void *
     HANDLE deployment_mutex = NULL;
     HANDLE directory = NULL, manifest = NULL;
     WCHAR *name = NULL;
-    BOOL completed, canceled, is_bundle = FALSE;
+    BOOL admitted = FALSE, completed = FALSE, canceled = FALSE, is_bundle = FALSE;
     HRESULT hr, init_hr, extended_error = S_OK;
 
     TRACE( "operation %p, kind %u.\n", impl, impl->kind );
@@ -3520,6 +3520,13 @@ static void CALLBACK deployment_callback( TP_CALLBACK_INSTANCE *instance, void *
             hr = HRESULT_FROM_WIN32( wine_appx_lock_catalog( &deployment_mutex ) );
         }
     }
+    if (!canceled && SUCCEEDED(hr) && impl->kind != DEPLOYMENT_ADD && !deployment_mutex)
+        hr = HRESULT_FROM_WIN32( wine_appx_lock_catalog( &deployment_mutex ) );
+
+    /* Decide cancellation or admission while holding the operation lock, but
+     * never hold it across catalog recovery or registration. IAsyncInfo status
+     * and cancellation must remain observable while the admitted transaction
+     * performs file, ACL, registry, and server work. */
     EnterCriticalSection( &impl->cs );
     if (impl->cancel_requested && !impl->install_admitted && hr != HRESULT_FROM_WIN32( ERROR_RECOVERY_FAILURE ))
     {
@@ -3529,32 +3536,36 @@ static void CALLBACK deployment_callback( TP_CALLBACK_INSTANCE *instance, void *
     }
     else
     {
-        if (impl->kind == DEPLOYMENT_ADD)
+        if (impl->kind == DEPLOYMENT_ADD && FAILED(extended_error))
+            set_add_package_error_text( impl, hr, extended_error, is_bundle );
+        if (impl->kind != DEPLOYMENT_ADD && SUCCEEDED(hr))
+            admitted = impl->install_admitted = TRUE;
+        else
         {
-            if (FAILED(extended_error)) set_add_package_error_text( impl, hr, extended_error, is_bundle );
+            impl->error = hr;
+            InterlockedExchange( &impl->result->error, FAILED(extended_error) ? extended_error : hr );
+            impl->status = FAILED(hr) ? Error : Completed;
+            completed = impl->status == Completed;
         }
-        else if (SUCCEEDED(hr))
+    }
+    LeaveCriticalSection( &impl->cs );
+
+    if (admitted)
+    {
+        hr = recover_package_files( impl->user );
+        if (SUCCEEDED(hr))
         {
-            if (impl->kind != DEPLOYMENT_REMOVE && !deployment_mutex)
-                hr = HRESULT_FROM_WIN32( wine_appx_lock_catalog( &deployment_mutex ) );
-            if (SUCCEEDED(hr))
-            {
-                hr = recover_package_files( impl->user );
-                if (SUCCEEDED(hr))
-                {
-                    if (impl->kind == DEPLOYMENT_REMOVE) hr = remove_package( impl->user, impl->path, impl->removal_options );
-                    else if (directory)
-                        hr = register_loose_package_receipt_locked( impl->user, data, directory );
-                    else hr = register_package( impl->user, name, data );
-                }
-            }
+            if (impl->kind == DEPLOYMENT_REMOVE) hr = remove_package( impl->user, impl->path, impl->removal_options );
+            else if (directory) hr = register_loose_package_receipt_locked( impl->user, data, directory );
+            else hr = register_package( impl->user, name, data );
         }
+        EnterCriticalSection( &impl->cs );
         impl->error = hr;
         InterlockedExchange( &impl->result->error, FAILED(extended_error) ? extended_error : hr );
         impl->status = FAILED(hr) ? Error : Completed;
+        completed = impl->status == Completed;
+        LeaveCriticalSection( &impl->cs );
     }
-    completed = impl->status == Completed;
-    LeaveCriticalSection( &impl->cs );
     if (deployment_mutex) wine_appx_unlock_catalog( deployment_mutex );
     if (manifest) NtClose( manifest );
     if (directory) NtClose( directory );
