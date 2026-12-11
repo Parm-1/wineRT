@@ -1286,6 +1286,8 @@ static void test_function_linking_contracts(void)
 
     hr = ID3D11Module_CreateInstance(module, "", &instance);
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    /* The fixture has no resource declarations. Availability is checked
+     * before deciding whether a binding would require remapping. */
     hr = ID3D11ModuleInstance_BindResource(instance, 0, 0, 1);
     ok(hr == S_FALSE, "Got unexpected hr %#lx.\n", hr);
     hr = ID3D11ModuleInstance_BindResource(instance, 0, 1, 1);
