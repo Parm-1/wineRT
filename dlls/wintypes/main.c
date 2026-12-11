@@ -38,6 +38,8 @@ WINE_DEFAULT_DEBUG_CHANNEL(wintypes);
 static const WCHAR universal_api_contract[] = L"Windows.Foundation.UniversalApiContract";
 /* Keep the ordinary Wine profile conservative unless a runtime explicitly selects a newer contract. */
 static const WCHAR universal_api_contract_major_env[] = L"WINE_WINRT_UNIVERSAL_API_CONTRACT_MAJOR";
+static INIT_ONCE universal_api_contract_once = INIT_ONCE_STATIC_INIT;
+static unsigned int universal_api_contract_major = UNIVERSAL_API_CONTRACT_DEFAULT_MAJOR;
 
 static const struct
 {
@@ -55,32 +57,53 @@ static const WCHAR *present_types[] =
     L"Windows.Foundation.UniversalApiContract",
 };
 
-static unsigned int get_universal_api_contract_major(void)
+static BOOL CALLBACK init_universal_api_contract_major( INIT_ONCE *once, void *param, void **context )
 {
-    WCHAR buffer[6], *end;
-    unsigned long value;
+    WCHAR buffer[6];
+    unsigned int i, value = 0;
     DWORD len;
 
-    if (!(len = GetEnvironmentVariableW( universal_api_contract_major_env, buffer, ARRAY_SIZE(buffer) )))
-        return UNIVERSAL_API_CONTRACT_DEFAULT_MAJOR;
+    UNREFERENCED_PARAMETER(once);
+    UNREFERENCED_PARAMETER(param);
+    UNREFERENCED_PARAMETER(context);
 
-    if (len >= ARRAY_SIZE(buffer))
+    if (!(len = GetEnvironmentVariableW( universal_api_contract_major_env, buffer, ARRAY_SIZE(buffer) )))
+        return TRUE;
+
+    if (len >= ARRAY_SIZE(buffer) || buffer[0] == L'0')
     {
-        WARN("Ignoring overlong %s value.\n", debugstr_w(universal_api_contract_major_env));
-        return UNIVERSAL_API_CONTRACT_DEFAULT_MAJOR;
+        WARN("Ignoring invalid %s value.\n", debugstr_w(universal_api_contract_major_env));
+        return TRUE;
     }
 
-    value = wcstoul( buffer, &end, 10 );
-    if (!buffer[0] || *end || !value || value > UNIVERSAL_API_CONTRACT_MAX_MAJOR)
+    for (i = 0; i < len; ++i)
+    {
+        if (buffer[i] < L'0' || buffer[i] > L'9')
+        {
+            WARN("Ignoring invalid %s value %s.\n", debugstr_w(universal_api_contract_major_env),
+                    debugstr_w(buffer));
+            return TRUE;
+        }
+        value = value * 10 + buffer[i] - L'0';
+    }
+    if (value > UNIVERSAL_API_CONTRACT_MAX_MAJOR)
     {
         WARN("Ignoring invalid %s value %s.\n", debugstr_w(universal_api_contract_major_env),
                 debugstr_w(buffer));
-        return UNIVERSAL_API_CONTRACT_DEFAULT_MAJOR;
+        return TRUE;
     }
 
-    TRACE("Using UniversalApiContract major %lu from %s.\n", value,
+    universal_api_contract_major = value;
+
+    TRACE("Using UniversalApiContract major %u from %s.\n", value,
             debugstr_w(universal_api_contract_major_env));
-    return value;
+    return TRUE;
+}
+
+static unsigned int get_universal_api_contract_major(void)
+{
+    InitOnceExecuteOnce(&universal_api_contract_once, init_universal_api_contract_major, NULL, NULL);
+    return universal_api_contract_major;
 }
 
 static BOOLEAN is_api_contract_present( const HSTRING hname, unsigned int version )
@@ -93,7 +116,8 @@ static BOOLEAN is_api_contract_present( const HSTRING hname, unsigned int versio
         unsigned int max_major = present_contracts[i].max_major;
 
         if (wcsicmp( name, present_contracts[i].name )) continue;
-        if (present_contracts[i].name == universal_api_contract) max_major = get_universal_api_contract_major();
+        if (!wcscmp( present_contracts[i].name, universal_api_contract ))
+            max_major = get_universal_api_contract_major();
         return version <= max_major;
     }
 

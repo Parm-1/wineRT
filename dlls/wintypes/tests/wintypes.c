@@ -898,25 +898,42 @@ static void test_IApiInformationStatics(void)
         static const WCHAR contract_name[] = L"Windows.Foundation.UniversalApiContract";
         static const WCHAR env_name[] = L"WINE_WINRT_UNIVERSAL_API_CONTRACT_MAJOR";
         unsigned int expected_major = 10;
-        WCHAR profile[6], *end;
+        WCHAR profile[6];
         DWORD len;
 
         len = GetEnvironmentVariableW( env_name, profile, ARRAY_SIZE(profile) );
         if (len && len < ARRAY_SIZE(profile))
         {
-            unsigned long value = wcstoul( profile, &end, 10 );
-            if (profile[0] && !*end && value && value <= 19) expected_major = value;
+            unsigned int k, value = 0;
+
+            for (k = 0; k < len && profile[k] >= L'0' && profile[k] <= L'9'; ++k)
+                value = value * 10 + profile[k] - L'0';
+            if (k == len && profile[0] != L'0' && value <= 19) expected_major = value;
         }
 
         hr = WindowsCreateString( contract_name, ARRAY_SIZE(contract_name) - 1, &str );
         ok( hr == S_OK, "WindowsCreateString failed, hr %#lx.\n", hr );
-        for (i = 10; i <= 13; ++i)
+        for (i = 10; i <= 20; ++i)
         {
             ret = i > expected_major;
             hr = IApiInformationStatics_IsApiContractPresentByMajor( statics, str, i, &ret );
             ok( hr == S_OK, "Profile query %u returned hr %#lx.\n", i, hr );
             ok( ret == (i <= expected_major), "Profile query %u returned %u, expected maximum %u.\n",
                     i, ret, expected_major );
+        }
+
+        if (len < ARRAY_SIZE(profile))
+        {
+            ok( SetEnvironmentVariableW( env_name, expected_major == 12 ? L"10" : L"12" ),
+                    "SetEnvironmentVariableW failed, error %lu.\n", GetLastError() );
+            i = expected_major == 12 ? 12 : 11;
+            hr = IApiInformationStatics_IsApiContractPresentByMajor( statics, str, i, &ret );
+            ok( hr == S_OK, "Stable profile query %u returned hr %#lx.\n", i, hr );
+            ok( ret == (i <= expected_major),
+                    "Stable profile query %u changed to %u, expected maximum %u.\n",
+                    i, ret, expected_major );
+            ok( SetEnvironmentVariableW( env_name, len ? profile : NULL ),
+                    "SetEnvironmentVariableW restore failed, error %lu.\n", GetLastError() );
         }
         WindowsDeleteString( str );
     }
