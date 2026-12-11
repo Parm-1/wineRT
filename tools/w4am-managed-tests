@@ -217,9 +217,9 @@ class ManagedRouteBoundary(unittest.TestCase):
         requested = []
 
         def record_migration(root, raw, release, count, before, pair, predecessor, app_id,
-                             compatibility=None):
+                             compatibility=None, required_webview=None):
             requested.append((root, raw, release, count, before, pair, predecessor, app_id,
-                              compatibility))
+                              compatibility, required_webview))
             return predecessor
 
         select = managed["select_generation"]
@@ -232,7 +232,7 @@ class ManagedRouteBoundary(unittest.TestCase):
             self.assertEqual(select(self.root, raw_newer, newer,
                                     self.count, "fixture!App", "12"), second)
         self.assertEqual(requested, [(self.root, raw_newer, newer, self.count,
-                                      route_bc, third_pair, second, "fixture!App", "12")])
+                                      route_bc, third_pair, second, "fixture!App", "12", None)])
         self.assertTrue(original.is_dir() and first.is_dir() and second.is_dir())
 
     def test_interrupted_second_update_removes_only_enrolled_stage(self):
