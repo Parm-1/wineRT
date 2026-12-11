@@ -428,7 +428,11 @@ static int dxbc_link_merge_programs(struct vsir_program *programs,
             if (ins->opcode != VSIR_OP_DCL_TEMPS
                     && ins->opcode != VSIR_OP_DCL_GLOBAL_FLAGS
                     && ins->opcode != VSIR_OP_RET)
+            {
+                if (count == SIZE_MAX)
+                    return VKD3D_ERROR_INVALID_ARGUMENT;
                 ++count;
+            }
         }
     }
     if (!(merged.elements = vkd3d_calloc(count, sizeof(*merged.elements))) && count)

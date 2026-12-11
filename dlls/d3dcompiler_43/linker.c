@@ -1060,6 +1060,7 @@ static HRESULT WINAPI d3d11_function_linking_graph_CallFunction(ID3D11FunctionLi
                 p->first_in_component, p->first_out_register, p->first_out_component);
     }
     if (graph->call_count == UINT_MAX
+            || graph->call_count + 1 > SIZE_MAX / sizeof(*calls)
             || !(calls = realloc(graph->calls, (graph->call_count + 1) * sizeof(*calls))))
         return E_OUTOFMEMORY;
     graph->calls = calls;
@@ -1070,7 +1071,9 @@ static HRESULT WINAPI d3d11_function_linking_graph_CallFunction(ID3D11FunctionLi
     call->input_count = module->functions[function_index].input_count;
     call->output_destination = -1;
     call->output_temporary = -1;
-    if (!(call->input_sources = malloc(call->input_count * sizeof(*call->input_sources))) && call->input_count)
+    if (call->input_count > SIZE_MAX / sizeof(*call->input_sources)
+            || (!(call->input_sources = malloc(call->input_count
+            * sizeof(*call->input_sources))) && call->input_count))
         return E_OUTOFMEMORY;
     for (i = 0; i < call->input_count; ++i)
         call->input_sources[i] = GRAPH_SOURCE_UNBOUND;
@@ -1498,7 +1501,11 @@ static HRESULT build_multicall_function(const struct d3d11_function_linking_grap
         return E_FAIL;
     output_count = return_parameter->first_out_register + 1;
 
-    if ((input_count && (!(maps->inputs = malloc(input_count * sizeof(*maps->inputs)))
+    if (input_count > SIZE_MAX / sizeof(*maps->inputs)
+            || input_count > SIZE_MAX / sizeof(*maps->input_types)
+            || output_count > SIZE_MAX / sizeof(*maps->outputs)
+            || output_count > SIZE_MAX / sizeof(*maps->output_types)
+            || (input_count && (!(maps->inputs = malloc(input_count * sizeof(*maps->inputs)))
             || !(maps->input_types = malloc(input_count * sizeof(*maps->input_types)))))
             || !(maps->outputs = malloc(output_count * sizeof(*maps->outputs)))
             || !(maps->output_types = malloc(output_count * sizeof(*maps->output_types))))
@@ -1696,7 +1703,9 @@ static HRESULT WINAPI d3d11_linker_Link(ID3D11Linker *iface, ID3D11ModuleInstanc
         return E_FAIL;
     output_map_count = return_parameter->first_out_register + 1;
 
-    if (!(input_map = malloc(input_map_count * sizeof(*input_map)))
+    if (input_map_count > SIZE_MAX / sizeof(*input_map)
+            || output_map_count > SIZE_MAX / sizeof(*output_map)
+            || (input_map_count && !(input_map = malloc(input_map_count * sizeof(*input_map))))
             || !(output_map = malloc(output_map_count * sizeof(*output_map))))
     {
         hr = E_OUTOFMEMORY;
@@ -1785,7 +1794,9 @@ static HRESULT WINAPI d3d11_linker_UseLibrary(ID3D11Linker *iface, ID3D11ModuleI
     for (i = 0; i < linker->library_count; ++i)
         if (linker->libraries[i] == instance)
             return S_FALSE;
-    if (!(libraries = realloc(linker->libraries,
+    if (linker->library_count == UINT_MAX
+            || linker->library_count + 1 > SIZE_MAX / sizeof(*libraries)
+            || !(libraries = realloc(linker->libraries,
             (linker->library_count + 1) * sizeof(*libraries))))
         return E_OUTOFMEMORY;
     linker->libraries = libraries;
