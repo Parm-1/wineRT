@@ -54,6 +54,9 @@ namespace Windows.System
     interface IDispatcherQueueShutdownStartingEventArgs;
     interface IDispatcherQueueStatics;
     interface IDispatcherQueueTimer;
+    interface ILauncherOptions;
+    interface ILauncherStatics;
+    interface ILauncherUIOptions;
     interface IUser;
     interface IUserStatics;
     interface IUserChangedEventArgs;
@@ -63,6 +66,8 @@ namespace Windows.System
     runtimeclass DispatcherQueueController;
     runtimeclass DispatcherQueueShutdownStartingEventArgs;
     runtimeclass DispatcherQueueTimer;
+    runtimeclass Launcher;
+    runtimeclass LauncherOptions;
     runtimeclass User;
     runtimeclass UserChangedEventArgs;
 
@@ -465,6 +470,47 @@ namespace Windows.System
 
     [
         contract(Windows.Foundation.UniversalApiContract, 1.0),
+        exclusiveto(Windows.System.Launcher),
+        uuid(277151c3-9e3e-42f6-91a4-5dfdeb232451)
+    ]
+    interface ILauncherStatics : IInspectable
+    {
+        HRESULT LaunchFileAsync([in] Windows.Storage.IStorageFile *file,
+                                [out, retval] Windows.Foundation.IAsyncOperation<boolean> **operation);
+        HRESULT LaunchFileWithOptionsAsync([in] Windows.Storage.IStorageFile *file,
+                                           [in] Windows.System.ILauncherOptions *options,
+                                           [out, retval] Windows.Foundation.IAsyncOperation<boolean> **operation);
+        HRESULT LaunchUriAsync([in] Windows.Foundation.Uri *uri,
+                               [out, retval] Windows.Foundation.IAsyncOperation<boolean> **operation);
+        HRESULT LaunchUriWithOptionsAsync([in] Windows.Foundation.Uri *uri,
+                                          [in] Windows.System.ILauncherOptions *options,
+                                          [out, retval] Windows.Foundation.IAsyncOperation<boolean> **operation);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        exclusiveto(Windows.System.LauncherOptions),
+        uuid(bafa21d8-b071-4cd8-853e-341203e557d3)
+    ]
+    interface ILauncherOptions : IInspectable
+    {
+        [propget] HRESULT TreatAsUntrusted([out, retval] boolean *value);
+        [propput] HRESULT TreatAsUntrusted([in] boolean value);
+        [propget] HRESULT DisplayApplicationPicker([out, retval] boolean *value);
+        [propput] HRESULT DisplayApplicationPicker([in] boolean value);
+        [propget] HRESULT UI([out, retval] Windows.System.ILauncherUIOptions **value);
+        [propget] HRESULT PreferredApplicationPackageFamilyName([out, retval] HSTRING *value);
+        [propput] HRESULT PreferredApplicationPackageFamilyName([in] HSTRING value);
+        [propget] HRESULT PreferredApplicationDisplayName([out, retval] HSTRING *value);
+        [propput] HRESULT PreferredApplicationDisplayName([in] HSTRING value);
+        [propget] HRESULT FallbackUri([out, retval] Windows.Foundation.Uri **value);
+        [propput] HRESULT FallbackUri([in] Windows.Foundation.Uri *value);
+        [propget] HRESULT ContentType([out, retval] HSTRING *value);
+        [propput] HRESULT ContentType([in] HSTRING value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
         exclusiveto(Windows.System.User),
         uuid(df9a26c6-e746-4bcd-b5d4-120103c4209b)
     ]
@@ -527,6 +573,16 @@ namespace Windows.System
     runtimeclass DispatcherQueueTimer
     {
         [default] interface Windows.System.IDispatcherQueueTimer;
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        marshaling_behavior(standard),
+        static(Windows.System.ILauncherStatics, Windows.Foundation.UniversalApiContract, 1.0),
+        threading(both)
+    ]
+    runtimeclass Launcher
+    {
     }
 
     [
