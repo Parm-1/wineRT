@@ -29,8 +29,13 @@ The ordinary Wine profile reports Universal API Contract major 10. A managed
 runtime may explicitly select the bounded `WINE_WINRT_UNIVERSAL_API_CONTRACT_MAJOR`
 profile; the packaged controller admits only the qualified major 12 value and
 carries it through fresh profile creation, loose registration, migration,
-reopen and activation. The Apple-facing package owns whether to request that
-profile. Reporting a contract does not imply that every API in it is
+reopen and activation. The controller also exposes a bounded fixed-WebView2
+setup contract: it copies a caller-verified runtime with the loose layout,
+writes only explicitly named WebView2 policy values to generation-local paths,
+and verifies the required runtime files and policies before each qualified
+launch. It distributes or downloads no WebView2 payload. The Apple-facing
+package owns the runtime identity and whether to request either profile.
+Reporting a contract does not imply that every API in it is
 implemented, and ambient user settings are not release policy.
 
 ## Loose development packages

@@ -41,6 +41,78 @@ class ManagedCompatibilityEnvironment(unittest.TestCase):
                                    {managed["COMPATIBILITY_ENV"]: "11"}, [])
 
 
+class ManagedLooseSetupBoundary(unittest.TestCase):
+    def test_webview2_policy_contract_is_explicit_and_bounded(self):
+        setup = managed["loose_setup_request"]([
+            "/private/layout", "framework/AppxManifest.xml", "app/AppxManifest.xml",
+            "--webview2-fixed", "webview2",
+            "Example.Package_family!App", "Example.exe",
+        ])
+        self.assertEqual(
+            setup,
+            (Path("/private/layout"),
+             ("framework/AppxManifest.xml", "app/AppxManifest.xml"),
+             ("webview2", ("Example.Package_family!App", "Example.exe"))),
+        )
+
+    def test_webview2_policy_contract_rejects_paths_and_duplicate_names(self):
+        cases = (
+            ["/private/layout", "app/AppxManifest.xml", "--webview2-fixed",
+             "nested/webview2", "Example.exe"],
+            ["/private/layout", "app/AppxManifest.xml", "--webview2-fixed",
+             "webview2", "Example.exe", "Example.exe"],
+            ["/private/layout", "app/AppxManifest.xml", "--webview2-fixed",
+             "webview2", r"bad\name"],
+        )
+        for arguments in cases:
+            with self.subTest(arguments=arguments), self.assertRaises(ManagedError):
+                managed["loose_setup_request"](arguments)
+
+    def test_webview2_policy_reopens_each_exact_value(self):
+        calls = []
+
+        def run_wine(generation, environment, arguments, *, readback=False, timeout=None):
+            calls.append((arguments, readback))
+            if readback:
+                value = (rf"C:\w4am-layout\webview2" if "BrowserExecutableFolder" in arguments[2]
+                         else r"C:\w4am-webview-data")
+                return f"    {arguments[-1]}    REG_SZ    {value}\r\n".encode()
+            return None
+
+        with mock.patch.dict(managed["configure_webview2"].__globals__,
+                             {"run_wine": run_wine}):
+            managed["configure_webview2"](
+                Path("/private/generation"), {}, "webview2", ("Example.exe",))
+        self.assertEqual(calls[0][0][:4],
+                         ("reg.exe", "add",
+                          r"HKLM\Software\Policies\Microsoft\Edge\WebView2\BrowserExecutableFolder",
+                          "/v"))
+        self.assertEqual([readback for _, readback in calls],
+                         [False, True, False, True])
+
+    def test_app_launch_can_require_the_same_fixed_runtime_contract(self):
+        self.assertEqual(
+            managed["app_launch_request"]([
+                "--app-id", "Example.Package!App", "--require-webview2-fixed",
+                "webview2", "Example.Package!App", "Example.exe",
+            ]),
+            ("Example.Package!App",
+             ("webview2", ("Example.Package!App", "Example.exe"))),
+        )
+
+    def test_app_launch_rejects_unbounded_runtime_options(self):
+        with self.assertRaises(ManagedError):
+            managed["app_launch_request"]([
+                "--app-id", "Example.Package!App", "--unknown", "value",
+            ])
+
+    def test_managed_actions_preserve_ordinary_windows_programs(self):
+        self.assertEqual(
+            managed["managed_action"](["winecfg.exe", "--fixture"]),
+            ("program", "", None),
+        )
+
+
 def route(active, rollback=None):
     return encode({"format": 1, "active": active, "rollback": rollback})
 
