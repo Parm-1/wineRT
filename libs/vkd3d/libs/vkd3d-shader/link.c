@@ -81,6 +81,8 @@ static int dxbc_link_remap_operand(struct vsir_operand *operand,
     {
         if (!operand->idx_count || operand->idx[0].rel_addr)
             return VKD3D_ERROR_INVALID_ARGUMENT;
+        if (operand->idx[0].offset > UINT_MAX - temp_offset)
+            return VKD3D_ERROR_INVALID_ARGUMENT;
         operand->idx[0].offset += temp_offset;
         return VKD3D_OK;
     }
@@ -128,6 +130,8 @@ static int dxbc_link_remap_operand(struct vsir_operand *operand,
                 break;
             case VKD3D_SHADER_DXBC_LINK_REGISTER_TEMP:
                 operand->type = VSIR_REGISTER_TEMP;
+                if (operand->idx[0].offset > UINT_MAX - intermediate_temp_base)
+                    return VKD3D_ERROR_INVALID_ARGUMENT;
                 operand->idx[0].offset += intermediate_temp_base;
                 break;
             default:
@@ -217,6 +221,9 @@ static int dxbc_link_replace_io_declarations(struct vsir_program *program,
         vkd3d_shader_instruction_make_nop(ins);
     }
 
+    if (link_info->input_signature.element_count
+            > UINT_MAX - link_info->output_signature.element_count)
+        return VKD3D_ERROR_INVALID_ARGUMENT;
     count = link_info->input_signature.element_count + link_info->output_signature.element_count;
     if (!shader_instruction_array_insert_at(instructions, insertion_idx, count))
         return VKD3D_ERROR_OUT_OF_MEMORY;
@@ -450,6 +457,8 @@ static int dxbc_link_merge_programs(struct vsir_program *programs,
     program->shader_version.type = VKD3D_SHADER_TYPE_PIXEL;
     program->shader_version.major = link_info->major_version;
     program->shader_version.minor = link_info->minor_version;
+    if (total_internal_temps > UINT_MAX - intermediate_temp_count)
+        return VKD3D_ERROR_INVALID_ARGUMENT;
     program->temp_count = total_internal_temps + intermediate_temp_count;
 
     vsir_descriptor_info_cleanup(&program->descriptors);
@@ -501,6 +510,11 @@ static int dxbc_link_compile_functions(const struct vkd3d_shader_compile_info *c
                 message_context, &programs[i])) < 0)
             goto done;
         ++parsed_count;
+        if (programs[i].temp_count > UINT_MAX - total_internal_temps)
+        {
+            ret = VKD3D_ERROR_INVALID_ARGUMENT;
+            goto done;
+        }
         total_internal_temps += programs[i].temp_count;
     }
 
