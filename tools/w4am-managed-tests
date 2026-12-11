@@ -18,6 +18,29 @@ encode = managed["encode"]
 sha256 = managed["sha256"]
 
 
+class ManagedCompatibilityEnvironment(unittest.TestCase):
+    def test_compatibility_profile_is_opt_in(self):
+        environment = managed["desktop_environment"]
+        with mock.patch.dict(environment.__globals__["os"].environ, {}, clear=True):
+            self.assertEqual(environment(), {})
+        with mock.patch.dict(environment.__globals__["os"].environ, {
+                managed["COMPATIBILITY_ENV"]: "12"}, clear=True):
+            self.assertEqual(environment(), {managed["COMPATIBILITY_ENV"]: "12"})
+
+    def test_compatibility_profile_enters_every_wine_environment_explicitly(self):
+        environment = managed["wine_env"](managed["Path"]("/private/generation"), {}, "12")
+        self.assertEqual(environment[managed["COMPATIBILITY_ENV"]], "12")
+        self.assertNotIn(managed["COMPATIBILITY_ENV"],
+                         managed["wine_env"](managed["Path"]("/private/generation"), {}))
+
+    def test_service_rejects_an_invalid_compatibility_profile_before_state_access(self):
+        with mock.patch.dict(managed["service"].__globals__, {
+                "verify_controller": mock.Mock(return_value=None)}):
+            with self.assertRaisesRegex(ManagedError, "Invalid managed launch request"):
+                managed["service"](managed["Path"]("/private/data"),
+                                   {managed["COMPATIBILITY_ENV"]: "11"}, [])
+
+
 def route(active, rollback=None):
     return encode({"format": 1, "active": active, "rollback": rollback})
 
