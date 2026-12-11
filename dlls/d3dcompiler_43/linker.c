@@ -250,7 +250,7 @@ static HRESULT parse_library_signature(struct module_function *function,
     const size_t parameter_size = 12 * sizeof(uint32_t);
     const unsigned char *data = code->code;
     uint32_t count, header_size;
-    unsigned int i;
+    unsigned int i, j;
 
     if (!range_valid(0, 2, sizeof(uint32_t), code->size))
         return E_INVALIDARG;
@@ -306,21 +306,30 @@ static HRESULT parse_library_signature(struct module_function *function,
             return E_INVALIDARG;
         if (parameter->flags == D3D_PF_IN)
         {
-            if (parameter->first_in_register == UINT_MAX || parameter->first_in_component >= 4
-                    || parameter->columns > 4 - parameter->first_in_component)
+            if (parameter->first_in_register == UINT_MAX || parameter->first_in_component)
                 return E_INVALIDARG;
             ++function->input_count;
         }
         else
         {
-            if (parameter->first_out_register == UINT_MAX || parameter->first_out_component >= 4
-                    || parameter->columns > 4 - parameter->first_out_component)
+            if (parameter->first_out_register == UINT_MAX || parameter->first_out_component)
                 return E_INVALIDARG;
             ++function->output_count;
         }
+        for (j = 0; j < i; ++j)
+        {
+            const struct module_parameter *other = &function->parameters[j];
+
+            if (parameter->flags == D3D_PF_IN && other->flags == D3D_PF_IN
+                    && parameter->first_in_register == other->first_in_register)
+                return E_INVALIDARG;
+            if (parameter->flags == D3D_PF_OUT && other->flags == D3D_PF_OUT
+                    && parameter->first_out_register == other->first_out_register)
+                return E_INVALIDARG;
+        }
     }
 
-    return S_OK;
+    return function->output_count == 1 ? S_OK : E_INVALIDARG;
 }
 
 static void mark_resource_bindings(struct d3d11_module *module,
@@ -493,11 +502,11 @@ static HRESULT bind_identity_range(struct d3d11_module_instance *instance, const
 {
     unsigned int i;
 
-    if (!count || srcslot >= MAX_SHADER_BINDINGS || dstslot >= MAX_SHADER_BINDINGS
-            || count > MAX_SHADER_BINDINGS - srcslot || count > MAX_SHADER_BINDINGS - dstslot)
-        return E_INVALIDARG;
     if (instance->kind != MODULE_INSTANCE_LIBRARY)
         return E_INVALIDARG;
+    if (!count || srcslot >= MAX_SHADER_BINDINGS || dstslot >= MAX_SHADER_BINDINGS
+            || count > MAX_SHADER_BINDINGS - srcslot || count > MAX_SHADER_BINDINGS - dstslot)
+        return E_FAIL;
     for (i = 0; i < count; ++i)
         if (!available[srcslot + i])
             return S_FALSE;
@@ -517,6 +526,8 @@ static HRESULT WINAPI d3d11_module_instance_BindConstantBuffer(ID3D11ModuleInsta
     struct d3d11_module *module;
 
     TRACE("iface %p, srcslot %u, dstslot %u, dstoffset %u.\n", iface, srcslot, dstslot, dstoffset);
+    if (dstoffset & 15)
+        return E_FAIL;
     if (dstoffset)
         return E_NOTIMPL;
     if (instance->kind != MODULE_INSTANCE_LIBRARY)
@@ -930,6 +941,7 @@ static HRESULT WINAPI d3d11_function_linking_graph_CreateModuleInstance(
 {
     struct d3d11_function_linking_graph *graph = impl_from_ID3D11FunctionLinkingGraph(iface);
     unsigned int i, j;
+    HRESULT hr;
 
     if (error)
         *error = NULL;
@@ -946,8 +958,10 @@ static HRESULT WINAPI d3d11_function_linking_graph_CreateModuleInstance(
         if (!graph->calls[i].output_used)
             return E_FAIL;
     }
+    if (FAILED(hr = create_module_instance(MODULE_INSTANCE_GRAPH, graph, NULL, instance)))
+        return hr;
     graph->finalized = true;
-    return create_module_instance(MODULE_INSTANCE_GRAPH, graph, NULL, instance);
+    return S_OK;
 }
 
 static HRESULT WINAPI d3d11_function_linking_graph_SetInputSignature(ID3D11FunctionLinkingGraph *iface,
@@ -1180,7 +1194,8 @@ static HRESULT WINAPI d3d11_function_linking_graph_PassValue(ID3D11FunctionLinki
         call = &graph->calls[src->index];
         if (src_parameter_index != RETURN_PARAMETER_INDEX || dst_parameter_index < 0
                 || (unsigned int)dst_parameter_index >= graph->output_count
-                || call->output_destination >= 0)
+                || call->output_destination >= 0
+                || graph->outputs[dst_parameter_index].used_mask)
             return E_INVALIDARG;
         src_parameter = function_return_parameter(
                 &call->module->functions[call->function_index]);
@@ -1477,6 +1492,16 @@ struct multicall_function_maps
     enum vkd3d_shader_dxbc_link_register_type *output_types;
 };
 
+static unsigned int multicall_output_copy_count(const struct d3d11_function_linking_graph *graph)
+{
+    unsigned int count = 0, i;
+
+    for (i = 0; i < graph->call_count; ++i)
+        if (graph->calls[i].output_destination >= 0 && graph->calls[i].output_temporary >= 0)
+            ++count;
+    return count;
+}
+
 static void multicall_function_maps_cleanup(struct multicall_function_maps *maps)
 {
     free(maps->output_types);
@@ -1539,20 +1564,18 @@ static HRESULT build_multicall_function(const struct d3d11_function_linking_grap
         }
     }
 
-    if (call->output_destination >= 0 && call->output_temporary >= 0)
-        return E_NOTIMPL;
-    if (call->output_destination >= 0)
+    if (call->output_temporary >= 0)
+    {
+        maps->outputs[return_parameter->first_out_register] = call->output_temporary;
+        maps->output_types[return_parameter->first_out_register] =
+                VKD3D_SHADER_DXBC_LINK_REGISTER_TEMP;
+    }
+    else if (call->output_destination >= 0)
     {
         maps->outputs[return_parameter->first_out_register] =
                 graph->outputs[call->output_destination].register_index;
         maps->output_types[return_parameter->first_out_register] =
                 VKD3D_SHADER_DXBC_LINK_REGISTER_OUTPUT;
-    }
-    else if (call->output_temporary >= 0)
-    {
-        maps->outputs[return_parameter->first_out_register] = call->output_temporary;
-        maps->output_types[return_parameter->first_out_register] =
-                VKD3D_SHADER_DXBC_LINK_REGISTER_TEMP;
     }
     else
     {
@@ -1575,12 +1598,13 @@ static HRESULT link_multicall_graph(struct d3d11_linker *linker,
         ID3DBlob **shader, ID3DBlob **error)
 {
     struct vkd3d_shader_dxbc_link_function *functions = NULL;
+    struct vkd3d_shader_dxbc_link_output_copy *output_copies = NULL;
     struct multicall_function_maps *maps = NULL;
     struct vkd3d_shader_dxbc_link_info link_info = {0};
     struct vkd3d_shader_code output = {0};
     unsigned int *input_modes = NULL;
     enum vkd3d_shader_dxbc_link_stage stage;
-    unsigned int major, minor, i;
+    unsigned int major, minor, output_copy_count, output_copy_index = 0, i;
     char *messages = NULL;
     HRESULT hr = E_FAIL;
     int ret;
@@ -1589,6 +1613,12 @@ static HRESULT link_multicall_graph(struct d3d11_linker *linker,
         return hr;
     if (!(functions = calloc(graph->call_count, sizeof(*functions)))
             || !(maps = calloc(graph->call_count, sizeof(*maps))))
+    {
+        hr = E_OUTOFMEMORY;
+        goto done;
+    }
+    output_copy_count = multicall_output_copy_count(graph);
+    if (output_copy_count && !(output_copies = calloc(output_copy_count, sizeof(*output_copies))))
     {
         hr = E_OUTOFMEMORY;
         goto done;
@@ -1602,6 +1632,15 @@ static HRESULT link_multicall_graph(struct d3d11_linker *linker,
         }
         if (FAILED(hr = build_multicall_function(graph, i, &functions[i], &maps[i])))
             goto done;
+        if (graph->calls[i].output_destination >= 0 && graph->calls[i].output_temporary >= 0)
+        {
+            output_copies[output_copy_index].temporary_register = graph->calls[i].output_temporary;
+            output_copies[output_copy_index].output_register =
+                    graph->outputs[graph->calls[i].output_destination].register_index;
+            output_copies[output_copy_index].write_mask =
+                    graph->outputs[graph->calls[i].output_destination].mask;
+            ++output_copy_index;
+        }
     }
     if (FAILED(hr = build_link_signature(graph->inputs, graph->input_count,
             &link_info.input_signature, &input_modes))
@@ -1616,6 +1655,8 @@ static HRESULT link_multicall_graph(struct d3d11_linker *linker,
     link_info.input_interpolation_modes = input_modes;
     link_info.functions = functions;
     link_info.function_count = graph->call_count;
+    link_info.output_copies = output_copies;
+    link_info.output_copy_count = output_copy_count;
 
     ret = vkd3d_shader_link_d3d11(&link_info, &output, &messages);
     if (ret < 0)
@@ -1645,6 +1686,7 @@ done:
         for (i = 0; i < graph->call_count; ++i)
             multicall_function_maps_cleanup(&maps[i]);
     free(maps);
+    free(output_copies);
     free(functions);
     return hr;
 }

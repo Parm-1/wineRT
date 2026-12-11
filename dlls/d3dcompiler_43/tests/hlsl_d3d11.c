@@ -1283,6 +1283,13 @@ static void test_function_linking_contracts(void)
         {"opacity2", "TEXCOORD1", D3D_SVT_FLOAT, D3D_SVC_SCALAR, 1, 1,
                 D3D_INTERPOLATION_LINEAR, D3D_PF_IN, 0, 0, 0, 0},
     };
+    static const D3D11_PARAMETER_DESC multicall_output_parameters[] =
+    {
+        {"first", "SV_TARGET0", D3D_SVT_FLOAT, D3D_SVC_VECTOR, 1, 4,
+                D3D_INTERPOLATION_UNDEFINED, D3D_PF_OUT, 0, 0, 0, 0},
+        {"second", "SV_TARGET1", D3D_SVT_FLOAT, D3D_SVC_VECTOR, 1, 4,
+                D3D_INTERPOLATION_UNDEFINED, D3D_PF_OUT, 0, 0, 0, 0},
+    };
     ID3D11LinkingNode *input_node = NULL, *call_node = (void *)0xdeadbeef;
     ID3D11LinkingNode *second_call_node = NULL, *output_node = NULL;
     ID3D11FunctionLinkingGraph *graph;
@@ -1412,10 +1419,14 @@ static void test_function_linking_contracts(void)
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
     hr = graph->lpVtbl->PassValue(graph, input_node, 2, second_call_node, 1);
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
-    hr = graph->lpVtbl->SetOutputSignature(graph, output_parameters,
-            ARRAY_SIZE(output_parameters), &output_node);
+    hr = graph->lpVtbl->SetOutputSignature(graph, multicall_output_parameters,
+            ARRAY_SIZE(multicall_output_parameters), &output_node);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = graph->lpVtbl->PassValue(graph, call_node, -1, output_node, 0);
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
     hr = graph->lpVtbl->PassValue(graph, second_call_node, -1, output_node, 0);
+    ok(hr == E_INVALIDARG, "Got unexpected hr %#lx.\n", hr);
+    hr = graph->lpVtbl->PassValue(graph, second_call_node, -1, output_node, 1);
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
     error = NULL;
     graph_instance = NULL;

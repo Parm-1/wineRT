@@ -344,6 +344,42 @@ static int dxbc_link_add_temp_declaration(struct vsir_program *program, unsigned
     return VKD3D_OK;
 }
 
+static int dxbc_link_add_output_copies(struct vsir_program *program,
+        const struct vkd3d_shader_dxbc_link_info *link_info, unsigned int intermediate_temp_base,
+        unsigned int intermediate_temp_count)
+{
+    struct vkd3d_shader_location location = {0};
+    struct vkd3d_shader_instruction *ins;
+    unsigned int i;
+
+    if (link_info->output_copy_count && !link_info->output_copies)
+        return VKD3D_ERROR_INVALID_ARGUMENT;
+    if (program->instructions.count)
+        location = program->instructions.elements[program->instructions.count - 1].location;
+
+    for (i = 0; i < link_info->output_copy_count; ++i)
+    {
+        const struct vkd3d_shader_dxbc_link_output_copy *copy = &link_info->output_copies[i];
+
+        if (copy->temporary_register >= intermediate_temp_count
+                || !copy->write_mask || copy->write_mask & ~VKD3DSP_WRITEMASK_ALL
+                || copy->temporary_register > UINT_MAX - intermediate_temp_base)
+            return VKD3D_ERROR_INVALID_ARGUMENT;
+        if (!(ins = vsir_program_append(program))
+                || !vsir_instruction_init_with_params(program, ins, &location, VSIR_OP_MOV, 1, 1))
+            return VKD3D_ERROR_OUT_OF_MEMORY;
+        vsir_dst_operand_init(&ins->dst[0], VSIR_REGISTER_OUTPUT, VSIR_DATA_F32, 1);
+        ins->dst[0].reg.dimension = VSIR_DIMENSION_VEC4;
+        ins->dst[0].reg.idx[0].offset = copy->output_register;
+        ins->dst[0].write_mask = copy->write_mask;
+        vsir_src_operand_init(&ins->src[0], VSIR_REGISTER_TEMP, VSIR_DATA_F32, 1);
+        ins->src[0].reg.dimension = VSIR_DIMENSION_VEC4;
+        ins->src[0].reg.idx[0].offset = intermediate_temp_base + copy->temporary_register;
+        ins->src[0].swizzle = VKD3D_SHADER_NO_SWIZZLE;
+    }
+    return VKD3D_OK;
+}
+
 static int dxbc_link_transform_function(struct vsir_program *program,
         const struct vkd3d_shader_dxbc_link_info *link_info,
         const struct vkd3d_shader_dxbc_link_function *function,
@@ -385,10 +421,12 @@ static int dxbc_link_transform_function(struct vsir_program *program,
     return VKD3D_OK;
 }
 
-static unsigned int dxbc_link_intermediate_temp_count(
-        const struct vkd3d_shader_dxbc_link_info *link_info)
+static int dxbc_link_intermediate_temp_count(
+        const struct vkd3d_shader_dxbc_link_info *link_info, unsigned int *count)
 {
-    unsigned int count = 0, i, j;
+    unsigned int register_index, i, j;
+
+    *count = 0;
 
     for (i = 0; i < link_info->function_count; ++i)
     {
@@ -398,14 +436,24 @@ static unsigned int dxbc_link_intermediate_temp_count(
                 && j < function->input_register_map_count; ++j)
             if (function->input_register_types[j] == VKD3D_SHADER_DXBC_LINK_REGISTER_TEMP
                     && function->input_register_map[j] != VKD3D_SHADER_DXBC_LINK_UNUSED_REGISTER)
-                count = max(count, function->input_register_map[j] + 1);
+            {
+                register_index = function->input_register_map[j];
+                if (register_index == UINT_MAX)
+                    return VKD3D_ERROR_INVALID_ARGUMENT;
+                *count = max(*count, register_index + 1);
+            }
         for (j = 0; function->output_register_types
                 && j < function->output_register_map_count; ++j)
             if (function->output_register_types[j] == VKD3D_SHADER_DXBC_LINK_REGISTER_TEMP
                     && function->output_register_map[j] != VKD3D_SHADER_DXBC_LINK_UNUSED_REGISTER)
-                count = max(count, function->output_register_map[j] + 1);
+            {
+                register_index = function->output_register_map[j];
+                if (register_index == UINT_MAX)
+                    return VKD3D_ERROR_INVALID_ARGUMENT;
+                *count = max(*count, register_index + 1);
+            }
     }
-    return count;
+    return VKD3D_OK;
 }
 
 static int dxbc_link_merge_programs(struct vsir_program *programs,
@@ -479,6 +527,9 @@ static int dxbc_link_merge_programs(struct vsir_program *programs,
         return ret;
     if ((ret = dxbc_link_add_temp_declaration(program, program->temp_count)) < 0)
         return ret;
+    if ((ret = dxbc_link_add_output_copies(program, link_info, total_internal_temps,
+            intermediate_temp_count)) < 0)
+        return ret;
 
     return VKD3D_OK;
 }
@@ -522,7 +573,8 @@ static int dxbc_link_compile_functions(const struct vkd3d_shader_compile_info *c
         total_internal_temps += programs[i].temp_count;
     }
 
-    intermediate_temp_count = dxbc_link_intermediate_temp_count(link_info);
+    if ((ret = dxbc_link_intermediate_temp_count(link_info, &intermediate_temp_count)) < 0)
+        goto done;
     for (i = 0; i < link_info->function_count; ++i)
         if ((ret = dxbc_link_transform_function(&programs[i], link_info,
                 &link_info->functions[i], temp_offsets[i], total_internal_temps)) < 0)
