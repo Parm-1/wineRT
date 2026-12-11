@@ -85,6 +85,14 @@ class ManagedRouteBoundary(unittest.TestCase):
             ("11.22.r1796908755.gb29118b0f98b-1",
              "b29118b0f98b7a9c0779626cfd1014bde0f70392"))
 
+    def test_fontfallback_preview_is_admitted_without_legacy_waiver(self):
+        digest = "3c4c7797e899c807a595ca6f16f774f30b8ac2149f2a08009a5dbae01cd28f94"
+        self.assertEqual(
+            managed["PREDECESSOR_RELEASES"][digest],
+            ("11.22.r1796956561.g79b0b34f9c90-1",
+             "79b0b34f9c905c3bd2a4d82f5754612f552dbc7a"))
+        self.assertNotIn(digest, self.globals["LEGACY_ROUTE_SNAPSHOT_OPTIONAL"])
+
     def test_future_admission_does_not_imply_legacy_snapshot_waiver(self):
         _, predecessor, _, _ = self.generation(1)
         admitted, current, _, _ = self.generation(2)
