@@ -24,7 +24,6 @@ typedef __x_ABI_CWindows_CFoundation_CNumerics_CMatrix4x4 Mat4;
 BOOL dcomp_compositor_is_closed(ICompositor *);
 HRESULT dcomp_compositor_get_queue(ICompositor *, IDispatcherQueue **);
 HRESULT WINAPI DCompositionCreateDevice3(IUnknown *, REFIID, void **);
-HRESULT WINAPI dcomp_open_shared_resource(IDCompositionDesktopDevice *, HANDLE, REFGUID, void **);
 void dcomp_sprite_invalidate(ICompositor *);
 HRESULT dcomp_sprite_set_layout(IDCompositionVisual2 *, const D2D_MATRIX_3X2_F *,
         float, float, float, float, float, float, float, float);
@@ -555,8 +554,7 @@ static HRESULT WINAPI work_Invoke(IDispatcherQueueHandler *i)
     hr=target_render(t); if(FAILED(hr)) WARN("Sprite render failed %#lx.\n",hr); return hr;
 }
 static const IDispatcherQueueHandlerVtbl work_vtable={work_QueryInterface,work_AddRef,work_Release,work_Invoke};
-static HRESULT sprite_target_create(ICompositor *owner,HWND hwnd,BOOL topmost,HANDLE shared,
-        struct sprite_target **out)
+static HRESULT sprite_target_create(ICompositor *owner,HWND hwnd,BOOL topmost,struct sprite_target **out)
 {
     struct sprite_target *t; HRESULT hr; D3D_FEATURE_LEVEL level;
     if(!out) return E_POINTER; *out=NULL;
@@ -566,9 +564,7 @@ static HRESULT sprite_target_create(ICompositor *owner,HWND hwnd,BOOL topmost,HA
     hr=dcomp_compositor_get_queue(owner,&t->queue);
     if(SUCCEEDED(hr)) hr=D3D11CreateDevice(NULL,D3D_DRIVER_TYPE_HARDWARE,NULL,D3D11_CREATE_DEVICE_BGRA_SUPPORT,NULL,0,D3D11_SDK_VERSION,&t->d3d,&level,&t->context);
     if(SUCCEEDED(hr)) hr=DCompositionCreateDevice3((IUnknown *)t->d3d,&desktop_device_iid,(void **)&t->device);
-    if(SUCCEEDED(hr))
-        hr=shared?dcomp_open_shared_resource(t->device,shared,&IID_IDCompositionTarget,(void **)&t->target):
-                IDCompositionDesktopDevice_CreateTargetForHwnd(t->device,hwnd,topmost,&t->target);
+    if(SUCCEEDED(hr)) hr=IDCompositionDesktopDevice_CreateTargetForHwnd(t->device,hwnd,topmost,&t->target);
     if(SUCCEEDED(hr)) hr=IDCompositionDesktopDevice_CreateVisual(t->device,&t->visual);
     if(SUCCEEDED(hr)) hr=IDCompositionDesktopDevice_CreateSurface(t->device,1,1,DXGI_FORMAT_B8G8R8A8_UNORM,DXGI_ALPHA_MODE_PREMULTIPLIED,&t->surface);
     if(FAILED(hr)) { target_release(t); return hr; }
@@ -580,87 +576,7 @@ HRESULT dcomp_sprite_target_create(ICompositor *owner,HWND hwnd,BOOL topmost,IIn
     struct sprite_target *t; HRESULT hr;
     if(!out) return E_POINTER; *out=NULL;
     if(!IsWindow(hwnd)) return E_INVALIDARG;
-    hr=sprite_target_create(owner,hwnd,topmost,NULL,&t);
+    hr=sprite_target_create(owner,hwnd,topmost,&t);
     if(SUCCEEDED(hr)) *out=(IInspectable *)&t->iface;
     return hr;
-}
-
-struct shared_target;
-struct shared_target_vtbl
-{
-    HRESULT (WINAPI *QueryInterface)(struct shared_target *,REFIID,void **);
-    ULONG (WINAPI *AddRef)(struct shared_target *);
-    ULONG (WINAPI *Release)(struct shared_target *);
-    HRESULT (WINAPI *GetRoot)(struct shared_target *,IUnknown **);
-    HRESULT (WINAPI *SetRoot)(struct shared_target *,IUnknown *);
-};
-struct shared_target
-{
-    const struct shared_target_vtbl *lpVtbl;
-    LONG refs;
-    struct sprite_target *state;
-};
-static const IID shared_target_iid={0xa1bea8ba,0xd726,0x4663,{0x81,0x29,0x6b,0x5e,0x79,0x27,0xff,0xa6}};
-static ULONG WINAPI shared_target_AddRef(struct shared_target *s)
-{ return InterlockedIncrement(&s->refs); }
-static HRESULT WINAPI shared_target_QueryInterface(struct shared_target *s,REFIID iid,void **out)
-{
-    if(!out) return E_POINTER; *out=NULL;
-    if(!IsEqualGUID(iid,&IID_IUnknown)&&!IsEqualGUID(iid,&shared_target_iid)) return E_NOINTERFACE;
-    *out=s; shared_target_AddRef(s); return S_OK;
-}
-static ULONG WINAPI shared_target_Release(struct shared_target *s)
-{
-    ULONG refs=InterlockedDecrement(&s->refs);
-    if(!refs)
-    {
-        struct sprite_target *t=s->state;
-        struct sprite *root;
-        HRESULT hr;
-        /* The public endpoint ends now; queued work owns only inert render state. */
-        AcquireSRWLockExclusive(&t->render_lock);
-        AcquireSRWLockExclusive(&graph_lock);
-        t->closed=TRUE; root=t->root; t->root=NULL;
-        ReleaseSRWLockExclusive(&graph_lock);
-        hr=IDCompositionTarget_SetRoot(t->target,NULL);
-        if(SUCCEEDED(hr)) hr=IDCompositionDesktopDevice_Commit(t->device);
-        if(FAILED(hr)) WARN("Shared target detach failed %#lx.\n",hr);
-        IDCompositionTarget_Release(t->target); t->target=NULL;
-        ReleaseSRWLockExclusive(&t->render_lock);
-        if(root) sprite_release(root);
-        target_release(t);
-        free(s);
-    }
-    return refs;
-}
-static HRESULT WINAPI shared_target_GetRoot(struct shared_target *s,IUnknown **out)
-{ return target_get_Root(&s->state->iface,(IVisual **)out); }
-static HRESULT WINAPI shared_target_SetRoot(struct shared_target *s,IUnknown *value)
-{
-    IVisual *visual=NULL; HRESULT hr;
-    if(value)
-    {
-        hr=IUnknown_QueryInterface(value,&IID_IVisual,(void **)&visual);
-        TRACE("shared target %p state %p root %p visual %p query hr %#lx.\n",
-                s, s->state, value, visual, hr);
-        if(FAILED(hr)) return hr;
-    }
-    hr=target_put_Root(&s->state->iface,visual);
-    TRACE("shared target %p state %p root %p put hr %#lx.\n", s, s->state, value, hr);
-    if(visual) IVisual_Release(visual);
-    return hr;
-}
-static const struct shared_target_vtbl shared_target_vtable={shared_target_QueryInterface,shared_target_AddRef,
-    shared_target_Release,shared_target_GetRoot,shared_target_SetRoot};
-HRESULT dcomp_sprite_shared_target_create(ICompositor *owner,HANDLE handle,IUnknown **out)
-{
-    struct shared_target *s; HRESULT hr;
-    if(!out) return E_POINTER; *out=NULL;
-    if(!handle) return E_HANDLE;
-    if(dcomp_compositor_is_closed(owner)) return RO_E_CLOSED;
-    if(!(s=calloc(1,sizeof(*s)))) return E_OUTOFMEMORY;
-    hr=sprite_target_create(owner,NULL,FALSE,handle,&s->state);
-    if(FAILED(hr)) { free(s); return hr; }
-    s->lpVtbl=&shared_target_vtable; s->refs=1;
-    *out=(IUnknown *)s; return S_OK;
 }
