@@ -84,10 +84,6 @@ struct d3d11_module_instance
         struct d3d11_module *module;
         struct d3d11_function_linking_graph *graph;
     } u;
-    UINT cbuffer_bindings[MAX_SHADER_BINDINGS];
-    UINT resource_bindings[MAX_SHADER_BINDINGS];
-    UINT sampler_bindings[MAX_SHADER_BINDINGS];
-    UINT uav_bindings[MAX_SHADER_BINDINGS];
 };
 
 enum linking_node_type
@@ -294,10 +290,27 @@ static HRESULT parse_library_signature(struct module_function *function,
         parameter->first_out_register = read_link_u32(record + 40);
         parameter->first_out_component = read_link_u32(record + 44);
 
-        if (parameter->flags & D3D_PF_IN)
+        if (parameter->type != D3D_SVT_FLOAT || parameter->rows != 1
+                || !parameter->columns || parameter->columns > 4
+                || (parameter->class != D3D_SVC_SCALAR && parameter->class != D3D_SVC_VECTOR)
+                || (parameter->class == D3D_SVC_SCALAR && parameter->columns != 1)
+                || parameter->interpolation > D3D_INTERPOLATION_LINEAR_NOPERSPECTIVE_SAMPLE
+                || (parameter->flags != D3D_PF_IN && parameter->flags != D3D_PF_OUT))
+            return E_INVALIDARG;
+        if (parameter->flags == D3D_PF_IN)
+        {
+            if (parameter->first_in_register == UINT_MAX || parameter->first_in_component >= 4
+                    || parameter->columns > 4 - parameter->first_in_component)
+                return E_INVALIDARG;
             ++function->input_count;
-        if (parameter->flags & D3D_PF_OUT)
+        }
+        else
+        {
+            if (parameter->first_out_register == UINT_MAX || parameter->first_out_component >= 4
+                    || parameter->columns > 4 - parameter->first_out_component)
+                return E_INVALIDARG;
             ++function->output_count;
+        }
     }
 
     return S_OK;
@@ -323,7 +336,10 @@ static void mark_resource_bindings(struct d3d11_module *module,
         uint32_t bind_point = read_link_u32(record + 20);
         uint32_t bind_count = read_link_u32(record + 24);
 
-        for (j = 0; j < bind_count && bind_point + j < MAX_SHADER_BINDINGS; ++j)
+        if (bind_point >= MAX_SHADER_BINDINGS)
+            continue;
+        bind_count = min(bind_count, MAX_SHADER_BINDINGS - bind_point);
+        for (j = 0; j < bind_count; ++j)
         {
             switch (type)
             {
@@ -465,8 +481,8 @@ static HRESULT WINAPI d3d11_module_instance_QueryInterface(ID3D11ModuleInstance 
 static ULONG WINAPI d3d11_module_instance_AddRef(ID3D11ModuleInstance *iface);
 static ULONG WINAPI d3d11_module_instance_Release(ID3D11ModuleInstance *iface);
 
-static HRESULT bind_range(struct d3d11_module_instance *instance, const bool *available,
-        UINT *bindings, UINT srcslot, UINT dstslot, UINT count)
+static HRESULT bind_identity_range(struct d3d11_module_instance *instance, const bool *available,
+        UINT srcslot, UINT dstslot, UINT count)
 {
     unsigned int i;
 
@@ -478,8 +494,12 @@ static HRESULT bind_range(struct d3d11_module_instance *instance, const bool *av
     for (i = 0; i < count; ++i)
         if (!available[srcslot + i])
             return S_FALSE;
-    for (i = 0; i < count; ++i)
-        bindings[srcslot + i] = dstslot + i;
+
+    /* The linker does not yet remap descriptor declarations. An identity
+     * binding is a no-op; accepting any other mapping would report success
+     * without changing the linked shader. */
+    if (srcslot != dstslot)
+        return E_NOTIMPL;
     return S_OK;
 }
 
@@ -495,7 +515,7 @@ static HRESULT WINAPI d3d11_module_instance_BindConstantBuffer(ID3D11ModuleInsta
     if (instance->kind != MODULE_INSTANCE_LIBRARY)
         return E_INVALIDARG;
     module = instance->u.module;
-    return bind_range(instance, module->cbuffers, instance->cbuffer_bindings, srcslot, dstslot, 1);
+    return bind_identity_range(instance, module->cbuffers, srcslot, dstslot, 1);
 }
 
 static HRESULT WINAPI d3d11_module_instance_BindConstantBufferByName(ID3D11ModuleInstance *iface,
@@ -514,8 +534,7 @@ static HRESULT WINAPI d3d11_module_instance_BindResource(ID3D11ModuleInstance *i
     TRACE("iface %p, srcslot %u, dstslot %u, count %u.\n", iface, srcslot, dstslot, count);
     if (instance->kind != MODULE_INSTANCE_LIBRARY)
         return E_INVALIDARG;
-    return bind_range(instance, instance->u.module->resources, instance->resource_bindings,
-            srcslot, dstslot, count);
+    return bind_identity_range(instance, instance->u.module->resources, srcslot, dstslot, count);
 }
 
 static HRESULT WINAPI d3d11_module_instance_BindResourceByName(ID3D11ModuleInstance *iface,
@@ -534,8 +553,7 @@ static HRESULT WINAPI d3d11_module_instance_BindSampler(ID3D11ModuleInstance *if
     TRACE("iface %p, srcslot %u, dstslot %u, count %u.\n", iface, srcslot, dstslot, count);
     if (instance->kind != MODULE_INSTANCE_LIBRARY)
         return E_INVALIDARG;
-    return bind_range(instance, instance->u.module->samplers, instance->sampler_bindings,
-            srcslot, dstslot, count);
+    return bind_identity_range(instance, instance->u.module->samplers, srcslot, dstslot, count);
 }
 
 static HRESULT WINAPI d3d11_module_instance_BindSamplerByName(ID3D11ModuleInstance *iface,
@@ -554,8 +572,7 @@ static HRESULT WINAPI d3d11_module_instance_BindUnorderedAccessView(ID3D11Module
     TRACE("iface %p, srcslot %u, dstslot %u, count %u.\n", iface, srcslot, dstslot, count);
     if (instance->kind != MODULE_INSTANCE_LIBRARY)
         return E_INVALIDARG;
-    return bind_range(instance, instance->u.module->uavs, instance->uav_bindings,
-            srcslot, dstslot, count);
+    return bind_identity_range(instance, instance->u.module->uavs, srcslot, dstslot, count);
 }
 
 static HRESULT WINAPI d3d11_module_instance_BindUnorderedAccessViewByName(ID3D11ModuleInstance *iface,
@@ -569,13 +586,9 @@ static HRESULT WINAPI d3d11_module_instance_BindUnorderedAccessViewByName(ID3D11
 static HRESULT WINAPI d3d11_module_instance_BindResourceAsUnorderedAccessView(ID3D11ModuleInstance *iface,
         UINT srcslot, UINT dstslot, UINT count)
 {
-    struct d3d11_module_instance *instance = impl_from_ID3D11ModuleInstance(iface);
-
-    TRACE("iface %p, srcslot %u, dstslot %u, count %u.\n", iface, srcslot, dstslot, count);
-    if (instance->kind != MODULE_INSTANCE_LIBRARY)
-        return E_INVALIDARG;
-    return bind_range(instance, instance->u.module->resources, instance->uav_bindings,
-            srcslot, dstslot, count);
+    FIXME("iface %p, srcslot %u, dstslot %u, count %u not implemented.\n",
+            iface, srcslot, dstslot, count);
+    return E_NOTIMPL;
 }
 
 static HRESULT WINAPI d3d11_module_instance_BindResourceAsUnorderedAccessViewByName(
@@ -645,8 +658,6 @@ static HRESULT create_module_instance(enum module_instance_kind kind, void *pare
         const char *instance_namespace, ID3D11ModuleInstance **out)
 {
     struct d3d11_module_instance *instance;
-    unsigned int i;
-
     if (!out || (kind == MODULE_INSTANCE_LIBRARY && !instance_namespace))
         return E_INVALIDARG;
     *out = NULL;
@@ -660,13 +671,6 @@ static HRESULT create_module_instance(enum module_instance_kind kind, void *pare
     instance->ID3D11ModuleInstance_iface.lpVtbl = &d3d11_module_instance_vtbl;
     instance->refcount = 1;
     instance->kind = kind;
-    for (i = 0; i < MAX_SHADER_BINDINGS; ++i)
-    {
-        instance->cbuffer_bindings[i] = i;
-        instance->resource_bindings[i] = i;
-        instance->sampler_bindings[i] = i;
-        instance->uav_bindings[i] = i;
-    }
     if (kind == MODULE_INSTANCE_LIBRARY)
     {
         instance->u.module = parent;
@@ -838,7 +842,9 @@ static HRESULT copy_graph_parameters(const D3D11_PARAMETER_DESC *descs, UINT cou
         if (!src->Name || !src->SemanticName || src->Type != D3D_SVT_FLOAT
                 || (src->Class != D3D_SVC_SCALAR && src->Class != D3D_SVC_VECTOR)
                 || src->Rows != 1 || !src->Columns || src->Columns > 4
-                || !(src->Flags & required_flag))
+                || (src->Class == D3D_SVC_SCALAR && src->Columns != 1)
+                || src->InterpolationMode > D3D_INTERPOLATION_LINEAR_NOPERSPECTIVE_SAMPLE
+                || src->Flags != required_flag)
             goto invalid;
         if (!(dst->name = strdup(src->Name)) || !(dst->semantic_name = strdup(src->SemanticName)))
             goto oom;
@@ -920,7 +926,10 @@ static HRESULT WINAPI d3d11_function_linking_graph_CreateModuleInstance(
 
     if (error)
         *error = NULL;
-    if (!instance || graph->finalized || !graph->inputs || !graph->outputs || !graph->call_count)
+    if (!instance)
+        return E_INVALIDARG;
+    *instance = NULL;
+    if (graph->finalized || !graph->inputs || !graph->outputs || !graph->call_count)
         return E_INVALIDARG;
     for (i = 0; i < graph->call_count; ++i)
     {
@@ -952,6 +961,9 @@ static HRESULT WINAPI d3d11_function_linking_graph_SetInputSignature(ID3D11Funct
                 parameter_desc[i].Flags, parameter_desc[i].FirstInRegister,
                 parameter_desc[i].FirstInComponent, parameter_desc[i].FirstOutRegister,
                 parameter_desc[i].FirstOutComponent);
+    if (!input_node)
+        return E_INVALIDARG;
+    *input_node = NULL;
     if (graph->finalized || graph->inputs)
         return E_INVALIDARG;
     if (FAILED(hr = copy_graph_parameters(parameter_desc, parameter_count, D3D_PF_IN, &graph->inputs)))
@@ -985,6 +997,9 @@ static HRESULT WINAPI d3d11_function_linking_graph_SetOutputSignature(ID3D11Func
                 parameter_desc[i].Flags, parameter_desc[i].FirstInRegister,
                 parameter_desc[i].FirstInComponent, parameter_desc[i].FirstOutRegister,
                 parameter_desc[i].FirstOutComponent);
+    if (!output_node)
+        return E_INVALIDARG;
+    *output_node = NULL;
     if (graph->finalized || graph->outputs)
         return E_INVALIDARG;
     if (FAILED(hr = copy_graph_parameters(parameter_desc, parameter_count, D3D_PF_OUT, &graph->outputs)))
@@ -1020,7 +1035,10 @@ static HRESULT WINAPI d3d11_function_linking_graph_CallFunction(ID3D11FunctionLi
     unsigned int i;
     HRESULT hr;
 
-    if (graph->finalized || !namespace || namespace[0] || !module_iface || !function_name || !call_node
+    if (!call_node)
+        return E_INVALIDARG;
+    *call_node = NULL;
+    if (graph->finalized || (namespace && namespace[0]) || !module_iface || !function_name
             || module_iface->lpVtbl != &d3d11_module_vtbl)
         return E_INVALIDARG;
     module = impl_from_ID3D11Module(module_iface);
@@ -1041,7 +1059,8 @@ static HRESULT WINAPI d3d11_function_linking_graph_CallFunction(ID3D11FunctionLi
                 p->rows, p->columns, p->interpolation, p->flags, p->first_in_register,
                 p->first_in_component, p->first_out_register, p->first_out_component);
     }
-    if (!(calls = realloc(graph->calls, (graph->call_count + 1) * sizeof(*calls))))
+    if (graph->call_count == UINT_MAX
+            || !(calls = realloc(graph->calls, (graph->call_count + 1) * sizeof(*calls))))
         return E_OUTOFMEMORY;
     graph->calls = calls;
     call = &graph->calls[graph->call_count];
@@ -1074,6 +1093,16 @@ static bool module_parameters_compatible(const struct module_parameter *src,
             && src->rows == dst->rows && src->columns == dst->columns;
 }
 
+static bool graph_module_parameters_compatible(const struct graph_parameter *graph_parameter,
+        const struct module_parameter *module_parameter)
+{
+    return graph_parameter && module_parameter
+            && graph_parameter->type == module_parameter->type
+            && graph_parameter->class == module_parameter->class
+            && graph_parameter->rows == module_parameter->rows
+            && graph_parameter->columns == module_parameter->columns;
+}
+
 static HRESULT WINAPI d3d11_function_linking_graph_PassValue(ID3D11FunctionLinkingGraph *iface,
         ID3D11LinkingNode *src_iface, INT src_parameter_index, ID3D11LinkingNode *dst_iface,
         INT dst_parameter_index)
@@ -1096,12 +1125,18 @@ static HRESULT WINAPI d3d11_function_linking_graph_PassValue(ID3D11FunctionLinki
 
     if (src->type == LINKING_NODE_INPUT && dst->type == LINKING_NODE_CALL)
     {
+        const struct module_parameter *dst_parameter;
+
         call = &graph->calls[dst->index];
         if (src_parameter_index < 0 || (unsigned int)src_parameter_index >= graph->input_count
                 || dst_parameter_index < 0 || (unsigned int)dst_parameter_index >= call->input_count)
             return E_INVALIDARG;
         if (call->input_sources[dst_parameter_index] != GRAPH_SOURCE_UNBOUND)
             return E_FAIL;
+        dst_parameter = function_input_parameter(
+                &call->module->functions[call->function_index], dst_parameter_index);
+        if (!graph_module_parameters_compatible(&graph->inputs[src_parameter_index], dst_parameter))
+            return E_INVALIDARG;
         call->input_sources[dst_parameter_index] = src_parameter_index;
         graph->inputs[src_parameter_index].used_mask = graph->inputs[src_parameter_index].mask;
         return S_OK;
@@ -1122,6 +1157,8 @@ static HRESULT WINAPI d3d11_function_linking_graph_PassValue(ID3D11FunctionLinki
                 &call->module->functions[call->function_index], dst_parameter_index);
         if (!module_parameters_compatible(src_parameter, dst_parameter))
             return E_INVALIDARG;
+        if (src_call->output_temporary < 0 && graph->intermediate_count == INT_MAX)
+            return E_OUTOFMEMORY;
         if (src_call->output_temporary < 0)
             src_call->output_temporary = graph->intermediate_count++;
         src_call->output_used = true;
@@ -1130,10 +1167,16 @@ static HRESULT WINAPI d3d11_function_linking_graph_PassValue(ID3D11FunctionLinki
     }
     if (src->type == LINKING_NODE_CALL && dst->type == LINKING_NODE_OUTPUT)
     {
+        const struct module_parameter *src_parameter;
+
         call = &graph->calls[src->index];
         if (src_parameter_index != RETURN_PARAMETER_INDEX || dst_parameter_index < 0
                 || (unsigned int)dst_parameter_index >= graph->output_count
                 || call->output_destination >= 0)
+            return E_INVALIDARG;
+        src_parameter = function_return_parameter(
+                &call->module->functions[call->function_index]);
+        if (!graph_module_parameters_compatible(&graph->outputs[dst_parameter_index], src_parameter))
             return E_INVALIDARG;
         call->output_destination = dst_parameter_index;
         call->output_used = true;
@@ -1208,6 +1251,8 @@ static HRESULT WINAPI d3d11_function_linking_graph_GenerateHlsl(ID3D11FunctionLi
         UINT flags, ID3DBlob **buffer)
 {
     FIXME("iface %p, flags %#x, buffer %p not implemented.\n", iface, flags, buffer);
+    if (buffer)
+        *buffer = NULL;
     return E_NOTIMPL;
 }
 
