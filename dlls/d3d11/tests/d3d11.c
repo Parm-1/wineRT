@@ -28,6 +28,7 @@
 #include "initguid.h"
 #include "d3d11_4.h"
 #include "d3dcompiler.h"
+#include "tlhelp32.h"
 #include "dxva.h"
 #include "winternl.h"
 #include "wine/wined3d.h"
@@ -2104,6 +2105,195 @@ static void test_create_device_child(void)
 
     ID3D11Device_Release(device);
     DestroyWindow(hwnd);
+}
+
+static IDXGISwapChain *shutdown_swapchain;
+static ID3D11Device *shutdown_device;
+
+static BOOL process_has_wined3d_cs_thread(void)
+{
+    HRESULT (WINAPI *get_thread_description)(HANDLE, WCHAR **);
+    HANDLE snapshot, thread;
+    THREADENTRY32 entry = {sizeof(entry)};
+    WCHAR *description;
+    BOOL found = FALSE;
+
+    get_thread_description = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "GetThreadDescription");
+    if (!get_thread_description)
+        return FALSE;
+
+    snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snapshot == INVALID_HANDLE_VALUE)
+        return FALSE;
+
+    if (Thread32First(snapshot, &entry))
+    {
+        do
+        {
+            if (entry.th32OwnerProcessID != GetCurrentProcessId())
+                continue;
+            if (!(thread = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, entry.th32ThreadID)))
+                continue;
+            if (SUCCEEDED(get_thread_description(thread, &description)))
+            {
+                found = !wcscmp(description, L"wined3d_cs");
+                LocalFree(description);
+            }
+            CloseHandle(thread);
+        } while (!found && Thread32Next(snapshot, &entry));
+    }
+
+    CloseHandle(snapshot);
+    return found;
+}
+
+static void WINAPI process_shutdown_release_callback(void *value)
+{
+    if (!RtlDllShutdownInProgress())
+        return;
+
+    IDXGISwapChain_Release(shutdown_swapchain);
+    ID3D11Device_Release(shutdown_device);
+    SetEvent(value);
+}
+
+static void test_process_shutdown_child(HANDLE event)
+{
+    DXGI_SWAP_CHAIN_DESC swapchain_desc = {0};
+    unsigned int i;
+    DWORD fls_index;
+    HWND window;
+    HRESULT hr;
+
+    window = CreateWindowA("static", "d3d11_shutdown_test", 0, 0, 0, 64, 64, NULL, NULL, NULL, NULL);
+    if (!window)
+        ExitProcess(77);
+
+    swapchain_desc.BufferDesc.Width = 64;
+    swapchain_desc.BufferDesc.Height = 64;
+    swapchain_desc.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    swapchain_desc.SampleDesc.Count = 1;
+    swapchain_desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    swapchain_desc.BufferCount = 1;
+    swapchain_desc.OutputWindow = window;
+    swapchain_desc.Windowed = TRUE;
+    swapchain_desc.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+
+    hr = D3D11CreateDeviceAndSwapChain(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, 0, NULL, 0,
+            D3D11_SDK_VERSION, &swapchain_desc, &shutdown_swapchain, &shutdown_device, NULL, NULL);
+    if (FAILED(hr))
+        ExitProcess(77);
+    for (i = 0; i < 100 && !process_has_wined3d_cs_thread(); ++i)
+        Sleep(10);
+    if (i == 100)
+        ExitProcess(78);
+
+    fls_index = FlsAlloc(process_shutdown_release_callback);
+    if (fls_index == FLS_OUT_OF_INDEXES || !FlsSetValue(fls_index, event))
+        ExitProcess(77);
+
+    ExitProcess(73);
+}
+
+static void test_process_shutdown(void)
+{
+    char **argv, cmd[MAX_PATH + 64], *config = NULL;
+    HANDLE handles[2], event;
+    PROCESS_INFORMATION info;
+    STARTUPINFOA startup;
+    DWORD config_len, exit_code, ret;
+    BOOL config_present, created;
+
+    event = CreateEventA(NULL, TRUE, FALSE, NULL);
+    ok(!!event, "Failed to create completion event, error %lu.\n", GetLastError());
+    if (!event)
+        return;
+
+    if (!SetHandleInformation(event, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT))
+    {
+        ok(0, "Failed to make event inheritable, error %lu.\n", GetLastError());
+        CloseHandle(event);
+        return;
+    }
+
+    winetest_get_mainargs(&argv);
+    sprintf(cmd, "\"%s\" d3d11 test_process_shutdown_child %Ix", argv[0], (ULONG_PTR)event);
+    memset(&startup, 0, sizeof(startup));
+    startup.cb = sizeof(startup);
+
+    SetLastError(ERROR_SUCCESS);
+    config_len = GetEnvironmentVariableA("WINE_D3D_CONFIG", NULL, 0);
+    config_present = config_len || GetLastError() != ERROR_ENVVAR_NOT_FOUND;
+    if (config_present)
+    {
+        config = malloc(config_len ? config_len : 1);
+        if (!config)
+        {
+            ok(0, "Failed to preserve WINE_D3D_CONFIG.\n");
+            CloseHandle(event);
+            return;
+        }
+        if (config_len && !GetEnvironmentVariableA("WINE_D3D_CONFIG", config, config_len))
+        {
+            ok(0, "Failed to preserve WINE_D3D_CONFIG, error %lu.\n", GetLastError());
+            free(config);
+            CloseHandle(event);
+            return;
+        }
+        if (!config_len)
+            *config = 0;
+    }
+    if (!SetEnvironmentVariableA("WINE_D3D_CONFIG", "csmt=0x1"))
+    {
+        ok(0, "Failed to set WINE_D3D_CONFIG, error %lu.\n", GetLastError());
+        free(config);
+        CloseHandle(event);
+        return;
+    }
+    created = CreateProcessA(NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &startup, &info);
+    ok(SetEnvironmentVariableA("WINE_D3D_CONFIG", config_present ? config : NULL),
+            "Failed to restore WINE_D3D_CONFIG, error %lu.\n", GetLastError());
+    free(config);
+
+    ok(created, "CreateProcess failed, error %lu.\n", GetLastError());
+    if (!created)
+    {
+        CloseHandle(event);
+        return;
+    }
+
+    handles[0] = event;
+    handles[1] = info.hProcess;
+    ret = WaitForMultipleObjects(ARRAY_SIZE(handles), handles, FALSE, 30000);
+    if (ret == WAIT_OBJECT_0 + 1)
+    {
+        GetExitCodeProcess(info.hProcess, &exit_code);
+        if (exit_code == 77)
+            win_skip("Failed to create a D3D11 device and swapchain in the child process.\n");
+        else if (exit_code == 78)
+            win_skip("Failed to create a multithreaded WineD3D command stream in the child process.\n");
+        else
+            ok(0, "Child exited before its shutdown release completed, exit code %lu.\n", exit_code);
+    }
+    else
+        ok(ret == WAIT_OBJECT_0, "Shutdown release wait returned %#lx, error %lu.\n", ret, GetLastError());
+
+    if (ret == WAIT_TIMEOUT)
+        TerminateProcess(info.hProcess, 1);
+    ret = WaitForSingleObject(info.hProcess, 30000);
+    ok(ret == WAIT_OBJECT_0, "Process wait returned %#lx, error %lu.\n", ret, GetLastError());
+    if (ret == WAIT_TIMEOUT)
+    {
+        TerminateProcess(info.hProcess, 1);
+        WaitForSingleObject(info.hProcess, 30000);
+    }
+    if (ret == WAIT_OBJECT_0 && GetExitCodeProcess(info.hProcess, &exit_code)
+            && exit_code != 77 && exit_code != 78)
+        ok(exit_code == 73, "Unexpected child exit code %lu.\n", exit_code);
+
+    CloseHandle(info.hThread);
+    CloseHandle(info.hProcess);
+    CloseHandle(event);
 }
 
 static void test_create_device(void)
@@ -37820,6 +38010,11 @@ START_TEST(d3d11)
         test_create_device_child();
         return;
     }
+    if (argc == 4 && !strcmp(argv[2], "test_process_shutdown_child"))
+    {
+        test_process_shutdown_child((HANDLE)(ULONG_PTR)_strtoui64(argv[3], NULL, 16));
+        return;
+    }
 
     if ((wined3d = GetModuleHandleA("wined3d.dll")))
     {
@@ -38020,6 +38215,8 @@ START_TEST(d3d11)
     queue_test(test_video_support);
 
     run_queued_tests();
+
+    test_process_shutdown();
 
     /* There should be no reason these tests can't be run in parallel with the
      * others, yet they randomly fail or crash when doing so.
