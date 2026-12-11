@@ -356,6 +356,15 @@ static HRESULT completed_boolean_create(BOOLEAN result, IAsyncOperation_boolean 
     return S_OK;
 }
 
+static void completed_boolean_set_result(IAsyncOperation_boolean *operation, BOOLEAN result)
+{
+    struct completed_boolean *impl = impl_from_async_operation(operation);
+
+    EnterCriticalSection(&impl->cs);
+    impl->result = result;
+    LeaveCriticalSection(&impl->cs);
+}
+
 struct launcher_statics
 {
     IActivationFactory IActivationFactory_iface;
@@ -522,14 +531,14 @@ static HRESULT WINAPI statics_LaunchUriAsync(ILauncherStatics *iface, IUriRuntim
     absolute = WindowsGetStringRawBuffer(value, &length);
     if (wcsnlen(absolute, length) != length)
         hr = E_INVALIDARG;
-    else
+    else if (SUCCEEDED(hr = completed_boolean_create(FALSE, operation)))
     {
         execute.fMask = SEE_MASK_FLAG_NO_UI;
         execute.lpVerb = L"open";
         execute.lpFile = absolute;
         execute.nShow = SW_SHOWNORMAL;
         launched = ShellExecuteExW(&execute);
-        hr = completed_boolean_create(launched, operation);
+        completed_boolean_set_result(*operation, launched);
     }
     WindowsDeleteString(value);
     return hr;
@@ -571,11 +580,13 @@ HRESULT WINAPI DllGetClassObject(REFCLSID clsid, REFIID iid, void **out)
 HRESULT WINAPI DllGetActivationFactory(HSTRING class_id, IActivationFactory **factory)
 {
     const WCHAR *name;
+    UINT32 length;
 
     if (!factory) return E_POINTER;
     *factory = NULL;
-    name = WindowsGetStringRawBuffer(class_id, NULL);
-    if (!name || wcscmp(name, RuntimeClass_Windows_System_Launcher))
+    name = WindowsGetStringRawBuffer(class_id, &length);
+    if (length != ARRAY_SIZE(RuntimeClass_Windows_System_Launcher) - 1
+            || wmemcmp(name, RuntimeClass_Windows_System_Launcher, length))
         return CLASS_E_CLASSNOTAVAILABLE;
     *factory = &launcher_statics.IActivationFactory_iface;
     IActivationFactory_AddRef(*factory);
