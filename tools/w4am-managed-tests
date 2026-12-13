@@ -188,6 +188,20 @@ class ManagedRouteBoundary(unittest.TestCase):
              "79b0b34f9c905c3bd2a4d82f5754612f552dbc7a"))
         self.assertNotIn(digest, self.globals["LEGACY_ROUTE_SNAPSHOT_OPTIONAL"])
 
+    def test_fixed_runtime_preview_requires_route_snapshot_after_migration(self):
+        digest = "139998fb56bc8c2dfd5eaaac58387e5af034fcdd497fd1ceee3cbdb7e8b5984a"
+        self.assertEqual(
+            managed["PREDECESSOR_RELEASES"][digest],
+            ("11.22.r1797018534.g9b97913f9128-1",
+             "9b97913f91282f7429b9ae7b96188e3c422ff71a"))
+        _, original, _, _ = self.generation(1)
+        current, active, _, _ = self.generation(2)
+        active["release_sha256"] = digest
+        self.assert_rejected(lambda: managed["route_lineage"](self.root, route(active, original)))
+        (current / "previous-route.json").write_bytes(route(original))
+        self.assertEqual(managed["route_lineage"](self.root, route(active, original)),
+                         {original["generation"], active["generation"]})
+
     def test_future_admission_does_not_imply_legacy_snapshot_waiver(self):
         _, predecessor, _, _ = self.generation(1)
         admitted, current, _, _ = self.generation(2)
