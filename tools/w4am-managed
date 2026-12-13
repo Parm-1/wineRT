@@ -41,6 +41,8 @@ PREDECESSOR_RELEASES = {
         "11.22.r1796908755.gb29118b0f98b-1", "b29118b0f98b7a9c0779626cfd1014bde0f70392"),
     "3c4c7797e899c807a595ca6f16f774f30b8ac2149f2a08009a5dbae01cd28f94": (
         "11.22.r1796956561.g79b0b34f9c90-1", "79b0b34f9c905c3bd2a4d82f5754612f552dbc7a"),
+    "139998fb56bc8c2dfd5eaaac58387e5af034fcdd497fd1ceee3cbdb7e8b5984a": (
+        "11.22.r1797018534.g9b97913f9128-1", "9b97913f91282f7429b9ae7b96188e3c422ff71a"),
 }
 # These exact releases predate durable predecessor-route snapshots. Their
 # first migration can therefore be reconstructed from the route's rollback
