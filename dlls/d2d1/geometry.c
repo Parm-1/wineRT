@@ -2808,15 +2808,126 @@ done:
     return ret;
 }
 
+static HRESULT d2d_path_geometry_triangulate_rectangles(struct d2d_geometry *geometry)
+{
+    size_t figure_count = geometry->u.path.figure_count;
+    D2D1_POINT_2F *vertices;
+    struct d2d_face *faces;
+    D2D1_RECT_F *rects;
+    size_t i, j;
+
+    /* This is a fast path for the disjoint rectangle lists used by normalized
+     * regions. Keep the existing CDT for every other path and fill topology. */
+    if (!figure_count || figure_count > 16384)
+        return S_FALSE;
+    if (!(rects = malloc(figure_count * sizeof(*rects))))
+        return S_FALSE;
+
+    for (i = 0; i < figure_count; ++i)
+    {
+        const struct d2d_figure *figure = &geometry->u.path.figures[i];
+        unsigned int corners = 0;
+        BOOL first_horizontal = FALSE, previous_horizontal = FALSE;
+        D2D1_RECT_F *rect = &rects[i];
+
+        if (figure->flags != D2D_FIGURE_FLAG_CLOSED || figure->vertex_count != 4
+                || figure->bezier_control_count || figure->original_bezier_control_count)
+            goto not_applicable;
+
+        rect->left = rect->right = figure->vertices[0].x;
+        rect->top = rect->bottom = figure->vertices[0].y;
+        for (j = 0; j < 4; ++j)
+        {
+            const D2D1_POINT_2F *a = &figure->vertices[j];
+            const D2D1_POINT_2F *b = &figure->vertices[(j + 1) % 4];
+            BOOL horizontal;
+
+            if (!isfinite(a->x) || !isfinite(a->y) || (a->x == b->x) == (a->y == b->y))
+                goto not_applicable;
+            horizontal = a->y == b->y;
+            if (j && horizontal == previous_horizontal)
+                goto not_applicable;
+            if (!j)
+                first_horizontal = horizontal;
+            previous_horizontal = horizontal;
+            rect->left = min(rect->left, a->x);
+            rect->right = max(rect->right, a->x);
+            rect->top = min(rect->top, a->y);
+            rect->bottom = max(rect->bottom, a->y);
+        }
+        if (first_horizontal == previous_horizontal || rect->left == rect->right || rect->top == rect->bottom)
+            goto not_applicable;
+
+        for (j = 0; j < 4; ++j)
+        {
+            const D2D1_POINT_2F *p = &figure->vertices[j];
+            unsigned int corner;
+
+            if ((p->x != rect->left && p->x != rect->right)
+                    || (p->y != rect->top && p->y != rect->bottom))
+                goto not_applicable;
+            corner = (p->x == rect->right) | ((p->y == rect->bottom) << 1);
+            if (corners & (1u << corner))
+                goto not_applicable;
+            corners |= 1u << corner;
+        }
+        if (corners != 0xf)
+            goto not_applicable;
+
+        /* Touching boundaries are harmless. Interior overlap would change
+         * winding/alternate fill semantics and therefore uses the CDT. */
+        for (j = 0; j < i; ++j)
+        {
+            const D2D1_RECT_F *other = &rects[j];
+
+            if (max(rect->left, other->left) < min(rect->right, other->right)
+                    && max(rect->top, other->top) < min(rect->bottom, other->bottom))
+                goto not_applicable;
+        }
+    }
+
+    if (!(vertices = malloc(4 * figure_count * sizeof(*vertices))))
+        goto not_applicable;
+    if (!(faces = malloc(2 * figure_count * sizeof(*faces))))
+    {
+        free(vertices);
+        goto not_applicable;
+    }
+    for (i = 0; i < figure_count; ++i)
+    {
+        UINT16 base = 4 * i;
+
+        memcpy(&vertices[4 * i], geometry->u.path.figures[i].vertices, 4 * sizeof(*vertices));
+        d2d_face_set(&faces[2 * i], base, base + 1, base + 2);
+        d2d_face_set(&faces[2 * i + 1], base, base + 2, base + 3);
+    }
+
+    geometry->fill.vertices = vertices;
+    geometry->fill.vertex_count = 4 * figure_count;
+    geometry->fill.faces = faces;
+    geometry->fill.faces_size = 2 * figure_count;
+    geometry->fill.face_count = 2 * figure_count;
+    free(rects);
+    return S_OK;
+
+not_applicable:
+    free(rects);
+    return S_FALSE;
+}
+
 static HRESULT d2d_path_geometry_triangulate(struct d2d_geometry *geometry)
 {
     struct d2d_cdt_edge_ref left_edge, right_edge;
     size_t vertex_count, i, j;
     struct d2d_cdt cdt = {0};
     D2D1_POINT_2F *vertices;
+    HRESULT hr;
 #ifdef __i386__
     unsigned int control_word_x87, mask = 0;
 #endif
+
+    if ((hr = d2d_path_geometry_triangulate_rectangles(geometry)) != S_FALSE)
+        return hr;
 
     for (i = 0, vertex_count = 0; i < geometry->u.path.figure_count; ++i)
     {

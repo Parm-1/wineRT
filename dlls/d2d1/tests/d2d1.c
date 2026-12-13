@@ -3691,6 +3691,28 @@ static void fill_geometry_sink_bezier(ID2D1GeometrySink *sink, unsigned int holl
     ID2D1GeometrySink_EndFigure(sink, D2D1_FIGURE_END_CLOSED);
 }
 
+static void path_geometry_add_rectangle(ID2D1GeometrySink *sink, float left, float top,
+        float right, float bottom, BOOL reverse)
+{
+    D2D1_POINT_2F point;
+
+    set_point(&point, left, top);
+    ID2D1GeometrySink_BeginFigure(sink, point, D2D1_FIGURE_BEGIN_FILLED);
+    if (reverse)
+    {
+        line_to(sink, right, top);
+        line_to(sink, right, bottom);
+        line_to(sink, left, bottom);
+    }
+    else
+    {
+        line_to(sink, left, bottom);
+        line_to(sink, right, bottom);
+        line_to(sink, right, top);
+    }
+    ID2D1GeometrySink_EndFigure(sink, D2D1_FIGURE_END_CLOSED);
+}
+
 static void test_path_geometry(BOOL d3d11)
 {
     ID2D1TransformedGeometry *transformed_geometry;
@@ -3708,6 +3730,7 @@ static void test_path_geometry(BOOL d3d11)
     D2D1_COLOR_F color;
     D2D1_RECT_F rect;
     UINT32 count;
+    unsigned int i;
     float area;
     HRESULT hr;
 
@@ -3997,6 +4020,20 @@ static void test_path_geometry(BOOL d3d11)
         {SEGMENT_BEZIER, {{{1.70000000e+02f, 1.26666666e+02f},
                            {1.73333333e+02f, 1.30000000e+02f},
                            {1.80000000e+02f, 1.20000000e+02f}}}},
+    };
+    static const struct
+    {
+        float second_left, expected_area;
+        BOOL reverse;
+        D2D1_FILL_MODE fill_mode;
+    }
+    rectangle_cases[] =
+    {
+        {20.0f, 200.0f, TRUE,  D2D1_FILL_MODE_ALTERNATE},
+        {10.0f, 200.0f, FALSE, D2D1_FILL_MODE_ALTERNATE},
+        { 5.0f, 100.0f, FALSE, D2D1_FILL_MODE_ALTERNATE},
+        {20.0f, 200.0f, TRUE,  D2D1_FILL_MODE_WINDING},
+        { 5.0f, 150.0f, FALSE, D2D1_FILL_MODE_WINDING},
     };
     static const struct expected_geometry_figure expected_figures[] =
     {
@@ -4890,6 +4927,26 @@ static void test_path_geometry(BOOL d3d11)
     ok(compare_float(area, 1.701948e4, 1), "Unexpected area value %.8e.\n", area);
 
     ID2D1PathGeometry_Release(geometry);
+
+    for (i = 0; i < ARRAY_SIZE(rectangle_cases); ++i)
+    {
+        hr = ID2D1Factory_CreatePathGeometry(factory, &geometry);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        hr = ID2D1PathGeometry_Open(geometry, &sink);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        ID2D1GeometrySink_SetFillMode(sink, rectangle_cases[i].fill_mode);
+        path_geometry_add_rectangle(sink, 0.0f, 0.0f, 10.0f, 10.0f, FALSE);
+        path_geometry_add_rectangle(sink, rectangle_cases[i].second_left, 0.0f,
+                rectangle_cases[i].second_left + 10.0f, 10.0f, rectangle_cases[i].reverse);
+        hr = ID2D1GeometrySink_Close(sink);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        ID2D1GeometrySink_Release(sink);
+        hr = ID2D1PathGeometry_ComputeArea(geometry, NULL, 1.0f, &area);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        ok(compare_float(area, rectangle_cases[i].expected_area, 1),
+                "Case %u got unexpected area %.8e.\n", i, area);
+        ID2D1PathGeometry_Release(geometry);
+    }
 
     release_test_context(&ctx);
 }
