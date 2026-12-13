@@ -91,6 +91,7 @@ struct gdb_context
     int                         qxfer_object_idx;
     char                        qxfer_object_annex[QX_ANNEX_SIZE];
     struct reply_buffer         qxfer_buffer;
+    BOOL                        attached;
 };
 
 /* assume standard signal and errno values */
@@ -675,60 +676,6 @@ static void handle_step_or_continue(struct gdb_context* gdbctx, int tid, BOOL st
     }
 }
 
-static BOOL	check_for_interrupt(struct gdb_context* gdbctx)
-{
-	char pkt;
-        fd_set read_fds;
-        struct timeval tv = { 0, 0 };
-
-        FD_ZERO( &read_fds );
-        FD_SET( gdbctx->sock, &read_fds );
-
-        if (select( 0, &read_fds, NULL, NULL, &tv ) > 0)
-        {
-            if (recv(gdbctx->sock, &pkt, 1, 0) != 1) {
-                ERR("read failed\n");
-                return FALSE;
-            }
-            if (pkt != '\003') {
-                ERR("Unexpected break packet %#02x\n", pkt);
-                return FALSE;
-            }
-            return TRUE;
-        }
-        return FALSE;
-}
-
-static void    wait_for_debuggee(struct gdb_context* gdbctx)
-{
-    if (gdbctx->de.dwDebugEventCode)
-        ContinueDebugEvent(gdbctx->de.dwProcessId, gdbctx->de.dwThreadId, gdbctx->de_reply);
-
-    for (;;)
-    {
-		if (!WaitForDebugEvent(&gdbctx->de, 10))
-		{
-			if (GetLastError() == ERROR_SEM_TIMEOUT)
-			{
-				if (check_for_interrupt(gdbctx)) {
-					if (!DebugBreakProcess(gdbctx->process->handle)) {
-						ERR("Failed to break into debuggee\n");
-						break;
-					}
-					WaitForDebugEvent(&gdbctx->de, INFINITE);
-				} else {
-					continue;
-				} 
-			} else {
-				break;
-			} 
-		}
-        if (!handle_debug_event(gdbctx, TRUE))
-            break;
-        ContinueDebugEvent(gdbctx->de.dwProcessId, gdbctx->de.dwThreadId, DBG_CONTINUE);
-    }
-}
-
 static void detach_debuggee(struct gdb_context* gdbctx, BOOL kill)
 {
     handle_step_or_continue(gdbctx, -1, FALSE, -1);
@@ -736,10 +683,90 @@ static void detach_debuggee(struct gdb_context* gdbctx, BOOL kill)
     if (gdbctx->de.dwDebugEventCode)
         ContinueDebugEvent(gdbctx->de.dwProcessId, gdbctx->de.dwThreadId, DBG_CONTINUE);
 
-    if (!kill)
-        DebugActiveProcessStop(gdbctx->process->pid);
+    if (!kill && !DebugActiveProcessStop(gdbctx->process->pid))
+        ERR("failed to detach process %04lx, error %lu\n", gdbctx->process->pid, GetLastError());
     dbg_del_process(gdbctx->process);
     gdbctx->process = NULL;
+}
+
+static void handle_gdb_disconnect(struct gdb_context *gdbctx)
+{
+    ERR("gdb hung up\n");
+    if (gdbctx->process) detach_debuggee(gdbctx, !gdbctx->attached);
+}
+
+enum gdb_interrupt_status
+{
+    gdb_no_interrupt,
+    gdb_interrupt_received,
+    gdb_connection_lost,
+};
+
+static enum gdb_interrupt_status check_for_interrupt(struct gdb_context* gdbctx)
+{
+    char pkt;
+    fd_set read_fds;
+    struct timeval tv = { 0, 0 };
+    int ret;
+
+    FD_ZERO( &read_fds );
+    FD_SET( gdbctx->sock, &read_fds );
+
+    if ((ret = select( 0, &read_fds, NULL, NULL, &tv )) > 0)
+    {
+        if (recv(gdbctx->sock, &pkt, 1, 0) != 1)
+        {
+            ERR("read failed\n");
+            return gdb_connection_lost;
+        }
+        if (pkt != '\003')
+        {
+            ERR("Unexpected break packet %#02x\n", pkt);
+            return gdb_no_interrupt;
+        }
+        return gdb_interrupt_received;
+    }
+    if (ret < 0) return gdb_connection_lost;
+    return gdb_no_interrupt;
+}
+
+static BOOL wait_for_debuggee(struct gdb_context* gdbctx)
+{
+    if (gdbctx->de.dwDebugEventCode)
+        ContinueDebugEvent(gdbctx->de.dwProcessId, gdbctx->de.dwThreadId, gdbctx->de_reply);
+
+    for (;;)
+    {
+        if (!WaitForDebugEvent(&gdbctx->de, 10))
+        {
+            if (GetLastError() == ERROR_SEM_TIMEOUT)
+            {
+                enum gdb_interrupt_status status = check_for_interrupt(gdbctx);
+
+                if (status == gdb_connection_lost)
+                {
+                    gdbctx->de.dwDebugEventCode = 0;
+                    handle_gdb_disconnect(gdbctx);
+                    return FALSE;
+                }
+                if (status == gdb_interrupt_received)
+                {
+                    if (!DebugBreakProcess(gdbctx->process->handle))
+                    {
+                        ERR("Failed to break into debuggee\n");
+                        break;
+                    }
+                    WaitForDebugEvent(&gdbctx->de, INFINITE);
+                }
+                else continue;
+            }
+            else break;
+        }
+        if (!handle_debug_event(gdbctx, TRUE))
+            break;
+        ContinueDebugEvent(gdbctx->de.dwProcessId, gdbctx->de.dwThreadId, DBG_CONTINUE);
+    }
+    return TRUE;
 }
 
 static void get_process_info(struct gdb_context* gdbctx, char* buffer, size_t len)
@@ -1085,7 +1112,7 @@ static enum packet_return packet_continue(struct gdb_context* gdbctx)
 
     handle_step_or_continue(gdbctx, gdbctx->exec_tid, FALSE, -1);
 
-    wait_for_debuggee(gdbctx);
+    if (!wait_for_debuggee(gdbctx)) return packet_done | packet_last_f;
     return packet_reply_status(gdbctx);
 }
 
@@ -1135,7 +1162,7 @@ static enum packet_return packet_verbose_cont(struct gdb_context* gdbctx)
         handle_step_or_continue(gdbctx, tid, action == 's' || action == 'S', sig);
     }
 
-    wait_for_debuggee(gdbctx);
+    if (!wait_for_debuggee(gdbctx)) return packet_done | packet_last_f;
     return packet_reply_status(gdbctx);
 }
 
@@ -1169,7 +1196,7 @@ static enum packet_return packet_continue_signal(struct gdb_context* gdbctx)
 
     handle_step_or_continue(gdbctx, gdbctx->exec_tid, FALSE, sig);
 
-    wait_for_debuggee(gdbctx);
+    if (!wait_for_debuggee(gdbctx)) return packet_done | packet_last_f;
     return packet_reply_status(gdbctx);
 }
 
@@ -2225,7 +2252,7 @@ static enum packet_return packet_step(struct gdb_context* gdbctx)
 
     handle_step_or_continue(gdbctx, gdbctx->exec_tid, TRUE, -1);
 
-    wait_for_debuggee(gdbctx);
+    if (!wait_for_debuggee(gdbctx)) return packet_done | packet_last_f;
     return packet_reply_status(gdbctx);
 }
 
@@ -2539,10 +2566,11 @@ static BOOL gdb_init_context(struct gdb_context* gdbctx, unsigned flags, unsigne
     return TRUE;
 }
 
-static int gdb_remote(unsigned flags, unsigned port)
+static int gdb_remote(unsigned flags, unsigned port, BOOL attached)
 {
     struct gdb_context  gdbctx;
 
+    gdbctx.attached = attached;
     if (!gdb_init_context(&gdbctx, flags, port)) return 0;
     /* don't handle ctrl-c, but let gdb do the job */
     SetConsoleCtrlHandler(NULL, TRUE);
@@ -2555,20 +2583,29 @@ static int gdb_remote(unsigned flags, unsigned port)
         FD_SET( gdbctx.sock, &read_fds );
         FD_SET( gdbctx.sock, &err_fds );
 
-        if (select( 0, &read_fds, NULL, &err_fds, NULL ) == -1) break;
+        if (select( 0, &read_fds, NULL, &err_fds, NULL ) == -1)
+        {
+            handle_gdb_disconnect(&gdbctx);
+            break;
+        }
 
         if (FD_ISSET( gdbctx.sock, &err_fds ))
         {
-            ERR("gdb hung up\n");
-            /* kill also debuggee process - questionnable - */
-            detach_debuggee(&gdbctx, TRUE);
+            handle_gdb_disconnect(&gdbctx);
             break;
         }
         if (FD_ISSET( gdbctx.sock, &read_fds ))
         {
-            if (fetch_data(&gdbctx) > 0)
+            int len = fetch_data(&gdbctx);
+
+            if (len > 0)
             {
                 if (extract_packets(&gdbctx)) break;
+            }
+            else
+            {
+                handle_gdb_disconnect(&gdbctx);
+                break;
             }
         }
     }
@@ -2610,9 +2647,10 @@ int gdb_main(int argc, char* argv[])
         }
         return -1;
     }
-    if (dbg_active_attach(argc, argv) == start_ok ||
-        dbg_active_launch(argc, argv) == start_ok)
-        return gdb_remote(gdb_flags, port);
+    if (dbg_active_attach(argc, argv) == start_ok)
+        return gdb_remote(gdb_flags, port, TRUE);
+    if (dbg_active_launch(argc, argv) == start_ok)
+        return gdb_remote(gdb_flags, port, FALSE);
 
     return -1;
 }
