@@ -145,10 +145,13 @@ static BOOL check_status( void *operation, AsyncStatus expected )
     return SUCCEEDED(hr) && status == expected;
 }
 
-/* Keep the body on the server until the client has returned the response. */
-static SOCKET send_headers( SOCKET listener )
+static SOCKET send_response( SOCKET listener, BOOL short_body )
 {
     static const char headers[] = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n";
+    static const char short_reply[] = "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n"
+                                      "Cache-Control: no-store\r\nConnection: close\r\n\r\na\0c";
+    const char *response = short_body ? short_reply : headers;
+    int length = short_body ? sizeof(short_reply) - 1 : sizeof(headers) - 1;
     struct timeval timeout = {5, 0};
     char request[4096];
     DWORD wait = 5000;
@@ -168,7 +171,9 @@ static SOCKET send_headers( SOCKET listener )
         size += len;
         request[size] = 0;
         if (!strstr( request, "\r\n\r\n" )) continue;
-        if (send( client, headers, sizeof(headers) - 1, 0 ) == sizeof(headers) - 1) return client;
+        if (send( client, response, length, 0 ) != length) break;
+        /* With headers alone the test controls when the body is sent. */
+        if (!short_body || !shutdown( client, SD_SEND )) return client;
         break;
     }
     closesocket( client );
@@ -215,15 +220,31 @@ static void test_buffer_body( IHttpContent *content, SOCKET client )
     operation->lpVtbl->Release( operation );
 }
 
+static void check_buffer( IBuffer *result, const char *part, UINT32 expected )
+{
+    IBufferByteAccess *access;
+    UINT32 size = 0;
+    HRESULT hr;
+    BYTE *data;
+
+    hr = IBuffer_get_Length( result, &size );
+    ok( hr == S_OK && size == expected, "Got %#lx, size %u, expected %u.\n", hr, size, expected );
+    if (FAILED(hr) || !expected || size != expected) return;
+    hr = IBuffer_QueryInterface( result, &IID_IBufferByteAccess, (void **)&access );
+    ok( hr == S_OK, "IBufferByteAccess returned %#lx.\n", hr );
+    if (FAILED(hr)) return;
+    hr = IBufferByteAccess_Buffer( access, &data );
+    ok( hr == S_OK && data && !memcmp( data, part, size ), "Unexpected bytes, hr %#lx.\n", hr );
+    IBufferByteAccess_Release( access );
+}
+
 static void check_read( IInputStream *stream, IBuffer *buffer, SOCKET client, const char *part,
                         InputStreamOptions options )
 {
     IAsyncOperationWithProgress_IBuffer_UINT32 *read;
-    UINT32 size, expected = strlen( part );
-    IBufferByteAccess *access;
+    UINT32 expected = strlen( part );
     IBuffer *result = NULL;
     HRESULT hr;
-    BYTE *data;
 
     hr = IInputStream_ReadAsync( stream, buffer, 4, options, &read );
     ok( hr == S_OK, "ReadAsync returned %#lx.\n", hr );
@@ -238,15 +259,7 @@ static void check_read( IInputStream *stream, IBuffer *buffer, SOCKET client, co
     hr = read->lpVtbl->GetResults( read, &result );
     ok( hr == S_OK && result, "GetResults returned %#lx.\n", hr );
     if (FAILED(hr) || !result) goto done;
-    hr = IBuffer_get_Length( result, &size );
-    ok( hr == S_OK && size == expected, "Got %#lx, size %u, expected %u.\n", hr, size, expected );
-    if (FAILED(hr) || !expected || size != expected) goto done;
-    hr = IBuffer_QueryInterface( result, &IID_IBufferByteAccess, (void **)&access );
-    ok( hr == S_OK, "IBufferByteAccess returned %#lx.\n", hr );
-    if (FAILED(hr)) goto done;
-    hr = IBufferByteAccess_Buffer( access, &data );
-    ok( hr == S_OK && data && !memcmp( data, part, size ), "Unexpected bytes, hr %#lx.\n", hr );
-    IBufferByteAccess_Release( access );
+    check_buffer( result, part, expected );
 
 done:
     if (result) IBuffer_Release( result );
@@ -295,7 +308,29 @@ done:
     IInputStream_Release( stream );
 }
 
-static void test_headers_read( void (*test)(IHttpContent *, SOCKET) )
+static void test_short_body( IHttpContent *content, SOCKET client )
+{
+    IAsyncOperationWithProgress_IBuffer_UINT64 *operation;
+    IBuffer *buffer = NULL;
+    HRESULT hr;
+
+    hr = IHttpContent_ReadAsBufferAsync( content, &operation );
+    ok( hr == S_OK, "ReadAsBufferAsync returned %#lx.\n", hr );
+    if (FAILED(hr)) return;
+    if (check_status( operation, Completed ))
+    {
+        hr = operation->lpVtbl->GetResults( operation, &buffer );
+        ok( hr == S_OK && buffer, "GetResults returned %#lx.\n", hr );
+        if (buffer)
+        {
+            check_buffer( buffer, "a\0c", 3 );
+            IBuffer_Release( buffer );
+        }
+    }
+    operation->lpVtbl->Release( operation );
+}
+
+static void test_response( HttpCompletionOption option, BOOL short_body, void (*test)(IHttpContent *, SOCKET) )
 {
     IAsyncOperationWithProgress_HttpRequestResult_HttpProgress *operation = NULL;
     SOCKET listener = INVALID_SOCKET, client = INVALID_SOCKET;
@@ -305,6 +340,7 @@ static void test_headers_read( void (*test)(IHttpContent *, SOCKET) )
     IHttpRequestResult *result = NULL;
     IHttpClient2 *http = NULL;
     IHttpContent *content = NULL;
+    boolean succeeded = FALSE;
     int len = sizeof(addr);
     WSADATA data;
     HRESULT hr;
@@ -333,15 +369,17 @@ static void test_headers_read( void (*test)(IHttpContent *, SOCKET) )
     hr = set_request_uri( request, ntohs(addr.sin_port) );
     ok( hr == S_OK, "Setting URI returned %#lx.\n", hr );
     if (FAILED(hr)) goto done;
-    hr = IHttpClient2_TrySendRequestAsync2( http, request, HttpCompletionOption_ResponseHeadersRead, &operation );
+    hr = IHttpClient2_TrySendRequestAsync2( http, request, option, &operation );
     ok( hr == S_OK, "TrySendRequestAsync2 returned %#lx.\n", hr );
     if (FAILED(hr)) goto done;
-    client = send_headers( listener );
+    client = send_response( listener, short_body );
     ok( client != INVALID_SOCKET, "Failed to send response headers.\n" );
     if (client == INVALID_SOCKET || !check_status( operation, Completed )) goto done;
     hr = operation->lpVtbl->GetResults( operation, &result );
     ok( hr == S_OK && result, "GetResults returned %#lx.\n", hr );
     if (FAILED(hr) || !result) goto done;
+    hr = IHttpRequestResult_get_Succeeded( result, &succeeded );
+    ok( hr == S_OK && succeeded, "Succeeded returned %#lx, value %u.\n", hr, succeeded );
     hr = IHttpRequestResult_get_ResponseMessage( result, &response );
     ok( hr == S_OK && response, "ResponseMessage returned %#lx.\n", hr );
     if (FAILED(hr) || !response) goto done;
@@ -369,7 +407,9 @@ START_TEST(http)
     if (FAILED(hr)) return;
     test_activation( RuntimeClass_Windows_Web_Http_Filters_HttpBaseProtocolFilter, &IID_IHttpBaseProtocolFilter );
     test_activation( RuntimeClass_Windows_Web_Http_Headers_HttpContentHeaderCollection, &IID_IHttpContentHeaderCollection );
-    test_headers_read( test_buffer_body );
-    test_headers_read( test_input_stream );
+    test_response( HttpCompletionOption_ResponseHeadersRead, FALSE, test_buffer_body );
+    test_response( HttpCompletionOption_ResponseHeadersRead, FALSE, test_input_stream );
+    test_response( HttpCompletionOption_ResponseContentRead, TRUE, test_short_body );
+    test_response( HttpCompletionOption_ResponseHeadersRead, TRUE, test_short_body );
     RoUninitialize();
 }
