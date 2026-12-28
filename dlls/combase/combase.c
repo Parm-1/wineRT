@@ -2501,6 +2501,15 @@ static HRESULT WINAPI thread_context_info_QueryInterface(IComThreadingInfo *ifac
     }
     else if (IsEqualIID(riid, &IID_IContextCallback))
     {
+        struct tlsdata *data = NtCurrentTeb()->ReservedForOle;
+
+        /* The first call may come from another apartment before the owner
+         * makes a local call or enters a COM wait. Only prepare the context
+         * attached to this apartment, never a foreign or retired one. */
+        if (data && data->apt && data->context_token == &context->IObjContext_iface &&
+                data->apt->oxid == context->oxid)
+            rpc_start_remoting(data->apt);
+
         *obj = &context->IContextCallback_iface;
     }
     else if (IsEqualIID(riid, &IID_IObjContext))
