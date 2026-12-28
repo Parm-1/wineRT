@@ -1,188 +1,98 @@
-<!-- W4AM project introduction added on 2026-10-23; upstream text retained below. -->
-# W4AM Wine integration candidate
+# wineRT · Windows Runtime compatibility for Linux
 
-This branch reconstructs Apple Music compatibility changes on the pinned Wine
-11.22 release, with isolated builds and Arch Linux candidate packages. It does
-not yet provide a qualified Apple Music installation: native Windows comparisons,
-Apple package deployment, application behavior and required review remain
-unfinished.
+**wineRT is an independent fork of [Wine](https://www.winehq.org/) for
+running and testing packaged Windows apps on Linux.** It builds on the
+work of the [Wine project authors](AUTHORS) and extends Wine 11.22 with
+Windows Runtime (WinRT), Universal Windows Platform (UWP) and AppX/MSIX
+support. Apple Music for Windows is the first compatibility target.
 
-Start with the [source policy and build instructions](documentation/w4am-distribution.md)
-and [private source collaboration workflow](documentation/w4am-source-collaboration.md).
-Packaging, installation, launcher, and release documentation belongs in the
-separate private Apple Music application repository.
-The candidate includes Wine-built components; obtain Apple software separately
-through its legitimate distribution route. The retained Wine license and
-third-party notices are in [LICENSE](LICENSE), [COPYING.LIB](COPYING.LIB) and
-[NOTICES.md](NOTICES.md).
+This is an unofficial downstream project. WineHQ does not maintain wineRT.
 
-The upstream Wine documentation follows.
+[What changed since Wine 11.22](documentation/winert-implementation.md) ·
+[Build from source](#build-on-arch-linux) ·
+[Validation](documentation/w4am-verified-fixes.md) ·
+[Source index for agents](llms.txt)
 
-## INTRODUCTION
+> **Developer preview for x86-64 Arch Linux.** The clean package still needs
+> end-to-end verification of Apple Music installation, sign-in persistence,
+> navigation and playback. Lossless output remains unverified.
+> This repository supplies Wine source and tools. It does not ship Apple Music,
+> Microsoft frameworks or WebView2.
 
-Wine is a program which allows running Microsoft Windows programs
-(including DOS, Windows 3.x, Win32, and Win64 executables) on Unix.
-It consists of a program loader which loads and executes a Microsoft
-Windows binary, and a library (called Winelib) that implements Windows
-API calls using their Unix, X11 or Mac equivalents.  The library may also
-be used for porting Windows code into native Unix executables.
+## What wineRT adds to Wine
 
-Wine is free software, released under the GNU LGPL; see the file
-LICENSE for the details.
+A packaged app can find its executable and still fail at startup. It may need
+a package identity to find its settings, a WinRT factory to create an HTTP
+request, and a compositor to display the result. wineRT connects those paths
+across Wine's DLLs, drivers and server.
 
+| Area | Changes relative to upstream Wine 11.22 |
+| --- | --- |
+| [AppX and MSIX](documentation/winert-implementation.md#packages-and-activation) | Read archives and manifests, check signed payloads, register loose layouts, resolve framework dependencies and activate an app with its package identity. |
+| [WinRT and COM](documentation/winert-implementation.md#winrt-and-com) | Add activation and metadata queries, property values, restricted errors, dispatch queues, thread pool timers and cross-apartment marshaling fixes. |
+| [Storage and web APIs](documentation/winert-implementation.md#storage-and-networking) | Resolve package files, persist local settings, parse JSON, construct HTTP requests and deliver buffered responses through WinHTTP. |
+| [Graphics and input](documentation/winert-implementation.md#graphics-and-input) | Retain DirectComposition visual trees and DXGI frames, present through Wayland and X11, and route pointer and wheel input. |
+| [Text and localization](documentation/winert-implementation.md#text-and-localization) | Improve DirectWrite font fallback, language and resource selection, date formatting and numeral conversion. |
+| [Media and audio](documentation/winert-implementation.md#media-and-audio) | Extend system media controls, endpoint handling, PCM resampling and 24-bit PulseAudio rendering. |
 
-## QUICK START
+The [implementation guide](documentation/winert-implementation.md) covers the
+supporting Wine server, security, runtime and build changes. It separates
+the **main** baseline from [newer candidate work](documentation/winert-implementation.md#candidate-changes)
+on XML, storage, COM callbacks and HTTP. Each section points to source and tests.
 
-From the top-level directory of the Wine source (which contains this file),
-run:
+## Build on Arch Linux
 
-```
-./configure
-make
-```
+Use a clean, full checkout, Git, tar, gzip, coreutils, rootless Podman and
+Python 3.12 or newer. Run as a regular user. The SDK bootstrap uses the
+network. Compilation and packaging run offline on the same machine.
 
-Then either install Wine:
-
-```
-make install
-```
-
-Or run Wine directly from the build directory:
-
-```
-./wine notepad
-```
-
-Run programs as `wine program`. For more information and problem
-resolution, read the rest of this file, the Wine man page, and
-especially the wealth of information found at https://www.winehq.org.
-
-
-## REQUIREMENTS
-
-To compile and run Wine, you must have one of the following:
-
-- Linux version 2.6.22 or later
-- FreeBSD 12.4 or later
-- Solaris x86 9 or later
-- NetBSD-current
-- macOS 10.15 or later
-
-As Wine requires kernel-level thread support to run, only the operating
-systems mentioned above are supported.  Other operating systems which
-support kernel threads may be supported in the future.
-
-**FreeBSD info**:
-  See https://wiki.freebsd.org/Wine for more information.
-
-**Solaris info**:
-  You will most likely need to build Wine with the GNU toolchain
-  (gcc, gas, etc.). Warning : installing gas does *not* ensure that it
-  will be used by gcc. Recompiling gcc after installing gas or
-  symlinking cc, as and ld to the gnu tools is said to be necessary.
-
-**NetBSD info**:
-  Make sure you have the USER_LDT, SYSVSHM, SYSVSEM, and SYSVMSG options
-  turned on in your kernel.
-
-**macOS info**:
-  You need Xcode/Xcode Command Line Tools or Apple cctools.
-
-**Supported file systems**:
-  Wine should run on most file systems. A few compatibility problems
-  have also been reported using files accessed through Samba. Also,
-  NTFS does not provide all the file system features needed by some
-  applications.  Using a native Unix file system is recommended.
-
-**Basic requirements**:
-  You need to have the X11 development include files installed
-  (called xorg-dev in Debian and libX11-devel in Red Hat).
-  Of course you also need make (most likely GNU make).
-  You also need flex version 2.5.33 or later and bison.
-
-**Optional support libraries**:
-  Configure will display notices when optional libraries are not found
-  on your system. See https://gitlab.winehq.org/wine/wine/-/wikis/Building-Wine
-  for hints about the packages you should install. On 64-bit
-  platforms, you have to make sure to install the 32-bit versions of
-  these libraries.
-
-
-## COMPILATION
-
-To build Wine, do:
-
-```
-./configure
-make
+```sh
+git clone https://github.com/Parm-1/wineRT.git
+cd wineRT
+out="$(mktemp -d)" &&
+./tools/w4am-fetch-wine-tag &&
+./tools/w4am-build "$out/build" 2 &&
+./tools/w4am-package "$out/build" "$out/package" &&
+(cd "$out/package" && sha256sum --check SHA256SUMS) &&
+printf 'Package and corresponding source in %s/package\n' "$out"
 ```
 
-This will build the program "wine" and numerous support libraries/binaries.
-The program "wine" will load and run Windows executables.
-The library "libwine" ("Winelib") can be used to compile and link
-Windows source code under Unix.
+The `w4am` names identify the project's build and preview tools. See the
+[build and installation guide](documentation/w4am-install.md#build-from-source)
+for prerequisites and the [runtime profiles](documentation/w4am-distribution.md)
+for package limits. Use a dedicated test environment and a fresh Wine prefix.
 
-To see compile configuration options, do `./configure --help`.
+## Investigate a compatibility issue
 
-For more information, see https://gitlab.winehq.org/wine/wine/-/wikis/Building-Wine
+Start with the **runtime class or failing API**. For example,
+`Windows.Web.Http.Headers.HttpContentHeaderCollection` links a
+[class registration](dlls/windows.web/classes.idl) to a
+[factory](dlls/windows.web/main.c), the
+[headers implementation](dlls/windows.web/http_headers.c) and
+[HTTP tests](dlls/windows.web/tests/http.c).
 
+Include the Wine revision, package hash if applicable, display backend, error
+code and a minimal reproducer in reports. Keep credentials, account data,
+private logs and proprietary packages out of reports and commits.
+[Find related implementations and tests](documentation/winert-implementation.md#search-the-source).
 
-## SETUP
+## Working with upstream Wine
 
-Once Wine has been built correctly, you can do `make install`; this
-will install the wine executable and libraries, the Wine man page, and
-other needed files.
+Please report wineRT issues here first. Before filing a WineHQ issue,
+reproduce it on current upstream Wine with a fresh prefix and include a
+minimal test. Keep general Wine fixes separate from application setup so
+they can be proposed through [WineHQ GitLab](https://gitlab.winehq.org/wine/wine/-/merge_requests).
 
-Don't forget to uninstall any conflicting previous Wine installation
-first.  Try either `dpkg -r wine` or `rpm -e wine` or `make uninstall`
-before installing.
+This repository retains the history of
+[Wine 11.22](https://github.com/wine-mirror/wine/commit/9f8c4ae4d35c7ff4153267aba9618c026f5f5583)
+from [WineHQ](https://gitlab.winehq.org/wine/wine).
+Run `git diff --stat wine-11.22 HEAD` to compare your checkout with upstream.
+The [original Wine README](documentation/README-wine.md) covers upstream
+build and usage instructions.
 
-Once installed, you can run the `winecfg` configuration tool. See the
-Support area at https://www.winehq.org/ for configuration hints.
+## License and attribution
 
-
-## RUNNING PROGRAMS
-
-When invoking Wine, you may specify the entire path to the executable,
-or a filename only.
-
-For example, to run Notepad:
-
-```
-wine notepad            (using the search Path as specified in
-wine notepad.exe         the registry to locate the file)
-
-wine c:\\windows\\notepad.exe      (using DOS filename syntax)
-
-wine ~/.wine/drive_c/windows/notepad.exe  (using Unix filename syntax)
-
-wine notepad.exe readme.txt          (calling program with parameters)
-```
-
-Wine is not perfect, so some programs may crash. If that happens you
-will get a crash log that you should attach to your report when filing
-a bug.
-
-
-## GETTING MORE INFORMATION
-
-- **WWW**: A great deal of information about Wine is available from WineHQ at
-	https://www.winehq.org/ : various Wine Guides, application database,
-	bug tracking. This is probably the best starting point.
-
-- **FAQ**: The Wine FAQ is located at https://gitlab.winehq.org/wine/wine/-/wikis/FAQ
-
-- **Wiki**: The Wine Wiki is located at https://gitlab.winehq.org/wine/wine/-/wikis/
-
-- **Gitlab**: Wine development is hosted at https://gitlab.winehq.org
-
-- **Mailing lists**:
-	There are several mailing lists for Wine users and developers; see
-	https://gitlab.winehq.org/wine/wine/-/wikis/Forums for more
-	information.
-
-- **Bugs**: Report bugs to Wine Bugzilla at https://bugs.winehq.org
-	Please search the bugzilla database to check whether your
-	problem is already known or fixed before posting a bug report.
-
-- **IRC**: Online help is available at channel `#WineHQ` on irc.libera.chat.
+Wine is licensed under the GNU Lesser General Public License, version 2.1
+or later. See [LICENSE](LICENSE), [COPYING.LIB](COPYING.LIB),
+[AUTHORS](AUTHORS) and [third-party notices](NOTICES.md). Keep the
+corresponding source archive and notices with distributed builds.

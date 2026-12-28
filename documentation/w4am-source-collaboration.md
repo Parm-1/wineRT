@@ -1,6 +1,6 @@
 # Private W4AM Wine source collaboration
 
-`Parm-1/wine-uwp` is the shared private home for Wine compatibility source.
+`Parm-1/wineRT` is the shared private home for Wine compatibility source.
 Keep both this repository and the Apple Music application repository private.
 
 ## Branch roles
