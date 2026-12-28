@@ -23,6 +23,10 @@ extern IActivationFactory *http_request_message_factory;
 
 HRESULT http_base_protocol_filter_create( IHttpBaseProtocolFilter **out );
 HRESULT http_cache_control_create( IHttpCacheControl **out );
+HRESULT http_cookie_manager_create( IHttpCookieManager **out );
+BOOL http_cookie_valid_key( HSTRING name, HSTRING domain, HSTRING path );
+HRESULT http_cookie_create( HSTRING name, HSTRING domain, HSTRING path, IHttpCookie **out );
+HRESULT http_cookie_view_create( IHttpCookie **items, UINT32 size, IVectorView_HttpCookie **out );
 HRESULT http_method_create( HSTRING method, IHttpMethod **out );
 HRESULT http_request_headers_create( IHttpRequestHeaderCollection **out );
 HRESULT http_content_headers_create( IHttpContentHeaderCollection **out );

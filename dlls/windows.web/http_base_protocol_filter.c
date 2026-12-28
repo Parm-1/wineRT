@@ -20,6 +20,7 @@ struct http_base_protocol_filter
 
     SRWLOCK lock;
     IHttpCacheControl *cache;
+    IHttpCookieManager *manager;
     boolean allow_auto_redirect;
     boolean allow_ui;
     boolean automatic_decompression;
@@ -90,6 +91,7 @@ static ULONG WINAPI filter_Release( IHttpBaseProtocolFilter *iface )
     if (!ref)
     {
         if (impl->cache) IHttpCacheControl_Release( impl->cache );
+        if (impl->manager) IHttpCookieManager_Release( impl->manager );
         filter_close_sessions( impl );
         free( impl );
     }
@@ -192,6 +194,24 @@ static HRESULT WINAPI filter_get_CacheControl( IHttpBaseProtocolFilter *iface, I
     return *value ? S_OK : RO_E_CLOSED;
 }
 
+static HRESULT WINAPI filter_get_CookieManager( IHttpBaseProtocolFilter *iface, IHttpCookieManager **value )
+{
+    struct http_base_protocol_filter *impl = impl_from_IHttpBaseProtocolFilter( iface );
+    HRESULT hr = S_OK;
+
+    if (!value) return E_POINTER;
+    *value = NULL;
+    AcquireSRWLockExclusive( &impl->lock );
+    if (!impl->cache) hr = RO_E_CLOSED;
+    else
+    {
+        if (!impl->manager) hr = http_cookie_manager_create( &impl->manager );
+        if ((*value = impl->manager)) IHttpCookieManager_AddRef( *value );
+    }
+    ReleaseSRWLockExclusive( &impl->lock );
+    return hr;
+}
+
 #define DEFINE_UNSUPPORTED_GETTER( prefix, iface_type, method, type, empty )                       \
     static HRESULT WINAPI prefix##_get_##method( iface_type *iface, type *value )                  \
     {                                                                                             \
@@ -200,7 +220,6 @@ static HRESULT WINAPI filter_get_CacheControl( IHttpBaseProtocolFilter *iface, I
         return E_NOTIMPL;                                                                         \
     }
 
-DEFINE_UNSUPPORTED_GETTER( filter, IHttpBaseProtocolFilter, CookieManager, __x_ABI_CWindows_CWeb_CHttp_CIHttpCookieManager *, NULL )
 DEFINE_UNSUPPORTED_GETTER( filter, IHttpBaseProtocolFilter, ClientCertificate,
                            __x_ABI_CWindows_CSecurity_CCryptography_CCertificates_CICertificate *, NULL )
 DEFINE_UNSUPPORTED_GETTER( filter, IHttpBaseProtocolFilter, IgnorableServerCertificateErrors, __FIVector_1_ChainValidationResult *, NULL )
@@ -369,15 +388,19 @@ static HRESULT WINAPI filter_closable_Close( IClosable *iface )
 {
     struct http_base_protocol_filter *impl = impl_from_IClosable( iface );
     IHttpCacheControl *cache;
+    IHttpCookieManager *manager;
     struct filter_job *job;
 
     AcquireSRWLockExclusive( &impl->lock );
+    manager = impl->manager;
+    impl->manager = NULL;
     cache = impl->cache;
     impl->cache = NULL;
     LIST_FOR_EACH_ENTRY( job, &impl->pending, struct filter_job, entry )
         SetEvent( job->options.cancel );
     if (list_empty( &impl->pending )) filter_close_sessions( impl );
     ReleaseSRWLockExclusive( &impl->lock );
+    if (manager) IHttpCookieManager_Release( manager );
     if (cache) IHttpCacheControl_Release( cache );
     return S_OK;
 }

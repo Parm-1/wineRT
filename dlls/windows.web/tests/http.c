@@ -274,12 +274,10 @@ static HRESULT activate( const WCHAR *name, REFIID iid, void **out )
     return hr;
 }
 
-static HRESULT set_request_uri( IHttpRequestMessage *request, unsigned short port )
+static HRESULT create_uri( const WCHAR *url, IUriRuntimeClass **uri )
 {
     static const WCHAR name[] = L"Windows.Foundation.Uri";
     IUriRuntimeClassFactory *factory;
-    IUriRuntimeClass *uri;
-    WCHAR url[80];
     HSTRING str;
     HRESULT hr;
 
@@ -287,14 +285,233 @@ static HRESULT set_request_uri( IHttpRequestMessage *request, unsigned short por
     hr = RoGetActivationFactory( str, &IID_IUriRuntimeClassFactory, (void **)&factory );
     WindowsDeleteString( str );
     if (FAILED(hr)) return hr;
-    swprintf( url, ARRAY_SIZE(url), L"http://127.0.0.1:%u/body", port );
     if (SUCCEEDED(hr = WindowsCreateString( url, wcslen(url), &str )))
     {
-        hr = IUriRuntimeClassFactory_CreateUri( factory, str, &uri );
+        hr = IUriRuntimeClassFactory_CreateUri( factory, str, uri );
         WindowsDeleteString( str );
     }
     IUriRuntimeClassFactory_Release( factory );
-    if (FAILED(hr)) return hr;
+    return hr;
+}
+
+static void test_cookie_iterator( IVectorView_HttpCookie *view, IHttpCookie *item )
+{
+    IIterable_HttpCookie *iterable;
+    IIterator_HttpCookie *iter;
+    IHttpCookie *current;
+    UINT32 index, count;
+    boolean found;
+    HRESULT hr;
+
+    hr = IVectorView_HttpCookie_IndexOf( view, item, &index, &found );
+    ok( hr == S_OK && found && !index, "IndexOf returned %#lx, %u, %u.\n", hr, found, index );
+    hr = IVectorView_HttpCookie_GetMany( view, 1, 1, &current, &count );
+    ok( hr == S_OK && !count, "GetMany returned %#lx, %u.\n", hr, count );
+    hr = IVectorView_HttpCookie_GetMany( view, 2, 1, &current, &count );
+    ok( hr == E_BOUNDS && !count, "GetMany returned %#lx, %u.\n", hr, count );
+
+    hr = IVectorView_HttpCookie_QueryInterface( view, &IID_IIterable_HttpCookie, (void **)&iterable );
+    ok( hr == S_OK, "QueryInterface returned %#lx.\n", hr );
+    if (FAILED(hr)) return;
+    hr = IIterable_HttpCookie_First( iterable, &iter );
+    IIterable_HttpCookie_Release( iterable );
+    ok( hr == S_OK, "First returned %#lx.\n", hr );
+    if (FAILED(hr)) return;
+    hr = IIterator_HttpCookie_get_Current( iter, &current );
+    ok( hr == S_OK && current == item, "Current returned %#lx, %p.\n", hr, current );
+    if (SUCCEEDED(hr)) IHttpCookie_Release( current );
+    hr = IIterator_HttpCookie_MoveNext( iter, &found );
+    ok( hr == S_OK && !found, "MoveNext returned %#lx, %u.\n", hr, found );
+    hr = IIterator_HttpCookie_MoveNext( iter, &found );
+    ok( hr == E_BOUNDS && !found, "MoveNext returned %#lx, %u.\n", hr, found );
+    hr = IIterator_HttpCookie_get_Current( iter, &current );
+    ok( hr == E_BOUNDS, "Current returned %#lx.\n", hr );
+    IIterator_HttpCookie_Release( iter );
+}
+
+static void check_cookie_count( IHttpCookieManager *manager, const WCHAR *url, UINT32 expected )
+{
+    IVectorView_HttpCookie *view;
+    IUriRuntimeClass *uri;
+    UINT32 size;
+    HRESULT hr;
+
+    hr = create_uri( url, &uri );
+    ok( hr == S_OK, "CreateUri returned %#lx.\n", hr );
+    if (FAILED(hr)) return;
+    hr = IHttpCookieManager_GetCookies( manager, uri, &view );
+    IUriRuntimeClass_Release( uri );
+    ok( hr == S_OK, "GetCookies returned %#lx.\n", hr );
+    if (FAILED(hr)) return;
+    hr = IVectorView_HttpCookie_get_Size( view, &size );
+    ok( hr == S_OK && size == expected, "Size for %s returned %#lx, %u.\n", wine_dbgstr_w(url), hr, size );
+    IVectorView_HttpCookie_Release( view );
+}
+
+static void test_cookie_collection( IHttpCookieManager *manager )
+{
+    IVectorView_HttpCookie *view = NULL, *empty = NULL;
+    IHttpCookie *cookie = NULL, *item = NULL;
+    HSTRING name, domain, path, value;
+    IHttpCookieFactory *factory;
+    IUriRuntimeClass *uri;
+    boolean replaced;
+    UINT32 size;
+    HRESULT hr;
+
+    hr = IHttpCookieManager_GetCookies( manager, NULL, &view );
+    ok( hr == E_POINTER && !view, "GetCookies returned %#lx, %p.\n", hr, view );
+
+    hr = create_uri( L"https://palette.example.invalid/art/one", &uri );
+    ok( hr == S_OK, "CreateUri returned %#lx.\n", hr );
+    if (FAILED(hr)) return;
+    hr = IHttpCookieManager_GetCookies( manager, uri, &empty );
+    ok( hr == S_OK && empty, "GetCookies returned %#lx, %p.\n", hr, empty );
+    if (!empty) goto done;
+    hr = IVectorView_HttpCookie_get_Size( empty, &size );
+    ok( hr == S_OK, "Size returned %#lx.\n", hr );
+    if (FAILED(hr) || size)
+    {
+        skip( "Fixture domain is already in use.\n" );
+        goto done;
+    }
+    hr = IVectorView_HttpCookie_GetAt( empty, 0, &item );
+    ok( hr == E_BOUNDS, "GetAt returned %#lx.\n", hr );
+
+    name = make_string( RuntimeClass_Windows_Web_Http_HttpCookie );
+    hr = RoGetActivationFactory( name, &IID_IHttpCookieFactory, (void **)&factory );
+    WindowsDeleteString( name );
+    ok( hr == S_OK, "RoGetActivationFactory returned %#lx.\n", hr );
+    if (FAILED(hr)) goto done;
+    name = make_string( L"palette" );
+    domain = make_string( L"palette.example.invalid" );
+    path = make_string( L"/art" );
+    hr = IHttpCookieFactory_Create( factory, name, domain, path, &cookie );
+    WindowsDeleteString( path );
+    WindowsDeleteString( domain );
+    WindowsDeleteString( name );
+    IHttpCookieFactory_Release( factory );
+    ok( hr == S_OK, "Create returned %#lx.\n", hr );
+    if (FAILED(hr)) goto done;
+
+    value = make_string( L"blue" );
+    hr = IHttpCookie_put_Value( cookie, value );
+    WindowsDeleteString( value );
+    ok( hr == S_OK, "put_Value returned %#lx.\n", hr );
+    replaced = TRUE;
+    hr = IHttpCookieManager_SetCookie( manager, cookie, &replaced );
+    ok( hr == S_OK && !replaced, "SetCookie returned %#lx, %u.\n", hr, replaced );
+    if (FAILED(hr)) goto done;
+    value = make_string( L"red" );
+    hr = IHttpCookie_put_Value( cookie, value );
+    WindowsDeleteString( value );
+    ok( hr == S_OK, "put_Value returned %#lx.\n", hr );
+    hr = IVectorView_HttpCookie_get_Size( empty, &size );
+    ok( hr == S_OK && !size, "Size returned %#lx, %u.\n", hr, size );
+    hr = IHttpCookieManager_GetCookies( manager, uri, &view );
+    ok( hr == S_OK && view, "GetCookies returned %#lx, %p.\n", hr, view );
+    check_cookie_count( manager, L"https://palette.example.invalid/art", 0 );
+    check_cookie_count( manager, L"https://palette.example.invalid/artist/leaf", 1 );
+    check_cookie_count( manager, L"https://sub.palette.example.invalid/art/leaf", 1 );
+    check_cookie_count( manager, L"https://notpalette.example.invalid/art/leaf", 0 );
+    hr = IHttpCookie_put_Secure( cookie, TRUE );
+    ok( hr == S_OK, "put_Secure returned %#lx.\n", hr );
+    hr = IHttpCookieManager_SetCookieWithThirdParty( manager, cookie, FALSE, &replaced );
+    ok( hr == S_OK && replaced, "SetCookieWithThirdParty returned %#lx, %u.\n", hr, replaced );
+    check_cookie_count( manager, L"http://palette.example.invalid/art/one", 0 );
+    check_cookie_count( manager, L"https://palette.example.invalid/art/one", 1 );
+    hr = IHttpCookieManager_DeleteCookie( manager, cookie );
+    ok( hr == S_OK, "DeleteCookie returned %#lx.\n", hr );
+    hr = IHttpCookieManager_DeleteCookie( manager, cookie );
+    ok( hr == S_OK, "DeleteCookie returned %#lx.\n", hr );
+    check_cookie_count( manager, L"https://palette.example.invalid/art/one", 0 );
+    if (!view) goto done;
+
+    hr = IVectorView_HttpCookie_get_Size( view, &size );
+    ok( hr == S_OK && size == 1, "Size returned %#lx, %u.\n", hr, size );
+    hr = IVectorView_HttpCookie_GetAt( view, 0, &item );
+    ok( hr == S_OK && item && item != cookie, "GetAt returned %#lx, %p.\n", hr, item );
+    if (SUCCEEDED(hr) && item)
+    {
+        test_cookie_iterator( view, item );
+        hr = IHttpCookie_get_Value( item, &value );
+        ok( hr == S_OK, "Value returned %#lx.\n", hr );
+        if (SUCCEEDED(hr))
+        {
+            ok( !wcscmp( WindowsGetStringRawBuffer( value, NULL ), L"blue" ), "Unexpected value.\n" );
+            WindowsDeleteString( value );
+        }
+        IHttpCookie_Release( item );
+    }
+
+done:
+    if (cookie) IHttpCookie_Release( cookie );
+    if (view) IVectorView_HttpCookie_Release( view );
+    if (empty) IVectorView_HttpCookie_Release( empty );
+    IUriRuntimeClass_Release( uri );
+}
+
+static void test_cookie_manager( void )
+{
+    IHttpCookieManager *manager = NULL, *other = NULL;
+    IHttpBaseProtocolFilter *filter;
+    IInspectable *instance;
+    IClosable *closable;
+    boolean replaced;
+    HSTRING name;
+    HRESULT hr;
+
+    name = make_string( RuntimeClass_Windows_Web_Http_Filters_HttpBaseProtocolFilter );
+    hr = RoActivateInstance( name, &instance );
+    WindowsDeleteString( name );
+    ok( hr == S_OK, "RoActivateInstance returned %#lx.\n", hr );
+    if (FAILED(hr)) return;
+    hr = IInspectable_QueryInterface( instance, &IID_IHttpBaseProtocolFilter, (void **)&filter );
+    IInspectable_Release( instance );
+    ok( hr == S_OK, "QueryInterface returned %#lx.\n", hr );
+    if (FAILED(hr)) return;
+
+    hr = IHttpBaseProtocolFilter_get_CookieManager( filter, &manager );
+    ok( hr == S_OK && manager, "CookieManager returned %#lx, %p.\n", hr, manager );
+    if (!manager) goto done;
+    hr = IHttpBaseProtocolFilter_get_CookieManager( filter, &other );
+    ok( hr == S_OK && manager == other, "CookieManager returned %#lx, %p.\n", hr, other );
+    if (other) IHttpCookieManager_Release( other );
+
+    replaced = TRUE;
+    hr = IHttpCookieManager_SetCookie( manager, NULL, &replaced );
+    ok( hr == E_POINTER && !replaced, "SetCookie returned %#lx, %u.\n", hr, replaced );
+    replaced = TRUE;
+    hr = IHttpCookieManager_SetCookieWithThirdParty( manager, NULL, TRUE, &replaced );
+    ok( hr == E_POINTER && !replaced, "SetCookieWithThirdParty returned %#lx, %u.\n", hr, replaced );
+    hr = IHttpCookieManager_DeleteCookie( manager, NULL );
+    ok( hr == E_INVALIDARG, "DeleteCookie returned %#lx.\n", hr );
+
+    hr = IHttpBaseProtocolFilter_QueryInterface( filter, &IID_IClosable, (void **)&closable );
+    ok( hr == S_OK, "QueryInterface returned %#lx.\n", hr );
+    if (SUCCEEDED(hr))
+    {
+        hr = IClosable_Close( closable );
+        ok( hr == S_OK, "Close returned %#lx.\n", hr );
+        IClosable_Release( closable );
+        other = (void *)0xdeadbeef;
+        hr = IHttpBaseProtocolFilter_get_CookieManager( filter, &other );
+        ok( hr == RO_E_CLOSED && !other, "CookieManager returned %#lx, %p.\n", hr, other );
+    }
+    test_cookie_collection( manager );
+    IHttpCookieManager_Release( manager );
+done:
+    IHttpBaseProtocolFilter_Release( filter );
+}
+
+static HRESULT set_request_uri( IHttpRequestMessage *request, unsigned short port )
+{
+    IUriRuntimeClass *uri;
+    WCHAR url[80];
+    HRESULT hr;
+
+    swprintf( url, ARRAY_SIZE(url), L"http://127.0.0.1:%u/body", port );
+    if (FAILED(hr = create_uri( url, &uri ))) return hr;
     hr = IHttpRequestMessage_put_RequestUri( request, uri );
     IUriRuntimeClass_Release( uri );
     return hr;
@@ -584,6 +801,7 @@ START_TEST(http)
     test_activation( RuntimeClass_Windows_Web_Http_Filters_HttpBaseProtocolFilter, &IID_IHttpBaseProtocolFilter );
     test_activation( RuntimeClass_Windows_Web_Http_Headers_HttpContentHeaderCollection, &IID_IHttpContentHeaderCollection );
     test_cookie();
+    test_cookie_manager();
     test_response( HttpCompletionOption_ResponseHeadersRead, FALSE, test_buffer_body );
     test_response( HttpCompletionOption_ResponseHeadersRead, FALSE, test_input_stream );
     test_response( HttpCompletionOption_ResponseContentRead, TRUE, test_short_body );

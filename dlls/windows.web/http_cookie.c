@@ -352,25 +352,31 @@ static const IActivationFactoryVtbl factory_vtbl =
 
 DEFINE_IINSPECTABLE( constructor, IHttpCookieFactory, struct cookie_factory, IActivationFactory_iface )
 
-static HRESULT WINAPI constructor_Create( IHttpCookieFactory *iface, HSTRING name, HSTRING domain, HSTRING path,
-                                           IHttpCookie **out )
+BOOL http_cookie_valid_key( HSTRING name, HSTRING domain, HSTRING path )
 {
-    struct http_cookie *impl;
     const WCHAR *text;
     UINT32 i, length;
+
+    text = WindowsGetStringRawBuffer( name, &length );
+    if (!length || http_skip_token( text, text + length ) != text + length) return FALSE;
+    if (!WindowsGetStringLen( domain )) return FALSE;
+    text = WindowsGetStringRawBuffer( path, &length );
+    if (length && *text != '/') return FALSE;
+    for (i = 0; i < length; ++i)
+        if (text[i] == ';') return FALSE;
+
+    return TRUE;
+}
+
+HRESULT http_cookie_create( HSTRING name, HSTRING domain, HSTRING path, IHttpCookie **out )
+{
+    struct http_cookie *impl;
     HRESULT hr;
 
     if (!out) return E_POINTER;
     *out = NULL;
 
-    text = WindowsGetStringRawBuffer( name, &length );
-    if (!length || http_skip_token( text, text + length ) != text + length) return E_INVALIDARG;
-    if (!WindowsGetStringLen( domain )) return E_INVALIDARG;
-    text = WindowsGetStringRawBuffer( path, &length );
-    if (length && *text != '/') return E_INVALIDARG;
-    for (i = 0; i < length; ++i)
-        if (text[i] == ';') return E_INVALIDARG;
-
+    if (!http_cookie_valid_key( name, domain, path )) return E_INVALIDARG;
     if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
     impl->IHttpCookie_iface.lpVtbl = &cookie_vtbl;
     impl->IStringable_iface.lpVtbl = &cookie_stringable_vtbl;
@@ -385,6 +391,12 @@ static HRESULT WINAPI constructor_Create( IHttpCookieFactory *iface, HSTRING nam
 
     *out = &impl->IHttpCookie_iface;
     return S_OK;
+}
+
+static HRESULT WINAPI constructor_Create( IHttpCookieFactory *iface, HSTRING name, HSTRING domain, HSTRING path,
+                                           IHttpCookie **out )
+{
+    return http_cookie_create( name, domain, path, out );
 }
 
 static const IHttpCookieFactoryVtbl constructor_vtbl =
