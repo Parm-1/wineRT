@@ -119,8 +119,10 @@ static DWORD netconn_fill_buffer( struct data_stream *stream, struct request *re
     if ((ret = netconn_recv( request->netconn, buf->buf, to_read, 0, &received ))) return ret;
     if (!received)
     {
-        if (request->content_length != ~0ull) return ERROR_WINHTTP_CONNECTION_ERROR;
+        /* A clean EOF completes even a short response. Keep the original
+         * Content-Length header, but never cache the closed connection. */
         request->content_length = request->content_read;
+        close_connection( request );
     }
     buf->pos = 0;
     buf->size = received;

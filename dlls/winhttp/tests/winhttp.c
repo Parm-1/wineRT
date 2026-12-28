@@ -2801,18 +2801,17 @@ static void test_response_length(int port)
     {
         const WCHAR *path;
         DWORD size;
-        BOOL truncated;
     } tests[] =
     {
-        {L"/length-full", 3, FALSE},
-        {L"/length-zero", 0, FALSE},
-        {L"/length-unknown", 3, FALSE},
-        {L"/length-short", 3, TRUE},
-        {L"/length-empty", 0, TRUE},
+        {L"/length-full", 3},
+        {L"/length-zero", 0},
+        {L"/length-unknown", 3},
+        {L"/length-short", 3},
+        {L"/length-empty", 0},
     };
     HINTERNET session, connect, request;
-    unsigned int i, query;
-    char body[3];
+    unsigned int i, mode;
+    char body[16];
     DWORD count;
     BOOL ret;
 
@@ -2822,19 +2821,21 @@ static void test_response_length(int port)
     ok(!!connect, "Got error %lu.\n", GetLastError());
     for (i = 0; i < ARRAY_SIZE(tests); ++i)
     {
-        for (query = 0; query < 2; ++query)
+        for (mode = 0; mode < 3; ++mode)
         {
-            winetest_push_context("%s, query %u", debugstr_w(tests[i].path), query);
+            /* Read exactly the available bytes, query after an exact read,
+             * or request more than the server sends in one call. */
+            winetest_push_context("%s, mode %u", debugstr_w(tests[i].path), mode);
             request = WinHttpOpenRequest(connect, NULL, tests[i].path, NULL, NULL, NULL, 0);
             ok(!!request, "Got error %lu.\n", GetLastError());
             ret = WinHttpSendRequest(request, NULL, 0, NULL, 0, 0, 0);
             ok(ret, "Got error %lu.\n", GetLastError());
             ret = WinHttpReceiveResponse(request, NULL);
             ok(ret, "Got error %lu.\n", GetLastError());
-            if (ret && tests[i].size)
+            if (ret && (tests[i].size || mode == 2))
             {
                 count = 0;
-                ret = WinHttpReadData(request, body, tests[i].size, &count);
+                ret = WinHttpReadData(request, body, mode == 2 ? sizeof(body) : tests[i].size, &count);
                 ok(ret, "Got error %lu.\n", GetLastError());
                 ok(ret && count == tests[i].size && !memcmp(body, "abc", count), "Got %lu bytes.\n", count);
             }
@@ -2842,13 +2843,9 @@ static void test_response_length(int port)
             {
                 count = 0xdeadbeef;
                 SetLastError(0xdeadbeef);
-                if (query) ret = WinHttpQueryDataAvailable(request, &count);
+                if (mode == 1) ret = WinHttpQueryDataAvailable(request, &count);
                 else ret = WinHttpReadData(request, body, 1, &count);
-                if (tests[i].truncated)
-                    ok(!ret && GetLastError() == ERROR_WINHTTP_CONNECTION_ERROR,
-                       "Got ret %d, error %lu.\n", ret, GetLastError());
-                else
-                    ok(ret && !count, "Got ret %d, count %lu.\n", ret, count);
+                ok(ret && !count, "Got ret %d, count %lu, error %lu.\n", ret, count, GetLastError());
             }
             WinHttpCloseHandle(request);
             winetest_pop_context();
