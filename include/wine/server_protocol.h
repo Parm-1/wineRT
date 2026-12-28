@@ -299,6 +299,13 @@ struct rawinput
     unsigned int         usage;
 };
 
+
+struct dcomp_input_transform
+{
+    unsigned int scale[2], offset[2];
+    int          origin[2];
+};
+
 struct hardware_msg_data
 {
     lparam_t             info;
@@ -307,7 +314,11 @@ struct hardware_msg_data
     unsigned int         hw_id;
     unsigned int         flags;
     struct hw_msg_source source;
-    struct rawinput      rawinput;
+    union
+    {
+        struct rawinput              rawinput;
+        struct dcomp_input_transform transform;
+    };
 };
 
 struct callback_msg_data
@@ -7889,6 +7900,6 @@ union generic_reply
     struct dcomp_input_regions_set_reply dcomp_input_regions_set_reply;
 };
 
-#define SERVER_PROTOCOL_VERSION 1001
+#define SERVER_PROTOCOL_VERSION 1002
 
 #endif /* __WINE_WINE_SERVER_PROTOCOL_H */

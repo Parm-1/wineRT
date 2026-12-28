@@ -226,21 +226,23 @@ done:
     if (target) release_object( target );
 }
 
-user_handle_t dcomp_input_window_from_point( user_handle_t scope, int x, int y, int *matched )
+user_handle_t dcomp_input_window_from_point( user_handle_t scope, user_handle_t hit, int x, int y,
+                                             struct hardware_msg_data *data )
 {
     struct dcomp_input_target *target;
     unsigned int i, type;
     client_ptr_t hwnd;
-    int cx, cy;
+    int cx, cy, origin[2];
 
-    *matched = 0;
     if (!scope) return 0;
     LIST_FOR_EACH_ENTRY(target, &dcomp_input_targets, struct dcomp_input_target, entry)
     {
-        if (target->hwnd != scope && !is_child_window( target->hwnd, scope )) continue;
+        /* A sibling covering a nested target must keep the input. */
+        if (target->hwnd != scope && (!is_child_window( scope, target->hwnd )
+                || (hit != target->hwnd && !is_child_window( target->hwnd, hit )))) continue;
         cx = x;
         cy = y;
-        if (!dcomp_window_client_point( target->hwnd, &cx, &cy )) continue;
+        if (!dcomp_window_client_point( target->hwnd, &cx, &cy, origin )) continue;
         for (i = target->count; i; --i)
         {
             struct dcomp_input_entry *region = &target->regions[i - 1];
@@ -250,8 +252,12 @@ user_handle_t dcomp_input_window_from_point( user_handle_t scope, int x, int y, 
             memcpy( &type, region->sink->records, sizeof(type) );
             if (type != 2) continue;
             memcpy( &hwnd, region->sink->records + 8, sizeof(hwnd) );
-            *matched = 1;
-            return dcomp_input_sink_window_valid( hwnd, target->process ) ? hwnd : 0;
+            data->composition = 1;
+            if (!dcomp_input_sink_window_valid( hwnd, target->process )) return 0;
+            memcpy( data->transform.scale, region->scale, sizeof(region->scale) );
+            memcpy( data->transform.offset, region->offset, sizeof(region->offset) );
+            memcpy( data->transform.origin, origin, sizeof(origin) );
+            return hwnd;
         }
     }
     return 0;

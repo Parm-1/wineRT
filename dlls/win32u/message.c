@@ -2603,7 +2603,7 @@ static WORD pointer_buttons_from_mouse_buttons( WORD mouse_flags )
  * returns TRUE if the contents of 'msg' should be passed to the application
  */
 static BOOL process_mouse_message( MSG *msg, UINT hw_id, ULONG_PTR extra_info, HWND hwnd_filter,
-                                   UINT first, UINT last, BOOL remove, BOOL composition )
+                                   UINT first, UINT last, BOOL remove, const struct dcomp_input_transform *transform )
 {
     static MSG clk_msg;
 
@@ -2624,8 +2624,9 @@ static BOOL process_mouse_message( MSG *msg, UINT hw_id, ULONG_PTR extra_info, H
     {
         hittest = HTCLIENT;
         msg->hwnd = info.hwndCapture;
+        transform = NULL;
     }
-    else if (composition) hittest = HTCLIENT;
+    else if (transform) hittest = HTCLIENT;
     else
     {
         HWND orig = msg->hwnd;
@@ -2651,7 +2652,8 @@ static BOOL process_mouse_message( MSG *msg, UINT hw_id, ULONG_PTR extra_info, H
     msg->pt = point_phys_to_win_dpi( msg->hwnd, msg->pt );
     set_thread_dpi_awareness_context( get_window_dpi_awareness_context( msg->hwnd ));
 
-    if ((extra_info & 0xffffff00) != 0xff515700 && is_mouse_in_pointer_enabled( msg->hwnd ))
+    /* A composition input sink receives pointers independently of mouse-in-pointer opt-in. */
+    if ((extra_info & 0xffffff00) != 0xff515700 && (transform || is_mouse_in_pointer_enabled( msg->hwnd )))
     {
         WORD flags = POINTER_MESSAGE_FLAG_INRANGE, pointer_button_flags;
         DWORD message = 0;
@@ -2709,7 +2711,7 @@ static BOOL process_mouse_message( MSG *msg, UINT hw_id, ULONG_PTR extra_info, H
                 .pt = msg->pt,
             };
 
-            update_pointer_from_msg( PT_MOUSE, &pointer_msg, flags );
+            update_pointer_from_msg( PT_MOUSE, &pointer_msg, flags, transform );
             send_message( msg->hwnd, message, pointer_msg.wParam, pointer_msg.lParam );
         }
     }
@@ -2907,7 +2909,7 @@ static BOOL process_hardware_message( MSG *msg, UINT hw_id, const struct hardwar
         ret = process_keyboard_message( msg, hw_id, hwnd_filter, first, last, remove );
     else if (is_mouse_message( msg->message ))
         ret = process_mouse_message( msg, hw_id, msg_data->info, hwnd_filter, first, last, remove,
-                msg_data->composition );
+                msg_data->composition ? &msg_data->transform : NULL );
     else if (msg->message >= WM_POINTERUPDATE && msg->message <= WM_POINTERLEAVE)
         ret = process_pointer_message( msg, hw_id, msg_data );
     else if (msg->message == WM_WINE_CLIPCURSOR)

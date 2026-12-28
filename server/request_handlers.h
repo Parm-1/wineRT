@@ -735,7 +735,7 @@ C_ASSERT( sizeof(union apc_result) == 40 );
 C_ASSERT( sizeof(union debug_event_data) == 160 );
 C_ASSERT( sizeof(union hw_input) == 40 );
 C_ASSERT( sizeof(union irp_params) == 32 );
-C_ASSERT( sizeof(union message_data) == 48 );
+C_ASSERT( sizeof(union message_data) == 56 );
 C_ASSERT( sizeof(union select_op) == 264 );
 C_ASSERT( sizeof(union tcp_connection) == 60 );
 C_ASSERT( sizeof(union udp_endpoint) == 32 );

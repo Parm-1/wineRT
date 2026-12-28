@@ -421,6 +421,7 @@ struct pointer
     struct list entry;
     POINTER_INPUT_TYPE type;
     POINTER_INFO info;
+    INPUT_TRANSFORM transform;
 };
 
 BOOL grab_pointer = TRUE;
@@ -3067,7 +3068,8 @@ static POINTER_BUTTON_CHANGE_TYPE compare_button( const POINTER_INFO *old, const
     return change;
 }
 
-void update_pointer_from_msg( POINTER_INPUT_TYPE type, const MSG *msg, WORD flags )
+void update_pointer_from_msg( POINTER_INPUT_TYPE type, const MSG *msg, WORD flags,
+                              const struct dcomp_input_transform *transform )
 {
     POINTER_INFO info = pointer_info_from_msg( msg, flags );
     POINTER_BUTTON_CHANGE_TYPE buttons;
@@ -3076,6 +3078,21 @@ void update_pointer_from_msg( POINTER_INPUT_TYPE type, const MSG *msg, WORD flag
     TRACE( "updating pointer id %d.\n", info.pointerId );
 
     if (!(pointer = find_pointer( info.pointerId )) && !(pointer = pointer_create( info.pointerId, type ))) return;
+
+    if (transform)
+    {
+        float scale[2], offset[2];
+
+        /* Cache the transform with the frame, even if the visual moves before the query. */
+        memcpy( scale, transform->scale, sizeof(scale) );
+        memcpy( offset, transform->offset, sizeof(offset) );
+        pointer->transform._11 = scale[0];
+        pointer->transform._22 = scale[1];
+        pointer->transform._33 = pointer->transform._44 = 1.0f;
+        pointer->transform._41 = transform->origin[0] + offset[0];
+        pointer->transform._42 = transform->origin[1] + offset[1];
+        info.pointerFlags |= POINTER_FLAG_HASTRANSFORM;
+    }
 
     buttons = compare_button( &pointer->info, &info );
     pointer->info = info;
@@ -3102,7 +3119,7 @@ static POINTER_INPUT_TYPE pointer_type_from_hw( const struct hw_msg_source *sour
  */
 BOOL process_pointer_message( MSG *msg, UINT hw_id, const struct hardware_msg_data *msg_data )
 {
-    update_pointer_from_msg( pointer_type_from_hw( &msg_data->source ), msg, HIWORD( msg->wParam ) );
+    update_pointer_from_msg( pointer_type_from_hw( &msg_data->source ), msg, HIWORD( msg->wParam ), NULL );
     msg->pt = point_phys_to_win_dpi( msg->hwnd, msg->pt );
     return TRUE;
 }
@@ -3139,6 +3156,30 @@ BOOL WINAPI NtUserGetPointerType( UINT32 id, POINTER_INPUT_TYPE *type )
     }
 
     *type = pointer->type;
+    return TRUE;
+}
+
+/**********************************************************************
+ *       NtUserGetPointerInputTransform    (win32u.@)
+ */
+BOOL WINAPI NtUserGetPointerInputTransform( UINT32 id, UINT32 count, INPUT_TRANSFORM *transform )
+{
+    struct pointer *pointer;
+
+    TRACE( "id %u, count %u, transform %p.\n", id, count, transform );
+
+    /* Only the current frame is retained, as in NtUserGetPointerInfoList. */
+    if (!transform || count != 1 || !(pointer = find_pointer( id )) || !is_window( pointer->info.hwndTarget ))
+    {
+        RtlSetLastWin32Error( ERROR_INVALID_PARAMETER );
+        return FALSE;
+    }
+    if (!(pointer->info.pointerFlags & POINTER_FLAG_HASTRANSFORM))
+    {
+        RtlSetLastWin32Error( ERROR_NO_DATA );
+        return FALSE;
+    }
+    *transform = pointer->transform;
     return TRUE;
 }
 

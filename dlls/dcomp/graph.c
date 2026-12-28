@@ -1787,6 +1787,10 @@ static HRESULT capture_input_regions(struct scene_input *scene, const struct wal
         region->top = top;
         region->right = right;
         region->bottom = bottom;
+        region->scale[0] = matrices[i][0];
+        region->scale[1] = matrices[i][3];
+        region->offset[0] = matrices[i][4];
+        region->offset[1] = matrices[i][5];
     }
     hr = S_OK;
 done:
