@@ -207,6 +207,67 @@ static void test_file_io( IFileIOStatics *statics, IStorageFile *file, const WCH
     }
 }
 
+static HRESULT rename_item( IStorageItem *item, const WCHAR *name, int option )
+{
+    IAsyncAction *action;
+    HRESULT hr, error;
+    HSTRING str;
+
+    WindowsCreateString( name, wcslen(name), &str );
+    if (option == -1) hr = IStorageItem_RenameAsyncOverloadDefaultOptions( item, str, &action );
+    else hr = IStorageItem_RenameAsync( item, str, option, &action );
+    WindowsDeleteString( str );
+    ok( hr == S_OK, "RenameAsync returned %#lx.\n", hr );
+    if (FAILED(hr)) return hr;
+    error = await_operation( (IUnknown *)action );
+    hr = IAsyncAction_GetResults( action );
+    ok( hr == error, "GetResults returned %#lx, expected %#lx.\n", hr, error );
+    IAsyncAction_Release( action );
+    return hr;
+}
+
+static void test_rename( IStorageFile *file, const WCHAR *temp, const WCHAR *path )
+{
+    WCHAR target[MAX_PATH];
+    HSTRING before, after;
+    const WCHAR *name;
+    IStorageItem *item;
+    HRESULT hr;
+
+    hr = IStorageFile_QueryInterface( file, &IID_IStorageItem, (void **)&item );
+    ok( hr == S_OK, "QueryInterface returned %#lx.\n", hr );
+    if (FAILED(hr)) return;
+    if (!GetTempFileNameW( temp, L"wio", 0, target ))
+    {
+        ok( 0, "GetTempFileNameW failed, error %lu.\n", GetLastError() );
+        IStorageItem_Release( item );
+        return;
+    }
+    name = wcsrchr( target, '\\' ) + 1;
+    hr = IStorageItem_get_Path( item, &before );
+    ok( hr == S_OK, "Path returned %#lx.\n", hr );
+    hr = rename_item( item, name, -1 );
+    ok( hr == HRESULT_FROM_WIN32( ERROR_ALREADY_EXISTS ) || hr == HRESULT_FROM_WIN32( ERROR_FILE_EXISTS ),
+        "Default collision returned %#lx.\n", hr );
+    hr = rename_item( item, L"invalid\\name", NameCollisionOption_ReplaceExisting );
+    ok( hr == E_INVALIDARG, "Invalid name returned %#lx.\n", hr );
+    hr = rename_item( item, name, NameCollisionOption_ReplaceExisting );
+    ok( hr == S_OK, "ReplaceExisting returned %#lx.\n", hr );
+    if (SUCCEEDED(hr))
+    {
+        hr = IStorageItem_get_Path( item, &after );
+        ok( hr == S_OK && !wcscmp( WindowsGetStringRawBuffer( after, NULL ), target ), "Unexpected new path.\n" );
+        ok( !wcscmp( WindowsGetStringRawBuffer( before, NULL ), path ), "Original string changed.\n" );
+        WindowsDeleteString( after );
+        hr = rename_item( item, wcsrchr( path, '\\' ) + 1, -1 );
+        ok( hr == S_OK, "Restoring original name returned %#lx.\n", hr );
+        if (FAILED(hr)) DeleteFileW( target );
+    }
+    else DeleteFileW( target );
+    WindowsDeleteString( before );
+    IStorageItem_Release( item );
+}
+
 START_TEST(file_io)
 {
     WCHAR temp[MAX_PATH], path[MAX_PATH];
@@ -230,6 +291,7 @@ START_TEST(file_io)
             {
                 test_properties( file, path );
                 test_file_io( statics, file, path );
+                test_rename( file, temp, path );
                 IStorageFile_Release( file );
             }
             ok( DeleteFileW( path ), "DeleteFile failed, error %lu.\n", GetLastError() );

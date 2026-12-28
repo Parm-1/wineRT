@@ -278,31 +278,6 @@ static HRESULT create_parent_directories( const WCHAR *path, UINT32 offset )
     return hr;
 }
 
-static HRESULT numbered_path( HSTRING path, UINT32 number, HSTRING *out )
-{
-    const WCHAR *str, *name, *ext;
-    UINT32 len, prefix, suffix_len;
-    WCHAR suffix[14], *buffer;
-    HSTRING_BUFFER handle;
-    HRESULT hr;
-
-    str = WindowsGetStringRawBuffer( path, &len );
-    name = wcsrchr( str, '\\' ) + 1;
-    ext = wcsrchr( name, '.' );
-    prefix = ext && ext != name ? ext - str : len;
-    suffix_len = swprintf( suffix, ARRAY_SIZE(suffix), L" (%u)", number );
-    if (len >= MAXDWORD - suffix_len ||
-        (UINT64)len + suffix_len + 1 > (SIZE_MAX - sizeof(HSTRING_HEADER) - sizeof(LONG)) / sizeof(WCHAR))
-        return E_OUTOFMEMORY;
-
-    if (FAILED(hr = WindowsPreallocateStringBuffer( len + suffix_len, &buffer, &handle ))) return hr;
-    memcpy( buffer, str, prefix * sizeof(WCHAR) );
-    memcpy( buffer + prefix, suffix, suffix_len * sizeof(WCHAR) );
-    memcpy( buffer + prefix + suffix_len, str + prefix, (len - prefix) * sizeof(WCHAR) );
-    if (FAILED(hr = WindowsPromoteStringBuffer( handle, out ))) WindowsDeleteStringBuffer( handle );
-    return hr;
-}
-
 static HRESULT file_lookup_callback( IUnknown *invoker, IUnknown *param, PROPVARIANT *result, BOOL called_async )
 {
     struct folder_lookup_params *params = folder_lookup_params_from_IUnknown( param );
@@ -322,7 +297,7 @@ static HRESULT file_lookup_callback( IUnknown *invoker, IUnknown *param, PROPVAR
     for (i = 2; params->unique && i; ++i)
     {
         if (hr != HRESULT_FROM_WIN32( ERROR_FILE_EXISTS ) && hr != HRESULT_FROM_WIN32( ERROR_ALREADY_EXISTS )) break;
-        if (FAILED(hr = numbered_path( params->path, i, &path ))) return hr;
+        if (FAILED(hr = storage_file_numbered_path( params->path, i, &path ))) return hr;
         hr = storage_file_create_with_disposition( path, CREATE_NEW, &file );
         WindowsDeleteString( path );
     }
