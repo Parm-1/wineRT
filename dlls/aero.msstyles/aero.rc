@@ -144,6 +144,7 @@ BLUE_INI TEXTFILE
 
 "\r\n; Animation properties are exposed by UxTheme for this class.\r\n"
 "[Animations]\r\n"
+"[TimingFunction]\r\n"
 
 "\r\n; Button\r\n"
 "[Button.Pushbutton]\r\n"
