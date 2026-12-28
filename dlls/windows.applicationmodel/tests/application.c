@@ -57,6 +57,97 @@ static void check_interface_( unsigned int line, void *obj, const IID *iid )
         IUnknown_Release( unk );
 }
 
+struct change_handler
+{
+    ITypedEventHandler_ApplicationData_IInspectable iface;
+    LONG ref;
+    HANDLE event;
+    EventRegistrationToken token;
+    HRESULT remove_hr;
+};
+
+static HRESULT WINAPI change_handler_QueryInterface( ITypedEventHandler_ApplicationData_IInspectable *iface,
+                                                     REFIID iid, void **out )
+{
+    *out = NULL;
+    if (!IsEqualGUID( iid, &IID_IUnknown ) && !IsEqualGUID( iid, &IID_IAgileObject ) &&
+        !IsEqualGUID( iid, &IID_ITypedEventHandler_ApplicationData_IInspectable )) return E_NOINTERFACE;
+
+    *out = iface;
+    ITypedEventHandler_ApplicationData_IInspectable_AddRef( iface );
+    return S_OK;
+}
+
+static ULONG WINAPI change_handler_AddRef( ITypedEventHandler_ApplicationData_IInspectable *iface )
+{
+    struct change_handler *handler = CONTAINING_RECORD( iface, struct change_handler, iface );
+    return InterlockedIncrement( &handler->ref );
+}
+
+static ULONG WINAPI change_handler_Release( ITypedEventHandler_ApplicationData_IInspectable *iface )
+{
+    struct change_handler *handler = CONTAINING_RECORD( iface, struct change_handler, iface );
+    ULONG ref = InterlockedDecrement( &handler->ref );
+
+    if (!ref)
+    {
+        CloseHandle( handler->event );
+        free( handler );
+    }
+    return ref;
+}
+
+static HRESULT WINAPI change_handler_Invoke( ITypedEventHandler_ApplicationData_IInspectable *iface,
+                                             IApplicationData *sender, IInspectable *args )
+{
+    struct change_handler *handler = CONTAINING_RECORD( iface, struct change_handler, iface );
+
+    handler->remove_hr = sender ? IApplicationData_remove_DataChanged( sender, handler->token ) : E_POINTER;
+    SetEvent( handler->event );
+    return S_OK;
+}
+
+static ITypedEventHandler_ApplicationData_IInspectableVtbl change_handler_vtbl =
+{
+    change_handler_QueryInterface,
+    change_handler_AddRef,
+    change_handler_Release,
+    change_handler_Invoke,
+};
+
+static void test_data_changed( IApplicationData *data )
+{
+    struct change_handler *handler;
+    HRESULT hr;
+    DWORD ret;
+
+    handler = calloc( 1, sizeof(*handler) );
+    handler->iface.lpVtbl = &change_handler_vtbl;
+    handler->ref = 1;
+    handler->event = CreateEventW( NULL, FALSE, FALSE, NULL );
+    ok( !!handler->event, "got error %lu.\n", GetLastError() );
+
+    hr = IApplicationData_add_DataChanged( data, &handler->iface, &handler->token );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    if (SUCCEEDED(hr))
+    {
+        hr = IApplicationData_SignalDataChanged( data );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        ret = WaitForSingleObject( handler->event, 5000 );
+        ok( ret == WAIT_OBJECT_0, "got wait result %lu.\n", ret );
+        if (ret == WAIT_OBJECT_0)
+        {
+            ok( handler->remove_hr == S_OK, "got hr %#lx.\n", handler->remove_hr );
+            hr = IApplicationData_SignalDataChanged( data );
+            ok( hr == S_OK, "got hr %#lx.\n", hr );
+            ret = WaitForSingleObject( handler->event, 200 );
+            ok( ret == WAIT_TIMEOUT, "got wait result %lu.\n", ret );
+        }
+        else IApplicationData_remove_DataChanged( data, handler->token );
+    }
+    ITypedEventHandler_ApplicationData_IInspectable_Release( &handler->iface );
+}
+
 static void test_data_weak_reference( IApplicationData *data )
 {
     IWeakReferenceSource *source;
@@ -154,6 +245,7 @@ static void test_ApplicationDataStatics(void)
     if (application_data)
     {
         test_data_weak_reference( application_data );
+        test_data_changed( application_data );
         test_local_cache_folder( application_data );
     }
 

@@ -17,7 +17,10 @@
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
  */
 
+#include <stdint.h>
 #include "private.h"
+#include "roapi.h"
+#include "wine/list.h"
 #include "winreg.h"
 #include "winternl.h"
 #include "localstate.h"
@@ -127,7 +130,28 @@ struct application_data
     IApplicationData IApplicationData_iface;
     IApplicationData2 IApplicationData2_iface;
     struct weak_reference_source weak_source;
+
+    SRWLOCK lock;
+    struct list handlers;
+    INT64 next_token;
+    PTP_WAIT wait;
+    HANDLE event;
+    HKEY key;
+    LONG watch_error;
 };
+
+struct change_handler
+{
+    struct list entry;
+    EventRegistrationToken token;
+    IAgileReference *reference;
+};
+
+static void free_change_handler( struct change_handler *handler )
+{
+    IAgileReference_Release( handler->reference );
+    free( handler );
+}
 
 static inline struct application_data *impl_from_IApplicationData( IApplicationData *iface )
 {
@@ -176,7 +200,26 @@ static ULONG WINAPI application_data_Release( IApplicationData *iface )
 
     TRACE( "iface %p decreasing refcount to %lu.\n", iface, ref );
 
-    if (!ref) free( impl );
+    if (!ref)
+    {
+        struct change_handler *entry, *next;
+
+        if (impl->wait)
+        {
+            SetThreadpoolWait( impl->wait, NULL, NULL );
+            WaitForThreadpoolWaitCallbacks( impl->wait, TRUE );
+            CloseThreadpoolWait( impl->wait );
+            RegCloseKey( impl->key );
+            CloseHandle( impl->event );
+            IWeakReference_Release( impl->weak_source.weak_reference );
+        }
+        LIST_FOR_EACH_ENTRY_SAFE( entry, next, &impl->handlers, struct change_handler, entry )
+        {
+            list_remove( &entry->entry );
+            free_change_handler( entry );
+        }
+        free( impl );
+    }
     return ref;
 }
 
@@ -238,7 +281,15 @@ static HRESULT get_process_family( WCHAR family[PACKAGE_FAMILY_NAME_MAX_LENGTH +
     PACKAGE_INFO *head;
     UINT32 size = 0, count;
     LONG status;
+    HANDLE token;
+    DWORD error;
 
+    if (OpenThreadToken( GetCurrentThread(), TOKEN_QUERY, TRUE, &token ))
+    {
+        CloseHandle( token );
+        return HRESULT_FROM_WIN32( ERROR_NOT_SUPPORTED );
+    }
+    if ((error = GetLastError()) != ERROR_NO_TOKEN) return HRESULT_FROM_WIN32( error );
     if ((status = GetCurrentPackageFullName( &length, full_name )) ||
         (status = GetCurrentPackageFamilyName( &family_length, token_family )))
         return HRESULT_FROM_WIN32( status );
@@ -260,20 +311,12 @@ static HRESULT get_process_family( WCHAR family[PACKAGE_FAMILY_NAME_MAX_LENGTH +
 static HRESULT WINAPI application_data_get_LocalSettings( IApplicationData *iface, IApplicationDataContainer **value )
 {
     WCHAR family[PACKAGE_FAMILY_NAME_MAX_LENGTH + 1];
-    HANDLE token;
-    DWORD error;
     HRESULT hr;
 
     TRACE( "iface %p, value %p.\n", iface, value );
 
     if (!value) return E_INVALIDARG;
     *value = NULL;
-    if (OpenThreadToken( GetCurrentThread(), TOKEN_QUERY, TRUE, &token ))
-    {
-        CloseHandle( token );
-        return HRESULT_FROM_WIN32( ERROR_NOT_SUPPORTED );
-    }
-    if ((error = GetLastError()) != ERROR_NO_TOKEN) return HRESULT_FROM_WIN32( error );
     if (FAILED(hr = get_process_family( family ))) return hr;
     return application_data_create_local_settings( family, value );
 }
@@ -285,19 +328,12 @@ static HRESULT get_local_folder( BOOL cache, IStorageFolder **value )
     wine_create_storage_folder *create_folder;
     HSTRING_HEADER header;
     HSTRING path;
-    HANDLE token;
     HKEY user;
     DWORD error;
     HRESULT hr;
 
     if (!value) return E_INVALIDARG;
     *value = NULL;
-    if (OpenThreadToken( GetCurrentThread(), TOKEN_QUERY, TRUE, &token ))
-    {
-        CloseHandle( token );
-        return HRESULT_FROM_WIN32( ERROR_NOT_SUPPORTED );
-    }
-    if ((error = GetLastError()) != ERROR_NO_TOKEN) return HRESULT_FROM_WIN32( error );
     if (FAILED(hr = get_process_family( family ))) return hr;
     if ((error = wine_appx_open_user( KEY_READ, &user ))) return HRESULT_FROM_WIN32( error );
     hr = package_local_state_get_profile( user, &local_appdata );
@@ -335,23 +371,194 @@ static HRESULT WINAPI application_data_get_TemporaryFolder( IApplicationData *if
     return E_NOTIMPL;
 }
 
-static HRESULT WINAPI application_data_add_DataChanged( IApplicationData *iface, ITypedEventHandler_ApplicationData_IInspectable *handler,
-                                                        EventRegistrationToken *token )
+/* A volatile value gives each user and package family a notification channel
+ * across processes. Settings writes themselves must not signal DataChanged. */
+static HRESULT open_signal_key( REGSAM access, HKEY *key )
 {
-    FIXME( "iface %p, handler %p, token %p stub!\n", iface, handler, token );
-    return E_NOTIMPL;
+    static const WCHAR prefix[] = L"Software\\Wine\\WinRT\\DataChanged\\";
+    WCHAR path[ARRAY_SIZE(prefix) + PACKAGE_FAMILY_NAME_MAX_LENGTH];
+    HKEY user;
+    HRESULT hr;
+    LONG status;
+
+    memcpy( path, prefix, sizeof(prefix) );
+    if (FAILED(hr = get_process_family( path + ARRAY_SIZE(prefix) - 1 ))) return hr;
+    if ((status = wine_appx_open_user( KEY_CREATE_SUB_KEY, &user ))) return HRESULT_FROM_WIN32( status );
+    status = RegCreateKeyExW( user, path, 0, NULL, REG_OPTION_VOLATILE, access, NULL, key, NULL );
+    RegCloseKey( user );
+    return HRESULT_FROM_WIN32( status );
+}
+
+static void notify_data_changed( struct application_data *impl )
+{
+    ITypedEventHandler_ApplicationData_IInspectable *handler;
+    struct change_handler *entry;
+    IAgileReference **snapshot;
+    unsigned int count, i = 0;
+    HRESULT hr;
+
+    /* The agile references are owned by combase. Resolve and call the
+     * delegates outside the lock, as they can unregister themselves. */
+    AcquireSRWLockShared( &impl->lock );
+    count = list_count( &impl->handlers );
+    snapshot = count ? calloc( count, sizeof(*snapshot) ) : NULL;
+    if (snapshot)
+    {
+        LIST_FOR_EACH_ENTRY( entry, &impl->handlers, struct change_handler, entry )
+        {
+            IAgileReference_AddRef( entry->reference );
+            snapshot[i++] = entry->reference;
+        }
+    }
+    ReleaseSRWLockShared( &impl->lock );
+    if (!snapshot)
+    {
+        if (count) WARN( "Failed to allocate DataChanged snapshot.\n" );
+        return;
+    }
+
+    for (i = 0; i < count; ++i)
+    {
+        hr = IAgileReference_Resolve( snapshot[i], &IID_ITypedEventHandler_ApplicationData_IInspectable,
+                                      (void **)&handler );
+        if (SUCCEEDED(hr))
+        {
+            hr = ITypedEventHandler_ApplicationData_IInspectable_Invoke( handler, &impl->IApplicationData_iface, NULL );
+            ITypedEventHandler_ApplicationData_IInspectable_Release( handler );
+        }
+        if (FAILED(hr)) WARN( "DataChanged handler failed, hr %#lx.\n", hr );
+        IAgileReference_Release( snapshot[i] );
+    }
+    free( snapshot );
+}
+
+static LONG watch_signal( struct application_data *impl )
+{
+    return RegNotifyChangeKeyValue( impl->key, FALSE, REG_NOTIFY_CHANGE_LAST_SET | REG_NOTIFY_THREAD_AGNOSTIC,
+                                    impl->event, TRUE );
+}
+
+static void CALLBACK signal_callback( PTP_CALLBACK_INSTANCE instance, void *context, PTP_WAIT wait, TP_WAIT_RESULT result )
+{
+    IWeakReference *weak = context;
+    struct application_data *impl;
+    IApplicationData *data;
+    HMODULE module;
+    LONG status;
+    HRESULT hr;
+
+    if (result != WAIT_OBJECT_0) return;
+    if (!GetModuleHandleExW( GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, (const WCHAR *)signal_callback, &module )) return;
+    FreeLibraryWhenCallbackReturns( instance, module );
+    if (FAILED(IWeakReference_Resolve( weak, &IID_IApplicationData, (IInspectable **)&data )) || !data) return;
+    impl = impl_from_IApplicationData( data );
+
+    /* Collect another signal during delivery, but serialize callbacks. */
+    status = watch_signal( impl );
+    hr = RoInitialize( RO_INIT_MULTITHREADED );
+    if (SUCCEEDED(hr)) notify_data_changed( impl );
+    else WARN( "Failed to initialize callback apartment, hr %#lx.\n", hr );
+    if (status)
+    {
+        WARN( "Failed to rearm DataChanged, error %ld.\n", status );
+        InterlockedExchange( &impl->watch_error, status );
+    }
+    else SetThreadpoolWait( wait, impl->event, NULL );
+
+    /* A handler may have dropped the last external reference. Never
+     * wait for this callback from the destructor. */
+    DisassociateCurrentThreadFromCallback( instance );
+    IApplicationData_Release( data );
+    if (SUCCEEDED(hr)) RoUninitialize();
+}
+
+static HRESULT start_signal_watch( struct application_data *impl )
+{
+    HRESULT hr;
+
+    if (impl->wait) return HRESULT_FROM_WIN32( ReadAcquire( &impl->watch_error ) );
+    if (FAILED(hr = open_signal_key( KEY_NOTIFY, &impl->key ))) return hr;
+    if (!(impl->event = CreateEventW( NULL, FALSE, FALSE, NULL )) ||
+        !(impl->wait = CreateThreadpoolWait( signal_callback, impl->weak_source.weak_reference, NULL )))
+        hr = HRESULT_FROM_WIN32( GetLastError() );
+    else if (SUCCEEDED(hr = HRESULT_FROM_WIN32( watch_signal( impl ) )))
+    {
+        /* The wait can outlive the final strong reference until drained. */
+        IWeakReference_AddRef( impl->weak_source.weak_reference );
+        SetThreadpoolWait( impl->wait, impl->event, NULL );
+        return S_OK;
+    }
+    if (impl->wait) CloseThreadpoolWait( impl->wait );
+    impl->wait = NULL;
+    if (impl->event) CloseHandle( impl->event );
+    RegCloseKey( impl->key );
+    return hr;
+}
+
+static HRESULT WINAPI application_data_add_DataChanged( IApplicationData *iface, ITypedEventHandler_ApplicationData_IInspectable *handler,
+                                                          EventRegistrationToken *token )
+{
+    struct application_data *impl = impl_from_IApplicationData( iface );
+    struct change_handler *entry;
+    HRESULT hr;
+
+    if (!handler || !token) return E_INVALIDARG;
+    if (!(entry = malloc( sizeof(*entry) ))) return E_OUTOFMEMORY;
+
+    hr = RoGetAgileReference( AGILEREFERENCE_DEFAULT, &IID_ITypedEventHandler_ApplicationData_IInspectable,
+                              (IUnknown *)handler, &entry->reference );
+    if (FAILED(hr))
+    {
+        free( entry );
+        return hr;
+    }
+
+    AcquireSRWLockExclusive( &impl->lock );
+    if (impl->next_token == INT64_MAX) hr = E_UNEXPECTED;
+    else if (SUCCEEDED(hr = start_signal_watch( impl )))
+    {
+        entry->token.value = ++impl->next_token;
+        *token = entry->token;
+        list_add_tail( &impl->handlers, &entry->entry );
+    }
+    ReleaseSRWLockExclusive( &impl->lock );
+    if (FAILED(hr)) free_change_handler( entry );
+    return hr;
 }
 
 static HRESULT WINAPI application_data_remove_DataChanged( IApplicationData *iface, EventRegistrationToken token )
 {
-    FIXME( "iface %p, token %#I64x stub!\n", iface, token.value );
-    return E_NOTIMPL;
+    struct application_data *impl = impl_from_IApplicationData( iface );
+    struct change_handler *entry;
+
+    AcquireSRWLockExclusive( &impl->lock );
+    LIST_FOR_EACH_ENTRY( entry, &impl->handlers, struct change_handler, entry )
+    {
+        if (entry->token.value != token.value) continue;
+        list_remove( &entry->entry );
+        ReleaseSRWLockExclusive( &impl->lock );
+        free_change_handler( entry );
+        return S_OK;
+    }
+    ReleaseSRWLockExclusive( &impl->lock );
+    return S_OK;
 }
 
 static HRESULT WINAPI application_data_SignalDataChanged( IApplicationData *iface )
 {
-    FIXME( "iface %p stub!\n", iface );
-    return E_NOTIMPL;
+    GUID value;
+    HKEY key;
+    HRESULT hr;
+    LONG status;
+
+    TRACE( "iface %p.\n", iface );
+
+    /* A new value is required even for successive signals from one process. */
+    if (FAILED(hr = CoCreateGuid( &value ))) return hr;
+    if (FAILED(hr = open_signal_key( KEY_SET_VALUE, &key ))) return hr;
+    status = RegSetValueExW( key, NULL, 0, REG_BINARY, (const BYTE *)&value, sizeof(value) );
+    RegCloseKey( key );
+    return HRESULT_FROM_WIN32( status );
 }
 
 static HRESULT WINAPI application_data_get_RoamingStorageQuota( IApplicationData *iface, UINT64 *value )
@@ -422,6 +629,7 @@ static HRESULT WINAPI application_data_statics_get_Current( IApplicationDataStat
         return status ? HRESULT_FROM_WIN32( status ) : E_UNEXPECTED;
     if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
 
+    list_init( &impl->handlers );
     impl->IApplicationData_iface.lpVtbl = &application_data_vtbl;
     impl->IApplicationData2_iface.lpVtbl = &application_data2_vtbl;
     if (FAILED(hr = weak_reference_source_init( &impl->weak_source, (IUnknown *)&impl->IApplicationData_iface )))
