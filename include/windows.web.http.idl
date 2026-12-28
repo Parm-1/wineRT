@@ -295,7 +295,12 @@ namespace Windows.Web.Http.Headers {
         interface Windows.Foundation.IStringable;
     }
 
-    [contract(Windows.Foundation.UniversalApiContract, 1.0), marshaling_behavior(agile)]
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        marshaling_behavior(agile),
+        activatable(Windows.Foundation.UniversalApiContract, 1.0),
+        threading(both)
+    ]
     runtimeclass HttpContentHeaderCollection
     {
         [default] interface Windows.Web.Http.Headers.IHttpContentHeaderCollection;

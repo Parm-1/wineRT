@@ -15,7 +15,6 @@
 #define WIDL_using_Windows_Security_Cryptography_Certificates
 #include "windows.web.http.h"
 
-extern IActivationFactory *http_base_protocol_filter_factory;
 extern IActivationFactory *http_buffer_content_factory;
 extern IActivationFactory *http_client_factory;
 extern IActivationFactory *http_method_factory;

@@ -30,6 +30,7 @@
 #include "windows.foundation.h"
 #define WIDL_using_Windows_Data_Json
 #include "windows.data.json.h"
+#include "windows.web.http.h"
 
 #include "wine/test.h"
 

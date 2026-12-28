@@ -31,9 +31,114 @@ HRESULT WINAPI DllGetClassObject( REFCLSID clsid, REFIID riid, void **out )
     return CLASS_E_CLASSNOTAVAILABLE;
 }
 
+/* HTTP classes with a default constructor and no factory interfaces. */
+struct http_factory
+{
+    IActivationFactory IActivationFactory_iface;
+    LONG ref;
+    const WCHAR *class_name;
+    HRESULT (*create)( IInspectable **out );
+};
+
+static inline struct http_factory *impl_from_IActivationFactory( IActivationFactory *iface )
+{
+    return CONTAINING_RECORD( iface, struct http_factory, IActivationFactory_iface );
+}
+
+static HRESULT WINAPI factory_QueryInterface( IActivationFactory *iface, REFIID iid, void **out )
+{
+    if (!out) return E_POINTER;
+    *out = NULL;
+
+    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
+        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IActivationFactory ))
+    {
+        *out = iface;
+        IActivationFactory_AddRef( iface );
+        return S_OK;
+    }
+
+    return E_NOINTERFACE;
+}
+
+static ULONG WINAPI factory_AddRef( IActivationFactory *iface )
+{
+    return InterlockedIncrement( &impl_from_IActivationFactory( iface )->ref );
+}
+
+static ULONG WINAPI factory_Release( IActivationFactory *iface )
+{
+    return InterlockedDecrement( &impl_from_IActivationFactory( iface )->ref );
+}
+
+static HRESULT WINAPI factory_GetIids( IActivationFactory *iface, ULONG *count, IID **iids )
+{
+    if (!count || !iids) return E_POINTER;
+    *count = 0;
+    *iids = NULL;
+    return S_OK;
+}
+
+static HRESULT WINAPI factory_GetRuntimeClassName( IActivationFactory *iface, HSTRING *name )
+{
+    const WCHAR *class_name = impl_from_IActivationFactory( iface )->class_name;
+
+    return WindowsCreateString( class_name, wcslen( class_name ), name );
+}
+
+static HRESULT WINAPI factory_GetTrustLevel( IActivationFactory *iface, TrustLevel *trust_level )
+{
+    if (!trust_level) return E_POINTER;
+    *trust_level = BaseTrust;
+    return S_OK;
+}
+
+static HRESULT WINAPI factory_ActivateInstance( IActivationFactory *iface, IInspectable **out )
+{
+    if (!out) return E_POINTER;
+    *out = NULL;
+    return impl_from_IActivationFactory( iface )->create( out );
+}
+
+static const IActivationFactoryVtbl factory_vtbl =
+{
+    factory_QueryInterface,
+    factory_AddRef,
+    factory_Release,
+    factory_GetIids,
+    factory_GetRuntimeClassName,
+    factory_GetTrustLevel,
+    factory_ActivateInstance,
+};
+
+static HRESULT create_filter( IInspectable **out )
+{
+    IHttpBaseProtocolFilter *filter;
+    HRESULT hr;
+
+    if (SUCCEEDED(hr = http_base_protocol_filter_create( &filter ))) *out = (IInspectable *)filter;
+    return hr;
+}
+
+static HRESULT create_content_headers( IInspectable **out )
+{
+    IHttpContentHeaderCollection *headers;
+    HRESULT hr;
+
+    if (SUCCEEDED(hr = http_content_headers_create( &headers ))) *out = (IInspectable *)headers;
+    return hr;
+}
+
+static struct http_factory http_factories[] =
+{
+    { { &factory_vtbl }, 1, RuntimeClass_Windows_Web_Http_Filters_HttpBaseProtocolFilter, create_filter },
+    { { &factory_vtbl }, 1, RuntimeClass_Windows_Web_Http_Headers_HttpContentHeaderCollection, create_content_headers },
+};
+
 HRESULT WINAPI DllGetActivationFactory( HSTRING classid, IActivationFactory **factory )
 {
     const WCHAR *buffer = WindowsGetStringRawBuffer( classid, NULL );
+    unsigned int i;
 
     TRACE( "class %s, factory %p.\n", debugstr_hstring( classid ), factory );
 
@@ -46,8 +151,14 @@ HRESULT WINAPI DllGetActivationFactory( HSTRING classid, IActivationFactory **fa
     if (!wcscmp( buffer, RuntimeClass_Windows_Data_Json_JsonValue ))
         IActivationFactory_QueryInterface( json_value_factory, &IID_IActivationFactory, (void **)factory );
 
-    if (!wcscmp( buffer, RuntimeClass_Windows_Web_Http_Filters_HttpBaseProtocolFilter ))
-        IActivationFactory_QueryInterface( http_base_protocol_filter_factory, &IID_IActivationFactory, (void **)factory );
+    for (i = 0; i < ARRAY_SIZE(http_factories); ++i)
+        if (!wcscmp( buffer, http_factories[i].class_name ))
+        {
+            *factory = &http_factories[i].IActivationFactory_iface;
+            IActivationFactory_AddRef( *factory );
+            return S_OK;
+        }
+
     if (!wcscmp( buffer, RuntimeClass_Windows_Web_Http_HttpBufferContent ))
         IActivationFactory_QueryInterface( http_buffer_content_factory, &IID_IActivationFactory, (void **)factory );
     if (!wcscmp( buffer, RuntimeClass_Windows_Web_Http_HttpClient ))
