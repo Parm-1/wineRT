@@ -1361,8 +1361,8 @@ static void CALLBACK waitqueue_thread_proc( void *param )
                 if ((wait->u.wait.flags & (WT_EXECUTEINWAITTHREAD | WT_EXECUTEINIOTHREAD)))
                 {
                     InterlockedIncrement( &wait->refcount );
-                    wait->num_pending_callbacks++;
                     RtlEnterCriticalSection( &wait->pool->cs );
+                    wait->num_pending_callbacks++;
                     tp_object_execute( wait, TRUE );
                     RtlLeaveCriticalSection( &wait->pool->cs );
                     tp_object_release( wait );
@@ -1422,9 +1422,9 @@ static void CALLBACK waitqueue_thread_proc( void *param )
                     }
                     if ((wait->u.wait.flags & (WT_EXECUTEINWAITTHREAD | WT_EXECUTEINIOTHREAD)))
                     {
+                        RtlEnterCriticalSection( &wait->pool->cs );
                         wait->u.wait.signaled++;
                         wait->num_pending_callbacks++;
-                        RtlEnterCriticalSection( &wait->pool->cs );
                         tp_object_execute( wait, TRUE );
                         RtlLeaveCriticalSection( &wait->pool->cs );
                     }
@@ -2124,6 +2124,10 @@ static void tp_object_cancel( struct threadpool_object *object )
         pending_callbacks = object->num_pending_callbacks;
         object->num_pending_callbacks = 0;
         list_remove( &object->pool_entry );
+        /* All pending callbacks share one queue entry. No worker will
+         * execute it and undo the increment in tp_object_prio_queue(). */
+        assert( pool->num_busy_workers > 0 );
+        pool->num_busy_workers--;
 
         if (object->type == TP_OBJECT_TYPE_WAIT)
             object->u.wait.signaled = 0;
