@@ -47,6 +47,7 @@
 
 extern IActivationFactory *geographic_region_factory;
 extern IActivationFactory *date_time_formatter_factory;
+extern IActivationFactory *decimal_formatter_factory;
 extern IActivationFactory *numeral_system_translator_factory;
 extern IActivationFactory *language_font_group_factory;
 
