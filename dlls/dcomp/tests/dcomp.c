@@ -758,6 +758,30 @@ done:
     if (factory) ID2D1Factory1_Release(factory);
 }
 
+static void test_surface_handle(HMODULE module)
+{
+    HRESULT (WINAPI *create_surface_handle)(DWORD, SECURITY_ATTRIBUTES *, HANDLE *);
+    HANDLE handle = INVALID_HANDLE_VALUE;
+    HRESULT hr;
+
+    if (!(create_surface_handle = (void *)GetProcAddress(module, "DCompositionCreateSurfaceHandle")))
+    {
+        win_skip("DCompositionCreateSurfaceHandle is unavailable.\n");
+        return;
+    }
+
+    hr = create_surface_handle(COMPOSITIONOBJECT_ALL_ACCESS, NULL, &handle);
+    todo_wine ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    if (SUCCEEDED(hr))
+    {
+        ok(handle && handle != INVALID_HANDLE_VALUE, "Got handle %p.\n", handle);
+        if (handle && handle != INVALID_HANDLE_VALUE)
+            ok(CloseHandle(handle), "Failed to close handle, error %lu.\n", GetLastError());
+    }
+    else if (hr == E_NOTIMPL)
+        ok(!handle, "Got handle %p on failure.\n", handle);
+}
+
 START_TEST(dcomp)
 {
     ID3D11Device *d3d_device = NULL;
@@ -780,6 +804,7 @@ START_TEST(dcomp)
         return;
     }
     init = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    test_surface_handle(module);
     hr = D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
             NULL, 0, D3D11_SDK_VERSION, &d3d_device, NULL, NULL);
     if (FAILED(hr))
