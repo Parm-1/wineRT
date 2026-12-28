@@ -18,7 +18,7 @@
 
 static void test_activation( const WCHAR *class_name, REFIID iid )
 {
-    IInspectable *first, *second;
+    IInspectable *first, *second, *instance;
     IActivationFactory *factory;
     HSTRING name, actual;
     IUnknown *iface;
@@ -30,9 +30,8 @@ static void test_activation( const WCHAR *class_name, REFIID iid )
     if (FAILED(hr)) goto done;
 
     hr = RoGetActivationFactory( name, &IID_IActivationFactory, (void **)&factory );
-    WindowsDeleteString( name );
     ok( hr == S_OK, "RoGetActivationFactory returned %#lx.\n", hr );
-    if (FAILED(hr)) goto done;
+    if (FAILED(hr)) goto activate;
 
     hr = IActivationFactory_ActivateInstance( factory, &first );
     ok( hr == S_OK, "ActivateInstance returned %#lx.\n", hr );
@@ -61,6 +60,17 @@ static void test_activation( const WCHAR *class_name, REFIID iid )
         IInspectable_Release( first );
     }
     IActivationFactory_Release( factory );
+
+activate:
+    instance = NULL;
+    hr = RoActivateInstance( name, &instance );
+    ok( hr == S_OK, "RoActivateInstance returned %#lx.\n", hr );
+    if (SUCCEEDED(hr))
+    {
+        ok( !!instance, "RoActivateInstance returned no instance.\n" );
+        if (instance) IInspectable_Release( instance );
+    }
+    WindowsDeleteString( name );
 
 done:
     winetest_pop_context();
