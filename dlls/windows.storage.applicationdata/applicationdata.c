@@ -124,6 +124,7 @@ static const struct IActivationFactoryVtbl factory_vtbl =
 struct application_data
 {
     IApplicationData IApplicationData_iface;
+    IApplicationData2 IApplicationData2_iface;
     LONG ref;
 };
 
@@ -144,13 +145,17 @@ static HRESULT WINAPI application_data_QueryInterface( IApplicationData *iface, 
         IsEqualGUID( iid, &IID_IApplicationData ))
     {
         *out = &impl->IApplicationData_iface;
-        IInspectable_AddRef( *out );
-        return S_OK;
     }
-
-    FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
-    *out = NULL;
-    return E_NOINTERFACE;
+    else if (IsEqualGUID( iid, &IID_IApplicationData2 ))
+        *out = &impl->IApplicationData2_iface;
+    else
+    {
+        FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
+        *out = NULL;
+        return E_NOINTERFACE;
+    }
+    IApplicationData_AddRef( iface );
+    return S_OK;
 }
 
 static ULONG WINAPI application_data_AddRef( IApplicationData *iface )
@@ -270,7 +275,7 @@ static HRESULT WINAPI application_data_get_LocalSettings( IApplicationData *ifac
     return application_data_create_local_settings( family, value );
 }
 
-static HRESULT WINAPI application_data_get_LocalFolder( IApplicationData *iface, IStorageFolder **value )
+static HRESULT get_local_folder( BOOL cache, IStorageFolder **value )
 {
     WCHAR family[PACKAGE_FAMILY_NAME_MAX_LENGTH + 1], *local_appdata;
     struct package_local_state local_state = {0};
@@ -281,8 +286,6 @@ static HRESULT WINAPI application_data_get_LocalFolder( IApplicationData *iface,
     HKEY user;
     DWORD error;
     HRESULT hr;
-
-    TRACE( "iface %p, value %p.\n", iface, value );
 
     if (!value) return E_INVALIDARG;
     *value = NULL;
@@ -297,7 +300,9 @@ static HRESULT WINAPI application_data_get_LocalFolder( IApplicationData *iface,
     hr = package_local_state_get_profile( user, &local_appdata );
     RegCloseKey( user );
     if (FAILED(hr)) return hr;
-    if (SUCCEEDED(hr = package_local_state_open( local_appdata, family, NULL, &local_state )))
+    if (cache) hr = package_local_cache_open( local_appdata, family, &local_state );
+    else hr = package_local_state_open( local_appdata, family, NULL, &local_state );
+    if (SUCCEEDED(hr))
     {
         if (!(create_folder = wine_get_storage_folder_constructor())) hr = HRESULT_FROM_WIN32( ERROR_PROC_NOT_FOUND );
         else if (SUCCEEDED(hr = WindowsCreateStringReference( local_state.path, wcslen( local_state.path ),
@@ -307,6 +312,12 @@ static HRESULT WINAPI application_data_get_LocalFolder( IApplicationData *iface,
     package_local_state_close( &local_state, FALSE );
     free( local_appdata );
     return hr;
+}
+
+static HRESULT WINAPI application_data_get_LocalFolder( IApplicationData *iface, IStorageFolder **value )
+{
+    TRACE( "iface %p, value %p.\n", iface, value );
+    return get_local_folder( FALSE, value );
 }
 
 static HRESULT WINAPI application_data_get_RoamingFolder( IApplicationData *iface, IStorageFolder **value )
@@ -371,6 +382,25 @@ static const struct IApplicationDataVtbl application_data_vtbl =
     application_data_get_RoamingStorageQuota,
 };
 
+DEFINE_IINSPECTABLE( application_data2, IApplicationData2, struct application_data, IApplicationData_iface )
+
+static HRESULT WINAPI application_data2_get_LocalCacheFolder( IApplicationData2 *iface, IStorageFolder **value )
+{
+    TRACE( "iface %p, value %p.\n", iface, value );
+    return get_local_folder( TRUE, value );
+}
+
+static const IApplicationData2Vtbl application_data2_vtbl =
+{
+    application_data2_QueryInterface,
+    application_data2_AddRef,
+    application_data2_Release,
+    application_data2_GetIids,
+    application_data2_GetRuntimeClassName,
+    application_data2_GetTrustLevel,
+    application_data2_get_LocalCacheFolder,
+};
+
 DEFINE_IINSPECTABLE( application_data_statics, IApplicationDataStatics, struct application_data_statics, IActivationFactory_iface )
 
 static HRESULT WINAPI application_data_statics_get_Current( IApplicationDataStatics *iface, IApplicationData **value )
@@ -389,6 +419,7 @@ static HRESULT WINAPI application_data_statics_get_Current( IApplicationDataStat
     if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
 
     impl->IApplicationData_iface.lpVtbl = &application_data_vtbl;
+    impl->IApplicationData2_iface.lpVtbl = &application_data2_vtbl;
     impl->ref = 1;
 
     *value = &impl->IApplicationData_iface;

@@ -274,7 +274,7 @@ static NTSTATUS check_directory_attributes( ULONG attributes )
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS open_directory( const WCHAR *path, const WCHAR *component, HANDLE parent, BOOL create,
+static NTSTATUS open_directory( const WCHAR *path, const WCHAR *component, HANDLE parent, ULONG disposition,
                                 HANDLE *directory, BOOL *created )
 {
     const ACCESS_MASK access = FILE_READ_ATTRIBUTES | FILE_TRAVERSE;
@@ -300,13 +300,14 @@ static NTSTATUS open_directory( const WCHAR *path, const WCHAR *component, HANDL
     }
     if (!status)
         status = NtOpenFile( directory, access, &attr, &io, sharing, options );
-    else if (create && parent && (status == STATUS_OBJECT_NAME_NOT_FOUND || status == STATUS_NO_SUCH_FILE))
+    else if (disposition != FILE_OPEN && parent &&
+             (status == STATUS_OBJECT_NAME_NOT_FOUND || status == STATUS_NO_SUCH_FILE))
     {
-        /* Create exclusively. Only the caller that created an entry may
-         * acquire the DELETE handle used for pre-publication rollback. */
-        status = NtCreateFile( directory, access | DELETE, &attr, &io, NULL, 0, sharing,
-                               FILE_CREATE, options, NULL, 0 );
-        *created = !status;
+        /* Only deployment creates exclusively and needs DELETE for rollback.
+         * Concurrent callers may open the same cache directory. */
+        status = NtCreateFile( directory, access | (disposition == FILE_CREATE ? DELETE : 0),
+                               &attr, &io, NULL, 0, sharing, disposition, options, NULL, 0 );
+        *created = !status && disposition == FILE_CREATE;
     }
     RtlFreeUnicodeString( &absolute );
     if (!status)
@@ -351,7 +352,7 @@ HRESULT package_local_state_create_leaf( struct package_local_state *state, HAND
 
     if ((status = get_directory_host_path( install, &install_path )))
         return HRESULT_FROM_WIN32( RtlNtStatusToDosError( status ) );
-    status = open_directory( state->path, L"LocalState", state->directories[2], TRUE,
+    status = open_directory( state->path, L"LocalState", state->directories[2], FILE_CREATE,
                              &state->directories[3], &created );
     if (created) state->created |= 1u << 3;
     if (!status) status = check_directory_overlap( state->directories[3], install_path, TRUE );
@@ -359,10 +360,10 @@ HRESULT package_local_state_create_leaf( struct package_local_state *state, HAND
     return HRESULT_FROM_WIN32( RtlNtStatusToDosError( status ) );
 }
 
-HRESULT package_local_state_open( const WCHAR *profile, const WCHAR *family, HANDLE install,
-                                  struct package_local_state *state )
+static HRESULT open_package_folder( const WCHAR *profile, const WCHAR *family, HANDLE install,
+                                    BOOL cache, struct package_local_state *state )
 {
-    const WCHAR *components[] = {L"Packages", family, L"LocalState"};
+    const WCHAR *components[] = {L"Packages", family, cache ? L"LocalCache" : L"LocalState"};
     size_t length, count;
     char *install_path = NULL;
     BOOL created = FALSE;
@@ -372,7 +373,7 @@ HRESULT package_local_state_open( const WCHAR *profile, const WCHAR *family, HAN
     if (!profile || !wine_package_valid_path( profile )) return HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
     length = wcslen( profile );
     while (length > 3 && profile[length - 1] == '\\') --length;
-    count = length + wcslen( family ) + ARRAY_SIZE(L"\\Packages\\\\LocalState") -
+    count = length + wcslen( family ) + ARRAY_SIZE(L"\\Packages\\\\") + wcslen( components[2] ) -
             (profile[length - 1] == '\\');
     /* The count includes the NUL. DOS-to-NT conversion may reserve another
      * four characters each for the NT and UNC prefixes in a USHORT capacity. */
@@ -382,9 +383,11 @@ HRESULT package_local_state_open( const WCHAR *profile, const WCHAR *family, HAN
     state->path[length] = 0;
 
     if (install && (status = get_directory_host_path( install, &install_path ))) goto done;
-    if ((status = open_directory( state->path, NULL, NULL, FALSE, &state->directories[0], &created ))) goto done;
+    if ((status = open_directory( state->path, NULL, NULL, FILE_OPEN, &state->directories[0], &created ))) goto done;
     for (i = 0; i < ARRAY_SIZE(components); ++i)
     {
+        ULONG disposition = FILE_OPEN;
+
         /* Do not add the next component under the loose installation. */
         if (install_path && (status = check_directory_overlap( state->directories[i], install_path, FALSE )))
             goto done;
@@ -392,8 +395,9 @@ HRESULT package_local_state_open( const WCHAR *profile, const WCHAR *family, HAN
         wcscpy( state->path + length, components[i] );
         length += wcslen( components[i] );
         created = FALSE;
-        status = open_directory( state->path, components[i], state->directories[i],
-                                 install && i < ARRAY_SIZE(components) - 1,
+        if (install && i < ARRAY_SIZE(components) - 1) disposition = FILE_CREATE;
+        if (cache && i == ARRAY_SIZE(components) - 1) disposition = FILE_OPEN_IF;
+        status = open_directory( state->path, components[i], state->directories[i], disposition,
                                  &state->directories[i + 1], &created );
         if (created) state->created |= 1u << (i + 1);
         if (install && i == ARRAY_SIZE(components) - 1 &&
@@ -410,4 +414,15 @@ HRESULT package_local_state_open( const WCHAR *profile, const WCHAR *family, HAN
 done:
     free( install_path );
     return HRESULT_FROM_WIN32( RtlNtStatusToDosError( status ) );
+}
+
+HRESULT package_local_state_open( const WCHAR *profile, const WCHAR *family, HANDLE install,
+                                  struct package_local_state *state )
+{
+    return open_package_folder( profile, family, install, FALSE, state );
+}
+
+HRESULT package_local_cache_open( const WCHAR *profile, const WCHAR *family, struct package_local_state *state )
+{
+    return open_package_folder( profile, family, NULL, TRUE, state );
 }

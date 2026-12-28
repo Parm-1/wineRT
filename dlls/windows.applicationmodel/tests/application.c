@@ -56,6 +56,43 @@ static void check_interface_( unsigned int line, void *obj, const IID *iid )
         IUnknown_Release( unk );
 }
 
+static void test_local_cache_folder( IApplicationData *data )
+{
+    IApplicationData2 *data2;
+    IStorageFolder *folder;
+    IStorageItem *item;
+    const WCHAR *path;
+    HSTRING str;
+    DWORD attr;
+    HRESULT hr;
+
+    hr = IApplicationData_QueryInterface( data, &IID_IApplicationData2, (void **)&data2 );
+    ok( hr == S_OK, "Got hr %#lx.\n", hr );
+    if (FAILED(hr)) return;
+
+    check_interface( data2, &IID_IApplicationData );
+    hr = IApplicationData2_get_LocalCacheFolder( data2, &folder );
+    ok( hr == S_OK, "Got hr %#lx.\n", hr );
+    IApplicationData2_Release( data2 );
+    if (FAILED(hr)) return;
+
+    hr = IStorageFolder_QueryInterface( folder, &IID_IStorageItem, (void **)&item );
+    ok( hr == S_OK, "Got hr %#lx.\n", hr );
+    IStorageFolder_Release( folder );
+    if (FAILED(hr)) return;
+
+    hr = IStorageItem_get_Path( item, &str );
+    ok( hr == S_OK, "Got hr %#lx.\n", hr );
+    IStorageItem_Release( item );
+    if (FAILED(hr)) return;
+
+    path = WindowsGetStringRawBuffer( str, NULL );
+    ok( !wcscmp( PathFindFileNameW( path ), L"LocalCache" ), "Got path %s.\n", debugstr_hstring(str) );
+    attr = GetFileAttributesW( path );
+    ok( attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY), "Got attributes %#lx.\n", attr );
+    WindowsDeleteString( str );
+}
+
 static void test_ApplicationDataStatics(void)
 {
     static const WCHAR *application_data_statics_name = L"Windows.Storage.ApplicationData";
@@ -90,6 +127,7 @@ static void test_ApplicationDataStatics(void)
     hr = IApplicationDataStatics_get_Current( application_data_statics, &application_data );
     ok( hr == S_OK, "got hr %#lx.\n", hr );
     ok( application_data != NULL, "got NULL application_data %p.\n", application_data );
+    if (application_data) test_local_cache_folder( application_data );
 
     ref = IApplicationData_Release( application_data );
     ok( ref == 1, "got ref %ld.\n", ref );
