@@ -156,6 +156,7 @@ void WINAPI RoUninitialize(void)
 HRESULT WINAPI DECLSPEC_HOTPATCH RoGetActivationFactory(HSTRING classid, REFIID iid, void **class_factory)
 {
     PFNGETACTIVATIONFACTORY pDllGetActivationFactory;
+    BOOL embedded_null;
     IActivationFactory *factory;
     WCHAR *library;
     HMODULE module;
@@ -163,8 +164,13 @@ HRESULT WINAPI DECLSPEC_HOTPATCH RoGetActivationFactory(HSTRING classid, REFIID 
 
     FIXME("(%s, %s, %p): semi-stub\n", debugstr_hstring(classid), debugstr_guid(iid), class_factory);
 
-    if (!iid || !class_factory)
-        return E_INVALIDARG;
+    if (!class_factory) return E_INVALIDARG;
+    *class_factory = NULL;
+    if (!iid) return E_INVALIDARG;
+
+    /* The activation context and registry both use null-terminated names. */
+    if (FAILED(hr = WindowsStringHasEmbeddedNull(classid, &embedded_null))) return hr;
+    if (embedded_null) return REGDB_E_CLASSNOTREG;
 
     if (FAILED(hr = ensure_mta()))
         return hr;
