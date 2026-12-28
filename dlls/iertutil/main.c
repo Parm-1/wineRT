@@ -24,6 +24,8 @@ WINE_DEFAULT_DEBUG_CHANNEL(iertutil);
 struct uri
 {
     IUriRuntimeClass IUriRuntimeClass_iface;
+    IUriRuntimeClassWithAbsoluteCanonicalUri IUriRuntimeClassWithAbsoluteCanonicalUri_iface;
+    IStringable IStringable_iface;
     IUri *uri;
     LONG ref;
 };
@@ -35,7 +37,7 @@ static inline struct uri *impl_from_IUriRuntimeClass(IUriRuntimeClass *iface)
 
 static HRESULT STDMETHODCALLTYPE uri_QueryInterface(IUriRuntimeClass *iface, REFIID iid, void **out)
 {
-    TRACE("iface %p, iid %s, out %p stub!\n", iface, debugstr_guid(iid), out);
+    TRACE("iface %p, iid %s, out %p.\n", iface, debugstr_guid(iid), out);
 
     if (IsEqualGUID(iid, &IID_IUnknown)
         || IsEqualGUID(iid, &IID_IInspectable)
@@ -43,6 +45,22 @@ static HRESULT STDMETHODCALLTYPE uri_QueryInterface(IUriRuntimeClass *iface, REF
     {
         IUnknown_AddRef(iface);
         *out = iface;
+        return S_OK;
+    }
+    if (IsEqualGUID(iid, &IID_IUriRuntimeClassWithAbsoluteCanonicalUri))
+    {
+        struct uri *impl = impl_from_IUriRuntimeClass(iface);
+
+        IUriRuntimeClass_AddRef(iface);
+        *out = &impl->IUriRuntimeClassWithAbsoluteCanonicalUri_iface;
+        return S_OK;
+    }
+    if (IsEqualGUID(iid, &IID_IStringable))
+    {
+        struct uri *impl = impl_from_IUriRuntimeClass(iface);
+
+        IUriRuntimeClass_AddRef(iface);
+        *out = &impl->IStringable_iface;
         return S_OK;
     }
 
@@ -203,8 +221,18 @@ static HRESULT STDMETHODCALLTYPE uri_Query(IUriRuntimeClass *iface, HSTRING *val
 static HRESULT STDMETHODCALLTYPE uri_QueryParsed(IUriRuntimeClass *iface,
                                                  IWwwFormUrlDecoderRuntimeClass **decoder)
 {
-    FIXME("iface %p, decoder %p stub!\n", iface, decoder);
-    return E_NOTIMPL;
+    struct uri *impl = impl_from_IUriRuntimeClass(iface);
+    HSTRING query = NULL;
+    HRESULT hr;
+
+    TRACE("iface %p, decoder %p.\n", iface, decoder);
+
+    if (!decoder) return E_POINTER;
+    *decoder = NULL;
+    if (FAILED(hr = uri_prop_to_hstring(impl->uri, Uri_PROPERTY_QUERY, &query))) return hr;
+    hr = www_form_url_decoder_create(query, decoder);
+    WindowsDeleteString(query);
+    return hr;
 }
 
 static HRESULT STDMETHODCALLTYPE uri_RawUri(IUriRuntimeClass *iface, HSTRING *value)
@@ -254,8 +282,18 @@ static HRESULT STDMETHODCALLTYPE uri_Port(IUriRuntimeClass *iface, INT32 *value)
 
 static HRESULT STDMETHODCALLTYPE uri_Suspicious(IUriRuntimeClass *iface, boolean *value)
 {
-    FIXME("iface %p, value %p stub!\n", iface, value);
-    return E_NOTIMPL;
+    struct uri *impl = impl_from_IUriRuntimeClass(iface);
+    BSTR absolute_uri = NULL;
+    HRESULT hr;
+
+    TRACE("iface %p, value %p.\n", iface, value);
+
+    if (!value) return E_POINTER;
+    if (FAILED(hr = IUri_GetAbsoluteUri(impl->uri, &absolute_uri))) return hr;
+
+    *value = hr == S_FALSE || !SysStringLen(absolute_uri);
+    SysFreeString(absolute_uri);
+    return S_OK;
 }
 
 static HRESULT STDMETHODCALLTYPE uri_Equals(IUriRuntimeClass *iface, IUriRuntimeClass *uri,
@@ -299,6 +337,116 @@ static const struct IUriRuntimeClassVtbl uri_vtbl =
     uri_Suspicious,
     uri_Equals,
     uri_CombineUri,
+};
+
+DEFINE_IINSPECTABLE(uri_canonical, IUriRuntimeClassWithAbsoluteCanonicalUri, struct uri, IUriRuntimeClass_iface)
+DEFINE_IINSPECTABLE(uri_stringable, IStringable, struct uri, IUriRuntimeClass_iface)
+
+static HRESULT WINAPI uri_stringable_ToString(IStringable *iface, HSTRING *value)
+{
+    struct uri *impl = impl_from_IStringable(iface);
+
+    if (!value) return E_POINTER;
+    return uri_AbsoluteUri(&impl->IUriRuntimeClass_iface, value);
+}
+
+static const IStringableVtbl uri_stringable_vtbl =
+{
+    uri_stringable_QueryInterface,
+    uri_stringable_AddRef,
+    uri_stringable_Release,
+    uri_stringable_GetIids,
+    uri_stringable_GetRuntimeClassName,
+    uri_stringable_GetTrustLevel,
+    uri_stringable_ToString,
+};
+
+static BOOL uri_ascii_hex(unsigned char c)
+{
+    return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'F') || (c >= 'a' && c <= 'f');
+}
+
+static HRESULT WINAPI uri_canonical_AbsoluteCanonicalUri(IUriRuntimeClassWithAbsoluteCanonicalUri *iface,
+        HSTRING *value)
+{
+    struct uri *impl = impl_from_IUriRuntimeClassWithAbsoluteCanonicalUri(iface);
+    static const WCHAR hex[] = L"0123456789ABCDEF";
+    BSTR absolute = NULL;
+    unsigned char *utf8;
+    WCHAR *escaped, *p;
+    UINT length;
+    HRESULT hr;
+    int i, size;
+
+    TRACE("iface %p, value %p.\n", iface, value);
+
+    if (!value) return E_POINTER;
+    *value = NULL;
+    hr = IUri_GetPropertyBSTR(impl->uri, Uri_PROPERTY_ABSOLUTE_URI, &absolute, Uri_PUNYCODE_IDN_HOST);
+    if (FAILED(hr)) return hr;
+    if (!(length = SysStringLen(absolute)))
+    {
+        SysFreeString(absolute);
+        return S_OK;
+    }
+
+    if (length > INT_MAX)
+    {
+        SysFreeString(absolute);
+        return E_OUTOFMEMORY;
+    }
+    size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, absolute, length, NULL, 0, NULL, NULL);
+    if (!size || size > UINT_MAX / (3 * sizeof(WCHAR)) || !(utf8 = malloc(size)))
+    {
+        hr = size ? E_OUTOFMEMORY : HRESULT_FROM_WIN32(GetLastError());
+        SysFreeString(absolute);
+        return hr;
+    }
+    if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, absolute, length, (char *)utf8, size, NULL, NULL))
+    {
+        hr = HRESULT_FROM_WIN32(GetLastError());
+        SysFreeString(absolute);
+        free(utf8);
+        return hr;
+    }
+    SysFreeString(absolute);
+
+    if (!(escaped = malloc((size_t)size * 3 * sizeof(*escaped))))
+    {
+        free(utf8);
+        return E_OUTOFMEMORY;
+    }
+    /* Encode bytes after parsing so URI delimiters and existing escapes keep their meaning. */
+    for (i = 0, p = escaped; i < size; ++i)
+    {
+        unsigned char c = utf8[i];
+
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+                || (c && strchr("-._~:/?#[]@!$&'()*+,;=", c))
+                || (c == '%' && size - i > 2 && uri_ascii_hex(utf8[i + 1]) && uri_ascii_hex(utf8[i + 2])))
+            *p++ = c;
+        else
+        {
+            *p++ = '%';
+            *p++ = hex[c >> 4];
+            *p++ = hex[c & 0x0f];
+        }
+    }
+    hr = WindowsCreateString(escaped, p - escaped, value);
+    free(escaped);
+    free(utf8);
+    return hr;
+}
+
+static const IUriRuntimeClassWithAbsoluteCanonicalUriVtbl uri_canonical_vtbl =
+{
+    uri_canonical_QueryInterface,
+    uri_canonical_AddRef,
+    uri_canonical_Release,
+    uri_canonical_GetIids,
+    uri_canonical_GetRuntimeClassName,
+    uri_canonical_GetTrustLevel,
+    uri_canonical_AbsoluteCanonicalUri,
 };
 
 struct iertutil
@@ -430,6 +578,8 @@ static HRESULT STDMETHODCALLTYPE uri_factory_CreateUri(IUriRuntimeClassFactory *
     }
 
     uri_impl->IUriRuntimeClass_iface.lpVtbl = &uri_vtbl;
+    uri_impl->IUriRuntimeClassWithAbsoluteCanonicalUri_iface.lpVtbl = &uri_canonical_vtbl;
+    uri_impl->IStringable_iface.lpVtbl = &uri_stringable_vtbl;
     uri_impl->uri = uri;
     uri_impl->ref = 1;
 

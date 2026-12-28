@@ -30,6 +30,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/types.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -515,6 +516,10 @@ struct thread *get_process_first_thread( struct process *process )
 static void set_process_startup_state( struct process *process, enum startup_state state )
 {
     if (process->startup_state == STARTUP_IN_PROGRESS) process->startup_state = state;
+    if (process->startup_image) release_object( process->startup_image );
+    if (process->expected_image) release_object( process->expected_image );
+    process->startup_image = NULL;
+    process->expected_image = NULL;
     if (process->startup_info)
     {
         signal_sync( process->startup_info->sync );
@@ -723,6 +728,8 @@ struct process *create_process( int fd, struct process *parent, unsigned int fla
     process->console         = NULL;
     process->startup_state   = STARTUP_IN_PROGRESS;
     process->startup_info    = NULL;
+    process->expected_image  = NULL;
+    process->startup_image   = NULL;
     process->idle_event      = NULL;
     process->peb             = 0;
     process->dir_cache       = NULL;
@@ -793,6 +800,7 @@ struct process *create_process( int fd, struct process *parent, unsigned int fla
         /* Note: for security reasons, starting a new process does not attempt
          * to use the current impersonation token for the new process */
         process->token = token_duplicate( token ? token : parent->token, TRUE, 0, NULL, NULL, 0, NULL, 0 );
+        if (!token) strip_inherited_loose_package( process->token );
         process->affinity = parent->affinity;
     }
     if (!process->handles || !process->token) goto error;
@@ -1206,6 +1214,37 @@ int set_process_debug_flag( struct process *process, int flag )
     return write_process_memory( process, process->peb + 2, 1, &data, NULL );
 }
 
+static struct fd *get_expected_image( obj_handle_t expected, obj_handle_t metadata_file )
+{
+    struct fd *expected_fd = NULL, *metadata_fd = NULL, *result = NULL;
+    struct file *file;
+    struct stat st;
+    int unix_fd;
+
+    if (!(file = get_file_obj( current->process, expected, FILE_READ_DATA ))) return NULL;
+    expected_fd = get_obj_fd( (struct object *)file );
+    release_object( file );
+    if (!expected_fd) return NULL;
+    if (!(file = get_file_obj( current->process, metadata_file, FILE_READ_DATA ))) goto done;
+    metadata_fd = get_obj_fd( (struct object *)file );
+    release_object( file );
+    if (!metadata_fd) goto done;
+    if ((unix_fd = get_unix_fd( expected_fd )) == -1) goto done;
+    if (fstat( unix_fd, &st ) == -1) file_set_error();
+    else if (!S_ISREG(st.st_mode) || !has_file_identity( expected_fd ) || !is_same_file_fd( expected_fd, metadata_fd ))
+        set_error( STATUS_INVALID_IMAGE_FORMAT );
+    else
+    {
+        result = expected_fd;
+        expected_fd = NULL;
+    }
+
+done:
+    if (metadata_fd) release_object( metadata_fd );
+    if (expected_fd) release_object( expected_fd );
+    return result;
+}
+
 /* create a new process */
 DECL_HANDLER(new_process)
 {
@@ -1216,6 +1255,7 @@ DECL_HANDLER(new_process)
     struct process *process = NULL;
     struct token *token = NULL;
     struct debug_obj *debug_obj = NULL;
+    struct fd *expected_image = NULL;
     struct process *parent;
     struct thread *parent_thread = current;
     int socket_fd = thread_get_inflight_fd( current, req->socket_fd );
@@ -1395,6 +1435,29 @@ DECL_HANDLER(new_process)
         goto done;
     }
 
+    if (token_has_reserved_legacy_package( token ))
+    {
+        set_error( STATUS_ACCESS_DENIED );
+        close( socket_fd );
+        goto done;
+    }
+    if (req->expected_image && !(expected_image = get_expected_image( req->expected_image, req->image_file )))
+    {
+        close( socket_fd );
+        goto done;
+    }
+    if (token_is_loose_package( token ))
+    {
+        unsigned int status = consume_loose_package_launch( token, expected_image );
+
+        if (status)
+        {
+            set_error( status );
+            close( socket_fd );
+            goto done;
+        }
+    }
+
     if (!(process = create_process( socket_fd, parent, req->flags, info->data, params.sd,
                                     handles, req->handles_size / sizeof(*handles), token )))
         goto done;
@@ -1406,6 +1469,8 @@ DECL_HANDLER(new_process)
                                 !!(req->desktop_policy & DESKTOP_APP_POLICY_OVERRIDE);
     process->machine = req->machine;
     process->startup_info = (struct startup_info *)grab_object( info );
+    process->expected_image = expected_image;
+    expected_image = NULL;
 
     job = parent->job;
     while (job)
@@ -1478,6 +1543,7 @@ DECL_HANDLER(new_process)
 
  done:
     if (process) release_object( process );
+    if (expected_image) release_object( expected_image );
     if (debug_obj) release_object( debug_obj );
     if (token) release_object( token );
     release_object( parent );
@@ -1544,6 +1610,7 @@ DECL_HANDLER(get_startup_info)
     /* we return the data directly without making a copy so this can only be called once */
     reply->debugged = !!process->debug_obj;
     reply->machine = process->machine;
+    reply->bound_image = !!process->expected_image;
     reply->info_size = info->info_size;
     size = info->data_size;
     if (size > get_reply_max_size()) size = get_reply_max_size();
@@ -1618,6 +1685,12 @@ DECL_HANDLER(init_process_done)
     if (is_process_init_done(process))
     {
         set_error( STATUS_INVALID_PARAMETER );
+        return;
+    }
+
+    if (process->expected_image && !has_startup_image_view( process ))
+    {
+        set_error( STATUS_INVALID_IMAGE_FORMAT );
         return;
     }
 
@@ -1890,23 +1963,32 @@ static void set_process_affinity( struct process *process, affinity_t affinity )
 DECL_HANDLER(set_process_info)
 {
     struct process *process;
+    struct token *token = NULL;
 
     if ((process = get_process_from_handle( req->handle, PROCESS_SET_INFORMATION )))
     {
+        if (req->mask & SET_PROCESS_INFO_TOKEN)
+        {
+            if (!(token = get_token_obj( current->process, req->token, TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY )))
+                goto done;
+            if (token_is_loose_package( token ))
+            {
+                /* Checked entry identity requires the new_process image binding. */
+                release_object( token );
+                set_error( STATUS_ACCESS_DENIED );
+                goto done;
+            }
+        }
         if (req->mask & SET_PROCESS_INFO_PRIORITY) set_process_priority( process, req->priority );
         if (req->mask & SET_PROCESS_INFO_BASE_PRIORITY) set_process_base_priority( process, req->base_priority );
         if (req->mask & SET_PROCESS_INFO_DISABLE_BOOST) set_process_disable_boost( process, req->disable_boost );
         if (req->mask & SET_PROCESS_INFO_AFFINITY) set_process_affinity( process, req->affinity );
-        if (req->mask & SET_PROCESS_INFO_TOKEN)
+        if (token)
         {
-            struct token *token;
-
-            if ((token = get_token_obj( current->process, req->token, TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY )))
-            {
-                release_object( process->token );
-                process->token = token;
-            }
+            release_object( process->token );
+            process->token = token;
         }
+    done:
         release_object( process );
     }
 }

@@ -498,6 +498,7 @@ struct fallback_mapping
     UINT32 families_count;
     IDWriteFontCollection *collection;
     float scale;
+    bool imported;
 };
 
 struct fallback_locale
@@ -628,15 +629,17 @@ static BOOL fallback_mapping_contains_character(const struct fallback_mapping *m
     return FALSE;
 }
 
-static const struct fallback_mapping * find_fallback_mapping(const struct fallback_data *fallback,
-        const struct fallback_locale *locale, UINT32 ch)
+static const struct fallback_mapping *find_locale_fallback_mapping(const struct fallback_data *fallback,
+        const struct fallback_locale *locale, UINT32 ch, size_t first_index)
 {
     const struct fallback_mapping *mapping;
     size_t i, j;
 
+    if (!locale) return NULL;
+
     for (i = 0; i < locale->ranges.count; i += 2)
     {
-        size_t start = locale->ranges.data[i], end = locale->ranges.data[i + 1];
+        size_t start = max(first_index, locale->ranges.data[i]), end = locale->ranges.data[i + 1];
         for (j = start; j <= end; ++j)
         {
             mapping = &fallback->mappings[j];
@@ -644,15 +647,21 @@ static const struct fallback_mapping * find_fallback_mapping(const struct fallba
         }
     }
 
-    mapping = NULL;
+    return NULL;
+}
 
-    /* Mapping wasn't found for specific locale, try with neutral one. This will only recurse once. */
-    if (*locale->name)
+static const struct fallback_mapping *find_fallback_mapping(const struct fallback_data *fallback,
+        const struct fallback_locale *locale, UINT32 ch, const struct fallback_locale **matched_locale)
+{
+    const struct fallback_mapping *mapping;
+
+    /* If no mapping covers this character in the requested locale, try the neutral locale. */
+    if (!(mapping = find_locale_fallback_mapping(fallback, locale, ch, 0)) && locale && *locale->name)
     {
         locale = font_fallback_get_locale(&fallback->locales, L"", true);
-        mapping = find_fallback_mapping(fallback, locale, ch);
+        mapping = find_locale_fallback_mapping(fallback, locale, ch, 0);
     }
-
+    if (matched_locale) *matched_locale = locale;
     return mapping;
 }
 
@@ -1299,6 +1308,92 @@ static HRESULT analyze_linebreaks(IDWriteTextAnalysisSource *source, UINT32 posi
     return S_OK;
 }
 
+/* XAML uses this private analyzer face to select the content direction. */
+static const GUID IID_IDWritePrivateTextAnalyzer =
+    {0xb7e6163e, 0x7f46, 0x43b4, {0x84, 0xb3, 0xe4, 0xe6, 0x24, 0x9c, 0x36, 0x5e}};
+
+struct private_text_analyzer;
+struct private_text_analyzer_vtbl
+{
+    HRESULT (WINAPI *QueryInterface)(struct private_text_analyzer *iface, REFIID riid, void **obj);
+    ULONG (WINAPI *AddRef)(struct private_text_analyzer *iface);
+    ULONG (WINAPI *Release)(struct private_text_analyzer *iface);
+    HRESULT (WINAPI *GetContentReadingDirection)(struct private_text_analyzer *iface,
+            IDWriteTextAnalysisSource *source, UINT32 position, UINT32 length,
+            DWRITE_READING_DIRECTION *direction, BOOL *is_ambiguous);
+};
+
+struct private_text_analyzer
+{
+    const struct private_text_analyzer_vtbl *lpVtbl;
+};
+
+static HRESULT WINAPI private_analyzer_QueryInterface(struct private_text_analyzer *iface, REFIID riid, void **obj)
+{
+    return IDWriteTextAnalyzer2_QueryInterface(get_text_analyzer(), riid, obj);
+}
+
+static ULONG WINAPI private_analyzer_AddRef(struct private_text_analyzer *iface)
+{
+    return 2;
+}
+
+static ULONG WINAPI private_analyzer_Release(struct private_text_analyzer *iface)
+{
+    return 1;
+}
+
+static HRESULT WINAPI private_analyzer_GetContentReadingDirection(struct private_text_analyzer *iface,
+        IDWriteTextAnalysisSource *source, UINT32 position, UINT32 length,
+        DWRITE_READING_DIRECTION *direction, BOOL *is_ambiguous)
+{
+    UINT32 end = position + length, chunk, i;
+    const WCHAR *text;
+    WORD type;
+    HRESULT hr;
+
+    TRACE("%p, %p, %u, %u, %p, %p.\n", iface, source, position, length, direction, is_ambiguous);
+
+    if (!source || !direction || !is_ambiguous)
+        return E_INVALIDARG;
+    *direction = DWRITE_READING_DIRECTION_LEFT_TO_RIGHT;
+    *is_ambiguous = TRUE;
+
+    while (position < end)
+    {
+        if (FAILED(hr = IDWriteTextAnalysisSource_GetTextAtPosition(source, position, &text, &chunk)))
+            return hr;
+        if (!text || !chunk)
+            break;
+        chunk = min(chunk, end - position);
+        for (i = 0; i < chunk; ++i)
+        {
+            if (!GetStringTypeW(CT_CTYPE2, &text[i], 1, &type))
+                continue;
+            if (type == C2_LEFTTORIGHT || type == C2_RIGHTTOLEFT)
+            {
+                *direction = type == C2_RIGHTTOLEFT ? DWRITE_READING_DIRECTION_RIGHT_TO_LEFT
+                        : DWRITE_READING_DIRECTION_LEFT_TO_RIGHT;
+                *is_ambiguous = FALSE;
+                return S_OK;
+            }
+        }
+        position += chunk;
+    }
+
+    return S_OK;
+}
+
+static const struct private_text_analyzer_vtbl private_text_analyzer_vtbl =
+{
+    private_analyzer_QueryInterface,
+    private_analyzer_AddRef,
+    private_analyzer_Release,
+    private_analyzer_GetContentReadingDirection,
+};
+
+static struct private_text_analyzer private_text_analyzer = {&private_text_analyzer_vtbl};
+
 static HRESULT WINAPI dwritetextanalyzer_QueryInterface(IDWriteTextAnalyzer2 *iface, REFIID riid, void **obj)
 {
     TRACE("%s, %p.\n", debugstr_guid(riid), obj);
@@ -1309,6 +1404,12 @@ static HRESULT WINAPI dwritetextanalyzer_QueryInterface(IDWriteTextAnalyzer2 *if
         IsEqualIID(riid, &IID_IUnknown))
     {
         *obj = iface;
+        return S_OK;
+    }
+
+    if (IsEqualIID(riid, &IID_IDWritePrivateTextAnalyzer))
+    {
+        *obj = &private_text_analyzer;
         return S_OK;
     }
 
@@ -2515,17 +2616,36 @@ static UINT32 fallback_font_get_supported_length(IDWriteFont3 *font, IDWriteText
     return mapped;
 }
 
+static IDWriteFont *fallback_mapping_get_font(const struct fallback_mapping *mapping,
+        IDWriteFontCollection *system_collection, IDWriteTextAnalysisSource *source, UINT32 position, UINT32 length,
+        DWRITE_FONT_WEIGHT weight, DWRITE_FONT_STYLE style, DWRITE_FONT_STRETCH stretch, UINT32 *mapped_length)
+{
+    IDWriteFontCollection *collection = mapping->collection ? mapping->collection : system_collection;
+    IDWriteFont3 *font;
+    unsigned int i;
+
+    for (i = 0; i < mapping->families_count; ++i)
+    {
+        if (FAILED(create_matching_font(collection, mapping->families[i], weight, style, stretch,
+                &IID_IDWriteFont3, (void **)&font))) continue;
+        if ((*mapped_length = fallback_font_get_supported_length(font, source, position, length)))
+            return (IDWriteFont *)font;
+        IDWriteFont3_Release(font);
+    }
+    return NULL;
+}
+
 static HRESULT fallback_map_characters(const struct dwrite_fontfallback *fallback, IDWriteTextAnalysisSource *source,
         UINT32 position, UINT32 text_length, DWRITE_FONT_WEIGHT weight, DWRITE_FONT_STYLE style,
         DWRITE_FONT_STRETCH stretch, IDWriteFont **ret_font, UINT32 *ret_length, float *scale)
 {
-    const struct fallback_mapping *mapping = NULL;
+    const struct fallback_mapping *mapping, *candidate;
+    const struct fallback_locale *matched_locale;
     struct text_source_context context;
     const struct fallback_data *data;
     const WCHAR *locale_name = NULL;
     struct fallback_locale *locale;
-    UINT32 i, length = 0, mapped;
-    IDWriteFont3 *font;
+    UINT32 length = 0, ch, char_length, mapped;
     HRESULT hr;
 
     /* ~0u is a marker for system fallback data */
@@ -2546,11 +2666,12 @@ static HRESULT fallback_map_characters(const struct dwrite_fontfallback *fallbac
 
     /* Find a mapping for given locale. */
     text_source_get_next_u32_char(&context);
-    mapping = find_fallback_mapping(data, locale, context.ch);
-    mapped = text_source_get_char_length(&context);
+    ch = context.ch;
+    mapping = find_fallback_mapping(data, locale, ch, &matched_locale);
+    mapped = char_length = text_source_get_char_length(&context);
     while (!text_source_get_next_u32_char(&context))
     {
-        if (find_fallback_mapping(data, locale, context.ch) != mapping) break;
+        if (find_fallback_mapping(data, locale, context.ch, NULL) != mapping) break;
         mapped += text_source_get_char_length(&context);
     }
 
@@ -2562,23 +2683,38 @@ static HRESULT fallback_map_characters(const struct dwrite_fontfallback *fallbac
         return S_OK;
     }
 
-    /* Go through families in the mapping, use first family that supports some of the input. */
-    for (i = 0; i < mapping->families_count; ++i)
+    if ((*ret_font = fallback_mapping_get_font(mapping, fallback->systemcollection, source, position, mapped,
+            weight, style, stretch, ret_length)))
     {
-        if (SUCCEEDED(create_matching_font(mapping->collection ? mapping->collection : fallback->systemcollection,
-                mapping->families[i], weight, style, stretch, &IID_IDWriteFont3, (void **)&font)))
+        *scale = mapping->scale;
+        return S_OK;
+    }
+
+    /* A failed imported implicit mapping must not hide usable later mappings. Exhaust its locale first,
+       then try neutral mappings if the first match was locale-specific. Do not extend the recovered
+       or unmapped span past this character, since the next may use the earlier mapping again.
+       Only recover complete characters within the requested locale span. */
+    if (mapping->imported && !mapping->collection && char_length <= length)
+    {
+        size_t first_index = mapping - data->mappings + 1;
+
+        while (matched_locale)
         {
-            if (!(*ret_length = fallback_font_get_supported_length(font, source, position, mapped)))
+            while ((candidate = find_locale_fallback_mapping(data, matched_locale, ch, first_index)))
             {
-                IDWriteFont3_Release(font);
-                continue;
+                if ((*ret_font = fallback_mapping_get_font(candidate, fallback->systemcollection, source,
+                        position, char_length, weight, style, stretch, ret_length)))
+                {
+                    *scale = candidate->scale;
+                    return S_OK;
+                }
+                first_index = candidate - data->mappings + 1;
             }
-
-            *ret_font = (IDWriteFont *)font;
-            *scale = mapping->scale;
-
-            return S_OK;
+            if (!*matched_locale->name) break;
+            matched_locale = font_fallback_get_locale(&data->locales, L"", false);
+            first_index = 0;
         }
+        length = char_length;
     }
 
     /* Mapping was found, but either font couldn't be created or there's no font that supports given input. */
@@ -2669,10 +2805,53 @@ static HRESULT WINAPI fontfallback1_MapCharacters(IDWriteFontFallback1 *iface, I
     DWRITE_FONT_AXIS_VALUE const *axis_values, UINT32 values_count, UINT32 *mapped_length, FLOAT *scale,
     IDWriteFontFace5 **ret_fontface)
 {
-    FIXME("%p, %p, %u, %u, %p, %s, %p, %u, %p, %p, %p.\n", iface, source, position, length, basecollection,
+    DWRITE_FONT_STRETCH stretch = DWRITE_FONT_STRETCH_NORMAL;
+    DWRITE_FONT_WEIGHT weight = DWRITE_FONT_WEIGHT_NORMAL;
+    DWRITE_FONT_STYLE style = DWRITE_FONT_STYLE_NORMAL;
+    IDWriteFontFace5 *fontface5 = NULL;
+    IDWriteFontResource *resource = NULL;
+    IDWriteFontFace *fontface = NULL;
+    IDWriteFont *font = NULL;
+    HRESULT hr;
+
+    TRACE("%p, %p, %u, %u, %p, %s, %p, %u, %p, %p, %p.\n", iface, source, position, length, basecollection,
             debugstr_w(basefamily), axis_values, values_count, mapped_length, scale, ret_fontface);
 
-    return E_NOTIMPL;
+    *mapped_length = 0;
+    *scale = 1.0f;
+    *ret_fontface = NULL;
+
+    if (values_count && !axis_values)
+        return E_INVALIDARG;
+
+    /* The legacy fallback matcher can rank weight, width, and style only.
+     * Forward the complete list to font resource face creation below. */
+    font_axis_values_to_style(axis_values, values_count, &weight, &stretch, &style);
+    hr = fontfallback_MapCharacters(iface, source, position, length, basecollection, basefamily,
+            weight, style, stretch, mapped_length, &font, scale);
+    if (FAILED(hr) || !font)
+        goto done;
+
+    hr = IDWriteFont_CreateFontFace(font, &fontface);
+    if (SUCCEEDED(hr))
+        hr = IDWriteFontFace_QueryInterface(fontface, &IID_IDWriteFontFace5, (void **)&fontface5);
+    if (SUCCEEDED(hr))
+        hr = IDWriteFontFace5_GetFontResource(fontface5, &resource);
+    if (SUCCEEDED(hr))
+        hr = IDWriteFontResource_CreateFontFace(resource, IDWriteFont_GetSimulations(font),
+                axis_values, values_count, ret_fontface);
+
+done:
+    if (resource)
+        IDWriteFontResource_Release(resource);
+    if (fontface5)
+        IDWriteFontFace5_Release(fontface5);
+    if (fontface)
+        IDWriteFontFace_Release(fontface);
+    if (font)
+        IDWriteFont_Release(font);
+
+    return hr;
 }
 
 static const IDWriteFontFallback1Vtbl fontfallbackvtbl =
@@ -2846,8 +3025,7 @@ static HRESULT WINAPI fontfallbackbuilder_AddMapping(IDWriteFontFallbackBuilder 
 
     if (FAILED(fallback_locale_add_mapping(locale, builder->data.count))) goto failed;
 
-    /* Mappings with explicit collections take priority, for that reduce existing mappings ranges
-       by newly added ranges. */
+    /* Preserve the legacy override for directly added mappings. Imported mappings keep their priority. */
 
     mapping->collection = collection;
     if (mapping->collection)
@@ -2857,7 +3035,7 @@ static HRESULT WINAPI fontfallbackbuilder_AddMapping(IDWriteFontFallbackBuilder 
         for (m = 0; m < builder->data.count; ++m)
         {
             struct fallback_mapping *c = &builder->data.mappings[m];
-            if (c->collection) continue;
+            if (c->collection || c->imported) continue;
             for (i = 0; i < count; ++i)
             {
                 const DWRITE_UNICODE_RANGE *new_range = &mapping->ranges[i];
@@ -2892,18 +3070,36 @@ failed:
     return E_OUTOFMEMORY;
 }
 
-static HRESULT WINAPI fontfallbackbuilder_AddMappings(IDWriteFontFallbackBuilder *iface, IDWriteFontFallback *fallback)
+static HRESULT copy_fallback_mapping(const struct fallback_mapping *src, struct fallback_mapping *dst)
 {
-    FIXME("%p, %p stub.\n", iface, fallback);
+    unsigned int i;
 
-    return E_NOTIMPL;
+    memset(dst, 0, sizeof(*dst));
+    if (!(dst->ranges = calloc(src->ranges_count, sizeof(*src->ranges)))) goto failed;
+    memcpy(dst->ranges, src->ranges, src->ranges_count * sizeof(*src->ranges));
+    dst->ranges_count = src->ranges_count;
+    if (!(dst->families = calloc(src->families_count, sizeof(*src->families)))) goto failed;
+    dst->families_count = src->families_count;
+    for (i = 0; i < src->families_count; ++i)
+        if (!(dst->families[i] = wcsdup(src->families[i]))) goto failed;
+    dst->collection = src->collection;
+    if (dst->collection)
+        IDWriteFontCollection_AddRef(dst->collection);
+    dst->scale = src->scale;
+    dst->imported = src->imported;
+
+    return S_OK;
+
+failed:
+    release_fallback_mapping(dst);
+    return E_OUTOFMEMORY;
 }
 
 static HRESULT fallbackbuilder_init_fallback_data(const struct dwrite_fontfallback_builder *builder,
         struct fallback_data *data)
 {
     struct fallback_locale *iter, *locale;
-    size_t i, j;
+    size_t i;
 
     /* Duplicate locales list. */
     list_init(&data->locales);
@@ -2913,47 +3109,96 @@ static HRESULT fallbackbuilder_init_fallback_data(const struct dwrite_fontfallba
         wcscpy(locale->name, iter->name);
         locale->ranges.count = iter->ranges.count;
         locale->ranges.size = iter->ranges.count;
-        if (!(locale->ranges.data = malloc(iter->ranges.count * sizeof(*iter->ranges.data))))
+        if (iter->ranges.count && !(locale->ranges.data = malloc(iter->ranges.count * sizeof(*iter->ranges.data))))
         {
             free(locale);
             goto failed;
         }
-        memcpy(locale->ranges.data, iter->ranges.data, iter->ranges.count * sizeof(*iter->ranges.data));
+        if (iter->ranges.count)
+            memcpy(locale->ranges.data, iter->ranges.data, iter->ranges.count * sizeof(*iter->ranges.data));
         list_add_tail(&data->locales, &locale->entry);
     }
 
     /* Duplicate mappings. */
-    if (!(data->mappings = calloc(builder->data.count, sizeof(*data->mappings))))
+    if (builder->data.count && !(data->mappings = calloc(builder->data.count, sizeof(*data->mappings))))
         goto failed;
 
-    data->count = builder->data.count;
-    for (i = 0; i < data->count; ++i)
+    for (i = 0; i < builder->data.count; ++i)
     {
-        struct fallback_mapping *src = &builder->data.mappings[i];
-        struct fallback_mapping *dst = &data->mappings[i];
-
-        if (!(dst->ranges = calloc(src->ranges_count, sizeof(*src->ranges)))) goto failed;
-        memcpy(dst->ranges, src->ranges, src->ranges_count * sizeof(*src->ranges));
-        dst->ranges_count = src->ranges_count;
-
-        if (!(dst->families = calloc(src->families_count, sizeof(*src->families)))) goto failed;
-        dst->families_count = src->families_count;
-        for (j = 0; j < src->families_count; ++j)
-        {
-            if (!(dst->families[j] = wcsdup(src->families[j]))) goto failed;
-        }
-
-        dst->collection = src->collection;
-        if (dst->collection)
-            IDWriteFontCollection_AddRef(dst->collection);
-        dst->scale = src->scale;
+        if (FAILED(copy_fallback_mapping(&builder->data.mappings[i], &data->mappings[i]))) goto failed;
+        ++data->count;
     }
 
     return S_OK;
 
 failed:
-
+    release_fallback_data(data);
+    data->mappings = NULL;
+    data->count = 0;
     return E_OUTOFMEMORY;
+}
+
+static HRESULT WINAPI fontfallbackbuilder_AddMappings(IDWriteFontFallbackBuilder *iface, IDWriteFontFallback *fallback)
+{
+    struct dwrite_fontfallback_builder *builder = impl_from_IDWriteFontFallbackBuilder(iface);
+    struct dwrite_fontfallback_builder merged = {0};
+    const struct dwrite_fontfallback *source;
+    const struct fallback_data *data;
+    struct fallback_locale *iter, *locale;
+    size_t offset, i, j;
+    HRESULT hr;
+
+    TRACE("%p, %p.\n", iface, fallback);
+
+    if (!fallback) return E_INVALIDARG;
+    if (fallback->lpVtbl != (const IDWriteFontFallbackVtbl *)&fontfallbackvtbl &&
+            fallback->lpVtbl != (const IDWriteFontFallbackVtbl *)&customfontfallbackvtbl)
+        return E_NOTIMPL;
+
+    source = impl_from_IDWriteFontFallback1((IDWriteFontFallback1 *)fallback);
+    data = source->data.count == ~0u ? &system_fallback : &source->data;
+    if (!data->count) return S_OK;
+    offset = builder->data.count;
+    if (data->count > ~(size_t)0 - offset) return E_OUTOFMEMORY;
+
+    /* Work on a copy so a failed allocation cannot change the builder. */
+    if (FAILED(hr = fallbackbuilder_init_fallback_data(builder, &merged.data))) return hr;
+    merged.mappings_size = offset;
+    if (!dwrite_array_reserve((void **)&merged.data.mappings, &merged.mappings_size,
+            offset + data->count, sizeof(*merged.data.mappings)))
+    {
+        hr = E_OUTOFMEMORY;
+        goto failed;
+    }
+    for (i = 0; i < data->count; ++i)
+    {
+        if (FAILED(hr = copy_fallback_mapping(&data->mappings[i],
+                &merged.data.mappings[merged.data.count]))) goto failed;
+        merged.data.mappings[merged.data.count++].imported = true;
+    }
+
+    LIST_FOR_EACH_ENTRY(iter, &data->locales, struct fallback_locale, entry)
+    {
+        if (!(locale = fallback_builder_add_locale(&merged, iter->name)))
+        {
+            hr = E_OUTOFMEMORY;
+            goto failed;
+        }
+        for (i = 0; i < iter->ranges.count; i += 2)
+            for (j = iter->ranges.data[i]; j <= iter->ranges.data[i + 1]; ++j)
+                if (FAILED(hr = fallback_locale_add_mapping(locale, offset + j))) goto failed;
+    }
+
+    release_fallback_data(&builder->data);
+    builder->data.mappings = merged.data.mappings;
+    builder->data.count = merged.data.count;
+    builder->mappings_size = merged.mappings_size;
+    list_move_tail(&builder->data.locales, &merged.data.locales);
+    return S_OK;
+
+failed:
+    release_fallback_data(&merged.data);
+    return hr;
 }
 
 static HRESULT fallbackbuilder_create_fallback(struct dwrite_fontfallback_builder *builder, struct dwrite_fontfallback **ret)
@@ -2965,6 +3210,7 @@ static HRESULT fallbackbuilder_create_fallback(struct dwrite_fontfallback_builde
         return E_OUTOFMEMORY;
 
     fallback->IDWriteFontFallback1_iface.lpVtbl = &customfontfallbackvtbl;
+    list_init(&fallback->data.locales);
     fallback->refcount = 1;
     fallback->factory = builder->factory;
     IDWriteFactory7_AddRef(fallback->factory);

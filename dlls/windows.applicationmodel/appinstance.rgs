@@ -1,0 +1,19 @@
+HKLM
+{
+    NoRemove Software
+    {
+        NoRemove Microsoft
+        {
+            NoRemove WindowsRuntime
+            {
+                NoRemove ActivatableClassId
+                {
+                    ForceRemove Windows.ApplicationModel.AppInstance
+                    {
+                        val DllPath = s '%MODULE%'
+                    }
+                }
+            }
+        }
+    }
+}

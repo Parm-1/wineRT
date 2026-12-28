@@ -5,6 +5,7 @@ import argparse
 import hashlib
 import os
 from pathlib import Path
+import shutil
 import stat
 import subprocess
 import sys
@@ -37,7 +38,7 @@ def copy_local(source, destination):
             output.write(chunk)
 
 
-def verify_archive(path):
+def verify_archive(path, packages=None):
     with path.open("r+b") as stream:
         if os.fstat(stream.fileno()).st_size != ARCHIVE_SIZE:
             raise ValueError("archive size does not match the pinned Microsoft release")
@@ -51,10 +52,15 @@ def verify_archive(path):
                 with archive.open(info) as member:
                     if hashlib.file_digest(member, "sha256").hexdigest() != digest:
                         raise ValueError(f"unexpected SHA-256 for {name}")
+            if packages is not None:
+                packages.mkdir(mode=0o700)
+                for name in X64_MEMBERS:
+                    with archive.open(name) as member, (packages / Path(name).name).open("xb") as output:
+                        shutil.copyfileobj(member, output)
         os.fsync(stream.fileno())
 
 
-def stage(output, local_source):
+def stage(output, local_source, extract=False):
     if os.path.lexists(output):
         raise FileExistsError(f"output already exists: {output}")
 
@@ -70,21 +76,33 @@ def stage(output, local_source):
                            check=True)
         else:
             copy_local(local_source, archive)
-        verify_archive(archive)
-        os.link(archive, output)
+        packages = Path(directory) / "packages" if extract else None
+        verify_archive(archive, packages)
+        if packages is None:
+            os.link(archive, output)
+        else:
+            # Publish both packages together without replacing an existing path.
+            subprocess.run(["/usr/bin/mv", "-Tn", "--", packages, output], check=True)
+            if packages.exists():
+                raise FileExistsError(f"output already exists: {output}")
 
 
 def main():
     parser = argparse.ArgumentParser(description="Stage the pinned Microsoft x64 VCLibs dependencies.")
-    parser.add_argument("output", type=Path, help="new ZIP path in an existing directory")
+    parser.add_argument("output", type=Path, help="new ZIP path or, with --extract, a new directory")
     parser.add_argument("--from-file", type=Path, help="verify and stage an existing copy offline")
+    parser.add_argument("--extract", action="store_true", help="stage the two verified x64 APPX files together")
     args = parser.parse_args()
+    os.umask(0o077)
     try:
-        stage(args.output, args.from_file)
+        stage(args.output, args.from_file, args.extract)
     except (OSError, ValueError, KeyError, zipfile.BadZipFile, subprocess.CalledProcessError) as error:
         print(f"w4am-fetch-vclibs: {error}", file=sys.stderr)
         return 1
-    print(f"Staged verified VCLibs dependency archive: {args.output}")
+    if args.extract:
+        print(f"Staged two verified x64 VCLibs packages in: {args.output}")
+    else:
+        print(f"Staged verified VCLibs dependency archive: {args.output}")
     return 0
 
 

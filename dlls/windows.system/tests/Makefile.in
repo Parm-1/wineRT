@@ -1,0 +1,5 @@
+TESTDLL = windows.system.dll
+IMPORTS = combase advapi32
+
+SOURCES = \
+	system.c

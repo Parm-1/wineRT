@@ -324,6 +324,27 @@ DECL_HANDLER(package_registry_transaction);
 DECL_HANDLER(execute_appx_file_transaction);
 DECL_HANDLER(rollback_appx_file_transaction);
 DECL_HANDLER(describe_appx_file_transaction);
+DECL_HANDLER(create_wait_completion);
+DECL_HANDLER(associate_wait_completion);
+DECL_HANDLER(cancel_wait_completion);
+DECL_HANDLER(alpc_connect);
+DECL_HANDLER(alpc_accept);
+DECL_HANDLER(alpc_send);
+DECL_HANDLER(alpc_receive);
+DECL_HANDLER(alpc_disconnect);
+DECL_HANDLER(alpc_impersonate);
+DECL_HANDLER(execute_appx_install_transaction);
+DECL_HANDLER(move_appx_stage);
+DECL_HANDLER(execute_appx_remove_transaction);
+DECL_HANDLER(query_loose_package);
+DECL_HANDLER(create_loose_package_token);
+DECL_HANDLER(dcomp_shared_resource_create);
+DECL_HANDLER(dcomp_shared_resource_attach);
+DECL_HANDLER(window_destroy_state);
+DECL_HANDLER(composition_input_sink_create);
+DECL_HANDLER(composition_input_sink_query_luid);
+DECL_HANDLER(dcomp_input_sink_retain);
+DECL_HANDLER(dcomp_input_regions_set);
 
 typedef void (*req_handler)( const void *req, void *reply );
 static const req_handler req_handlers[REQ_NB_REQUESTS] =
@@ -645,6 +666,27 @@ static const req_handler req_handlers[REQ_NB_REQUESTS] =
     (req_handler)req_execute_appx_file_transaction,
     (req_handler)req_rollback_appx_file_transaction,
     (req_handler)req_describe_appx_file_transaction,
+    (req_handler)req_create_wait_completion,
+    (req_handler)req_associate_wait_completion,
+    (req_handler)req_cancel_wait_completion,
+    (req_handler)req_alpc_connect,
+    (req_handler)req_alpc_accept,
+    (req_handler)req_alpc_send,
+    (req_handler)req_alpc_receive,
+    (req_handler)req_alpc_disconnect,
+    (req_handler)req_alpc_impersonate,
+    (req_handler)req_execute_appx_install_transaction,
+    (req_handler)req_move_appx_stage,
+    (req_handler)req_execute_appx_remove_transaction,
+    (req_handler)req_query_loose_package,
+    (req_handler)req_create_loose_package_token,
+    (req_handler)req_dcomp_shared_resource_create,
+    (req_handler)req_dcomp_shared_resource_attach,
+    (req_handler)req_window_destroy_state,
+    (req_handler)req_composition_input_sink_create,
+    (req_handler)req_composition_input_sink_query_luid,
+    (req_handler)req_dcomp_input_sink_retain,
+    (req_handler)req_dcomp_input_regions_set,
 };
 
 C_ASSERT( sizeof(abstime_t) == 8 );
@@ -713,7 +755,9 @@ C_ASSERT( offsetof(struct new_process_request, info_size) == 40 );
 C_ASSERT( offsetof(struct new_process_request, handles_size) == 44 );
 C_ASSERT( offsetof(struct new_process_request, jobs_size) == 48 );
 C_ASSERT( offsetof(struct new_process_request, desktop_policy) == 52 );
-C_ASSERT( sizeof(struct new_process_request) == 56 );
+C_ASSERT( offsetof(struct new_process_request, expected_image) == 56 );
+C_ASSERT( offsetof(struct new_process_request, image_file) == 60 );
+C_ASSERT( sizeof(struct new_process_request) == 64 );
 C_ASSERT( offsetof(struct new_process_reply, info) == 8 );
 C_ASSERT( offsetof(struct new_process_reply, pid) == 12 );
 C_ASSERT( offsetof(struct new_process_reply, handle) == 16 );
@@ -736,6 +780,7 @@ C_ASSERT( sizeof(struct get_startup_info_request) == 16 );
 C_ASSERT( offsetof(struct get_startup_info_reply, info_size) == 8 );
 C_ASSERT( offsetof(struct get_startup_info_reply, debugged) == 12 );
 C_ASSERT( offsetof(struct get_startup_info_reply, machine) == 16 );
+C_ASSERT( offsetof(struct get_startup_info_reply, bound_image) == 20 );
 C_ASSERT( sizeof(struct get_startup_info_reply) == 24 );
 C_ASSERT( offsetof(struct init_process_done_request, teb) == 16 );
 C_ASSERT( offsetof(struct init_process_done_request, peb) == 24 );
@@ -1119,6 +1164,7 @@ C_ASSERT( offsetof(struct create_mapping_request, flags) == 16 );
 C_ASSERT( offsetof(struct create_mapping_request, file_access) == 20 );
 C_ASSERT( offsetof(struct create_mapping_request, size) == 24 );
 C_ASSERT( offsetof(struct create_mapping_request, file_handle) == 32 );
+C_ASSERT( offsetof(struct create_mapping_request, startup_image) == 36 );
 C_ASSERT( sizeof(struct create_mapping_request) == 40 );
 C_ASSERT( offsetof(struct create_mapping_reply, handle) == 8 );
 C_ASSERT( sizeof(struct create_mapping_reply) == 16 );
@@ -2475,3 +2521,142 @@ C_ASSERT( offsetof(struct describe_appx_file_transaction_reply, has_outside) == 
 C_ASSERT( offsetof(struct describe_appx_file_transaction_reply, path_size) == 28 );
 C_ASSERT( offsetof(struct describe_appx_file_transaction_reply, root_access) == 32 );
 C_ASSERT( sizeof(struct describe_appx_file_transaction_reply) == 40 );
+C_ASSERT( offsetof(struct create_wait_completion_request, access) == 12 );
+C_ASSERT( sizeof(struct create_wait_completion_request) == 16 );
+C_ASSERT( offsetof(struct create_wait_completion_reply, handle) == 8 );
+C_ASSERT( sizeof(struct create_wait_completion_reply) == 16 );
+C_ASSERT( offsetof(struct associate_wait_completion_request, packet) == 12 );
+C_ASSERT( offsetof(struct associate_wait_completion_request, completion) == 16 );
+C_ASSERT( offsetof(struct associate_wait_completion_request, target) == 20 );
+C_ASSERT( offsetof(struct associate_wait_completion_request, ckey) == 24 );
+C_ASSERT( offsetof(struct associate_wait_completion_request, cvalue) == 32 );
+C_ASSERT( offsetof(struct associate_wait_completion_request, information) == 40 );
+C_ASSERT( offsetof(struct associate_wait_completion_request, status) == 48 );
+C_ASSERT( sizeof(struct associate_wait_completion_request) == 56 );
+C_ASSERT( offsetof(struct associate_wait_completion_reply, already_signaled) == 8 );
+C_ASSERT( sizeof(struct associate_wait_completion_reply) == 16 );
+C_ASSERT( offsetof(struct cancel_wait_completion_request, packet) == 12 );
+C_ASSERT( offsetof(struct cancel_wait_completion_request, remove_signaled) == 16 );
+C_ASSERT( sizeof(struct cancel_wait_completion_request) == 24 );
+C_ASSERT( offsetof(struct alpc_connect_request, flags) == 12 );
+C_ASSERT( offsetof(struct alpc_connect_request, max_msg_len) == 16 );
+C_ASSERT( offsetof(struct alpc_connect_request, message_context) == 24 );
+C_ASSERT( offsetof(struct alpc_connect_request, name_len) == 32 );
+C_ASSERT( offsetof(struct alpc_connect_request, message_len) == 36 );
+C_ASSERT( sizeof(struct alpc_connect_request) == 40 );
+C_ASSERT( offsetof(struct alpc_connect_reply, handle) == 8 );
+C_ASSERT( sizeof(struct alpc_connect_reply) == 16 );
+C_ASSERT( offsetof(struct alpc_accept_request, connection) == 12 );
+C_ASSERT( offsetof(struct alpc_accept_request, message_id) == 16 );
+C_ASSERT( offsetof(struct alpc_accept_request, port_context) == 24 );
+C_ASSERT( offsetof(struct alpc_accept_request, accept) == 32 );
+C_ASSERT( sizeof(struct alpc_accept_request) == 40 );
+C_ASSERT( offsetof(struct alpc_accept_reply, handle) == 8 );
+C_ASSERT( sizeof(struct alpc_accept_reply) == 16 );
+C_ASSERT( offsetof(struct alpc_send_request, port) == 12 );
+C_ASSERT( offsetof(struct alpc_send_request, flags) == 16 );
+C_ASSERT( offsetof(struct alpc_send_request, valid_attributes) == 20 );
+C_ASSERT( offsetof(struct alpc_send_request, message_context) == 24 );
+C_ASSERT( offsetof(struct alpc_send_request, message_len) == 32 );
+C_ASSERT( sizeof(struct alpc_send_request) == 40 );
+C_ASSERT( offsetof(struct alpc_receive_request, port) == 12 );
+C_ASSERT( sizeof(struct alpc_receive_request) == 16 );
+C_ASSERT( offsetof(struct alpc_receive_reply, wait_handle) == 8 );
+C_ASSERT( offsetof(struct alpc_receive_reply, message_len) == 12 );
+C_ASSERT( offsetof(struct alpc_receive_reply, port_context) == 16 );
+C_ASSERT( offsetof(struct alpc_receive_reply, message_context) == 24 );
+C_ASSERT( offsetof(struct alpc_receive_reply, sequence) == 32 );
+C_ASSERT( offsetof(struct alpc_receive_reply, callback_id) == 36 );
+C_ASSERT( offsetof(struct alpc_receive_reply, valid_attributes) == 40 );
+C_ASSERT( offsetof(struct alpc_receive_reply, work_on_behalf) == 48 );
+C_ASSERT( sizeof(struct alpc_receive_reply) == 56 );
+C_ASSERT( offsetof(struct alpc_disconnect_request, port) == 12 );
+C_ASSERT( sizeof(struct alpc_disconnect_request) == 16 );
+C_ASSERT( offsetof(struct alpc_impersonate_request, port) == 12 );
+C_ASSERT( offsetof(struct alpc_impersonate_request, message_id) == 16 );
+C_ASSERT( sizeof(struct alpc_impersonate_request) == 24 );
+C_ASSERT( offsetof(struct execute_appx_install_transaction_request, user) == 12 );
+C_ASSERT( offsetof(struct execute_appx_install_transaction_request, operation) == 16 );
+C_ASSERT( offsetof(struct execute_appx_install_transaction_request, target) == 20 );
+C_ASSERT( offsetof(struct execute_appx_install_transaction_request, stage) == 24 );
+C_ASSERT( offsetof(struct execute_appx_install_transaction_request, plan_size) == 28 );
+C_ASSERT( sizeof(struct execute_appx_install_transaction_request) == 32 );
+C_ASSERT( offsetof(struct execute_appx_install_transaction_reply, cookie) == 8 );
+C_ASSERT( offsetof(struct execute_appx_install_transaction_reply, publication) == 12 );
+C_ASSERT( offsetof(struct execute_appx_install_transaction_reply, state) == 16 );
+C_ASSERT( sizeof(struct execute_appx_install_transaction_reply) == 24 );
+C_ASSERT( offsetof(struct move_appx_stage_request, user) == 12 );
+C_ASSERT( offsetof(struct move_appx_stage_request, file_id) == 16 );
+C_ASSERT( offsetof(struct move_appx_stage_request, nonce_lo) == 24 );
+C_ASSERT( offsetof(struct move_appx_stage_request, nonce_hi) == 32 );
+C_ASSERT( offsetof(struct move_appx_stage_request, target) == 40 );
+C_ASSERT( offsetof(struct move_appx_stage_request, stage) == 44 );
+C_ASSERT( offsetof(struct move_appx_stage_request, operation) == 48 );
+C_ASSERT( sizeof(struct move_appx_stage_request) == 56 );
+C_ASSERT( offsetof(struct move_appx_stage_reply, cookie) == 8 );
+C_ASSERT( offsetof(struct move_appx_stage_reply, movement) == 12 );
+C_ASSERT( sizeof(struct move_appx_stage_reply) == 16 );
+C_ASSERT( offsetof(struct execute_appx_remove_transaction_request, user) == 12 );
+C_ASSERT( offsetof(struct execute_appx_remove_transaction_request, operation) == 16 );
+C_ASSERT( offsetof(struct execute_appx_remove_transaction_request, target) == 20 );
+C_ASSERT( offsetof(struct execute_appx_remove_transaction_request, stage) == 24 );
+C_ASSERT( offsetof(struct execute_appx_remove_transaction_request, nonce_lo) == 32 );
+C_ASSERT( offsetof(struct execute_appx_remove_transaction_request, nonce_hi) == 40 );
+C_ASSERT( sizeof(struct execute_appx_remove_transaction_request) == 48 );
+C_ASSERT( offsetof(struct execute_appx_remove_transaction_reply, cookie) == 8 );
+C_ASSERT( offsetof(struct execute_appx_remove_transaction_reply, publication) == 12 );
+C_ASSERT( offsetof(struct execute_appx_remove_transaction_reply, state) == 16 );
+C_ASSERT( offsetof(struct execute_appx_remove_transaction_reply, phase) == 20 );
+C_ASSERT( offsetof(struct execute_appx_remove_transaction_reply, movement) == 24 );
+C_ASSERT( offsetof(struct execute_appx_remove_transaction_reply, witnessed) == 28 );
+C_ASSERT( sizeof(struct execute_appx_remove_transaction_reply) == 32 );
+C_ASSERT( offsetof(struct query_loose_package_request, user) == 12 );
+C_ASSERT( offsetof(struct query_loose_package_request, match) == 16 );
+C_ASSERT( sizeof(struct query_loose_package_request) == 24 );
+C_ASSERT( offsetof(struct query_loose_package_reply, generation) == 8 );
+C_ASSERT( offsetof(struct query_loose_package_reply, name_size) == 16 );
+C_ASSERT( offsetof(struct query_loose_package_reply, record_size) == 20 );
+C_ASSERT( sizeof(struct query_loose_package_reply) == 24 );
+C_ASSERT( offsetof(struct create_loose_package_token_request, user) == 12 );
+C_ASSERT( offsetof(struct create_loose_package_token_request, token) == 16 );
+C_ASSERT( offsetof(struct create_loose_package_token_request, root) == 20 );
+C_ASSERT( offsetof(struct create_loose_package_token_request, image) == 24 );
+C_ASSERT( offsetof(struct create_loose_package_token_request, generation) == 32 );
+C_ASSERT( offsetof(struct create_loose_package_token_request, name_size) == 40 );
+C_ASSERT( sizeof(struct create_loose_package_token_request) == 48 );
+C_ASSERT( offsetof(struct create_loose_package_token_reply, handle) == 8 );
+C_ASSERT( sizeof(struct create_loose_package_token_reply) == 16 );
+C_ASSERT( offsetof(struct dcomp_shared_resource_create_request, resource_type) == 12 );
+C_ASSERT( sizeof(struct dcomp_shared_resource_create_request) == 16 );
+C_ASSERT( offsetof(struct dcomp_shared_resource_create_reply, handle) == 8 );
+C_ASSERT( sizeof(struct dcomp_shared_resource_create_reply) == 16 );
+C_ASSERT( offsetof(struct dcomp_shared_resource_attach_request, handle) == 12 );
+C_ASSERT( offsetof(struct dcomp_shared_resource_attach_request, destroyed) == 16 );
+C_ASSERT( offsetof(struct dcomp_shared_resource_attach_request, role) == 20 );
+C_ASSERT( sizeof(struct dcomp_shared_resource_attach_request) == 24 );
+C_ASSERT( offsetof(struct dcomp_shared_resource_attach_reply, resource_id) == 8 );
+C_ASSERT( offsetof(struct dcomp_shared_resource_attach_reply, retained) == 16 );
+C_ASSERT( offsetof(struct dcomp_shared_resource_attach_reply, first_binding) == 20 );
+C_ASSERT( sizeof(struct dcomp_shared_resource_attach_reply) == 24 );
+C_ASSERT( offsetof(struct window_destroy_state_request, handle) == 12 );
+C_ASSERT( offsetof(struct window_destroy_state_request, mark) == 16 );
+C_ASSERT( sizeof(struct window_destroy_state_request) == 24 );
+C_ASSERT( offsetof(struct window_destroy_state_reply, destroying) == 8 );
+C_ASSERT( sizeof(struct window_destroy_state_reply) == 16 );
+C_ASSERT( sizeof(struct composition_input_sink_create_request) == 16 );
+C_ASSERT( offsetof(struct composition_input_sink_create_reply, handle) == 8 );
+C_ASSERT( sizeof(struct composition_input_sink_create_reply) == 16 );
+C_ASSERT( offsetof(struct composition_input_sink_query_luid_request, handle) == 12 );
+C_ASSERT( sizeof(struct composition_input_sink_query_luid_request) == 16 );
+C_ASSERT( offsetof(struct composition_input_sink_query_luid_reply, luid) == 8 );
+C_ASSERT( sizeof(struct composition_input_sink_query_luid_reply) == 16 );
+C_ASSERT( offsetof(struct dcomp_input_sink_retain_request, handle) == 12 );
+C_ASSERT( sizeof(struct dcomp_input_sink_retain_request) == 16 );
+C_ASSERT( offsetof(struct dcomp_input_sink_retain_reply, retained) == 8 );
+C_ASSERT( sizeof(struct dcomp_input_sink_retain_reply) == 16 );
+C_ASSERT( offsetof(struct dcomp_input_regions_set_request, handle) == 12 );
+C_ASSERT( offsetof(struct dcomp_input_regions_set_request, hwnd) == 16 );
+C_ASSERT( offsetof(struct dcomp_input_regions_set_request, topmost) == 20 );
+C_ASSERT( sizeof(struct dcomp_input_regions_set_request) == 24 );
+C_ASSERT( offsetof(struct dcomp_input_regions_set_reply, retained) == 8 );
+C_ASSERT( sizeof(struct dcomp_input_regions_set_reply) == 16 );

@@ -2,6 +2,7 @@ TESTDLL = windows.web.dll
 IMPORTS = combase
 
 SOURCES = \
+	http.c \
 	json_defaults.c \
 	json_lifetime.c \
 	json_parser.c \

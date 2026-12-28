@@ -1,0 +1,3 @@
+/* AppInstance uses local interface declarations rather than public WinRT IDL. */
+
+1 WINE_REGISTRY appinstance.rgs

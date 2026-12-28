@@ -10177,6 +10177,9 @@ static void test_font_resource(void)
 
     ret = IDWriteFontFaceReference1_Equals(reference, (IDWriteFontFaceReference *)reference2);
     ok(!ret, "Unexpected result.\n");
+
+    ret = IDWriteFontFaceReference1_Equals(reference2, (IDWriteFontFaceReference *)reference);
+    ok(!ret, "Unexpected result.\n");
     IDWriteFontFaceReference1_Release(reference2);
 
     /* Different values order. */

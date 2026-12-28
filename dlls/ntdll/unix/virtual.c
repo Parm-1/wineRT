@@ -3514,7 +3514,7 @@ NTSTATUS virtual_map_builtin_module( HANDLE mapping, void **module, SIZE_T *size
 /***********************************************************************
  *           virtual_map_main_module
  */
-NTSTATUS virtual_map_main_module( HANDLE mapping, USHORT machine )
+NTSTATUS virtual_map_main_module( HANDLE mapping, USHORT machine, BOOL bound_image )
 {
     unsigned int status;
     mem_size_t full_size;
@@ -3531,8 +3531,21 @@ NTSTATUS virtual_map_main_module( HANDLE mapping, USHORT machine )
     if (!is_machine_64bit( pe_mapping->image.machine )) limit_high = (limit_2g - 1) & ~granularity_mask;
     main_module = NULL;
 
-    /* check if we can replace that mapping with the builtin */
-    status = load_builtin( pe_mapping, machine, &main_image_info, &main_module, &size, 0, limit_high, 0 );
+    if (bound_image)
+    {
+        USHORT system_machine;
+        BOOL system_dir = is_system_dir_path( &pe_mapping->nt_name, &system_machine );
+        enum loadorder order = get_load_order( &pe_mapping->nt_name, system_dir, pe_mapping );
+
+        /* A bound start cannot select another image or override explicit policy. */
+        status = (order == LO_NATIVE || order == LO_NATIVE_BUILTIN)
+                 ? STATUS_IMAGE_ALREADY_LOADED : STATUS_INVALID_IMAGE_FORMAT;
+    }
+    else
+    {
+        /* check if we can replace that mapping with the builtin */
+        status = load_builtin( pe_mapping, machine, &main_image_info, &main_module, &size, 0, limit_high, 0 );
+    }
     if (status == STATUS_IMAGE_ALREADY_LOADED)
     {
         status = virtual_map_image( mapping, &main_module, &size, 0, limit_high, 0,

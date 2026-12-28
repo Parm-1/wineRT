@@ -51,6 +51,9 @@ struct apartment
     HWND win;                /* message window (LOCK) */
     IMessageFilter *filter;  /* message filter (CS cs) */
     BOOL main;               /* is this a main-threaded-apartment? (RO) */
+
+    /* MTA-only */
+    struct list usage_cookies; /* CoIncrementMTAUsage() apartment references */
 };
 
 HRESULT open_key_for_clsid(REFCLSID clsid, const WCHAR *keyname, REGSAM access, HKEY *subkey);
@@ -92,7 +95,7 @@ struct tlsdata
     struct list       spies;         /* Spies installed with CoRegisterInitializeSpy */
     DWORD             spies_lock;
     DWORD             cancelcount;
-    CO_MTA_USAGE_COOKIE implicit_mta_cookie; /* mta referenced by roapi from sta thread */
+    CO_MTA_USAGE_COOKIE implicit_mta_cookie; /* MTA referenced by a WinRT caller */
 };
 
 extern HRESULT WINAPI InternalTlsAllocData(struct tlsdata **data);

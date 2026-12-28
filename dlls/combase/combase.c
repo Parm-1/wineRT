@@ -3604,6 +3604,7 @@ static void com_cleanup_tlsdata(void)
 
     if (tlsdata->apt)
         apartment_release(tlsdata->apt);
+    tlsdata->apt = NULL;
     if (tlsdata->implicit_mta_cookie)
         apartment_decrement_mta_usage(tlsdata->implicit_mta_cookie);
 

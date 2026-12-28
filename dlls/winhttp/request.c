@@ -2002,6 +2002,32 @@ static int get_receive_response_timeout( struct request *request )
     return request->receive_response_timeout;
 }
 
+/* Serialize request close with connection publication, transfer and retirement. */
+static BOOL attach_connection( struct request *request, struct netconn *netconn )
+{
+    BOOL attached;
+
+    AcquireSRWLockExclusive( &request->netconn_lock );
+    if ((attached = !request->closing))
+    {
+        request->netconn = netconn;
+        request->connection_upgraded = FALSE;
+    }
+    ReleaseSRWLockExclusive( &request->netconn_lock );
+    return attached;
+}
+
+static struct netconn *detach_connection( struct request *request )
+{
+    struct netconn *netconn;
+
+    AcquireSRWLockExclusive( &request->netconn_lock );
+    netconn = request->netconn;
+    request->netconn = NULL;
+    ReleaseSRWLockExclusive( &request->netconn_lock );
+    return netconn;
+}
+
 static DWORD open_connection( struct request *request )
 {
     BOOL is_secure = request->hdr.flags & WINHTTP_FLAG_SECURE;
@@ -2012,6 +2038,7 @@ static DWORD open_connection( struct request *request )
     INTERNET_PORT port;
     DWORD ret, len;
 
+    if (InterlockedCompareExchange( &request->closing, 0, 0 )) return ERROR_WINHTTP_OPERATION_CANCELLED;
     if (request->netconn) goto done;
 
     connect = request->connect;
@@ -2119,7 +2146,12 @@ static DWORD open_connection( struct request *request )
         netconn_set_timeout( netconn, TRUE, request->send_timeout );
         netconn_set_timeout( netconn, FALSE, get_receive_response_timeout( request ));
 
-        request->netconn = netconn;
+        if (!attach_connection( request, netconn ))
+        {
+            free( addressW );
+            netconn_release( netconn );
+            return ERROR_WINHTTP_OPERATION_CANCELLED;
+        }
 
         if (is_secure)
         {
@@ -2127,9 +2159,8 @@ static DWORD open_connection( struct request *request )
             {
                 if ((ret = secure_proxy_connect( request )))
                 {
-                    request->netconn = NULL;
                     free( addressW );
-                    netconn_release( netconn );
+                    close_connection( request );
                     return ret;
                 }
             }
@@ -2141,9 +2172,8 @@ static DWORD open_connection( struct request *request )
                 (ret = netconn_secure_connect( netconn, connect->hostname, request->security_flags,
                                                &request->cred_handle, request->check_revocation )))
             {
-                request->netconn = NULL;
                 free( addressW );
-                netconn_release( netconn );
+                close_connection( request );
                 return ret;
             }
         }
@@ -2156,13 +2186,18 @@ static DWORD open_connection( struct request *request )
 
         netconn_set_timeout( netconn, TRUE, request->send_timeout );
         netconn_set_timeout( netconn, FALSE, get_receive_response_timeout( request ));
-        request->netconn = netconn;
+        if (!attach_connection( request, netconn ))
+        {
+            free( addressW );
+            netconn_release( netconn );
+            return ERROR_WINHTTP_OPERATION_CANCELLED;
+        }
     }
 
     if (netconn->secure && !(request->server_cert = netconn_get_certificate( netconn )))
     {
         free( addressW );
-        netconn_release( netconn );
+        close_connection( request );
         return ERROR_WINHTTP_SECURE_FAILURE;
     }
 
@@ -2174,10 +2209,9 @@ done:
 
 void close_connection( struct request *request )
 {
-    if (!request->netconn) return;
+    struct netconn *netconn = detach_connection( request );
 
-    netconn_release( request->netconn );
-    request->netconn = NULL;
+    if (netconn) netconn_release( netconn );
 }
 
 static DWORD add_host_header( struct request *request, DWORD modifier )
@@ -2217,13 +2251,14 @@ static void clear_response_headers( struct request *request )
 
 static void finished_reading( struct request *request )
 {
+    struct netconn *netconn = detach_connection( request );
     BOOL close = FALSE, close_request_headers = FALSE;
     WCHAR connection[20];
     DWORD size = sizeof(connection), size2 = size;
 
-    if (!request->netconn) return;
+    if (!netconn) return;
 
-    if (request->netconn->socket == -1) close = TRUE;
+    if (netconn->socket == -1 || InterlockedCompareExchange( &request->closing, 0, 0 )) close = TRUE;
     else if (request->hdr.disable_flags & WINHTTP_DISABLE_KEEP_ALIVE) close = TRUE;
     else if (!query_headers( request, WINHTTP_QUERY_CONNECTION, NULL, connection, &size, NULL ) ||
              !query_headers( request, WINHTTP_QUERY_PROXY_CONNECTION, NULL, connection, &size2, NULL ))
@@ -2242,11 +2277,10 @@ static void finished_reading( struct request *request )
     if (close || close_request_headers)
     {
         if (close_request_headers) send_callback( &request->hdr, WINHTTP_CALLBACK_STATUS_CLOSING_CONNECTION, 0, 0 );
-        netconn_release( request->netconn );
+        netconn_release( netconn );
         if (close_request_headers) send_callback( &request->hdr, WINHTTP_CALLBACK_STATUS_CONNECTION_CLOSED, 0, 0 );
     }
-    else cache_connection( request->netconn );
-    request->netconn = NULL;
+    else cache_connection( netconn );
 }
 
 enum escape_flags
@@ -3134,8 +3168,7 @@ static DWORD handle_redirect( struct request *request, DWORD status )
                 goto end;
             }
 
-            netconn_release( request->netconn );
-            request->netconn = NULL;
+            close_connection( request );
             request->content_length = request->content_read = 0;
             reset_data_stream( request );
         }
@@ -3355,7 +3388,10 @@ BOOL WINAPI WinHttpReceiveResponse( HINTERNET hrequest, LPVOID reserved )
         return FALSE;
     }
 
-    ret = receive_response( request );
+    if ((request->connect->hdr.flags & WINHTTP_FLAG_ASYNC) && request->state == REQUEST_STATE_REQUEST_SENT)
+        ret = queue_receive_response( request );
+    else
+        ret = receive_response( request );
 
     release_object( &request->hdr );
     SetLastError( ret );

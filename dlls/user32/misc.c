@@ -527,7 +527,7 @@ BOOL WINAPI GetPointerInfo(UINT32 id, POINTER_INFO *info)
 
 BOOL WINAPI GetPointerInfoHistory( UINT32 id, UINT32 *count, POINTER_INFO *info )
 {
-    UINT32 pointers = 1;
+    UINT32 pointers = info ? 1 : 0;
 
     TRACE( "id %u, count %p, info %p\n", id, count, info );
 
@@ -536,7 +536,7 @@ BOOL WINAPI GetPointerInfoHistory( UINT32 id, UINT32 *count, POINTER_INFO *info 
 
 BOOL WINAPI GetPointerFrameInfo( UINT32 id, UINT32 *count, POINTER_INFO *info )
 {
-    UINT32 entries = 1;
+    UINT32 entries = info ? 1 : 0;
 
     TRACE( "id %u, count %p, info %p\n", id, count, info );
 

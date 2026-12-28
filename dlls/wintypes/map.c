@@ -20,11 +20,15 @@
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
  */
 
+#if 0
+#pragma makedep depend wintypes_private.h
+#endif
+
 #define COBJMACROS
 #include <winstring.h>
 #include <wine/debug.h>
 
-#include "private.h"
+#include "../wintypes/private.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(combase);
 

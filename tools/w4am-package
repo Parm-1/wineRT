@@ -204,7 +204,7 @@ def package_inside():
                               "version": version, "linked": library in needed,
                               "configured_dlopen": library in configured,
                               "abi_dependency": dependency}
-    for package in ("bash", "coreutils", "curl", "python", "systemd"):
+    for package in ("bash", "bubblewrap", "coreutils", "curl", "diffutils", "gawk", "python", "systemd"):
         name, version = run("pacman", "-Q", package, capture_output=True).stdout.split()
         packages[name] = version
     dependencies = [f"{name}>={version}" for name, version in sorted(packages.items())]

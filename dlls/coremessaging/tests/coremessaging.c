@@ -19,9 +19,12 @@
 #include "initguid.h"
 #include <stdarg.h>
 
+#include "ntstatus.h"
+#define WIN32_NO_STATUS
 #include "windef.h"
 #include "winbase.h"
 #include "winstring.h"
+#include "winternl.h"
 
 #include "roapi.h"
 
@@ -33,6 +36,501 @@
 #include "dispatcherqueue.h"
 
 #include "wine/test.h"
+
+typedef HRESULT (WINAPI *core_ui_create_fn)(void **session);
+typedef HRESULT (WINAPI *core_ui_create_ex_fn)(DWORD flags, void **session);
+typedef HRESULT (WINAPI *message_callback_fn)(void *context, const void *message, int size);
+
+struct message_session;
+
+struct message_session_vtbl
+{
+    HRESULT (WINAPI *QueryInterface)(struct message_session *iface, REFIID iid, void **out);
+    ULONG (WINAPI *AddRef)(struct message_session *iface);
+    ULONG (WINAPI *Release)(struct message_session *iface);
+    HRESULT (WINAPI *GetMessageRegistrar)(struct message_session *iface, IUnknown **registrar);
+    HRESULT (WINAPI *methods_4_to_7[4])(struct message_session *iface);
+    HRESULT (WINAPI *CreatePort)(struct message_session *iface, void *security_descriptor, IUnknown **port);
+    HRESULT (WINAPI *methods_9_to_11[3])(struct message_session *iface);
+    HRESULT (WINAPI *CreateEndpoint)(struct message_session *iface, message_callback_fn callback,
+            void *context, IUnknown *port, ULONGLONG *endpoint);
+    HRESULT (WINAPI *CreateEndpointLegacy)(struct message_session *iface, message_callback_fn callback,
+            void *context, IUnknown *port, ULONGLONG *endpoint);
+    HRESULT (WINAPI *methods_14_to_19[6])(struct message_session *iface);
+    HRESULT (WINAPI *CloseEndpoint)(struct message_session *iface, ULONGLONG endpoint);
+    HRESULT (WINAPI *CloseEndpointLegacy)(struct message_session *iface, ULONGLONG endpoint);
+};
+
+struct message_session
+{
+    const struct message_session_vtbl *lpVtbl;
+};
+
+struct message_registrar;
+
+struct message_registrar_vtbl
+{
+    HRESULT (WINAPI *QueryInterface)(struct message_registrar *iface, REFIID iid, void **out);
+    ULONG (WINAPI *AddRef)(struct message_registrar *iface);
+    ULONG (WINAPI *Release)(struct message_registrar *iface);
+    HRESULT (WINAPI *FindEndpoint)(struct message_registrar *iface, const WCHAR *name,
+            UINT32 scope, ULONGLONG *endpoint);
+    HRESULT (WINAPI *FindProcessEndpoint)(struct message_registrar *iface);
+    HRESULT (WINAPI *PublishEndpoint)(struct message_registrar *iface, const WCHAR *name,
+            ULONGLONG endpoint, UINT32 scope);
+    HRESULT (WINAPI *RevokeEndpoint)(struct message_registrar *iface, const WCHAR *name, UINT32 scope);
+};
+
+struct message_registrar
+{
+    const struct message_registrar_vtbl *lpVtbl;
+};
+
+static BOOL get_current_process_handle_count(ULONG_PTR *count)
+{
+    SYSTEM_HANDLE_INFORMATION_EX *info = NULL, *new_info;
+    ULONG size = 4096, return_length = 0;
+    ULONG_PTR i, process_id = GetCurrentProcessId();
+    NTSTATUS status;
+
+    for (;;)
+    {
+        if (!(new_info = realloc(info, size)))
+        {
+            free(info);
+            SetLastError(ERROR_OUTOFMEMORY);
+            return FALSE;
+        }
+        info = new_info;
+        status = NtQuerySystemInformation(SystemExtendedHandleInformation, info, size, &return_length);
+        if (status != STATUS_INFO_LENGTH_MISMATCH) break;
+        if (return_length > size)
+            size = return_length;
+        else
+            size *= 2;
+    }
+
+    if (status)
+    {
+        free(info);
+        SetLastError(RtlNtStatusToDosError(status));
+        return FALSE;
+    }
+
+    *count = 0;
+    for (i = 0; i < info->NumberOfHandles; ++i)
+        if (info->Handles[i].UniqueProcessId == process_id) ++*count;
+    free(info);
+    return TRUE;
+}
+
+static HRESULT WINAPI message_endpoint_callback(void *context, const void *message, int size)
+{
+    LONG *calls = context;
+
+    (void)message;
+    (void)size;
+    InterlockedIncrement(calls);
+    return S_OK;
+}
+
+static const IID core_ui_session_iids[] =
+{
+    {0xbbba0bd0, 0x9e1a, 0x4ce1, {0x82, 0x3e, 0x18, 0x11, 0x1b, 0x3d, 0x08, 0x37}},
+    {0x84b02fd3, 0xb2e6, 0x4824, {0xba, 0x70, 0x2d, 0xb6, 0x5a, 0x64, 0x22, 0xfe}},
+    {0x4b2edab9, 0x129b, 0x4733, {0xbe, 0x15, 0x35, 0x68, 0x53, 0xd5, 0x5a, 0xce}},
+    {0x8dfddcea, 0x6bfd, 0x4323, {0x83, 0x2b, 0x17, 0x58, 0x1d, 0x16, 0xac, 0x52}},
+    {0xda3f325f, 0xb84e, 0x456a, {0xab, 0x0a, 0x54, 0x8f, 0xf2, 0x73, 0xcb, 0xec}},
+    {0x710a0204, 0x4683, 0x4f67, {0x9c, 0x69, 0x43, 0x2a, 0xf5, 0xba, 0x36, 0x83}},
+};
+
+static void test_CoreUICreate(void)
+{
+    static const WCHAR endpoint_name[] = L"WineCoreMessagingEndpoint";
+    static const IID unsupported_iid =
+        {0xdeadbeef, 0xdead, 0xbeef, {0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe, 0xef}};
+    static const IID message_session_iid =
+        {0x4b2edab9, 0x129b, 0x4733, {0xbe, 0x15, 0x35, 0x68, 0x53, 0xd5, 0x5a, 0xce}};
+    static const IID message_port_iid =
+        {0xfcd9d50d, 0x0902, 0x4a2d, {0xac, 0x94, 0xb9, 0x5c, 0x33, 0x16, 0xf6, 0xa0}};
+    static const IID message_registrar_iid =
+        {0x37a94c05, 0x1aa6, 0x4cea, {0x90, 0x49, 0x08, 0x3b, 0xba, 0x05, 0x5c, 0xec}};
+    core_ui_create_fn core_ui_create;
+    core_ui_create_ex_fn core_ui_create_ex;
+    IUnknown *first = NULL, *second = NULL, *ex = NULL, *iface, *identity, *first_identity = NULL;
+    IUnknown *first_port = NULL, *second_port = NULL, *port_iface = NULL;
+    IUnknown *first_port_identity = NULL, *second_port_identity = NULL;
+    IUnknown *valid_port = NULL;
+    IUnknown *endpoint_port = NULL;
+    IUnknown *first_registrar = NULL, *second_registrar = NULL;
+    IUnknown *first_registrar_identity = NULL, *second_registrar_identity = NULL;
+    IUnknown *registrar_iface = NULL;
+    IUnknown *loop_ports[16] = {0};
+    struct message_session *message_session = NULL;
+    struct message_registrar *message_registrar = NULL;
+    SECURITY_DESCRIPTOR descriptor;
+    ULONG_PTR handle_count_before, handle_count_live, handle_count_after;
+    ULONGLONG first_endpoint = 0, second_endpoint = 0, lookup_endpoint = 0;
+    ULONGLONG second_lookup_endpoint = 0, closed_endpoint = 0;
+    LONG callback_count = 0;
+    BOOL ret;
+    void *invalid = (void *)0xdeadbeef;
+    unsigned int i;
+    HMODULE module;
+    HRESULT hr;
+
+    module = GetModuleHandleW(L"coremessaging.dll");
+    ok(module != NULL, "coremessaging.dll is not loaded.\n");
+    if (!module) return;
+
+    core_ui_create = (core_ui_create_fn)(void *)GetProcAddress(module, "CoreUICreate");
+    core_ui_create_ex = (core_ui_create_ex_fn)(void *)GetProcAddress(module, "CoreUICreateEx");
+    ok(core_ui_create != NULL, "CoreUICreate is not exported.\n");
+    ok(core_ui_create_ex != NULL, "CoreUICreateEx is not exported.\n");
+    if (!core_ui_create || !core_ui_create_ex) return;
+
+    hr = core_ui_create(NULL);
+    ok(hr == E_POINTER, "got CoreUICreate(NULL) hr %#lx.\n", hr);
+    hr = core_ui_create((void **)&first);
+    ok(hr == S_OK, "got CoreUICreate hr %#lx.\n", hr);
+    ok(first != NULL, "got first %p.\n", first);
+    if (FAILED(hr) || !first) return;
+
+    hr = IUnknown_QueryInterface(first, &IID_IUnknown, (void **)&first_identity);
+    ok(hr == S_OK, "got first identity hr %#lx.\n", hr);
+    ok(first_identity != NULL, "got first identity %p.\n", first_identity);
+
+    for (i = 0; i < ARRAY_SIZE(core_ui_session_iids); ++i)
+    {
+        iface = NULL;
+        identity = NULL;
+        hr = IUnknown_QueryInterface(first, &core_ui_session_iids[i], (void **)&iface);
+        ok(hr == S_OK, "interface %u returned hr %#lx.\n", i, hr);
+        ok(iface != NULL, "interface %u returned %p.\n", i, iface);
+        if (!iface) continue;
+        hr = IUnknown_QueryInterface(iface, &IID_IUnknown, (void **)&identity);
+        ok(hr == S_OK, "interface %u identity returned hr %#lx.\n", i, hr);
+        ok(identity == first_identity, "interface %u identity %p, expected %p.\n",
+                i, identity, first_identity);
+        if (identity) IUnknown_Release(identity);
+        IUnknown_Release(iface);
+    }
+
+    iface = (void *)0xdeadbeef;
+    hr = IUnknown_QueryInterface(first, &unsupported_iid, (void **)&iface);
+    ok(hr == E_NOINTERFACE, "got unsupported QI hr %#lx.\n", hr);
+    ok(iface == NULL, "got unsupported result %p.\n", iface);
+
+    hr = core_ui_create((void **)&second);
+    ok(hr == S_OK, "got second CoreUICreate hr %#lx.\n", hr);
+    identity = NULL;
+    if (second) hr = IUnknown_QueryInterface(second, &IID_IUnknown, (void **)&identity);
+    ok(second && hr == S_OK, "got second identity hr %#lx, object %p.\n", hr, second);
+    ok(identity == first_identity, "second identity %p, expected %p.\n", identity, first_identity);
+    if (identity) IUnknown_Release(identity);
+
+    hr = core_ui_create_ex(0, (void **)&ex);
+    ok(hr == S_OK, "got CoreUICreateEx(0) hr %#lx.\n", hr);
+    identity = NULL;
+    if (ex) hr = IUnknown_QueryInterface(ex, &IID_IUnknown, (void **)&identity);
+    ok(ex && hr == S_OK, "got CoreUICreateEx identity hr %#lx, object %p.\n", hr, ex);
+    ok(identity == first_identity, "CoreUICreateEx identity %p, expected %p.\n", identity, first_identity);
+    if (identity) IUnknown_Release(identity);
+
+    hr = core_ui_create_ex(0, NULL);
+    ok(hr == E_POINTER, "got CoreUICreateEx(0, NULL) hr %#lx.\n", hr);
+    hr = core_ui_create_ex(1, &invalid);
+    ok(hr == E_NOTIMPL, "got CoreUICreateEx(valid unsupported mode) hr %#lx.\n", hr);
+    ok(invalid == NULL, "got unsupported mode result %p.\n", invalid);
+    invalid = (void *)0xdeadbeef;
+    hr = core_ui_create_ex(0x80000000, &invalid);
+    ok(hr == E_INVALIDARG, "got CoreUICreateEx(invalid mode) hr %#lx.\n", hr);
+    ok(invalid == NULL, "got invalid mode result %p.\n", invalid);
+
+    hr = IUnknown_QueryInterface(first, &message_session_iid, (void **)&message_session);
+    ok(hr == S_OK, "got message session hr %#lx.\n", hr);
+    ok(message_session != NULL, "got message session %p.\n", message_session);
+    if (message_session)
+    {
+        hr = message_session->lpVtbl->GetMessageRegistrar(message_session, NULL);
+        ok(hr == E_POINTER, "got GetMessageRegistrar(NULL output) hr %#lx.\n", hr);
+        hr = message_session->lpVtbl->GetMessageRegistrar(message_session, &first_registrar);
+        ok(hr == S_OK, "got first GetMessageRegistrar hr %#lx.\n", hr);
+        ok(first_registrar != NULL, "got first registrar %p.\n", first_registrar);
+        if (first_registrar)
+        {
+            hr = IUnknown_QueryInterface(first_registrar, &IID_IUnknown,
+                    (void **)&first_registrar_identity);
+            ok(hr == S_OK, "got first registrar identity hr %#lx.\n", hr);
+            ok(first_registrar_identity != NULL, "got first registrar identity %p.\n",
+                    first_registrar_identity);
+            ok(first_registrar_identity != first_registrar,
+                    "registrar interface reused IUnknown identity %p.\n", first_registrar_identity);
+            ok(first_registrar_identity != first_identity,
+                    "registrar reused session identity %p.\n", first_registrar_identity);
+            hr = IUnknown_QueryInterface(first_registrar, &message_registrar_iid,
+                    (void **)&registrar_iface);
+            ok(hr == S_OK, "got registrar interface hr %#lx.\n", hr);
+            ok(registrar_iface == first_registrar, "got registrar interface %p, expected %p.\n",
+                    registrar_iface, first_registrar);
+            message_registrar = (struct message_registrar *)first_registrar;
+        }
+        hr = message_session->lpVtbl->GetMessageRegistrar(message_session, &second_registrar);
+        ok(hr == S_OK, "got second GetMessageRegistrar hr %#lx.\n", hr);
+        ok(second_registrar == first_registrar, "registrar changed, first %p, second %p.\n",
+                first_registrar, second_registrar);
+        if (second_registrar)
+        {
+            hr = IUnknown_QueryInterface(second_registrar, &IID_IUnknown,
+                    (void **)&second_registrar_identity);
+            ok(hr == S_OK, "got second registrar identity hr %#lx.\n", hr);
+            ok(second_registrar_identity == first_registrar_identity,
+                    "registrar identity changed, first %p, second %p.\n",
+                    first_registrar_identity, second_registrar_identity);
+        }
+
+        hr = message_session->lpVtbl->CreatePort(message_session, NULL, NULL);
+        ok(hr == E_POINTER, "got CreatePort(NULL output) hr %#lx.\n", hr);
+
+        ret = InitializeSecurityDescriptor(&descriptor, SECURITY_DESCRIPTOR_REVISION);
+        ok(ret, "InitializeSecurityDescriptor failed, error %lu.\n", GetLastError());
+        if (ret)
+        {
+            ret = SetSecurityDescriptorDacl(&descriptor, TRUE, NULL, FALSE);
+            ok(ret, "SetSecurityDescriptorDacl failed, error %lu.\n", GetLastError());
+        }
+        if (ret)
+        {
+            ret = get_current_process_handle_count(&handle_count_before);
+            ok(ret, "handle count before CreatePort failed, error %lu.\n", GetLastError());
+            hr = message_session->lpVtbl->CreatePort(message_session, &descriptor, &valid_port);
+            ok(hr == S_OK, "got CreatePort(valid security) hr %#lx.\n", hr);
+            ok(valid_port != NULL, "got valid-security port %p.\n", valid_port);
+            if (ret && valid_port)
+            {
+                ret = get_current_process_handle_count(&handle_count_live);
+                ok(ret, "live handle count failed, error %lu.\n", GetLastError());
+                if (ret) ok(handle_count_live == handle_count_before + 1,
+                        "handle count changed from %Iu to %Iu.\n", handle_count_before, handle_count_live);
+                IUnknown_Release(valid_port);
+                valid_port = NULL;
+                ret = get_current_process_handle_count(&handle_count_after);
+                ok(ret, "handle count after release failed, error %lu.\n", GetLastError());
+                if (ret) ok(handle_count_after == handle_count_before,
+                        "handle count changed from %Iu to %Iu.\n", handle_count_before, handle_count_after);
+            }
+
+            ret = get_current_process_handle_count(&handle_count_before);
+            ok(ret, "handle count before loop failed, error %lu.\n", GetLastError());
+            if (ret)
+            {
+                for (i = 0; i < ARRAY_SIZE(loop_ports); ++i)
+                {
+                    hr = message_session->lpVtbl->CreatePort(message_session, &descriptor, &loop_ports[i]);
+                    ok(hr == S_OK, "iteration %u CreatePort hr %#lx.\n", i, hr);
+                    ok(loop_ports[i] != NULL, "iteration %u got port %p.\n", i, loop_ports[i]);
+                }
+
+                ret = get_current_process_handle_count(&handle_count_live);
+                ok(ret, "live loop handle count failed, error %lu.\n", GetLastError());
+                if (ret) ok(handle_count_live == handle_count_before + ARRAY_SIZE(loop_ports),
+                        "live handle count changed from %Iu to %Iu.\n", handle_count_before, handle_count_live);
+
+                for (i = 0; i < ARRAY_SIZE(loop_ports); ++i)
+                    if (loop_ports[i])
+                    {
+                        IUnknown_Release(loop_ports[i]);
+                        loop_ports[i] = NULL;
+                    }
+
+                ret = get_current_process_handle_count(&handle_count_after);
+                ok(ret, "handle count after loop failed, error %lu.\n", GetLastError());
+                if (ret) ok(handle_count_after == handle_count_before,
+                        "handle count changed from %Iu to %Iu.\n", handle_count_before, handle_count_after);
+            }
+        }
+
+        hr = message_session->lpVtbl->CreatePort(message_session, NULL, &first_port);
+        ok(hr == S_OK, "got first CreatePort hr %#lx.\n", hr);
+        ok(first_port != NULL, "got first port %p.\n", first_port);
+        if (first_port)
+        {
+            hr = IUnknown_QueryInterface(first_port, &message_port_iid, (void **)&port_iface);
+            ok(hr == S_OK, "got port interface hr %#lx.\n", hr);
+            ok(port_iface == first_port, "got port interface %p, expected %p.\n", port_iface, first_port);
+            hr = IUnknown_QueryInterface(first_port, &IID_IUnknown, (void **)&first_port_identity);
+            ok(hr == S_OK, "got first port identity hr %#lx.\n", hr);
+            ok(first_port_identity != NULL, "got first port identity %p.\n", first_port_identity);
+        }
+
+        hr = message_session->lpVtbl->CreatePort(message_session, NULL, &second_port);
+        ok(hr == S_OK, "got second CreatePort hr %#lx.\n", hr);
+        ok(second_port != NULL, "got second port %p.\n", second_port);
+        if (second_port)
+        {
+            hr = IUnknown_QueryInterface(second_port, &IID_IUnknown, (void **)&second_port_identity);
+            ok(hr == S_OK, "got second port identity hr %#lx.\n", hr);
+            ok(second_port_identity != NULL, "got second port identity %p.\n", second_port_identity);
+            ok(second_port_identity != first_port_identity, "port identity was reused, first %p, second %p.\n",
+                    first_port_identity, second_port_identity);
+        }
+
+        ret = get_current_process_handle_count(&handle_count_before);
+        ok(ret, "endpoint handle count before failed, error %lu.\n", GetLastError());
+        hr = message_session->lpVtbl->CreatePort(message_session, NULL, &endpoint_port);
+        ok(hr == S_OK, "got endpoint CreatePort hr %#lx.\n", hr);
+        ok(endpoint_port != NULL, "got endpoint port %p.\n", endpoint_port);
+        if (endpoint_port)
+        {
+            hr = message_session->lpVtbl->CreateEndpoint(message_session, NULL,
+                    &callback_count, endpoint_port, &first_endpoint);
+            ok(hr == E_INVALIDARG, "got CreateEndpoint(NULL callback) hr %#lx.\n", hr);
+            ok(first_endpoint == 0, "got endpoint %#I64x.\n", first_endpoint);
+            hr = message_session->lpVtbl->CreateEndpoint(message_session, message_endpoint_callback,
+                    &callback_count, endpoint_port, NULL);
+            ok(hr == E_POINTER, "got CreateEndpoint(NULL output) hr %#lx.\n", hr);
+
+            hr = message_session->lpVtbl->CreateEndpoint(message_session, message_endpoint_callback,
+                    &callback_count, endpoint_port, &first_endpoint);
+            ok(hr == S_OK, "got first CreateEndpoint hr %#lx.\n", hr);
+            ok(first_endpoint != 0, "got first endpoint %#I64x.\n", first_endpoint);
+            hr = message_session->lpVtbl->CreateEndpointLegacy(message_session, message_endpoint_callback,
+                    &callback_count, endpoint_port, &second_endpoint);
+            ok(hr == S_OK, "got legacy CreateEndpoint hr %#lx.\n", hr);
+            ok(second_endpoint != 0 && second_endpoint != first_endpoint,
+                    "got endpoints %#I64x and %#I64x.\n", first_endpoint, second_endpoint);
+            ok(callback_count == 0, "callback count %ld.\n", callback_count);
+
+            IUnknown_Release(endpoint_port);
+            endpoint_port = NULL;
+            ret = get_current_process_handle_count(&handle_count_live);
+            ok(ret, "retained endpoint handle count failed, error %lu.\n", GetLastError());
+            if (ret) ok(handle_count_live == handle_count_before + 1,
+                    "handle count changed from %Iu to %Iu.\n", handle_count_before, handle_count_live);
+
+            if (message_registrar)
+            {
+                lookup_endpoint = 0xdeadbeef;
+                hr = message_registrar->lpVtbl->FindEndpoint(message_registrar,
+                        endpoint_name, 2, &lookup_endpoint);
+                ok(hr == 0x87b20809, "got initial FindEndpoint hr %#lx.\n", hr);
+                ok(!lookup_endpoint, "got initial lookup endpoint %#I64x.\n", lookup_endpoint);
+                lookup_endpoint = 0xdeadbeef;
+                hr = message_registrar->lpVtbl->FindEndpoint(message_registrar,
+                        NULL, 2, &lookup_endpoint);
+                ok(hr == E_INVALIDARG, "got FindEndpoint(NULL name) hr %#lx.\n", hr);
+                ok(!lookup_endpoint, "got NULL-name lookup endpoint %#I64x.\n", lookup_endpoint);
+                lookup_endpoint = 0xdeadbeef;
+                hr = message_registrar->lpVtbl->FindEndpoint(message_registrar,
+                        endpoint_name, 1, &lookup_endpoint);
+                ok(hr == E_NOTIMPL, "got unsupported-scope FindEndpoint hr %#lx.\n", hr);
+                ok(!lookup_endpoint, "got unsupported-scope lookup endpoint %#I64x.\n",
+                        lookup_endpoint);
+
+                hr = message_registrar->lpVtbl->PublishEndpoint(message_registrar,
+                        NULL, first_endpoint, 2);
+                ok(hr == E_INVALIDARG, "got PublishEndpoint(NULL name) hr %#lx.\n", hr);
+                hr = message_registrar->lpVtbl->PublishEndpoint(message_registrar,
+                        endpoint_name, first_endpoint, 1);
+                ok(hr == E_NOTIMPL, "got unsupported-scope PublishEndpoint hr %#lx.\n", hr);
+                hr = message_registrar->lpVtbl->PublishEndpoint(message_registrar,
+                        endpoint_name, 0, 2);
+                ok(hr == 0x87b20806, "got invalid-endpoint PublishEndpoint hr %#lx.\n", hr);
+                hr = message_registrar->lpVtbl->PublishEndpoint(message_registrar,
+                        endpoint_name, first_endpoint, 2);
+                ok(hr == S_OK, "got PublishEndpoint hr %#lx.\n", hr);
+                hr = message_registrar->lpVtbl->PublishEndpoint(message_registrar,
+                        endpoint_name, first_endpoint, 2);
+                ok(hr == 0x87b20803, "got duplicate PublishEndpoint hr %#lx.\n", hr);
+                hr = message_registrar->lpVtbl->PublishEndpoint(message_registrar,
+                        endpoint_name, second_endpoint, 2);
+                ok(hr == 0x87b20803, "got conflicting PublishEndpoint hr %#lx.\n", hr);
+                hr = message_registrar->lpVtbl->FindEndpoint(message_registrar,
+                        endpoint_name, 2, NULL);
+                ok(hr == S_OK, "got FindEndpoint(NULL output) hr %#lx.\n", hr);
+
+                closed_endpoint = first_endpoint;
+                hr = message_session->lpVtbl->CloseEndpoint(message_session, first_endpoint);
+                ok(hr == S_OK, "got published CloseEndpoint hr %#lx.\n", hr);
+                hr = message_registrar->lpVtbl->FindEndpoint(message_registrar,
+                        endpoint_name, 2, &lookup_endpoint);
+                ok(hr == S_OK, "got retained FindEndpoint hr %#lx.\n", hr);
+                ok(lookup_endpoint != 0 && lookup_endpoint != second_endpoint,
+                        "got retained lookup endpoint %#I64x.\n", lookup_endpoint);
+                hr = message_registrar->lpVtbl->FindEndpoint(message_registrar,
+                        endpoint_name, 2, &second_lookup_endpoint);
+                ok(hr == S_OK, "got second retained FindEndpoint hr %#lx.\n", hr);
+                ok(second_lookup_endpoint != 0 && second_lookup_endpoint != lookup_endpoint &&
+                        second_lookup_endpoint != second_endpoint,
+                        "got lookup endpoints %#I64x and %#I64x.\n",
+                        lookup_endpoint, second_lookup_endpoint);
+                hr = message_session->lpVtbl->CloseEndpoint(message_session, lookup_endpoint);
+                ok(hr == S_OK, "got first lookup CloseEndpoint hr %#lx.\n", hr);
+                lookup_endpoint = 0;
+                hr = message_registrar->lpVtbl->FindEndpoint(message_registrar,
+                        endpoint_name, 2, NULL);
+                ok(hr == S_OK, "got post-alias-close FindEndpoint hr %#lx.\n", hr);
+
+                hr = message_registrar->lpVtbl->RevokeEndpoint(message_registrar, NULL, 2);
+                ok(hr == E_INVALIDARG, "got RevokeEndpoint(NULL name) hr %#lx.\n", hr);
+                hr = message_registrar->lpVtbl->RevokeEndpoint(message_registrar,
+                        endpoint_name, 1);
+                ok(hr == E_NOTIMPL, "got unsupported-scope RevokeEndpoint hr %#lx.\n", hr);
+                hr = message_registrar->lpVtbl->RevokeEndpoint(message_registrar,
+                        endpoint_name, 2);
+                ok(hr == S_OK, "got RevokeEndpoint hr %#lx.\n", hr);
+                hr = message_registrar->lpVtbl->RevokeEndpoint(message_registrar,
+                        endpoint_name, 2);
+                ok(hr == 0x87b20809, "got stale RevokeEndpoint hr %#lx.\n", hr);
+                first_endpoint = 0xdeadbeef;
+                hr = message_registrar->lpVtbl->FindEndpoint(message_registrar,
+                        endpoint_name, 2, &first_endpoint);
+                ok(hr == 0x87b20809, "got final FindEndpoint hr %#lx.\n", hr);
+                ok(!first_endpoint, "got final lookup endpoint %#I64x.\n", first_endpoint);
+
+                hr = message_session->lpVtbl->CloseEndpoint(message_session, second_lookup_endpoint);
+                ok(hr == S_OK, "got retained lookup CloseEndpoint hr %#lx.\n", hr);
+                second_lookup_endpoint = 0;
+            }
+            else
+            {
+                closed_endpoint = first_endpoint;
+                hr = message_session->lpVtbl->CloseEndpoint(message_session, first_endpoint);
+                ok(hr == S_OK, "got first CloseEndpoint hr %#lx.\n", hr);
+            }
+            hr = message_session->lpVtbl->CloseEndpointLegacy(message_session, second_endpoint);
+            ok(hr == S_OK, "got legacy CloseEndpoint hr %#lx.\n", hr);
+            second_endpoint = 0;
+            hr = message_session->lpVtbl->CloseEndpoint(message_session, closed_endpoint);
+            ok(hr == 0x87b20806, "got stale CloseEndpoint hr %#lx.\n", hr);
+            hr = message_session->lpVtbl->CloseEndpointLegacy(message_session, 0);
+            ok(hr == 0x87b20806, "got zero legacy CloseEndpoint hr %#lx.\n", hr);
+            ok(callback_count == 0, "callback count %ld.\n", callback_count);
+
+            ret = get_current_process_handle_count(&handle_count_after);
+            ok(ret, "endpoint handle count after failed, error %lu.\n", GetLastError());
+            if (ret) ok(handle_count_after == handle_count_before,
+                    "handle count changed from %Iu to %Iu.\n", handle_count_before, handle_count_after);
+        }
+    }
+
+    if (second_port_identity) IUnknown_Release(second_port_identity);
+    if (second_port) IUnknown_Release(second_port);
+    if (first_port_identity) IUnknown_Release(first_port_identity);
+    if (port_iface) IUnknown_Release(port_iface);
+    if (first_port) IUnknown_Release(first_port);
+    if (endpoint_port) IUnknown_Release(endpoint_port);
+    if (second_registrar_identity) IUnknown_Release(second_registrar_identity);
+    if (second_registrar) IUnknown_Release(second_registrar);
+    if (registrar_iface) IUnknown_Release(registrar_iface);
+    if (first_registrar_identity) IUnknown_Release(first_registrar_identity);
+    if (first_registrar) IUnknown_Release(first_registrar);
+    if (message_session) message_session->lpVtbl->Release(message_session);
+    if (ex) IUnknown_Release(ex);
+    if (second) IUnknown_Release(second);
+    if (first_identity) IUnknown_Release(first_identity);
+    IUnknown_Release(first);
+}
 
 #define check_interface( obj, iid ) check_interface_( __LINE__, obj, iid )
 static void check_interface_( unsigned int line, void *obj, const IID *iid )
@@ -545,6 +1043,7 @@ START_TEST(coremessaging)
 
     test_CreateDispatcherQueueController();
     test_DispatcherQueueController_Statics();
+    test_CoreUICreate();
 
     RoUninitialize();
 }

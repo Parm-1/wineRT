@@ -362,6 +362,182 @@ static enum vkd3d_shader_sysval_semantic map_fragment_output_sysval(const char *
     return VKD3D_SHADER_SV_NONE;
 }
 
+#define LFS0_PARAMETER_DWORD_COUNT 12
+
+enum lfs0_parameter_type
+{
+    LFS0_PARAMETER_TYPE_FLOAT = 3,
+};
+
+enum lfs0_parameter_class
+{
+    LFS0_PARAMETER_CLASS_SCALAR,
+    LFS0_PARAMETER_CLASS_VECTOR,
+};
+
+enum lfs0_parameter_flags
+{
+    LFS0_PARAMETER_FLAG_INPUT = 0x1,
+    LFS0_PARAMETER_FLAG_OUTPUT = 0x2,
+};
+
+static int lfs0_signature_parse(struct dxbc_shader_desc *desc,
+        const struct vkd3d_shader_dxbc_section_desc *section,
+        struct vkd3d_shader_message_context *message_context)
+{
+    struct vsir_signature_element *input_elements = NULL, *output_elements = NULL;
+    unsigned int input_count = 0, output_count = 0;
+    int ret = VKD3D_ERROR_INVALID_ARGUMENT;
+    const char *data = section->data.code;
+    const char *ptr = data;
+    uint32_t count, header_size;
+    unsigned int i;
+
+    if (!require_space(0, 2, sizeof(uint32_t), section->data.size))
+    {
+        vkd3d_shader_error(message_context, NULL, VKD3D_SHADER_ERROR_DXBC_INVALID_SIGNATURE,
+                "LFS0 section size %zu is smaller than the minimum signature header size.", section->data.size);
+        return VKD3D_ERROR_INVALID_ARGUMENT;
+    }
+
+    count = read_u32(&ptr);
+    header_size = read_u32(&ptr);
+    if (align(header_size, sizeof(uint32_t)) != header_size || header_size < 2 * sizeof(uint32_t)
+            || !require_space(2 * sizeof(uint32_t), header_size - 2 * sizeof(uint32_t), 1, section->data.size)
+            || !require_space(header_size, count, LFS0_PARAMETER_DWORD_COUNT * sizeof(uint32_t), section->data.size))
+    {
+        vkd3d_shader_error(message_context, NULL, VKD3D_SHADER_ERROR_DXBC_INVALID_SIGNATURE,
+                "LFS0 parameter count %u or header size %#x is invalid for section size %zu.",
+                count, header_size, section->data.size);
+        return VKD3D_ERROR_INVALID_ARGUMENT;
+    }
+    ptr = data + header_size;
+
+    if (count && (!(input_elements = vkd3d_calloc(count, sizeof(*input_elements)))
+            || !(output_elements = vkd3d_calloc(count, sizeof(*output_elements)))))
+    {
+        vkd3d_free(input_elements);
+        vkd3d_free(output_elements);
+        return VKD3D_ERROR_OUT_OF_MEMORY;
+    }
+
+    for (i = 0; i < count; ++i)
+    {
+        struct vsir_signature_element *element;
+        uint32_t name_offset, semantic_offset, type, class, rows, columns;
+        uint32_t interpolation_mode, flags, register_index, component_index;
+        uint32_t first_in_register, first_in_component, first_out_register, first_out_component;
+        const char *name, *semantic_name;
+        unsigned int mask;
+
+        name_offset = read_u32(&ptr);
+        semantic_offset = read_u32(&ptr);
+        type = read_u32(&ptr);
+        class = read_u32(&ptr);
+        rows = read_u32(&ptr);
+        columns = read_u32(&ptr);
+        interpolation_mode = read_u32(&ptr);
+        flags = read_u32(&ptr);
+        first_in_register = read_u32(&ptr);
+        first_in_component = read_u32(&ptr);
+        first_out_register = read_u32(&ptr);
+        first_out_component = read_u32(&ptr);
+
+        if (!(name = shader_get_string(data, section->data.size, name_offset)))
+        {
+            vkd3d_shader_error(message_context, NULL, VKD3D_SHADER_ERROR_DXBC_INVALID_STRING_REFERENCE,
+                    "LFS0 parameter %u has invalid name reference %#x.", i, name_offset);
+            goto invalid;
+        }
+        if (semantic_offset)
+        {
+            if (!(semantic_name = shader_get_string(data, section->data.size, semantic_offset)))
+            {
+                vkd3d_shader_error(message_context, NULL, VKD3D_SHADER_ERROR_DXBC_INVALID_STRING_REFERENCE,
+                        "LFS0 parameter %u has invalid semantic reference %#x.", i, semantic_offset);
+                goto invalid;
+            }
+        }
+        else
+        {
+            semantic_name = name;
+        }
+
+        if (type != LFS0_PARAMETER_TYPE_FLOAT || rows != 1 || !columns || columns > 4
+                || (class != LFS0_PARAMETER_CLASS_SCALAR && class != LFS0_PARAMETER_CLASS_VECTOR)
+                || (class == LFS0_PARAMETER_CLASS_SCALAR && columns != 1))
+        {
+            vkd3d_shader_error(message_context, NULL, VKD3D_SHADER_ERROR_DXBC_INVALID_SIGNATURE,
+                    "LFS0 parameter %u has unsupported type %u, class %u, shape %ux%u.",
+                    i, type, class, rows, columns);
+            goto invalid;
+        }
+        if (interpolation_mode >= VKD3DSIM_COUNT
+                || (flags != LFS0_PARAMETER_FLAG_INPUT && flags != LFS0_PARAMETER_FLAG_OUTPUT))
+        {
+            vkd3d_shader_error(message_context, NULL, VKD3D_SHADER_ERROR_DXBC_INVALID_SIGNATURE,
+                    "LFS0 parameter %u has invalid interpolation mode %u or flags %#x.",
+                    i, interpolation_mode, flags);
+            goto invalid;
+        }
+
+        if (flags == LFS0_PARAMETER_FLAG_INPUT)
+        {
+            register_index = first_in_register;
+            component_index = first_in_component;
+            element = &input_elements[input_count++];
+        }
+        else
+        {
+            register_index = first_out_register;
+            component_index = first_out_component;
+            element = &output_elements[output_count++];
+        }
+        if (register_index == ~0u || component_index >= 4 || columns > 4 - component_index)
+        {
+            vkd3d_shader_error(message_context, NULL, VKD3D_SHADER_ERROR_DXBC_INVALID_SIGNATURE,
+                    "LFS0 parameter %u has invalid register %u component %u width %u.",
+                    i, register_index, component_index, columns);
+            goto invalid;
+        }
+
+        if (!(element->semantic_name = vkd3d_strdup(semantic_name)))
+            goto out_of_memory;
+        mask = ((1u << columns) - 1) << component_index;
+        element->sort_index = i;
+        element->semantic_index = 0;
+        element->stream_index = 0;
+        element->sysval_semantic = VKD3D_SHADER_SV_NONE;
+        element->component_type = VKD3D_SHADER_COMPONENT_FLOAT;
+        element->register_index = register_index;
+        element->register_count = 1;
+        element->mask = mask;
+        element->used_mask = mask;
+        element->min_precision = VKD3D_SHADER_MINIMUM_PRECISION_NONE;
+        element->interpolation_mode = interpolation_mode;
+        element->target_location = register_index;
+    }
+
+    desc->input_signature.elements = input_elements;
+    desc->input_signature.elements_capacity = count;
+    desc->input_signature.element_count = input_count;
+    desc->output_signature.elements = output_elements;
+    desc->output_signature.elements_capacity = count;
+    desc->output_signature.element_count = output_count;
+    return VKD3D_OK;
+
+out_of_memory:
+    ret = VKD3D_ERROR_OUT_OF_MEMORY;
+invalid:
+    for (i = 0; i < input_count; ++i)
+        vsir_signature_element_cleanup(&input_elements[i]);
+    for (i = 0; i < output_count; ++i)
+        vsir_signature_element_cleanup(&output_elements[i]);
+    vkd3d_free(input_elements);
+    vkd3d_free(output_elements);
+    return ret;
+}
+
 static int vsir_signature_parse(struct vsir_signature *s, const struct vkd3d_shader_dxbc_section_desc *section,
         struct vkd3d_shader_message_context *message_context)
 {
@@ -574,6 +750,17 @@ static int shdr_handler(const struct vkd3d_shader_dxbc_section_desc *section,
                 break;
             }
             if ((ret = vsir_signature_parse(&desc->patch_constant_signature, section, message_context)) < 0)
+                return ret;
+            break;
+
+        case TAG_LFS0:
+            if (desc->input_signature.elements || desc->output_signature.elements)
+            {
+                vkd3d_shader_error(message_context, NULL, VKD3D_SHADER_ERROR_DXBC_INVALID_SIGNATURE,
+                        "Multiple library function signatures.");
+                return VKD3D_ERROR_INVALID_ARGUMENT;
+            }
+            if ((ret = lfs0_signature_parse(desc, section, message_context)) < 0)
                 return ret;
             break;
 

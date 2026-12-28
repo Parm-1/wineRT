@@ -616,3 +616,6 @@
 @ stdcall pSetupStringTableSetExtraData(ptr long ptr long) StringTableSetExtraData
 @ stub pSetupVerifyCatalogFile
 @ stub pSetupVerifyQueuedCatalogs
+@ stdcall __wine_setupapi_refresh_base_files(ptr)
+@ stdcall __wine_setupapi_refresh_preinstall_files(ptr)
+@ stdcall __wine_setupapi_refresh_preinstall_registry(ptr)

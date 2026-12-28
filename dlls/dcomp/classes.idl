@@ -1,0 +1,17 @@
+/* Runtime classes for dcomp.dll.
+ *
+ * This library is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ */
+
+#pragma makedep register
+#pragma winrt ns_prefix
+
+import "windows.ui.composition.idl";
+
+namespace Windows.UI.Composition {
+    runtimeclass Compositor;
+    runtimeclass CompositionCapabilities;
+}

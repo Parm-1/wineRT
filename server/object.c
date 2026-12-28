@@ -283,6 +283,7 @@ void *alloc_object( const struct object_ops *ops )
         obj->name         = NULL;
         obj->sd           = NULL;
         list_init( &obj->wait_queue );
+        list_init( &obj->object_wait_queue );
 #ifdef DEBUG_OBJECTS
         list_add_head( &object_list, &obj->obj_list );
 #endif
@@ -569,6 +570,7 @@ void release_object( void *ptr )
         assert( !obj->handle_count );
         /* if the refcount is 0, nobody can be in the wait queue */
         assert( list_empty( &obj->wait_queue ));
+        assert( list_empty( &obj->object_wait_queue ));
         free_kernel_objects( obj );
         unlink_named_object( obj );
         if (obj->ops->destroy) obj->ops->destroy( obj );
@@ -648,6 +650,30 @@ struct object *get_obj_sync( struct object *obj )
 {
     if (obj->ops->get_sync) return obj->ops->get_sync( obj );
     return grab_object( obj );
+}
+
+void add_object_wait( struct object *obj, struct object_wait_entry *entry )
+{
+    list_add_tail( &obj->object_wait_queue, &entry->entry );
+}
+
+void remove_object_wait( struct object_wait_entry *entry )
+{
+    list_remove( &entry->entry );
+    list_init( &entry->entry );
+}
+
+void notify_object_waits( struct object *obj )
+{
+    struct list *ptr;
+
+    LIST_FOR_EACH( ptr, &obj->object_wait_queue )
+    {
+        struct object_wait_entry *entry = LIST_ENTRY( ptr, struct object_wait_entry, entry );
+
+        /* A callback may recursively notify and remove other entries. */
+        if (entry->callback( entry )) ptr = &obj->object_wait_queue;
+    }
 }
 
 /* functions for unimplemented/default object operations */

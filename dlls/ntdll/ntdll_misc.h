@@ -88,6 +88,18 @@ extern void init_user_process_params(void);
 extern NTSTATUS init_process_package_graph(void);
 extern ULONG get_resource_lcids( LANGID *langs, ULONG size, LCID lcid );
 
+struct mui_mapping;
+extern NTSTATUS find_module_mui_resource( HMODULE module, const LDR_RESOURCE_INFO *info,
+                                         const void **entry, NTSTATUS fallback );
+extern NTSTATUS access_module_mui_resource( HMODULE module, const IMAGE_RESOURCE_DATA_ENTRY *entry,
+                                            void **ptr, ULONG *size );
+extern NTSTATUS find_mui_resource( HMODULE module, SIZE_T image_size, const UNICODE_STRING *path,
+                                   struct mui_mapping **mappings, const LDR_RESOURCE_INFO *info,
+                                   const void **entry, NTSTATUS fallback );
+extern NTSTATUS access_mui_resource( struct mui_mapping *mappings, const IMAGE_RESOURCE_DATA_ENTRY *entry,
+                                     void **ptr, ULONG *size );
+extern void free_mui_mappings( struct mui_mapping *mappings );
+
 /* module handling */
 extern FARPROC RELAY_GetProcAddress( HMODULE module, const IMAGE_EXPORT_DIRECTORY *exports,
                                      DWORD exp_size, FARPROC proc, DWORD ordinal, const WCHAR *user );

@@ -2185,24 +2185,22 @@ static void CDecodeMsg_Close(HCRYPTMSG hCryptMsg)
 static BOOL CDecodeMsg_CopyData(CRYPT_DATA_BLOB *blob, const BYTE *pbData,
  DWORD cbData)
 {
-    BOOL ret = TRUE;
+    BYTE *buffer;
 
-    if (cbData)
+    if (!cbData) return TRUE;
+    if (blob->cbData)
+        buffer = CryptMemRealloc(blob->pbData, blob->cbData + cbData);
+    else
+        buffer = CryptMemAlloc(cbData);
+    if (!buffer)
     {
-        if (blob->cbData)
-            blob->pbData = CryptMemRealloc(blob->pbData,
-             blob->cbData + cbData);
-        else
-            blob->pbData = CryptMemAlloc(cbData);
-        if (blob->pbData)
-        {
-            memcpy(blob->pbData + blob->cbData, pbData, cbData);
-            blob->cbData += cbData;
-        }
-        else
-            ret = FALSE;
+        SetLastError(ERROR_OUTOFMEMORY);
+        return FALSE;
     }
-    return ret;
+    blob->pbData = buffer;
+    memcpy(blob->pbData + blob->cbData, pbData, cbData);
+    blob->cbData += cbData;
+    return TRUE;
 }
 
 static BOOL CDecodeMsg_DecodeDataContent(CDecodeMsg *msg, const CRYPT_DER_BLOB *blob)
@@ -3840,21 +3838,28 @@ HCRYPTMSG WINAPI CryptMsgOpenToDecode(DWORD dwMsgEncodingType, DWORD dwFlags,
         SetLastError(E_INVALIDARG);
         return NULL;
     }
-    msg = CryptMemAlloc(sizeof(CDecodeMsg));
-    if (msg)
+    if (!(msg = CryptMemAlloc(sizeof(CDecodeMsg))))
     {
-        CryptMsgBase_Init((CryptMsgBase *)msg, dwFlags, pStreamInfo,
-         CDecodeMsg_Close, CDecodeMsg_GetParam, CDecodeMsg_Update,
-         CDecodeMsg_Control);
-        msg->type = dwMsgType;
-        msg->crypt_prov = hCryptProv;
-        memset(&msg->u, 0, sizeof(msg->u));
-        msg->msg_data.cbData = 0;
-        msg->msg_data.pbData = NULL;
-        msg->detached_data.cbData = 0;
-        msg->detached_data.pbData = NULL;
-        msg->properties = ContextPropertyList_Create();
+        SetLastError(ERROR_OUTOFMEMORY);
+        return NULL;
     }
+    if (!(msg->properties = ContextPropertyList_Create()))
+    {
+        CryptMemFree(msg);
+        SetLastError(ERROR_OUTOFMEMORY);
+        return NULL;
+    }
+
+    CryptMsgBase_Init((CryptMsgBase *)msg, dwFlags, pStreamInfo,
+     CDecodeMsg_Close, CDecodeMsg_GetParam, CDecodeMsg_Update,
+     CDecodeMsg_Control);
+    msg->type = dwMsgType;
+    msg->crypt_prov = hCryptProv;
+    memset(&msg->u, 0, sizeof(msg->u));
+    msg->msg_data.cbData = 0;
+    msg->msg_data.pbData = NULL;
+    msg->detached_data.cbData = 0;
+    msg->detached_data.pbData = NULL;
     return msg;
 }
 

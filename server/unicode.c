@@ -58,7 +58,7 @@ static const unsigned char utf8_mask[4] = { 0x7f, 0x1f, 0x0f, 0x07 };
 /* minimum Unicode value depending on UTF-8 sequence length */
 static const unsigned int utf8_minval[4] = { 0x0, 0x80, 0x800, 0x10000 };
 
-static unsigned short *casemap;
+static unsigned short *lower_case_map, *upper_case_map;
 
 static inline char to_hex( char ch )
 {
@@ -66,9 +66,14 @@ static inline char to_hex( char ch )
     return tolower(ch) - 'a' + 10;
 }
 
+static inline WCHAR map_case( const unsigned short *table, WCHAR ch )
+{
+    return ch + table[table[table[ch >> 8] + ((ch >> 4) & 0x0f)] + (ch & 0x0f)];
+}
+
 static inline WCHAR to_lower( WCHAR ch )
 {
-    return ch + casemap[casemap[casemap[ch >> 8] + ((ch >> 4) & 0x0f)] + (ch & 0x0f)];
+    return map_case( lower_case_map, ch );
 }
 
 int memicmp_strW( const WCHAR *str1, const WCHAR *str2, data_size_t len )
@@ -77,6 +82,16 @@ int memicmp_strW( const WCHAR *str1, const WCHAR *str2, data_size_t len )
 
     for (len /= sizeof(WCHAR); len; str1++, str2++, len--)
         if ((ret = to_lower(*str1) - to_lower(*str2))) break;
+    return ret;
+}
+
+/* Match the case folding used for case-insensitive filesystem lookup. */
+int memicmp_upper_strW( const WCHAR *str1, const WCHAR *str2, data_size_t len )
+{
+    int ret = 0;
+
+    for (len /= sizeof(WCHAR); len; str1++, str2++, len--)
+        if ((ret = map_case( upper_case_map, *str1 ) - map_case( upper_case_map, *str2 ))) break;
     return ret;
 }
 
@@ -325,13 +340,30 @@ static char *get_nls_dir(void)
 }
 
 /* load the case mapping table */
+static unsigned short *load_case_map( int fd, unsigned int *offset )
+{
+    unsigned short count, *table;
+    unsigned int bytes;
+
+    if (pread( fd, &count, sizeof(count), *offset * 2 ) != sizeof(count) || count <= 1) return NULL;
+    bytes = (count - 1) * sizeof(*table);
+    if (!(table = malloc( bytes ))) return NULL;
+    if (pread( fd, table, bytes, (*offset + 1) * 2 ) != bytes)
+    {
+        free( table );
+        return NULL;
+    }
+    *offset += count;
+    return table;
+}
+
 struct fd *load_intl_file(void)
 {
     static const char *nls_dirs[] = { NULL, DATADIR "/wine/nls", "/usr/local/share/wine/nls", "/usr/share/wine/nls" };
     static const WCHAR nt_pathW[] = {'C',':','\\','w','i','n','d','o','w','s','\\',
         's','y','s','t','e','m','3','2','\\','l','_','i','n','t','l','.','n','l','s',0};
     static const struct unicode_str nt_name = { nt_pathW, sizeof(nt_pathW) };
-    unsigned int i, offset, size;
+    unsigned int i, offset;
     unsigned short data;
     char *path;
     struct fd *fd = NULL;
@@ -354,16 +386,8 @@ struct fd *load_intl_file(void)
     /* read initial offset */
     if (pread( unix_fd, &data, sizeof(data), 0 ) != sizeof(data) || !data) goto failed;
     offset = data;
-    /* read size of uppercase table */
-    if (pread( unix_fd, &data, sizeof(data), offset * 2 ) != sizeof(data) || !data) goto failed;
-    offset += data;
-    /* read size of lowercase table */
-    if (pread( unix_fd, &data, sizeof(data), offset * 2 ) != sizeof(data) || !data) goto failed;
-    offset++;
-    size = data - 1;
-    /* read lowercase table */
-    if (!(casemap = malloc( size * 2 ))) goto failed;
-    if (pread( unix_fd, casemap, size * 2, offset * 2 ) != size * 2) goto failed;
+    if (!(upper_case_map = load_case_map( unix_fd, &offset )) ||
+        !(lower_case_map = load_case_map( unix_fd, &offset ))) goto failed;
     free( path );
     return fd;
 

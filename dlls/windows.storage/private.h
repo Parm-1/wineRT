@@ -51,16 +51,36 @@ HRESULT async_operation_storage_folder_create( IUnknown *invoker, IUnknown *para
         IAsyncOperation_StorageFolder **out );
 HRESULT async_operation_storage_file_create( IUnknown *invoker, IUnknown *param, async_operation_callback callback,
         IAsyncOperation_StorageFile **out );
+typedef HRESULT (*picker_commit_callback)( const PROPVARIANT *selection, PROPVARIANT *file );
+HRESULT async_operation_picker_create( IUnknown *param, async_operation_callback callback, HANDLE cancel,
+        picker_commit_callback commit, IAsyncOperation_StorageFile **out );
+struct picker_dialog_request;
+HRESULT picker_operation_create( const struct picker_dialog_request *request, IAsyncOperation_StorageFile **out );
 HRESULT async_operation_input_stream_create( IUnknown *invoker, IUnknown *param, async_operation_callback callback,
         IAsyncOperation_IInputStream **out );
 HRESULT async_operation_file_read_create( IUnknown *invoker, IUnknown *param, async_operation_callback callback,
         IAsyncOperationWithProgress_IBuffer_UINT32 **out );
 
+HRESULT async_operation_hstring_create( IUnknown *invoker, async_operation_callback callback,
+        TP_CALLBACK_ENVIRON *environment, HANDLE cancel_event, IAsyncOperation_HSTRING **out );
+HRESULT storage_utf8_to_hstring( const BYTE *data, UINT32 count, HSTRING *value );
+HRESULT storage_utf16_to_hstring( const BYTE *data, UINT32 count, UnicodeEncoding encoding, HSTRING *value );
+
 HRESULT storage_check_thread_token(void);
+BOOL storage_is_absolute_path( const WCHAR *path, UINT32 len );
 HRESULT storage_file_create( HSTRING path, IStorageFile **out );
+HRESULT storage_file_open_for_write( IStorageFile *file, HANDLE *out );
+HRESULT async_write_action_create( IUnknown *param, async_operation_callback callback, IAsyncAction **out );
+HRESULT storage_file_create_from_package( HANDLE root, HSTRING path, UINT32 relative_offset, IStorageFile **out );
+HRESULT storage_file_open_package_path( HANDLE root, const WCHAR *path, DWORD access, HANDLE *out );
+HRESULT storage_file_get_from_application_uri( IUriRuntimeClass *uri, IAsyncOperation_StorageFile **out );
 HRESULT file_input_stream_create( HANDLE file, IInputStream **out );
+HRESULT storage_buffer_create( UINT32 capacity, IBuffer **out );
 
 extern IActivationFactory *storage_folder_activation_factory;
+extern IActivationFactory *storage_file_activation_factory;
+extern IActivationFactory *file_save_picker_activation_factory;
+extern IActivationFactory *file_io_activation_factory;
 extern IActivationFactory *random_access_stream_reference_factory;
 extern IActivationFactory *memory_stream_activation_factory;
 extern IActivationFactory *data_reader_activation_factory;

@@ -18,6 +18,9 @@
  */
 
 #include "d3d11_private.h"
+#include "winternl.h"
+#include "wine/d3d11_guard.h"
+#include "wine/shared_texture.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(d3d11);
 
@@ -1424,6 +1427,10 @@ static void STDMETHODCALLTYPE d3d11_device_context_ClearRenderTargetView(ID3D11D
     struct d3d11_device_context *context = impl_from_ID3D11DeviceContext4(iface);
     struct d3d_rendertarget_view *view = unsafe_impl_from_ID3D11RenderTargetView(render_target_view);
     const struct wined3d_color color = {color_rgba[0], color_rgba[1], color_rgba[2], color_rgba[3]};
+    ID3D11Resource *resource;
+    const RECT *clear_rect = NULL;
+    RECT guard_rect;
+    UINT size = sizeof(guard_rect);
     HRESULT hr;
 
     TRACE("iface %p, render_target_view %p, color_rgba %s.\n",
@@ -1432,7 +1439,18 @@ static void STDMETHODCALLTYPE d3d11_device_context_ClearRenderTargetView(ID3D11D
     if (!view)
         return;
 
-    if (FAILED(hr = wined3d_device_context_clear_rendertarget_view(context->wined3d_context, view->wined3d_view, NULL,
+    ID3D11RenderTargetView_GetResource(render_target_view, &resource);
+    hr = ID3D11Resource_GetPrivateData(resource, &d3d11_guard_rect_key, &size, &guard_rect);
+    ID3D11Resource_Release(resource);
+    if (SUCCEEDED(hr) && size == sizeof(guard_rect))
+    {
+        if (IsRectEmpty(&guard_rect))
+            return;
+        clear_rect = &guard_rect;
+    }
+
+    if (FAILED(hr = wined3d_device_context_clear_rendertarget_view(context->wined3d_context, view->wined3d_view,
+            clear_rect,
             WINED3DCLEAR_TARGET, &color, 0.0f, 0)))
         ERR("Failed to clear view, hr %#lx.\n", hr);
 }
@@ -5270,9 +5288,40 @@ fail:
 static HRESULT STDMETHODCALLTYPE d3d11_device_OpenSharedResource1(ID3D11Device5 *iface, HANDLE handle,
         REFIID iid, void **resource)
 {
-    FIXME("iface %p, handle %p, iid %s, resource %p stub!\n", iface, handle, debugstr_guid(iid), resource);
+    struct d3d_device *device = impl_from_ID3D11Device5(iface);
+    struct wine_shared_texture_desc shared_desc;
+    struct d3d_texture2d *texture;
+    D3D11_TEXTURE2D_DESC desc = {0};
+    HANDLE retained;
+    HRESULT hr;
 
-    return E_NOTIMPL;
+    TRACE("iface %p, handle %p, iid %s, resource %p.\n", iface, handle, debugstr_guid(iid), resource);
+    if (!resource) return E_INVALIDARG;
+    *resource = NULL;
+    if (!iid) return E_INVALIDARG;
+    if (!DuplicateHandle(GetCurrentProcess(), handle, GetCurrentProcess(), &retained, 0, FALSE,
+            DUPLICATE_SAME_ACCESS))
+    {
+        DWORD error = GetLastError();
+        return error == ERROR_INVALID_HANDLE ? E_INVALIDARG : HRESULT_FROM_WIN32(error);
+    }
+    if (FAILED(hr = wined3d_shared_texture_get_desc(retained, &shared_desc))) goto done;
+    desc.Width = shared_desc.width;
+    desc.Height = shared_desc.height;
+    desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
+    desc.Format = shared_desc.format;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = shared_desc.bind_flags;
+    desc.MiscFlags = shared_desc.misc_flags;
+    if (FAILED(hr = d3d_texture2d_create(device, &desc, NULL, NULL, &texture))) goto done;
+    wined3d_mutex_lock();
+    hr = wined3d_resource_open_shared(wined3d_texture_get_resource(texture->wined3d_texture), retained);
+    wined3d_mutex_unlock();
+    if (SUCCEEDED(hr)) hr = ID3D11Texture2D_QueryInterface(&texture->ID3D11Texture2D_iface, iid, resource);
+    ID3D11Texture2D_Release(&texture->ID3D11Texture2D_iface);
+done:
+    CloseHandle(retained);
+    return hr;
 }
 
 static HRESULT STDMETHODCALLTYPE d3d11_device_OpenSharedResourceByName(ID3D11Device5 *iface, const WCHAR *name,
@@ -5537,6 +5586,257 @@ static const struct ID3D11Device5Vtbl d3d11_device_vtbl =
 
 /* Inner IUnknown methods */
 
+static const GUID IID_ID3D11PartnerDevice3 =
+        {0x26c5dc23, 0xe49c, 0x4b0a, {0x8f, 0x79, 0xe7, 0xb1, 0xac, 0x80, 0x4d, 0x32}};
+
+static inline struct d3d_device *impl_from_ID3D11PartnerDevice3(
+        struct d3d11_partner_device3_iface *iface)
+{
+    return CONTAINING_RECORD(iface, struct d3d_device, ID3D11PartnerDevice3_iface);
+}
+
+static HRESULT STDMETHODCALLTYPE d3d11_partner_device3_QueryInterface(
+        struct d3d11_partner_device3_iface *iface, REFIID iid, void **out)
+{
+    struct d3d_device *device = impl_from_ID3D11PartnerDevice3(iface);
+
+    return IUnknown_QueryInterface(device->outer_unk, iid, out);
+}
+
+static ULONG STDMETHODCALLTYPE d3d11_partner_device3_AddRef(struct d3d11_partner_device3_iface *iface)
+{
+    struct d3d_device *device = impl_from_ID3D11PartnerDevice3(iface);
+
+    return IUnknown_AddRef(device->outer_unk);
+}
+
+static ULONG STDMETHODCALLTYPE d3d11_partner_device3_Release(struct d3d11_partner_device3_iface *iface)
+{
+    struct d3d_device *device = impl_from_ID3D11PartnerDevice3(iface);
+
+    return IUnknown_Release(device->outer_unk);
+}
+
+static HRESULT STDMETHODCALLTYPE d3d11_partner_device3_BeginGuardRectangleSupport(
+        struct d3d11_partner_device3_iface *iface)
+{
+    struct d3d_device *device = impl_from_ID3D11PartnerDevice3(iface);
+
+    TRACE("iface %p.\n", iface);
+    InterlockedIncrement(&device->guard_rectangle_depth);
+    return S_OK;
+}
+
+static void STDMETHODCALLTYPE d3d11_partner_device3_EndGuardRectangleSupport(
+        struct d3d11_partner_device3_iface *iface)
+{
+    struct d3d_device *device = impl_from_ID3D11PartnerDevice3(iface);
+    LONG depth;
+
+    TRACE("iface %p.\n", iface);
+    do
+    {
+        depth = InterlockedCompareExchange(&device->guard_rectangle_depth, 0, 0);
+        if (!depth) return;
+    } while (InterlockedCompareExchange(&device->guard_rectangle_depth, depth - 1, depth) != depth);
+}
+
+static HRESULT STDMETHODCALLTYPE d3d11_partner_device3_CreateGuardableTexture2D(
+        struct d3d11_partner_device3_iface *iface, const D3D11_TEXTURE2D_DESC *desc,
+        const D3D11_SUBRESOURCE_DATA *data, ID3D11Texture2D **texture)
+{
+    FIXME("iface %p, desc %p, data %p, texture %p stub!\n", iface, desc, data, texture);
+
+    if (texture)
+        *texture = NULL;
+    return E_NOTIMPL;
+}
+
+static void STDMETHODCALLTYPE d3d11_partner_device3_SetGuardRect(struct d3d11_partner_device3_iface *iface,
+        ID3D11Texture2D *texture, RECT rect)
+{
+    HRESULT hr;
+
+    TRACE("iface %p, texture %p, rect %s.\n", iface, texture, wine_dbgstr_rect(&rect));
+
+    if (!texture)
+        return;
+
+    if (FAILED(hr = ID3D11Texture2D_SetPrivateData(texture, &d3d11_guard_rect_key, sizeof(rect), &rect)))
+        WARN("Failed to store guard rectangle, hr %#lx.\n", hr);
+}
+
+static void STDMETHODCALLTYPE d3d11_partner_device3_SetEmptyGuardRect(
+        struct d3d11_partner_device3_iface *iface, ID3D11Texture2D *texture)
+{
+    RECT rect = {0};
+
+    TRACE("iface %p, texture %p.\n", iface, texture);
+
+    d3d11_partner_device3_SetGuardRect(iface, texture, rect);
+}
+
+static void STDMETHODCALLTYPE d3d11_partner_device3_SetUnguarded(
+        struct d3d11_partner_device3_iface *iface, ID3D11Texture2D *texture)
+{
+    HRESULT hr;
+
+    TRACE("iface %p, texture %p.\n", iface, texture);
+
+    if (!texture)
+        return;
+
+    if (FAILED(hr = ID3D11Texture2D_SetPrivateData(texture, &d3d11_guard_rect_key, 0, NULL)))
+        WARN("Failed to remove guard rectangle, hr %#lx.\n", hr);
+}
+
+static HRESULT STDMETHODCALLTYPE d3d11_partner_device3_OfferResourcesInternal(
+        struct d3d11_partner_device3_iface *iface, UINT resource_count,
+        IDXGIResource *const *resources, DXGI_OFFER_RESOURCE_PRIORITY priority, UINT flags)
+{
+    FIXME("iface %p, resource_count %u, resources %p, priority %u, flags %#x stub!\n",
+            iface, resource_count, resources, priority, flags);
+
+    return E_NOTIMPL;
+}
+
+static HRESULT STDMETHODCALLTYPE d3d11_partner_device3_ReclaimResourcesInternal(
+        struct d3d11_partner_device3_iface *iface, UINT resource_count,
+        IDXGIResource *const *resources, DXGI_RECLAIM_RESOURCE_RESULTS *results)
+{
+    FIXME("iface %p, resource_count %u, resources %p, results %p stub!\n",
+            iface, resource_count, resources, results);
+
+    return E_NOTIMPL;
+}
+
+static UINT STDMETHODCALLTYPE d3d11_partner_device3_GetPartnerCaps(struct d3d11_partner_device3_iface *iface)
+{
+    FIXME("iface %p stub!\n", iface);
+
+    return 0;
+}
+
+static HRESULT STDMETHODCALLTYPE d3d11_partner_device3_CreateCompositionBuffer(
+        struct d3d11_partner_device3_iface *iface, UINT width, UINT height, DXGI_FORMAT format,
+        BOOL is_stereo, UINT bind_flags, UINT misc_flags, REFGUID guid, void **buffer, void **surface)
+{
+    FIXME("iface %p, size %ux%u, format %#x, stereo %d, bind_flags %#x, misc_flags %#x, "
+            "guid %s, buffer %p, surface %p stub!\n", iface, width, height, format,
+            is_stereo, bind_flags, misc_flags, debugstr_guid(guid), buffer, surface);
+
+    if (buffer)
+        *buffer = NULL;
+    if (surface)
+        *surface = NULL;
+    return E_NOTIMPL;
+}
+
+static HRESULT STDMETHODCALLTYPE d3d11_partner_device3_PresentCompositionBuffers(
+        struct d3d11_partner_device3_iface *iface, void *present_data,
+        IUnknown *const *buffers, UINT buffer_count)
+{
+    FIXME("iface %p, present_data %p, buffers %p, buffer_count %u stub!\n",
+            iface, present_data, buffers, buffer_count);
+
+    return E_NOTIMPL;
+}
+
+static void STDMETHODCALLTYPE d3d11_partner_device3_GetGuardRect(struct d3d11_partner_device3_iface *iface,
+        ID3D11Texture2D *texture, BOOL *is_guarded, RECT *rect)
+{
+    FIXME("iface %p, texture %p, is_guarded %p, rect %p stub!\n",
+            iface, texture, is_guarded, rect);
+
+    if (is_guarded)
+        *is_guarded = FALSE;
+    if (rect)
+        memset(rect, 0, sizeof(*rect));
+}
+
+static HRESULT STDMETHODCALLTYPE d3d11_partner_device3_CreateSynchronizedChannel(
+        struct d3d11_partner_device3_iface *iface, void **channel)
+{
+    FIXME("iface %p, channel %p stub!\n", iface, channel);
+
+    if (channel)
+        *channel = NULL;
+    return E_NOTIMPL;
+}
+
+static HRESULT STDMETHODCALLTYPE d3d11_partner_device3_OpenSynchronizedChannel(
+        struct d3d11_partner_device3_iface *iface, HANDLE handle, void **channel)
+{
+    FIXME("iface %p, handle %p, channel %p stub!\n", iface, handle, channel);
+
+    if (channel)
+        *channel = NULL;
+    return E_NOTIMPL;
+}
+
+static HRESULT STDMETHODCALLTYPE d3d11_partner_device3_PresentFlipManagerToken(
+        struct d3d11_partner_device3_iface *iface, void *token, UINT64 present_id, UINT64 target_id,
+        UINT width, UINT height, IUnknown *const *objects, UINT object_count)
+{
+    FIXME("iface %p, token %p, present_id %s, target_id %s, size %ux%u, objects %p, "
+            "object_count %u stub!\n", iface, token, wine_dbgstr_longlong(present_id),
+            wine_dbgstr_longlong(target_id), width, height, objects, object_count);
+
+    return E_NOTIMPL;
+}
+
+static HRESULT STDMETHODCALLTYPE d3d11_partner_device3_CancelFlipManagerPresent(
+        struct d3d11_partner_device3_iface *iface, LUID adapter_luid, UINT64 present_id, UINT64 target_id)
+{
+    FIXME("iface %p, adapter_luid %08lx:%08lx, present_id %s, target_id %s stub!\n",
+            iface, adapter_luid.HighPart, adapter_luid.LowPart, wine_dbgstr_longlong(present_id),
+            wine_dbgstr_longlong(target_id));
+
+    return E_NOTIMPL;
+}
+
+static HRESULT STDMETHODCALLTYPE d3d11_partner_device3_EnableVariableRefreshForProcess(
+        struct d3d11_partner_device3_iface *iface)
+{
+    FIXME("iface %p stub!\n", iface);
+
+    return E_NOTIMPL;
+}
+
+static HRESULT STDMETHODCALLTYPE d3d11_partner_device3_FlushCompletedPresents(
+        struct d3d11_partner_device3_iface *iface, LUID adapter_luid, void *present_data)
+{
+    FIXME("iface %p, adapter_luid %08lx:%08lx, present_data %p stub!\n",
+            iface, adapter_luid.HighPart, adapter_luid.LowPart, present_data);
+
+    return E_NOTIMPL;
+}
+
+static const struct d3d11_partner_device3_vtbl d3d11_partner_device3_vtbl =
+{
+    d3d11_partner_device3_QueryInterface,
+    d3d11_partner_device3_AddRef,
+    d3d11_partner_device3_Release,
+    d3d11_partner_device3_BeginGuardRectangleSupport,
+    d3d11_partner_device3_EndGuardRectangleSupport,
+    d3d11_partner_device3_CreateGuardableTexture2D,
+    d3d11_partner_device3_SetGuardRect,
+    d3d11_partner_device3_SetEmptyGuardRect,
+    d3d11_partner_device3_SetUnguarded,
+    d3d11_partner_device3_OfferResourcesInternal,
+    d3d11_partner_device3_ReclaimResourcesInternal,
+    d3d11_partner_device3_GetPartnerCaps,
+    d3d11_partner_device3_CreateCompositionBuffer,
+    d3d11_partner_device3_PresentCompositionBuffers,
+    d3d11_partner_device3_GetGuardRect,
+    d3d11_partner_device3_CreateSynchronizedChannel,
+    d3d11_partner_device3_OpenSynchronizedChannel,
+    d3d11_partner_device3_PresentFlipManagerToken,
+    d3d11_partner_device3_CancelFlipManagerPresent,
+    d3d11_partner_device3_EnableVariableRefreshForProcess,
+    d3d11_partner_device3_FlushCompletedPresents,
+};
+
 static inline struct d3d_device *impl_from_IUnknown(IUnknown *iface)
 {
     return CONTAINING_RECORD(iface, struct d3d_device, IUnknown_inner);
@@ -5575,6 +5875,10 @@ static HRESULT STDMETHODCALLTYPE d3d_device_inner_QueryInterface(IUnknown *iface
     else if (IsEqualGUID(riid, &IID_ID3D11VideoDevice) || IsEqualGUID(riid, &IID_ID3D11VideoDevice1))
     {
         *out = &device->ID3D11VideoDevice1_iface;
+    }
+    else if (IsEqualGUID(riid, &IID_ID3D11PartnerDevice3))
+    {
+        *out = &device->ID3D11PartnerDevice3_iface;
     }
     else
     {
@@ -8192,9 +8496,11 @@ void d3d_device_init(struct d3d_device *device, void *outer_unknown)
     device->ID3D10Device1_iface.lpVtbl = &d3d10_device1_vtbl;
     device->ID3D10Multithread_iface.lpVtbl = &d3d10_multithread_vtbl;
     device->ID3D11VideoDevice1_iface.lpVtbl = &d3d11_video_device1_vtbl;
+    device->ID3D11PartnerDevice3_iface.lpVtbl = &d3d11_partner_device3_vtbl;
     device->IWineDXGIDeviceParent_iface.lpVtbl = &d3d_dxgi_device_parent_vtbl;
     device->device_parent.ops = &d3d_wined3d_device_parent_ops;
     device->refcount = 1;
+    device->guard_rectangle_depth = 0;
     /* COM aggregation always takes place */
     device->outer_unk = outer_unknown;
     device->d3d11_only = FALSE;

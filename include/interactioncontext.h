@@ -35,6 +35,17 @@ typedef enum INTERACTION_CONTEXT_PROPERTY
     INTERACTION_CONTEXT_PROPERTY_MAX = 0xffffffff,
 } INTERACTION_CONTEXT_PROPERTY;
 
+typedef enum MOUSE_WHEEL_PARAMETER
+{
+    MOUSE_WHEEL_PARAMETER_CHAR_TRANSLATION_X = 1,
+    MOUSE_WHEEL_PARAMETER_CHAR_TRANSLATION_Y = 2,
+    MOUSE_WHEEL_PARAMETER_DELTA_SCALE = 3,
+    MOUSE_WHEEL_PARAMETER_DELTA_ROTATION = 4,
+    MOUSE_WHEEL_PARAMETER_PAGE_TRANSLATION_X = 5,
+    MOUSE_WHEEL_PARAMETER_PAGE_TRANSLATION_Y = 6,
+    MOUSE_WHEEL_PARAMETER_MAX = 0xffffffff,
+} MOUSE_WHEEL_PARAMETER;
+
 typedef enum INTERACTION_ID
 {
     INTERACTION_ID_NONE = 0,
@@ -186,9 +197,12 @@ HRESULT WINAPI DestroyInteractionContext(HINTERACTIONCONTEXT context);
 
 HRESULT WINAPI ProcessBufferedPacketsInteractionContext(HINTERACTIONCONTEXT context);
 HRESULT WINAPI ProcessInertiaInteractionContext(HINTERACTIONCONTEXT context);
+HRESULT WINAPI ProcessPointerFramesInteractionContext(HINTERACTIONCONTEXT context,
+        UINT32 entries_count, UINT32 pointer_count, const POINTER_INFO *pointer_info);
 
 HRESULT WINAPI RegisterOutputCallbackInteractionContext(HINTERACTIONCONTEXT context,
         INTERACTION_CONTEXT_OUTPUT_CALLBACK callback, void *data);
+HRESULT WINAPI ResetInteractionContext(HINTERACTIONCONTEXT context);
 
 HRESULT WINAPI GetInteractionConfigurationInteractionContext(HINTERACTIONCONTEXT context,
         UINT32 count, INTERACTION_CONTEXT_CONFIGURATION *configuration);
@@ -199,6 +213,11 @@ HRESULT WINAPI GetPropertyInteractionContext(HINTERACTIONCONTEXT context,
         INTERACTION_CONTEXT_PROPERTY property, UINT32 *value);
 HRESULT WINAPI SetPropertyInteractionContext(HINTERACTIONCONTEXT context,
         INTERACTION_CONTEXT_PROPERTY property, UINT32 value);
+
+HRESULT WINAPI GetMouseWheelParameterInteractionContext(HINTERACTIONCONTEXT context,
+        MOUSE_WHEEL_PARAMETER parameter, float *value);
+HRESULT WINAPI SetMouseWheelParameterInteractionContext(HINTERACTIONCONTEXT context,
+        MOUSE_WHEEL_PARAMETER parameter, float value);
 
 HRESULT WINAPI GetStateInteractionContext(HINTERACTIONCONTEXT context,
         const POINTER_INFO *pointer_info, INTERACTION_STATE *state);

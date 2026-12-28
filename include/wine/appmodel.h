@@ -38,6 +38,7 @@
 #define WINE_PACKAGE_DATA_VERSION_2 2
 #define WINE_PACKAGE_DATA_VERSION_3 3
 #define WINE_PACKAGE_DATA_VERSION_4 4
+#define WINE_PACKAGE_DATA_VERSION_5 5
 #define WINE_PACKAGE_FLAG_FRAMEWORK 0x1
 #define WINE_PACKAGE_FLAG_IMPLICIT  0x2
 
@@ -78,6 +79,21 @@ struct wine_package_extension
 
 C_ASSERT(sizeof(struct wine_package_extension) == 44);
 
+#define WINE_PACKAGE_V5_MAX_SIZE (1024 * 1024)
+#define WINE_PACKAGE_V5_MAX_EXTENSIONS 1024
+#define WINE_PACKAGE_V5_MAX_DEPENDENCIES 128
+#define WINE_PACKAGE_EXTENSION_PACKAGE_SCOPE (~(UINT32)0)
+
+struct wine_package_extension_entry
+{
+    UINT32 type;
+    UINT32 owner_index;
+    UINT32 payload_offset;
+    UINT32 payload_size;
+};
+
+C_ASSERT(sizeof(struct wine_package_extension_entry) == 16);
+
 struct wine_package_data
 {
     unsigned int format;
@@ -112,7 +128,8 @@ C_ASSERT(sizeof(struct wine_package_manifest_trailer) == 16);
 
 static inline BOOL wine_package_has_dependency_table( const struct wine_package_data *data )
 {
-    return data->format == WINE_PACKAGE_DATA_VERSION_3 || data->format == WINE_PACKAGE_DATA_VERSION_4;
+    return data->format == WINE_PACKAGE_DATA_VERSION_3 || data->format == WINE_PACKAGE_DATA_VERSION_4 ||
+           data->format == WINE_PACKAGE_DATA_VERSION_5;
 }
 
 static inline const struct wine_package_dependency *wine_package_dependencies( const struct wine_package_data *data,
@@ -157,6 +174,46 @@ static inline const struct wine_package_extension *wine_package_extension( const
     return (const struct wine_package_extension *)((const BYTE *)data + offset);
 }
 
+static inline const struct wine_package_extension_entry *wine_package_extension_table(
+        const struct wine_package_data *data, UINT32 *count )
+{
+    const struct wine_package_dependency *dependencies;
+    const BYTE *bytes = (const BYTE *)data;
+    SIZE_T offset;
+    UINT32 entries;
+
+    *count = 0;
+    if (data->format != WINE_PACKAGE_DATA_VERSION_5 || data->size > WINE_PACKAGE_V5_MAX_SIZE ||
+        data->application_count > WINE_PACKAGE_V4_MAX_APPLICATIONS ||
+        !(dependencies = wine_package_dependencies( data, &entries )) ||
+        entries > WINE_PACKAGE_V5_MAX_DEPENDENCIES) return NULL;
+    offset = (const BYTE *)(dependencies + entries) - bytes;
+    if (data->size - offset < sizeof(entries)) return NULL;
+    memcpy( &entries, bytes + offset, sizeof(entries) );
+    offset += sizeof(entries);
+    if (!entries || entries > WINE_PACKAGE_V5_MAX_EXTENSIONS ||
+        entries > (data->size - offset) / sizeof(struct wine_package_extension_entry)) return NULL;
+    *count = entries;
+    return (const struct wine_package_extension_entry *)(bytes + offset);
+}
+
+static inline SIZE_T wine_package_v5_strings_start( const struct wine_package_data *data )
+{
+    const struct wine_package_extension_entry *entries;
+    SIZE_T offset;
+    UINT32 count, i;
+
+    if (!(entries = wine_package_extension_table( data, &count ))) return 0;
+    offset = (const BYTE *)(entries + count) - (const BYTE *)data;
+    for (i = 0; i < count; ++i)
+    {
+        if (entries[i].payload_offset != offset || !entries[i].payload_size ||
+            entries[i].payload_size % sizeof(UINT32) || entries[i].payload_size > data->size - offset) return 0;
+        offset += entries[i].payload_size;
+    }
+    return offset;
+}
+
 /* The V2 flags word follows the fixed data header. */
 static inline UINT32 wine_package_framework_flags( const struct wine_package_data *data )
 {
@@ -169,8 +226,8 @@ static inline UINT32 wine_package_framework_flags( const struct wine_package_dat
  * before the strings. V3 keeps the v1 application table and appends a UINT32
  * dependency count and its four-byte-aligned entries before the strings.
  * V4 permits a zero dependency count and adds one typed extension before its
- * strings. All extension string offsets are required except the three optional
- * fields, for which zero means absent. */
+ * strings. V5 stores an extension directory and its typed payloads before
+ * the strings. Zero represents an absent optional string in both formats. */
 static inline SIZE_T wine_package_strings_start( const struct wine_package_data *data )
 {
     const struct wine_package_dependency *dependencies;
@@ -197,6 +254,8 @@ static inline SIZE_T wine_package_strings_start( const struct wine_package_data 
     case WINE_PACKAGE_DATA_VERSION_4:
         if (!(extension = wine_package_extension( data ))) return 0;
         return (const BYTE *)(extension + 1) - (const BYTE *)data;
+    case WINE_PACKAGE_DATA_VERSION_5:
+        return wine_package_v5_strings_start( data );
     default:
         return 0;
     }
@@ -213,10 +272,10 @@ static inline BOOL wine_package_is_implicit( const struct wine_package_data *dat
     return wine_package_is_framework( data ) && (wine_package_framework_flags( data ) & WINE_PACKAGE_FLAG_IMPLICIT);
 }
 
-static inline const WCHAR *wine_package_string( const struct wine_package_data *data, unsigned int offset )
+static inline const WCHAR *wine_package_string_at( const struct wine_package_data *data, SIZE_T start,
+                                                   unsigned int offset )
 {
     const WCHAR *str, *end;
-    SIZE_T start = wine_package_strings_start( data );
 
     if (!start || offset < start || offset >= data->size || offset % sizeof(WCHAR) ||
         data->size % sizeof(WCHAR)) return NULL;
@@ -224,6 +283,11 @@ static inline const WCHAR *wine_package_string( const struct wine_package_data *
     end = (const WCHAR *)((const BYTE *)data + data->size);
     while (str < end) if (!*str++) return (const WCHAR *)((const BYTE *)data + offset);
     return NULL;
+}
+
+static inline const WCHAR *wine_package_string( const struct wine_package_data *data, unsigned int offset )
+{
+    return wine_package_string_at( data, wine_package_strings_start( data ), offset );
 }
 
 static inline void wine_package_fill_id( const struct wine_package_data *data, PACKAGE_ID *id )
@@ -454,7 +518,8 @@ static inline BOOL wine_package_validate_extension( const struct wine_package_da
 static inline BOOL wine_package_read_manifest_trailer( const struct wine_package_data *data,
                                                       struct wine_package_manifest_trailer *trailer )
 {
-    if ((data->format != WINE_PACKAGE_DATA_VERSION && data->format != WINE_PACKAGE_DATA_VERSION_3) ||
+    if ((data->format != WINE_PACKAGE_DATA_VERSION && data->format != WINE_PACKAGE_DATA_VERSION_3 &&
+         data->format != WINE_PACKAGE_DATA_VERSION_4 && data->format != WINE_PACKAGE_DATA_VERSION_5) ||
         data->size < offsetof(struct wine_package_data, applications) + sizeof(*trailer)) return FALSE;
     memcpy( trailer, (const BYTE *)data + data->size - sizeof(*trailer), sizeof(*trailer) );
     return trailer->tag == WINE_PACKAGE_MANIFEST_TRAILER_TAG && trailer->end == WINE_PACKAGE_MANIFEST_TRAILER_END;
@@ -485,20 +550,26 @@ static inline BOOL wine_package_read_packed_string( const struct wine_package_da
     return FALSE;
 }
 
+#include "wine/appmodel_v5.h"
+
 static inline BOOL wine_package_validate_manifest_trailer( const struct wine_package_data *data,
                                                           const struct wine_package_dependency *dependencies,
-                                                          UINT32 dependency_count )
+                                                          UINT32 dependency_count, SIZE_T strings_start )
 {
+    const struct wine_package_extension *extension;
     struct wine_package_manifest_trailer trailer;
+    BOOL has_trailer;
     SIZE_T offset, limit, end;
     UINT32 i;
 
-    if (!wine_package_read_manifest_trailer( data, &trailer )) return TRUE;
-    offset = wine_package_strings_start( data );
-    limit = trailer.offset;
-    end = data->size - sizeof(trailer);
-    if (trailer.version != WINE_PACKAGE_MANIFEST_TRAILER_VERSION || !offset ||
-        limit % sizeof(WCHAR) || end % sizeof(WCHAR) || limit <= offset || limit >= end ||
+    has_trailer = wine_package_read_manifest_trailer( data, &trailer );
+    if (!has_trailer && data->format != WINE_PACKAGE_DATA_VERSION_4 && data->format != WINE_PACKAGE_DATA_VERSION_5)
+        return TRUE;
+    offset = strings_start;
+    limit = has_trailer ? trailer.offset : data->size;
+    end = has_trailer ? data->size - sizeof(trailer) : data->size;
+    if (!offset || limit % sizeof(WCHAR) || end % sizeof(WCHAR) || limit <= offset ||
+        (has_trailer && (trailer.version != WINE_PACKAGE_MANIFEST_TRAILER_VERSION || limit >= end)) ||
         !wine_package_read_packed_string( data, data->name, limit, &offset ) ||
         !wine_package_read_packed_string( data, data->publisher, limit, &offset ) ||
         !wine_package_read_packed_string( data, data->publisher_id, limit, &offset ) ||
@@ -511,26 +582,44 @@ static inline BOOL wine_package_validate_manifest_trailer( const struct wine_pac
     for (i = 0; i < dependency_count; ++i)
         if (!wine_package_read_packed_string( data, dependencies[i].name, limit, &offset ) ||
             !wine_package_read_packed_string( data, dependencies[i].publisher, limit, &offset )) return FALSE;
+    if (data->format == WINE_PACKAGE_DATA_VERSION_4)
+    {
+        if (!(extension = wine_package_extension( data )) ||
+            !wine_package_read_packed_string( data, extension->executable, limit, &offset ) ||
+            (extension->arguments &&
+             !wine_package_read_packed_string( data, extension->arguments, limit, &offset )) ||
+            (extension->server_display_name &&
+             !wine_package_read_packed_string( data, extension->server_display_name, limit, &offset )) ||
+            (extension->class_display_name &&
+             !wine_package_read_packed_string( data, extension->class_display_name, limit, &offset ))) return FALSE;
+    }
+    if (data->format == WINE_PACKAGE_DATA_VERSION_5 &&
+        !wine_package_v5_validate_extensions( data, limit, &offset )) return FALSE;
+    if (!has_trailer) return offset == limit;
     return wine_package_read_packed_string( data, trailer.offset, end, &offset ) && offset == end &&
            wine_package_valid_manifest_filename( (const WCHAR *)((const BYTE *)data + limit) );
 }
 
-static inline BOOL wine_package_validate( const struct wine_package_data *data, SIZE_T size )
+/* This validates record structure only, including metadata formats that no
+ * deployment or activation path admits. */
+static inline BOOL wine_package_validate_record( const struct wine_package_data *data, SIZE_T size )
 {
     const struct wine_package_dependency *dependencies;
     const WCHAR *application_ids[WINE_PACKAGE_V4_MAX_APPLICATIONS];
     const WCHAR *name, *publisher, *publisher_id, *resource_id, *path;
     const WCHAR *id, *executable, *entry_point;
     UINT32 dependency_count, i, j;
+    SIZE_T strings_start;
 
     if (size < offsetof(struct wine_package_data, applications) || data->size != size) return FALSE;
     if (data->format == WINE_PACKAGE_DATA_VERSION_4 && data->application_count > WINE_PACKAGE_V4_MAX_APPLICATIONS)
         return FALSE;
-    if (!(name = wine_package_string( data, data->name )) ||
-        !(publisher = wine_package_string( data, data->publisher )) ||
-        !(publisher_id = wine_package_string( data, data->publisher_id )) ||
-        !(resource_id = wine_package_string( data, data->resource_id )) ||
-        !(path = wine_package_string( data, data->path ))) return FALSE;
+    strings_start = wine_package_strings_start( data );
+    if (!(name = wine_package_string_at( data, strings_start, data->name )) ||
+        !(publisher = wine_package_string_at( data, strings_start, data->publisher )) ||
+        !(publisher_id = wine_package_string_at( data, strings_start, data->publisher_id )) ||
+        !(resource_id = wine_package_string_at( data, strings_start, data->resource_id )) ||
+        !(path = wine_package_string_at( data, strings_start, data->path ))) return FALSE;
     /* Preserve the historical permissive v1 name validation. */
     if ((data->format == WINE_PACKAGE_DATA_VERSION && !data->application_count) ||
         (data->format != WINE_PACKAGE_DATA_VERSION &&
@@ -554,14 +643,14 @@ static inline BOOL wine_package_validate( const struct wine_package_data *data, 
     }
     for (i = 0; i < data->application_count; ++i)
     {
-        id = wine_package_string( data, data->applications[i].id );
-        executable = wine_package_string( data, data->applications[i].executable );
-        entry_point = wine_package_string( data, data->applications[i].entry_point );
+        id = wine_package_string_at( data, strings_start, data->applications[i].id );
+        executable = wine_package_string_at( data, strings_start, data->applications[i].executable );
+        entry_point = wine_package_string_at( data, strings_start, data->applications[i].entry_point );
         if (!id || !executable || !entry_point ||
             !wine_package_valid_name( id, 1, PACKAGE_RELATIVE_APPLICATION_ID_MAX_LENGTH - 1 ) ||
             !wine_package_valid_executable( executable ) ||
             !wine_package_entry_point( entry_point )) return FALSE;
-        if (data->format == WINE_PACKAGE_DATA_VERSION_4)
+        if (data->format == WINE_PACKAGE_DATA_VERSION_4 || data->format == WINE_PACKAGE_DATA_VERSION_5)
         {
             for (j = 0; j < i; ++j)
                 if (wine_package_names_equal( id, application_ids[j] )) return FALSE;
@@ -572,15 +661,23 @@ static inline BOOL wine_package_validate( const struct wine_package_data *data, 
     dependencies = wine_package_dependencies( data, &dependency_count );
     for (i = 0; i < dependency_count; ++i)
     {
-        name = wine_package_string( data, dependencies[i].name );
-        publisher = wine_package_string( data, dependencies[i].publisher );
+        name = wine_package_string_at( data, strings_start, dependencies[i].name );
+        publisher = wine_package_string_at( data, strings_start, dependencies[i].publisher );
         if (!name || !wine_package_valid_string( name, PACKAGE_NAME_MIN_LENGTH, PACKAGE_NAME_MAX_LENGTH ) ||
             !publisher || wine_package_strlen( publisher ) < PACKAGE_PUBLISHER_MIN_LENGTH ||
             wine_package_strlen( publisher ) > PACKAGE_PUBLISHER_MAX_LENGTH) return FALSE;
         for (j = 0; j < i; ++j)
-            if (wine_package_names_equal( name, wine_package_string( data, dependencies[j].name ) )) return FALSE;
+            if (wine_package_names_equal( name, wine_package_string_at( data, strings_start, dependencies[j].name ) ))
+                return FALSE;
     }
-    return wine_package_validate_manifest_trailer( data, dependencies, dependency_count );
+    return wine_package_validate_manifest_trailer( data, dependencies, dependency_count, strings_start );
+}
+
+static inline BOOL wine_package_validate( const struct wine_package_data *data, SIZE_T size )
+{
+    /* V5 inspection cannot introduce a package into a live catalog or graph. */
+    return size >= offsetof(struct wine_package_data, applications) &&
+           data->format != WINE_PACKAGE_DATA_VERSION_5 && wine_package_validate_record( data, size );
 }
 
 /* Bind a catalog value to the identity serialized by the manifest producer.
@@ -697,7 +794,7 @@ static inline const struct wine_package_data *wine_package_graph_entry( const st
     return (const struct wine_package_data *)((const BYTE *)graph + graph->offsets[index]);
 }
 
-static inline BOOL wine_package_graph_valid( const struct wine_package_graph *graph, SIZE_T size )
+static inline BOOL wine_package_graph_validate( const struct wine_package_graph *graph, SIZE_T size, BOOL server_snapshot )
 {
     const struct wine_package_dependency *dependencies = NULL;
     const struct wine_package_data *data, *head = NULL;
@@ -712,7 +809,9 @@ static inline BOOL wine_package_graph_valid( const struct wine_package_graph *gr
         if (offset > size || size - offset < offsetof(struct wine_package_data, applications) ||
             graph->offsets[i] != offset) return FALSE;
         data = wine_package_graph_entry( graph, i );
-        if (data->size > size - offset || !wine_package_validate( data, data->size ) ||
+        if (data->size > size - offset ||
+            !(server_snapshot && !i ? wine_package_validate_record( data, data->size ) :
+                                       wine_package_validate( data, data->size )) ||
             wine_package_is_framework( data ) != !!i) return FALSE;
         if (!i)
         {
@@ -725,6 +824,17 @@ static inline BOOL wine_package_graph_valid( const struct wine_package_graph *gr
         offset = wine_package_graph_align( offset + data->size );
     }
     return offset == size;
+}
+
+static inline BOOL wine_package_graph_valid( const struct wine_package_graph *graph, SIZE_T size )
+{
+    return wine_package_graph_validate( graph, size, FALSE );
+}
+
+/* Reserved for an immutable graph obtained from get_process_package_graph. */
+static inline BOOL wine_package_graph_valid_server_snapshot( const struct wine_package_graph *graph, SIZE_T size )
+{
+    return wine_package_graph_validate( graph, size, TRUE );
 }
 
 #ifndef WINE_UNIX_LIB
@@ -778,7 +888,9 @@ static inline LONG wine_package_resolve_dependencies( HKEY key, const struct win
         {
             match = wine_package_dependency_match( package, &dependencies[i], framework );
             if (match == WINE_PACKAGE_DEPENDENCY_NONE) continue;
-            if (packages[i] || match == WINE_PACKAGE_DEPENDENCY_UNSUPPORTED) unsupported = TRUE;
+            if (packages[i] || match == WINE_PACKAGE_DEPENDENCY_UNSUPPORTED ||
+                (package->format == WINE_PACKAGE_DATA_VERSION_5 && wine_package_is_implicit( framework )))
+                unsupported = TRUE;
             else
             {
                 packages[i] = framework;

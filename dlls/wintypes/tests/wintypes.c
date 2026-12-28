@@ -544,10 +544,18 @@ static void test_IApiInformationStatics(void)
 
     ret = FALSE;
     hr = IApiInformationStatics_IsTypePresent(statics, str, &ret);
-    todo_wine
     ok(hr == S_OK, "IsTypePresent failed, hr %#lx.\n", hr);
-    todo_wine
     ok(ret == TRUE, "IsTypePresent returned FALSE.\n");
+
+    WindowsDeleteString(str);
+
+    hr = WindowsCreateString(L"Wine.Does.Not.Exist", wcslen(L"Wine.Does.Not.Exist"), &str);
+    ok(hr == S_OK, "WindowsCreateString failed, hr %#lx.\n", hr);
+
+    ret = TRUE;
+    hr = IApiInformationStatics_IsTypePresent(statics, str, &ret);
+    ok(hr == S_OK, "IsTypePresent failed, hr %#lx.\n", hr);
+    ok(ret == FALSE, "IsTypePresent returned TRUE.\n");
 
     WindowsDeleteString(str);
 
@@ -697,9 +705,7 @@ static void test_IApiInformationStatics(void)
 
     ret = TRUE;
     hr = IApiInformationStatics_IsReadOnlyPropertyPresent(statics, str, NULL, &ret);
-    todo_wine
     ok(hr == S_OK, "IsReadOnlyPropertyPresent failed, hr %#lx.\n", hr);
-    todo_wine
     ok(ret == FALSE, "IsReadOnlyPropertyPresent returned TRUE.\n");
 
     if (0) /* Crash on Windows */
@@ -710,10 +716,16 @@ static void test_IApiInformationStatics(void)
 
     ret = TRUE;
     hr = IApiInformationStatics_IsReadOnlyPropertyPresent(statics, str, str2, &ret);
-    todo_wine
     ok(hr == S_OK, "IsReadOnlyPropertyPresent failed, hr %#lx.\n", hr);
-    todo_wine
     ok(ret == FALSE, "IsReadOnlyPropertyPresent returned TRUE.\n");
+
+    WindowsDeleteString(str);
+    hr = WindowsCreateString(L"Wine.Does.Not.Exist", wcslen(L"Wine.Does.Not.Exist"), &str);
+    ok(hr == S_OK, "WindowsCreateString failed, hr %#lx.\n", hr);
+    ret = TRUE;
+    hr = IApiInformationStatics_IsReadOnlyPropertyPresent(statics, str, str2, &ret);
+    ok(hr == S_OK, "IsReadOnlyPropertyPresent failed, hr %#lx.\n", hr);
+    ok(ret == FALSE, "IsReadOnlyPropertyPresent returned TRUE for an absent type.\n");
 
     WindowsDeleteString(str2);
     WindowsDeleteString(str);
@@ -878,11 +890,56 @@ static void test_IApiInformationStatics(void)
         for (j = 0; j <= present_contracts[i].max_major; ++j)
         {
             ret = FALSE;
-            hr = IApiInformationStatics_IsApiContractPresentByMajor(statics, str, i, &ret);
+            hr = IApiInformationStatics_IsApiContractPresentByMajor(statics, str, j, &ret);
             ok(hr == S_OK, "IsApiContractPresentByMajor failed, hr %#lx, i %u, major %u.\n", hr, i, j);
             ok(ret == TRUE, "IsApiContractPresentByMajor returned FALSE, i %u, major %u.\n", i, j);
         }
         WindowsDeleteString(str);
+    }
+
+    if (!strcmp( winetest_platform, "wine" ))
+    {
+        static const WCHAR contract_name[] = L"Windows.Foundation.UniversalApiContract";
+        static const WCHAR env_name[] = L"WINE_WINRT_UNIVERSAL_API_CONTRACT_MAJOR";
+        unsigned int expected_major = 10;
+        WCHAR profile[6];
+        DWORD len;
+
+        len = GetEnvironmentVariableW( env_name, profile, ARRAY_SIZE(profile) );
+        if (len && len < ARRAY_SIZE(profile))
+        {
+            unsigned int k, value = 0;
+
+            for (k = 0; k < len && profile[k] >= L'0' && profile[k] <= L'9'; ++k)
+                value = value * 10 + profile[k] - L'0';
+            if (k == len && profile[0] != L'0' && value <= 19) expected_major = value;
+        }
+
+        hr = WindowsCreateString( contract_name, ARRAY_SIZE(contract_name) - 1, &str );
+        ok( hr == S_OK, "WindowsCreateString failed, hr %#lx.\n", hr );
+        for (i = 10; i <= 20; ++i)
+        {
+            ret = i > expected_major;
+            hr = IApiInformationStatics_IsApiContractPresentByMajor( statics, str, i, &ret );
+            ok( hr == S_OK, "Profile query %u returned hr %#lx.\n", i, hr );
+            ok( ret == (i <= expected_major), "Profile query %u returned %u, expected maximum %u.\n",
+                    i, ret, expected_major );
+        }
+
+        if (len < ARRAY_SIZE(profile))
+        {
+            ok( SetEnvironmentVariableW( env_name, expected_major == 12 ? L"10" : L"12" ),
+                    "SetEnvironmentVariableW failed, error %lu.\n", GetLastError() );
+            i = expected_major == 12 ? 12 : 11;
+            hr = IApiInformationStatics_IsApiContractPresentByMajor( statics, str, i, &ret );
+            ok( hr == S_OK, "Stable profile query %u returned hr %#lx.\n", i, hr );
+            ok( ret == (i <= expected_major),
+                    "Stable profile query %u changed to %u, expected maximum %u.\n",
+                    i, ret, expected_major );
+            ok( SetEnvironmentVariableW( env_name, len ? profile : NULL ),
+                    "SetEnvironmentVariableW restore failed, error %lu.\n", GetLastError() );
+        }
+        WindowsDeleteString( str );
     }
 
     IApiInformationStatics_Release(statics);

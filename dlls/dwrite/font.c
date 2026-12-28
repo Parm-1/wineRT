@@ -3092,12 +3092,80 @@ static HRESULT WINAPI dwritefontfamily1_GetFontFaceReference(IDWriteFontFamily2 
             font->file, font->face_index, font->simulations, reference);
 }
 
+void font_axis_values_to_style(const DWRITE_FONT_AXIS_VALUE *axis_values, UINT32 num_values,
+        DWRITE_FONT_WEIGHT *weight, DWRITE_FONT_STRETCH *stretch, DWRITE_FONT_STYLE *style)
+{
+    static const struct
+    {
+        float width;
+        DWRITE_FONT_STRETCH stretch;
+    } widths[] =
+    {
+        {56.25f, DWRITE_FONT_STRETCH_ULTRA_CONDENSED},
+        {68.75f, DWRITE_FONT_STRETCH_EXTRA_CONDENSED},
+        {81.25f, DWRITE_FONT_STRETCH_CONDENSED},
+        {93.75f, DWRITE_FONT_STRETCH_SEMI_CONDENSED},
+        {106.25f, DWRITE_FONT_STRETCH_NORMAL},
+        {118.75f, DWRITE_FONT_STRETCH_SEMI_EXPANDED},
+        {137.5f, DWRITE_FONT_STRETCH_EXPANDED},
+        {175.0f, DWRITE_FONT_STRETCH_EXTRA_EXPANDED},
+    };
+    UINT32 i, j;
+
+    for (i = 0; i < num_values; ++i)
+    {
+        float value = axis_values[i].value;
+
+        if (!isfinite(value))
+            continue;
+        switch (axis_values[i].axisTag)
+        {
+            case DWRITE_FONT_AXIS_TAG_WEIGHT:
+                *weight = value < 1.0f ? 1 : value > 999.0f ? 999 : (DWRITE_FONT_WEIGHT)(value + 0.5f);
+                break;
+            case DWRITE_FONT_AXIS_TAG_WIDTH:
+                *stretch = DWRITE_FONT_STRETCH_ULTRA_EXPANDED;
+                for (j = 0; j < ARRAY_SIZE(widths); ++j)
+                {
+                    if (value < widths[j].width)
+                    {
+                        *stretch = widths[j].stretch;
+                        break;
+                    }
+                }
+                break;
+            case DWRITE_FONT_AXIS_TAG_ITALIC:
+                if (value >= 0.5f)
+                    *style = DWRITE_FONT_STYLE_ITALIC;
+                break;
+            case DWRITE_FONT_AXIS_TAG_SLANT:
+                if (value != 0.0f && *style == DWRITE_FONT_STYLE_NORMAL)
+                    *style = DWRITE_FONT_STYLE_OBLIQUE;
+                break;
+            default:
+                break;
+        }
+    }
+}
+
 static HRESULT WINAPI dwritefontfamily2_GetMatchingFonts(IDWriteFontFamily2 *iface,
         DWRITE_FONT_AXIS_VALUE const *axis_values, UINT32 num_values, IDWriteFontList2 **fontlist)
 {
-    FIXME("%p, %p, %u, %p.\n", iface, axis_values, num_values, fontlist);
+    DWRITE_FONT_WEIGHT weight = DWRITE_FONT_WEIGHT_NORMAL;
+    DWRITE_FONT_STRETCH stretch = DWRITE_FONT_STRETCH_NORMAL;
+    DWRITE_FONT_STYLE style = DWRITE_FONT_STYLE_NORMAL;
 
-    return E_NOTIMPL;
+    TRACE("%p, %p, %u, %p.\n", iface, axis_values, num_values, fontlist);
+
+    if (!fontlist)
+        return E_INVALIDARG;
+    *fontlist = NULL;
+    if (num_values && !axis_values)
+        return E_INVALIDARG;
+
+    font_axis_values_to_style(axis_values, num_values, &weight, &stretch, &style);
+    return dwritefontfamily_GetMatchingFonts(iface, weight, stretch, style,
+            (IDWriteFontList **)fontlist);
 }
 
 static HRESULT WINAPI dwritefontfamily2_GetFontSet(IDWriteFontFamily2 *iface, IDWriteFontSet1 **fontset)
@@ -3266,20 +3334,27 @@ static ULONG WINAPI dwritefontcollection_AddRef(IDWriteFontCollection3 *iface)
 static ULONG WINAPI dwritefontcollection_Release(IDWriteFontCollection3 *iface)
 {
     struct dwrite_fontcollection *collection = impl_from_IDWriteFontCollection3(iface);
-    ULONG refcount = InterlockedDecrement(&collection->refcount);
+    IDWriteFactory7 *factory = collection->factory;
+    ULONG refcount;
     size_t i;
+
+    factory_lock(factory);
+    refcount = InterlockedDecrement(&collection->refcount);
+    if (!refcount)
+        factory_detach_fontcollection(factory, iface);
+    factory_unlock(factory);
 
     TRACE("%p, refcount %ld.\n", iface, refcount);
 
     if (!refcount)
     {
-        factory_detach_fontcollection(collection->factory, iface);
         for (i = 0; i < collection->count; ++i)
             release_fontfamily_data(collection->family_data[i]);
         for (i = 0; i < collection->set.count; ++i)
             release_fontset_entry(collection->set.entries[i]);
         free(collection->family_data);
         free(collection);
+        IDWriteFactory7_Release(factory);
     }
 
     return refcount;
@@ -6641,12 +6716,11 @@ static BOOL WINAPI fontfacereference_Equals(IDWriteFontFaceReference1 *iface, ID
     TRACE("%p, %p.\n", iface, ref);
 
     ret = is_same_fontfile(reference->file, other->file) && reference->index == other->index &&
-            reference->simulations == other->simulations;
-    if (reference->axis_values_count)
-    {
-        ret &= reference->axis_values_count == other->axis_values_count &&
-                !memcmp(reference->axis_values, other->axis_values, reference->axis_values_count * sizeof(*reference->axis_values));
-    }
+            reference->simulations == other->simulations &&
+            reference->axis_values_count == other->axis_values_count;
+    if (ret && reference->axis_values_count)
+        ret = !memcmp(reference->axis_values, other->axis_values,
+                reference->axis_values_count * sizeof(*reference->axis_values));
 
     return ret;
 }

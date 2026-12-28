@@ -18,9 +18,40 @@
 
 #include "d2d1_private.h"
 #include <d3dcompiler.h>
+#include "wine/d3d11_guard.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(d2d);
 
+#ifdef __x86_64__
+static const GUID IID_D2DDeviceContextPartner =
+        {0x2ea67ed7,0xd42e,0x4c07,{0x9d,0xd5,0xa9,0x1e,0xa2,0x3e,0x01,0xd2}};
+
+static const GUID IID_ID2D1PrivateDevice =
+        {0x46fdbfea,0x53f8,0x440c,{0xb9,0xe2,0x81,0xdf,0xec,0x61,0x2a,0x72}};
+
+struct d2d_private_device_vtbl
+{
+    IUnknownVtbl unknown;
+    void (STDMETHODCALLTYPE *get_resource_usage)(IUnknown *iface, void *usage);
+    void (STDMETHODCALLTYPE *flush_d3d_device)(IUnknown *iface);
+    void (STDMETHODCALLTYPE *clear_resources)(IUnknown *iface, UINT msec_since_use,
+            UINT64 max_bytes, BOOL *resources_discarded);
+    void (STDMETHODCALLTYPE *clear_protected_resources)(IUnknown *iface);
+    HRESULT (STDMETHODCALLTYPE *create_depth_buffer)(IUnknown *iface, UINT64 size,
+            BOOL is_protected, void **depth_buffer);
+    void (STDMETHODCALLTYPE *set_map_default_texture_enabled)(IUnknown *iface, BOOL enabled);
+    void (STDMETHODCALLTYPE *log_encode_event)(IUnknown *iface, UINT event,
+            ID2D1Image *image, RECT rect);
+    void (STDMETHODCALLTYPE *set_private_dxgi_format_support_overrides)(IUnknown *iface,
+            const DXGI_FORMAT *formats, const UINT *support, UINT count);
+    UINT (STDMETHODCALLTYPE *get_private_device_options)(IUnknown *iface);
+    void (STDMETHODCALLTYPE *set_pixel_counting_threshold)(IUnknown *iface, const UINT *threshold);
+    HRESULT (STDMETHODCALLTYPE *create_resource_weak_reference)(IUnknown *iface,
+            ID2D1Resource *resource, IUnknown **weak_reference);
+};
+
+static const struct d2d_private_device_vtbl d2d_private_device_vtbl;
+#endif
 #define INITIAL_CLIP_STACK_SIZE 4
 
 static const D2D1_MATRIX_3X2_F identity =
@@ -116,6 +147,8 @@ static void d2d_clip_stack_pop(struct d2d_clip_stack *stack)
     --stack->count;
 }
 
+static void d2d_device_context_set_error(struct d2d_device_context *context, HRESULT code);
+
 static void d2d_device_context_draw(struct d2d_device_context *render_target, enum d2d_shape_type shape_type,
         ID3D11Buffer *ib, unsigned int index_count, ID3D11Buffer *vb, unsigned int vb_stride,
         struct d2d_brush *brush, struct d2d_brush *opacity_brush)
@@ -128,6 +161,15 @@ static void d2d_device_context_draw(struct d2d_device_context *render_target, en
     D3D11_RECT scissor_rect;
     unsigned int offset;
     D3D11_VIEWPORT vp;
+
+#ifdef __x86_64__
+    if (render_target->target.bitmap->partner_alias && render_target->partner_region_bitmap
+            != &render_target->target.bitmap->ID2D1Bitmap1_iface)
+    {
+        d2d_device_context_set_error(render_target, D2DERR_WRONG_STATE);
+        return;
+    }
+#endif
 
     vp.TopLeftX = 0;
     vp.TopLeftY = 0;
@@ -168,6 +210,32 @@ static void d2d_device_context_draw(struct d2d_device_context *render_target, en
         scissor_rect.top = 0.0f;
         scissor_rect.right = render_target->pixel_size.width;
         scissor_rect.bottom = render_target->pixel_size.height;
+    }
+#ifdef __x86_64__
+    if (render_target->partner_region_bitmap == &render_target->target.bitmap->ID2D1Bitmap1_iface)
+    {
+        RECT clipped;
+
+        IntersectRect(&clipped, &scissor_rect, &render_target->partner_region);
+        scissor_rect = clipped;
+    }
+#endif
+    if (!brush)
+    {
+        ID3D11Resource *resource;
+        RECT guard, clipped;
+        UINT size = sizeof(guard);
+        HRESULT hr;
+
+        /* Clear draws a quad instead of calling D3D11 ClearRenderTargetView. */
+        ID3D11RenderTargetView_GetResource(render_target->target.bitmap->rtv, &resource);
+        hr = ID3D11Resource_GetPrivateData(resource, &d3d11_guard_rect_key, &size, &guard);
+        ID3D11Resource_Release(resource);
+        if (SUCCEEDED(hr) && size == sizeof(guard))
+        {
+            IntersectRect(&clipped, &scissor_rect, &guard);
+            scissor_rect = clipped;
+        }
     }
     ID3D11DeviceContext1_RSSetScissorRects(context, 1, &scissor_rect);
     ID3D11DeviceContext1_RSSetState(context, render_target->rs);
@@ -242,6 +310,14 @@ static HRESULT STDMETHODCALLTYPE d2d_device_context_inner_QueryInterface(IUnknow
         *out = &context->ID2D1GdiInteropRenderTarget_iface;
         return S_OK;
     }
+#ifdef __x86_64__
+    else if (IsEqualGUID(iid, &IID_D2DDeviceContextPartner))
+    {
+        IUnknown_AddRef(&context->IUnknown_partner_iface);
+        *out = &context->IUnknown_partner_iface;
+        return S_OK;
+    }
+#endif
 
     WARN("%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid));
 
@@ -302,6 +378,10 @@ static ULONG STDMETHODCALLTYPE d2d_device_context_inner_Release(IUnknown *iface)
             ID3DDeviceContextState_Release(context->d3d_state);
         if (context->target.object)
             IUnknown_Release(context->target.object);
+#ifdef __x86_64__
+        if (context->partner_region_bitmap)
+            ID2D1Bitmap1_Release(context->partner_region_bitmap);
+#endif
         ID3D11Device1_Release(context->d3d_device);
         ID2D1Factory_Release(context->factory);
         ID2D1Device6_Release(&context->device->ID2D1Device6_iface);
@@ -346,6 +426,247 @@ static ULONG STDMETHODCALLTYPE d2d_device_context_Release(ID2D1DeviceContext6 *i
 
     return IUnknown_Release(context->outer_unknown);
 }
+
+#ifdef __x86_64__
+static struct d2d_device_context *impl_from_partner(IUnknown *iface)
+{
+    return CONTAINING_RECORD(iface, struct d2d_device_context, IUnknown_partner_iface);
+}
+
+static HRESULT STDMETHODCALLTYPE d2d_partner_QueryInterface(IUnknown *iface, REFIID iid, void **out)
+{
+    return IUnknown_QueryInterface(impl_from_partner(iface)->outer_unknown, iid, out);
+}
+
+static ULONG STDMETHODCALLTYPE d2d_partner_AddRef(IUnknown *iface)
+{
+    return IUnknown_AddRef(impl_from_partner(iface)->outer_unknown);
+}
+
+static ULONG STDMETHODCALLTYPE d2d_partner_Release(IUnknown *iface)
+{
+    return IUnknown_Release(impl_from_partner(iface)->outer_unknown);
+}
+
+static HRESULT d2d_partner_unsupported(IUnknown *iface, unsigned int slot)
+{
+    FIXME("Unsupported private device-context slot %u operation on %p.\n", slot, iface);
+    return E_NOTIMPL;
+}
+
+#define DEFINE_D2D_PARTNER_UNSUPPORTED(slot) \
+    static HRESULT STDMETHODCALLTYPE d2d_partner_unsupported_slot##slot(IUnknown *iface) \
+    { \
+        return d2d_partner_unsupported(iface, slot); \
+    }
+
+DEFINE_D2D_PARTNER_UNSUPPORTED(3)
+DEFINE_D2D_PARTNER_UNSUPPORTED(4)
+DEFINE_D2D_PARTNER_UNSUPPORTED(5)
+DEFINE_D2D_PARTNER_UNSUPPORTED(6)
+DEFINE_D2D_PARTNER_UNSUPPORTED(8)
+DEFINE_D2D_PARTNER_UNSUPPORTED(11)
+DEFINE_D2D_PARTNER_UNSUPPORTED(13)
+DEFINE_D2D_PARTNER_UNSUPPORTED(14)
+DEFINE_D2D_PARTNER_UNSUPPORTED(16)
+
+#undef DEFINE_D2D_PARTNER_UNSUPPORTED
+
+static void STDMETHODCALLTYPE d2d_partner_SetTargetAndDepthBuffer(IUnknown *iface,
+        ID2D1Image *target, IUnknown *depth_buffer)
+{
+    struct d2d_device_context *context = impl_from_partner(iface);
+
+    TRACE("iface %p, target %p, depth_buffer %p.\n", iface, target, depth_buffer);
+    if (depth_buffer)
+        FIXME("Ignoring depth buffer %p.\n", depth_buffer);
+
+    ID2D1DeviceContext6_SetTarget(&context->ID2D1DeviceContext6_iface, target);
+}
+
+static void STDMETHODCALLTYPE d2d_partner_SetBitmapRegion(IUnknown *iface,
+        ID2D1Bitmap1 *target, const RECT *rect)
+{
+    struct d2d_device_context *context = impl_from_partner(iface);
+    struct d2d_bitmap *bitmap = d2d_bitmap_from_ID2D1Bitmap1(target);
+
+    TRACE("iface %p, target %p, rect %s.\n", iface, target, wine_dbgstr_rect(rect));
+    if (!bitmap || !bitmap->partner_alias || bitmap->factory != context->factory)
+        return;
+
+    if (!rect)
+    {
+        if (context->partner_region_bitmap == target)
+        {
+            context->partner_region_bitmap = NULL;
+            ID2D1Bitmap1_Release(target);
+        }
+        return;
+    }
+
+    ID2D1Bitmap1_AddRef(target);
+    if (context->partner_region_bitmap)
+        ID2D1Bitmap1_Release(context->partner_region_bitmap);
+    context->partner_region_bitmap = target;
+    context->partner_region = *rect;
+}
+
+static void STDMETHODCALLTYPE d2d_partner_SetPrimitiveClip(IUnknown *iface,
+        const D2D1_RECT_F *clip_rect, D2D1_ANTIALIAS_MODE antialias_mode)
+{
+    struct d2d_device_context *context = impl_from_partner(iface);
+
+    TRACE("iface %p, clip_rect %s, antialias_mode %#x.\n", iface,
+            debug_d2d_rect_f(clip_rect), antialias_mode);
+    context->partner_primitive_clip_antialias_mode = antialias_mode;
+    context->partner_primitive_clip_set = !!clip_rect;
+    if (clip_rect)
+        context->partner_primitive_clip = *clip_rect;
+}
+
+static HRESULT STDMETHODCALLTYPE d2d_partner_CreateBitmapAlias(IUnknown *iface, ID2D1Bitmap1 *source,
+        const D2D1_BITMAP_PROPERTIES1 *properties, ID2D1Bitmap1 **out)
+{
+    struct d2d_device_context *context = impl_from_partner(iface);
+    struct d2d_bitmap *bitmap;
+    HRESULT hr;
+
+    TRACE("iface %p, source %p, properties %p, out %p.\n", iface, source, properties, out);
+    if (!out)
+        return E_INVALIDARG;
+    *out = NULL;
+    if (!d2d_bitmap_from_ID2D1Bitmap1(source))
+        return E_INVALIDARG;
+    if (properties && properties->colorContext)
+        return E_NOTIMPL;
+
+    if (SUCCEEDED(hr = d2d_bitmap_create_shared(context, &IID_ID2D1Bitmap, source, properties, &bitmap)))
+    {
+        bitmap->partner_alias = TRUE;
+        *out = &bitmap->ID2D1Bitmap1_iface;
+    }
+    return hr;
+}
+
+static void STDMETHODCALLTYPE d2d_partner_DrawCompositorPrimitives(IUnknown *iface, IUnknown *renderer)
+{
+    struct d2d_device_context *context = impl_from_partner(iface);
+    HRESULT (STDMETHODCALLTYPE *render)(IUnknown *);
+    ID3D11DepthStencilView *previous_dsv = NULL;
+    ID3D11RenderTargetView *previous_rtv = NULL;
+    D3D11_VIEWPORT previous_viewports[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
+    D3D11_RECT previous_scissor_rects[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
+    UINT previous_viewport_count = ARRAY_SIZE(previous_viewports);
+    UINT previous_scissor_count = ARRAY_SIZE(previous_scissor_rects);
+    ID3D11DeviceContext1 *d3d_context;
+    D3D11_VIEWPORT viewport;
+    D3D11_RECT scissor_rect;
+    HRESULT hr;
+
+    TRACE("iface %p, renderer %p.\n", iface, renderer);
+    if (!renderer)
+        return;
+
+    ID3D11Device1_GetImmediateContext1(context->d3d_device, &d3d_context);
+    ID3D11DeviceContext1_OMGetRenderTargets(d3d_context, 1, &previous_rtv, &previous_dsv);
+    ID3D11DeviceContext1_RSGetViewports(d3d_context, &previous_viewport_count, previous_viewports);
+    ID3D11DeviceContext1_RSGetScissorRects(d3d_context, &previous_scissor_count, previous_scissor_rects);
+
+    viewport.TopLeftX = 0.0f;
+    viewport.TopLeftY = 0.0f;
+    viewport.Width = context->pixel_size.width;
+    viewport.Height = context->pixel_size.height;
+    viewport.MinDepth = 0.0f;
+    viewport.MaxDepth = 1.0f;
+    if (context->partner_primitive_clip_set)
+    {
+        scissor_rect.left = floorf(context->partner_primitive_clip.left);
+        scissor_rect.top = floorf(context->partner_primitive_clip.top);
+        scissor_rect.right = ceilf(context->partner_primitive_clip.right);
+        scissor_rect.bottom = ceilf(context->partner_primitive_clip.bottom);
+    }
+    else
+    {
+        scissor_rect.left = 0;
+        scissor_rect.top = 0;
+        scissor_rect.right = context->pixel_size.width;
+        scissor_rect.bottom = context->pixel_size.height;
+    }
+
+    ID3D11DeviceContext1_OMSetRenderTargets(d3d_context, 1, &context->target.bitmap->rtv, NULL);
+    ID3D11DeviceContext1_RSSetViewports(d3d_context, 1, &viewport);
+    ID3D11DeviceContext1_RSSetScissorRects(d3d_context, 1, &scissor_rect);
+
+    render = (void *)((void **)*(void ***)renderer)[3];
+    hr = render(renderer);
+
+    ID3D11DeviceContext1_OMSetRenderTargets(d3d_context, 1, &previous_rtv, previous_dsv);
+    ID3D11DeviceContext1_RSSetViewports(d3d_context, previous_viewport_count, previous_viewports);
+    ID3D11DeviceContext1_RSSetScissorRects(d3d_context, previous_scissor_count, previous_scissor_rects);
+    if (previous_dsv)
+        ID3D11DepthStencilView_Release(previous_dsv);
+    if (previous_rtv)
+        ID3D11RenderTargetView_Release(previous_rtv);
+    ID3D11DeviceContext1_Release(d3d_context);
+
+    if (FAILED(hr))
+        WARN("Renderer %p failed, hr %#lx.\n", renderer, hr);
+}
+
+static void STDMETHODCALLTYPE d2d_partner_SetInkRenderingHint(IUnknown *iface, unsigned int hint)
+{
+    FIXME("iface %p, hint %#x.\n", iface, hint);
+}
+
+static unsigned int STDMETHODCALLTYPE d2d_partner_GetInkRenderingHint(IUnknown *iface)
+{
+    FIXME("iface %p.\n", iface);
+    return 0;
+}
+
+static HRESULT STDMETHODCALLTYPE d2d_partner_SignalFence(IUnknown *iface, IUnknown *fence, UINT64 value)
+{
+    FIXME("iface %p, fence %p, value %s.\n", iface, fence, wine_dbgstr_longlong(value));
+    return E_NOTIMPL;
+}
+
+/* Slots 7, 9, 10, 12, and 15 have a qualified x64 method contract. */
+static const struct
+{
+    IUnknownVtbl unknown;
+    HRESULT (STDMETHODCALLTYPE *unqualified3_to_6[4])(IUnknown *);
+    void (STDMETHODCALLTYPE *set_target_and_depth_buffer)(IUnknown *, ID2D1Image *, IUnknown *);
+    HRESULT (STDMETHODCALLTYPE *unqualified8)(IUnknown *);
+    void (STDMETHODCALLTYPE *set_bitmap_region)(IUnknown *, ID2D1Bitmap1 *, const RECT *);
+    void (STDMETHODCALLTYPE *set_primitive_clip)(IUnknown *, const D2D1_RECT_F *, D2D1_ANTIALIAS_MODE);
+    HRESULT (STDMETHODCALLTYPE *unqualified11)(IUnknown *);
+    HRESULT (STDMETHODCALLTYPE *create_bitmap_alias)(IUnknown *, ID2D1Bitmap1 *,
+            const D2D1_BITMAP_PROPERTIES1 *, ID2D1Bitmap1 **);
+    HRESULT (STDMETHODCALLTYPE *unqualified13_to_14[2])(IUnknown *);
+    void (STDMETHODCALLTYPE *draw_compositor_primitives)(IUnknown *, IUnknown *);
+    HRESULT (STDMETHODCALLTYPE *unqualified16)(IUnknown *);
+    void (STDMETHODCALLTYPE *set_ink_rendering_hint)(IUnknown *, unsigned int);
+    unsigned int (STDMETHODCALLTYPE *get_ink_rendering_hint)(IUnknown *);
+    HRESULT (STDMETHODCALLTYPE *signal_fence)(IUnknown *, IUnknown *, UINT64);
+} d2d_partner_vtbl =
+{
+    {d2d_partner_QueryInterface, d2d_partner_AddRef, d2d_partner_Release},
+    {d2d_partner_unsupported_slot3, d2d_partner_unsupported_slot4,
+            d2d_partner_unsupported_slot5, d2d_partner_unsupported_slot6},
+    d2d_partner_SetTargetAndDepthBuffer,
+    d2d_partner_unsupported_slot8,
+    d2d_partner_SetBitmapRegion,
+    d2d_partner_SetPrimitiveClip,
+    d2d_partner_unsupported_slot11,
+    d2d_partner_CreateBitmapAlias,
+    {d2d_partner_unsupported_slot13, d2d_partner_unsupported_slot14},
+    d2d_partner_DrawCompositorPrimitives,
+    d2d_partner_unsupported_slot16,
+    d2d_partner_SetInkRenderingHint,
+    d2d_partner_GetInkRenderingHint,
+    d2d_partner_SignalFence,
+};
+#endif
 
 static void STDMETHODCALLTYPE d2d_device_context_GetFactory(ID2D1DeviceContext6 *iface, ID2D1Factory **factory)
 {
@@ -4258,6 +4579,9 @@ static HRESULT d2d_device_context_init(struct d2d_device_context *render_target,
     render_target->ID2D1DeviceContext6_iface.lpVtbl = &d2d_device_context_vtbl;
     render_target->ID2D1GdiInteropRenderTarget_iface.lpVtbl = &d2d_gdi_interop_render_target_vtbl;
     render_target->IDWriteTextRenderer_iface.lpVtbl = &d2d_text_renderer_vtbl;
+#ifdef __x86_64__
+    render_target->IUnknown_partner_iface.lpVtbl = &d2d_partner_vtbl.unknown;
+#endif
     render_target->IUnknown_iface.lpVtbl = &d2d_device_context_inner_unknown_vtbl;
     render_target->refcount = 1;
     ID2D1Device1_GetFactory((ID2D1Device1 *)&device->ID2D1Device6_iface, &render_target->factory);
@@ -4534,6 +4858,16 @@ static HRESULT WINAPI d2d_device_QueryInterface(ID2D1Device6 *iface, REFIID iid,
         *out = iface;
         return S_OK;
     }
+#ifdef __x86_64__
+    else if (IsEqualGUID(iid, &IID_ID2D1PrivateDevice))
+    {
+        struct d2d_device *device = impl_from_ID2D1Device(iface);
+
+        ID2D1Device6_AddRef(iface);
+        *out = &device->ID2D1PrivateDevice_iface;
+        return S_OK;
+    }
+#endif
 
     WARN("%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid));
 
@@ -4585,6 +4919,137 @@ static ULONG WINAPI d2d_device_Release(ID2D1Device6 *iface)
 
     return refcount;
 }
+
+#ifdef __x86_64__
+static struct d2d_device *impl_from_ID2D1PrivateDevice(IUnknown *iface)
+{
+    return CONTAINING_RECORD(iface, struct d2d_device, ID2D1PrivateDevice_iface);
+}
+
+static HRESULT STDMETHODCALLTYPE d2d_private_device_QueryInterface(IUnknown *iface, REFIID iid, void **out)
+{
+    struct d2d_device *device = impl_from_ID2D1PrivateDevice(iface);
+
+    return ID2D1Device6_QueryInterface(&device->ID2D1Device6_iface, iid, out);
+}
+
+static ULONG STDMETHODCALLTYPE d2d_private_device_AddRef(IUnknown *iface)
+{
+    struct d2d_device *device = impl_from_ID2D1PrivateDevice(iface);
+
+    return ID2D1Device6_AddRef(&device->ID2D1Device6_iface);
+}
+
+static ULONG STDMETHODCALLTYPE d2d_private_device_Release(IUnknown *iface)
+{
+    struct d2d_device *device = impl_from_ID2D1PrivateDevice(iface);
+
+    return ID2D1Device6_Release(&device->ID2D1Device6_iface);
+}
+
+static void STDMETHODCALLTYPE d2d_private_device_GetResourceUsage(IUnknown *iface, void *usage)
+{
+    FIXME("iface %p, usage %p unsupported.\n", iface, usage);
+}
+
+static void STDMETHODCALLTYPE d2d_private_device_FlushD3DDevice(IUnknown *iface)
+{
+    struct d2d_device *device = impl_from_ID2D1PrivateDevice(iface);
+    ID3D11DeviceContext *context;
+    ID3D11Device *d3d_device;
+
+    TRACE("iface %p.\n", iface);
+
+    if (SUCCEEDED(IDXGIDevice_QueryInterface(device->dxgi_device,
+            &IID_ID3D11Device, (void **)&d3d_device)))
+    {
+        ID3D11Device_GetImmediateContext(d3d_device, &context);
+        ID3D11DeviceContext_Flush(context);
+        ID3D11DeviceContext_Release(context);
+        ID3D11Device_Release(d3d_device);
+    }
+}
+
+static void STDMETHODCALLTYPE d2d_private_device_ClearResources(IUnknown *iface, UINT msec_since_use,
+        UINT64 max_bytes, BOOL *resources_discarded)
+{
+    struct d2d_device *device = impl_from_ID2D1PrivateDevice(iface);
+
+    FIXME("iface %p, msec_since_use %u, max_bytes %s, resources_discarded %p semi-stub.\n",
+            iface, msec_since_use, wine_dbgstr_longlong(max_bytes), resources_discarded);
+    if (resources_discarded) *resources_discarded = FALSE;
+    ID2D1Device6_ClearResources(&device->ID2D1Device6_iface, msec_since_use);
+}
+
+static void STDMETHODCALLTYPE d2d_private_device_ClearProtectedResources(IUnknown *iface)
+{
+    FIXME("iface %p unsupported.\n", iface);
+}
+
+static HRESULT STDMETHODCALLTYPE d2d_private_device_CreateDepthBuffer(IUnknown *iface, UINT64 size,
+        BOOL is_protected, void **depth_buffer)
+{
+    FIXME("iface %p, size %s, is_protected %d, depth_buffer %p unsupported.\n",
+            iface, wine_dbgstr_longlong(size), is_protected, depth_buffer);
+    if (depth_buffer) *depth_buffer = NULL;
+    return E_NOTIMPL;
+}
+
+static void STDMETHODCALLTYPE d2d_private_device_SetMapDefaultTextureEnabled(IUnknown *iface, BOOL enabled)
+{
+    FIXME("iface %p, enabled %d unsupported.\n", iface, enabled);
+}
+
+static void STDMETHODCALLTYPE d2d_private_device_LogEncodeEvent(IUnknown *iface, UINT event,
+        ID2D1Image *image, RECT rect)
+{
+    FIXME("iface %p, event %u, image %p, rect %s unsupported.\n",
+            iface, event, image, wine_dbgstr_rect(&rect));
+}
+
+static void STDMETHODCALLTYPE d2d_private_device_SetPrivateDxgiFormatSupportOverrides(IUnknown *iface,
+        const DXGI_FORMAT *formats, const UINT *support, UINT count)
+{
+    FIXME("iface %p, formats %p, support %p, count %u unsupported.\n",
+            iface, formats, support, count);
+}
+
+static UINT STDMETHODCALLTYPE d2d_private_device_GetPrivateDeviceOptions(IUnknown *iface)
+{
+    FIXME("iface %p semi-stub.\n", iface);
+    return 0;
+}
+
+static void STDMETHODCALLTYPE d2d_private_device_SetPixelCountingThreshold(IUnknown *iface,
+        const UINT *threshold)
+{
+    FIXME("iface %p, threshold %p unsupported.\n", iface, threshold);
+}
+
+static HRESULT STDMETHODCALLTYPE d2d_private_device_CreateResourceWeakReference(IUnknown *iface,
+        ID2D1Resource *resource, IUnknown **weak_reference)
+{
+    FIXME("iface %p, resource %p, weak_reference %p unsupported.\n", iface, resource, weak_reference);
+    if (weak_reference) *weak_reference = NULL;
+    return E_NOTIMPL;
+}
+
+static const struct d2d_private_device_vtbl d2d_private_device_vtbl =
+{
+    {d2d_private_device_QueryInterface, d2d_private_device_AddRef, d2d_private_device_Release},
+    d2d_private_device_GetResourceUsage,
+    d2d_private_device_FlushD3DDevice,
+    d2d_private_device_ClearResources,
+    d2d_private_device_ClearProtectedResources,
+    d2d_private_device_CreateDepthBuffer,
+    d2d_private_device_SetMapDefaultTextureEnabled,
+    d2d_private_device_LogEncodeEvent,
+    d2d_private_device_SetPrivateDxgiFormatSupportOverrides,
+    d2d_private_device_GetPrivateDeviceOptions,
+    d2d_private_device_SetPixelCountingThreshold,
+    d2d_private_device_CreateResourceWeakReference,
+};
+#endif
 
 static void WINAPI d2d_device_GetFactory(ID2D1Device6 *iface, ID2D1Factory **factory)
 {
@@ -4811,6 +5276,9 @@ HRESULT d2d_device_init(struct d2d_device *device, ID2D1Factory1 *factory, IDXGI
     ID3D10Blob *compiled;
 
     device->ID2D1Device6_iface.lpVtbl = &d2d_device_vtbl;
+#ifdef __x86_64__
+    device->ID2D1PrivateDevice_iface.lpVtbl = &d2d_private_device_vtbl.unknown;
+#endif
     device->refcount = 1;
     device->factory = factory;
     ID2D1Factory1_AddRef(device->factory);

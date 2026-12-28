@@ -1,0 +1,6 @@
+MODULE    = w4amregister.exe
+IMPORTS   = combase advapi32 ntdll
+
+EXTRADLLFLAGS = -mconsole -municode
+
+SOURCES = main.c

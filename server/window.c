@@ -79,6 +79,7 @@ struct window
     unsigned int     is_linked : 1;   /* is it linked into the parent z-order list? */
     unsigned int     is_layered : 1;  /* has layered info been set? */
     unsigned int     is_orphan : 1;   /* is window orphaned */
+    unsigned int     destroying : 1;  /* explicit or final destruction started */
     unsigned int     set_foreground : 1;/* has window been foreground once */
     unsigned int     color_key;       /* color key for a layered window */
     unsigned int     alpha;           /* alpha value for a layered window */
@@ -673,6 +674,7 @@ static struct window *create_window( struct window *parent, struct window *owner
     win->is_layered     = 0;
     win->is_orphan      = 0;
     win->set_foreground = 0;
+    win->destroying     = 0;
     win->text           = NULL;
     win->text_len       = 0;
     win->paint_flags    = 0;
@@ -895,6 +897,26 @@ int is_window_visible( user_handle_t window )
     struct window *win = get_user_object( window, NTUSER_OBJ_WINDOW );
     if (!win) return 0;
     return is_visible( win );
+}
+
+int dcomp_window_client_point( user_handle_t handle, int *x, int *y )
+{
+    struct window *win = get_user_object( handle, NTUSER_OBJ_WINDOW );
+
+    if (!win || !is_visible( win )) return 0;
+    map_point_raw_to_virt( win->desktop, x, y );
+    screen_to_client( win, x, y, no_dpi );
+    return *x >= 0 && *y >= 0 && *x < win->client_rect.right - win->client_rect.left
+            && *y < win->client_rect.bottom - win->client_rect.top;
+}
+
+int dcomp_input_sink_window_valid( user_handle_t handle, const struct process *process )
+{
+    struct window *win = get_user_object( handle, NTUSER_OBJ_WINDOW );
+
+    if (!win || !win->thread || win->thread->process != process) return 0;
+    if (is_visible( win )) return 1;
+    return win->desktop->msg_window && win->parent == win->desktop->msg_window;
 }
 
 int is_window_transparent( user_handle_t window )
@@ -2436,6 +2458,23 @@ DECL_HANDLER(get_window_info)
         if (req->size) set_win32_error( ERROR_INVALID_INDEX );
         break;
     }
+}
+
+DECL_HANDLER(window_destroy_state)
+{
+    struct window *win;
+
+    if (!(win = get_window( req->handle ))) return;
+    if (req->mark)
+    {
+        if (win->thread != current || is_desktop_window( win ))
+        {
+            set_error( STATUS_ACCESS_DENIED );
+            return;
+        }
+        win->destroying = 1;
+    }
+    reply->destroying = win->destroying ? 0x80 : 0;
 }
 
 

@@ -26,6 +26,7 @@
 #include "unicode.h"
 
 struct thread;
+struct process;
 struct region;
 struct window;
 struct msg_queue;
@@ -177,6 +178,9 @@ extern int is_child_window( user_handle_t parent, user_handle_t child );
 extern struct thread *make_window_foreground( struct desktop *desktop, user_handle_t window,
                                               int *is_desktop, int *set_foreground );
 extern int is_window_visible( user_handle_t window );
+extern int dcomp_window_client_point( user_handle_t handle, int *x, int *y );
+extern int dcomp_input_sink_window_valid( user_handle_t handle, const struct process *process );
+extern user_handle_t dcomp_input_window_from_point( user_handle_t scope, int x, int y, int *matched );
 extern int is_window_transparent( user_handle_t window );
 extern int make_window_active( user_handle_t window );
 extern struct thread *get_window_thread( user_handle_t handle );

@@ -29,9 +29,11 @@
 #include "shlobj.h"
 #include "shell32_main.h"
 #include "wine/appmodel.h"
+#include "wine/appx_loose.h"
 #include "wine/appx_recovery.h"
 #include "wine/debug.h"
 #include "wine/server.h"
+#include "wine/startup_image.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(shell);
 
@@ -189,18 +191,25 @@ done:
     return hr;
 }
 
+static HRESULT open_activation_source( HANDLE *source )
+{
+    if (!OpenThreadToken( GetCurrentThread(), TOKEN_DUPLICATE, TRUE, source ))
+    {
+        if (GetLastError() != ERROR_NO_TOKEN) return HRESULT_FROM_WIN32( GetLastError() );
+        if (!OpenProcessToken( GetCurrentProcess(), TOKEN_DUPLICATE, source ))
+            return HRESULT_FROM_WIN32( GetLastError() );
+    }
+    return S_OK;
+}
+
 static HRESULT create_package_token( const WCHAR *full_name, const WCHAR *app_id, const WCHAR *path,
                                      const struct wine_package_graph *graph, DWORD graph_size, HANDLE *token )
 {
     HANDLE source;
     NTSTATUS status;
+    HRESULT hr;
 
-    if (!OpenThreadToken( GetCurrentThread(), TOKEN_DUPLICATE, TRUE, &source ))
-    {
-        if (GetLastError() != ERROR_NO_TOKEN) return HRESULT_FROM_WIN32( GetLastError() );
-        if (!OpenProcessToken( GetCurrentProcess(), TOKEN_DUPLICATE, &source ))
-            return HRESULT_FROM_WIN32( GetLastError() );
-    }
+    if (FAILED(hr = open_activation_source( &source ))) return hr;
     SERVER_START_REQ( create_package_token )
     {
         req->token = wine_server_obj_handle( source );
@@ -220,29 +229,120 @@ static HRESULT create_package_token( const WCHAR *full_name, const WCHAR *app_id
     return HRESULT_FROM_WIN32( RtlNtStatusToDosError( status ) );
 }
 
-static HRESULT WINAPI manager_ActivateApplication( IApplicationActivationManager *iface, const WCHAR *app_id,
-                                                  const WCHAR *arguments, ACTIVATEOPTIONS options, DWORD *pid )
+static HRESULT create_loose_activation_token( const struct wine_loose_package *package, const WCHAR *id,
+        const WCHAR *path, const WCHAR *member, HANDLE *token, HANDLE *image )
+{
+    OBJECT_ATTRIBUTES attr;
+    UNICODE_STRING name;
+    IO_STATUS_BLOCK io;
+    HANDLE directory, source;
+    NTSTATUS status;
+    HRESULT hr;
+    HKEY user;
+    LONG error;
+
+    *image = NULL;
+    directory = CreateFileW( path, FILE_TRAVERSE | FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                             NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL );
+    if (directory == INVALID_HANDLE_VALUE) return HRESULT_FROM_WIN32( GetLastError() );
+    RtlInitUnicodeString( &name, member );
+    InitializeObjectAttributes( &attr, &name, OBJ_CASE_INSENSITIVE, directory, NULL );
+    status = NtOpenFile( image, FILE_READ_DATA | FILE_READ_ATTRIBUTES | FILE_EXECUTE, &attr, &io, FILE_SHARE_READ,
+                         FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT );
+    hr = HRESULT_FROM_WIN32( RtlNtStatusToDosError( status ) );
+    if (FAILED(hr) || FAILED(hr = open_activation_source( &source ))) goto done;
+    if ((error = wine_appx_open_user( KEY_QUERY_VALUE, &user ))) hr = HRESULT_FROM_WIN32( error );
+    else
+    {
+        SERVER_START_REQ( create_loose_package_token )
+        {
+            req->user = wine_server_obj_handle( user );
+            req->token = wine_server_obj_handle( source );
+            req->root = wine_server_obj_handle( directory );
+            req->image = wine_server_obj_handle( *image );
+            req->generation = package->generation;
+            req->name_size = (wcslen( package->name ) + 1) * sizeof(WCHAR);
+            wine_server_add_data( req, package->name, req->name_size );
+            wine_server_add_data( req, id, (wcslen( id ) + 1) * sizeof(WCHAR) );
+            status = wine_server_call( req );
+            if (!status) *token = wine_server_ptr_handle( reply->handle );
+        }
+        SERVER_END_REQ;
+        hr = HRESULT_FROM_WIN32( RtlNtStatusToDosError( status ) );
+        RegCloseKey( user );
+    }
+    CloseHandle( source );
+
+done:
+    CloseHandle( directory );
+    if (FAILED(hr) && *image)
+    {
+        CloseHandle( *image );
+        *image = NULL;
+    }
+    return hr;
+}
+
+/* The caller retains the token and owns the returned process handle on success. */
+static HRESULT launch_application_process( HANDLE token, const WCHAR *executable, WCHAR *command_line,
+                                           const WCHAR *directory, DWORD policy, HANDLE image, DWORD *pid,
+                                           HANDLE *process )
+{
+    STARTUPINFOEXW startup = {{sizeof(startup)}};
+    SIZE_T attribute_size = 0;
+    PROCESS_INFORMATION info;
+    unsigned int count = image ? 2 : 1;
+    HRESULT hr;
+
+    *process = NULL;
+    InitializeProcThreadAttributeList( NULL, count, 0, &attribute_size );
+    if (!attribute_size || !(startup.lpAttributeList = malloc( attribute_size ))) return E_OUTOFMEMORY;
+    if (!InitializeProcThreadAttributeList( startup.lpAttributeList, count, 0, &attribute_size ))
+    {
+        hr = HRESULT_FROM_WIN32( GetLastError() );
+        free( startup.lpAttributeList );
+        return hr;
+    }
+    if (!UpdateProcThreadAttribute( startup.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_DESKTOP_APP_POLICY,
+                                    &policy, sizeof(policy), NULL, NULL ) ||
+        (image && !UpdateProcThreadAttribute( startup.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_WINE_STARTUP_IMAGE,
+                                             &image, sizeof(image), NULL, NULL )))
+        hr = HRESULT_FROM_WIN32( GetLastError() );
+    else if (CreateProcessAsUserW( token, executable, command_line, NULL, NULL, FALSE,
+                                  EXTENDED_STARTUPINFO_PRESENT, NULL, directory, &startup.StartupInfo, &info ))
+    {
+        *pid = info.dwProcessId;
+        *process = info.hProcess;
+        CloseHandle( info.hThread );
+        hr = S_OK;
+    }
+    else hr = HRESULT_FROM_WIN32( GetLastError() );
+
+    DeleteProcThreadAttributeList( startup.lpAttributeList );
+    free( startup.lpAttributeList );
+    return hr;
+}
+
+static HRESULT activate_application( const WCHAR *app_id, const WCHAR *arguments, ACTIVATEOPTIONS options,
+                                     DWORD *pid, const WCHAR *expected_loose_package )
 {
     WCHAR family[PACKAGE_FAMILY_NAME_MAX_LENGTH + 1], full_name[PACKAGE_FULL_NAME_MAX_LENGTH + 1];
     WCHAR directory[MAX_PATH], *executable = NULL, *command_line = NULL;
     const WCHAR *relative_id, *path, *relative_exe;
+    struct wine_loose_package loose;
     struct wine_package_data *data;
-    struct wine_package_graph *graph;
-    STARTUPINFOEXW startup = {{sizeof(startup)}};
-    PROCESS_INFORMATION info;
+    struct wine_package_graph *graph = NULL;
     SIZE_T path_len, exe_len, args_len, length;
-    SIZE_T attribute_size = 0;
-    DWORD graph_size, policy = PROCESS_CREATION_DESKTOP_APP_BREAKAWAY_OVERRIDE;
-    BOOL attributes_initialized = FALSE;
-    HANDLE token = NULL;
+    DWORD graph_size = 0;
+    HANDLE process, token = NULL, image = NULL;
     unsigned int i, directory_len;
     HRESULT hr;
+    LONG status;
 
-    TRACE( "iface %p, app_id %s, arguments %s, options %#x, pid %p.\n",
-           iface, debugstr_w(app_id), debugstr_w(arguments), options, pid );
+    TRACE( "app_id %s, arguments %s, options %#x, pid %p, expected loose package %s.\n",
+           debugstr_w(app_id), debugstr_w(arguments), options, pid, debugstr_w(expected_loose_package) );
 
-    if (!pid) return E_POINTER;
-    *pid = 0;
+    if (pid) *pid = 0;
     if (!app_id || !(relative_id = wcschr( app_id, '!' )) || relative_id == app_id ||
         relative_id - app_id > PACKAGE_FAMILY_NAME_MAX_LENGTH) return E_INVALIDARG;
     ++relative_id;
@@ -254,8 +354,15 @@ static HRESULT WINAPI manager_ActivateApplication( IApplicationActivationManager
     }
     memcpy( family, app_id, (relative_id - app_id - 1) * sizeof(WCHAR) );
     family[relative_id - app_id - 1] = 0;
-    if (FAILED(hr = read_activation_graph( family, full_name, &data, &graph, &graph_size ))) return hr;
+    status = wine_appx_query_current_loose( APPX_LOOSE_MATCH_FAMILY, family, &loose );
+    if (!status) data = loose.data;
+    else
+    {
+        if (expected_loose_package || !wine_appx_loose_unavailable( status )) return HRESULT_FROM_WIN32( status );
+        if (FAILED(hr = read_activation_graph( family, full_name, &data, &graph, &graph_size ))) return hr;
+    }
     hr = E_APPLICATION_NOT_REGISTERED;
+    if (expected_loose_package && wcscmp( loose.name, expected_loose_package )) goto done;
     if (wine_package_is_framework( data )) goto done;
     for (i = 0; i < data->application_count; ++i)
         if (!wcsicmp( relative_id, wine_package_string( data, data->applications[i].id ) )) break;
@@ -271,6 +378,12 @@ static HRESULT WINAPI manager_ActivateApplication( IApplicationActivationManager
     if (!wine_package_valid_executable( relative_exe ) || wcschr( path, '"' ))
     {
         hr = HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
+        goto done;
+    }
+    if (expected_loose_package)
+    {
+        /* Verify the same receipt and file identity as launch, then discard the unused token. */
+        hr = create_loose_activation_token( &loose, relative_id, path, relative_exe, &token, &image );
         goto done;
     }
     path_len = wcslen( path );
@@ -301,43 +414,33 @@ static HRESULT WINAPI manager_ActivateApplication( IApplicationActivationManager
         hr = HRESULT_FROM_WIN32( ERROR_FILENAME_EXCED_RANGE );
         goto done;
     }
-    if (FAILED(hr = create_package_token( full_name, relative_id, path, graph, graph_size, &token ))) goto done;
-    InitializeProcThreadAttributeList( NULL, 1, 0, &attribute_size );
-    if (!attribute_size || !(startup.lpAttributeList = malloc( attribute_size )))
-    {
-        hr = E_OUTOFMEMORY;
-        goto done;
-    }
-    if (!InitializeProcThreadAttributeList( startup.lpAttributeList, 1, 0, &attribute_size ))
-    {
-        hr = HRESULT_FROM_WIN32( GetLastError() );
-        goto done;
-    }
-    attributes_initialized = TRUE;
-    if (!UpdateProcThreadAttribute( startup.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_DESKTOP_APP_POLICY,
-                                    &policy, sizeof(policy), NULL, NULL ))
-    {
-        hr = HRESULT_FROM_WIN32( GetLastError() );
-        goto done;
-    }
-    if (CreateProcessAsUserW( token, executable, command_line, NULL, NULL, FALSE,
-                             EXTENDED_STARTUPINFO_PRESENT, NULL, directory, &startup.StartupInfo, &info ))
-    {
-        *pid = info.dwProcessId;
-        CloseHandle( info.hThread );
-        CloseHandle( info.hProcess );
-        hr = S_OK;
-    }
-    else hr = HRESULT_FROM_WIN32( GetLastError() );
+    if (loose.data) hr = create_loose_activation_token( &loose, relative_id, path, relative_exe, &token, &image );
+    else hr = create_package_token( full_name, relative_id, path, graph, graph_size, &token );
+    if (FAILED(hr)) goto done;
+    hr = launch_application_process( token, executable, command_line, directory,
+                                     PROCESS_CREATION_DESKTOP_APP_BREAKAWAY_OVERRIDE, image, pid, &process );
+    if (process) CloseHandle( process );
 done:
-    if (attributes_initialized) DeleteProcThreadAttributeList( startup.lpAttributeList );
-    free( startup.lpAttributeList );
+    if (image) CloseHandle( image );
     if (token) CloseHandle( token );
     free( command_line );
     free( executable );
     HeapFree( GetProcessHeap(), 0, data );
     HeapFree( GetProcessHeap(), 0, graph );
     return hr;
+}
+
+HRESULT WINAPI __wine_check_loose_package_activation( const WCHAR *app_id, const WCHAR *full_name )
+{
+    if (!full_name || !*full_name) return E_INVALIDARG;
+    return activate_application( app_id, NULL, AO_NONE, NULL, full_name );
+}
+
+static HRESULT WINAPI manager_ActivateApplication( IApplicationActivationManager *iface, const WCHAR *app_id,
+                                                  const WCHAR *arguments, ACTIVATEOPTIONS options, DWORD *pid )
+{
+    if (!pid) return E_POINTER;
+    return activate_application( app_id, arguments, options, pid, NULL );
 }
 
 static HRESULT WINAPI manager_ActivateForFile( IApplicationActivationManager *iface, const WCHAR *app_id,

@@ -31,6 +31,8 @@
 
 #include "wined3d_private.h"
 #include "wined3d_gl.h"
+#include "ntgdi.h"
+#include "wine/shared_texture.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(d3d);
 WINE_DECLARE_DEBUG_CHANNEL(d3d_perf);
@@ -2262,6 +2264,141 @@ static bool wined3d_texture_use_immutable_storage(const struct wined3d_texture *
             && !(texture->resource.format_attrs & WINED3D_FORMAT_ATTR_HEIGHT_SCALE);
 }
 
+static HRESULT shared_texture_hresult(NTSTATUS status)
+{
+    if (!status) return S_OK;
+    if (status == STATUS_ACCESS_DENIED) return E_ACCESSDENIED;
+    if (status == STATUS_NO_MEMORY || status == STATUS_INSUFFICIENT_RESOURCES) return E_OUTOFMEMORY;
+    if (status == STATUS_NOT_SUPPORTED) return E_NOTIMPL;
+    if (status == STATUS_UNSUCCESSFUL) return E_FAIL;
+    return E_INVALIDARG;
+}
+
+HRESULT CDECL wined3d_shared_texture_get_desc(HANDLE handle, struct wine_shared_texture_desc *desc)
+{
+    struct wine_shared_texture params = {0};
+    HRESULT hr;
+
+    if (!desc) return E_INVALIDARG;
+    memset(desc, 0, sizeof(*desc));
+    params.version = WINE_SHARED_TEXTURE_VERSION;
+    params.handle = (UINT_PTR)handle;
+    hr = shared_texture_hresult(__wine_gl_shared_texture(WINE_SHARED_TEXTURE_QUERY, &params));
+    if (SUCCEEDED(hr)) *desc = params.desc;
+    return hr;
+}
+
+struct shared_texture_call
+{
+    struct wined3d_texture *texture;
+    struct wine_shared_texture params;
+    BOOL import;
+    HRESULT hr;
+};
+
+static void shared_texture_cs(void *object)
+{
+    struct shared_texture_call *call = object;
+    struct wined3d_texture *texture = call->texture;
+    struct wined3d_context *context = context_acquire(texture->resource.device, NULL, 0);
+    struct wined3d_context_gl *context_gl;
+    struct wined3d_texture_gl *texture_gl = wined3d_texture_gl(texture);
+    HANDLE retained = NULL;
+    NTSTATUS status;
+
+    call->hr = E_FAIL;
+    if (!context) return;
+    context_gl = wined3d_context_gl(context);
+    if (!context_gl->valid) goto done;
+    if (call->import)
+    {
+        /* Bind a name, but do not allocate replacement storage before importing. */
+        wined3d_texture_gl_bind_and_dirtify(texture_gl, context_gl, FALSE);
+        call->params.texture = texture_gl->texture_rgb.name;
+        status = __wine_gl_shared_texture(WINE_SHARED_TEXTURE_IMPORT, &call->params);
+        if (FAILED(call->hr = shared_texture_hresult(status))) goto done;
+        texture->flags |= WINED3D_TEXTURE_RGB_ALLOCATED;
+        texture->shared_handle = (HANDLE)(UINT_PTR)call->params.handle;
+        call->params.handle = 0; /* Texture takes the duplicated NT handle. */
+    }
+    else
+    {
+        if (!wined3d_texture_load_location(texture, 0, context, WINED3D_LOCATION_TEXTURE_RGB)) goto done;
+        call->params.texture = texture_gl->texture_rgb.name;
+        status = __wine_gl_shared_texture(WINE_SHARED_TEXTURE_EXPORT, &call->params);
+        if (FAILED(call->hr = shared_texture_hresult(status))) goto done;
+        if (!texture->shared_handle)
+        {
+            status = NtGdiDdDDIShareObjects(1, &call->params.resource, NULL, GENERIC_ALL, &retained);
+            if (FAILED(call->hr = shared_texture_hresult(status)))
+            {
+                __wine_gl_shared_texture(WINE_SHARED_TEXTURE_RELEASE, &call->params);
+                goto done;
+            }
+            texture->shared_handle = retained;
+        }
+        texture->shared_resource = call->params.resource;
+    }
+    wined3d_texture_validate_location(texture, 0, WINED3D_LOCATION_TEXTURE_RGB);
+    wined3d_texture_invalidate_location(texture, 0, ~WINED3D_LOCATION_TEXTURE_RGB);
+    call->hr = S_OK;
+done:
+    context_release(context);
+}
+
+static BOOL shared_texture_resource_valid(struct wined3d_resource *resource)
+{
+    struct wined3d_texture *texture;
+    if (!resource || wined3d_get_renderer() != WINED3D_RENDERER_OPENGL
+            || resource->type != WINED3D_RTYPE_TEXTURE_2D
+            || (resource->format->id != WINED3DFMT_B8G8R8A8_UNORM
+                && resource->format->id != WINED3DFMT_R8G8B8A8_UNORM
+                && resource->format->id != WINED3DFMT_A8_UNORM)
+            || resource->multisample_type != WINED3D_MULTISAMPLE_NONE
+            || resource->access != WINED3D_RESOURCE_ACCESS_GPU) return FALSE;
+    texture = texture_from_resource(resource);
+    return texture->level_count == 1 && texture->layer_count == 1 && !texture->swapchain;
+}
+
+HRESULT CDECL wined3d_resource_get_shared_resource(struct wined3d_resource *resource,
+        const struct wine_shared_texture_desc *desc, unsigned int *local)
+{
+    struct shared_texture_call call = {0};
+    struct wined3d_texture *texture;
+
+    if (!local || !desc) return E_INVALIDARG;
+    *local = 0;
+    if (!shared_texture_resource_valid(resource)) return E_NOTIMPL;
+    texture = texture_from_resource(resource);
+    if (texture->shared_resource) {*local = texture->shared_resource; return S_OK;}
+    call.texture = texture;
+    call.params.version = WINE_SHARED_TEXTURE_VERSION;
+    call.params.desc = *desc;
+    wined3d_cs_init_object(resource->device->cs, shared_texture_cs, &call);
+    wined3d_cs_finish(resource->device->cs, WINED3D_CS_QUEUE_DEFAULT);
+    if (SUCCEEDED(call.hr)) *local = texture->shared_resource;
+    return call.hr;
+}
+
+HRESULT CDECL wined3d_resource_open_shared(struct wined3d_resource *resource, HANDLE handle)
+{
+    struct shared_texture_call call = {0};
+    HANDLE duplicate;
+
+    if (!shared_texture_resource_valid(resource)) return E_NOTIMPL;
+    call.texture = texture_from_resource(resource);
+    if (call.texture->shared_handle) return E_INVALIDARG;
+    if (!DuplicateHandle(GetCurrentProcess(), handle, GetCurrentProcess(), &duplicate, 0, FALSE,
+            DUPLICATE_SAME_ACCESS)) return HRESULT_FROM_WIN32(GetLastError());
+    call.params.version = WINE_SHARED_TEXTURE_VERSION;
+    call.params.handle = (UINT_PTR)duplicate;
+    call.import = TRUE;
+    wined3d_cs_init_object(resource->device->cs, shared_texture_cs, &call);
+    wined3d_cs_finish(resource->device->cs, WINED3D_CS_QUEUE_DEFAULT);
+    if (call.params.handle) CloseHandle((HANDLE)(UINT_PTR)call.params.handle);
+    return call.hr;
+}
+
 void wined3d_texture_gl_prepare_texture(struct wined3d_texture_gl *texture_gl,
         struct wined3d_context_gl *context_gl, bool srgb)
 {
@@ -2291,6 +2428,21 @@ void wined3d_texture_gl_prepare_texture(struct wined3d_texture_gl *texture_gl,
     format_gl = wined3d_format_gl(format);
 
     wined3d_texture_gl_bind_and_dirtify(texture_gl, context_gl, srgb);
+
+    if (!srgb && texture_gl->t.shared_handle)
+    {
+        struct wine_shared_texture params = {0};
+        params.version = WINE_SHARED_TEXTURE_VERSION;
+        params.texture = texture_gl->texture_rgb.name;
+        params.handle = (UINT_PTR)texture_gl->t.shared_handle;
+        if (__wine_gl_shared_texture(WINE_SHARED_TEXTURE_IMPORT, &params))
+        {
+            WARN("Failed to restore shared texture storage.\n");
+            return;
+        }
+        texture_gl->t.flags |= alloc_flag;
+        return;
+    }
 
     internal = wined3d_gl_get_internal_format(resource, format_gl, srgb);
     if (!internal)

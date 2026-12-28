@@ -102,7 +102,7 @@ static HRESULT WINAPI block_GetHash(IAppxBlockMapBlock *iface, UINT32 *size, BYT
 static HRESULT WINAPI block_GetCompressedSize(IAppxBlockMapBlock *iface, UINT32 *out)
 {
     if (!out) return E_POINTER;
-    *out = impl_from_block(iface)->data->length;
+    *out = impl_from_block(iface)->data->compressed_length;
     return S_OK;
 }
 

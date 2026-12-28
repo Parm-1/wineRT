@@ -18,6 +18,8 @@
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
  */
 
+#include "ntstatus.h"
+#define WIN32_NO_STATUS
 #include "private.h"
 #include "localstate.h"
 #include "aclapi.h"
@@ -27,10 +29,14 @@
 #include "shlwapi.h"
 #include "userenv.h"
 #include "winreg.h"
+#undef FileAttributes /* WinRT enum collides with NT file information fields. */
 #include "winternl.h"
 #include "winioctl.h"
 #include "wine/appmodel.h"
+#include "wine/appx_file_plan.h"
+#include "wine/appx_loose.h"
 #include "wine/appx_recovery.h"
+#include "wine/appxpackaging.h"
 #include "wine/debug.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(appx);
@@ -82,8 +88,9 @@ struct deployment_operation
     UINT32 id;
     AsyncStatus status;
     HRESULT error;
-    BOOL closed, completed_assigned, completed_invoked, cancel_requested;
+    BOOL closed, completed_assigned, completed_invoked, cancel_requested, install_admitted;
     enum deployment_kind kind;
+    DeploymentOptions add_options;
     RemovalOptions removal_options;
     IAgileReference *completed, *progress;
     struct deployment_result *result;
@@ -473,7 +480,7 @@ static HRESULT WINAPI async_info_Cancel( IAsyncInfo *iface )
     HRESULT hr = S_OK;
     EnterCriticalSection( &impl->cs );
     if (impl->closed) hr = E_ILLEGAL_METHOD_CALL;
-    else if (impl->status == Started) impl->cancel_requested = TRUE;
+    else if (impl->status == Started && !impl->install_admitted) impl->cancel_requested = TRUE;
     LeaveCriticalSection( &impl->cs );
     return hr;
 }
@@ -1713,19 +1720,34 @@ done:
     return hr;
 }
 
+static HRESULT remove_owned_framework( HKEY user, const WCHAR *name, const struct package_registry_value *before );
+
 static HRESULT remove_package( HKEY user, const WCHAR *name, RemovalOptions options )
 {
     struct package_registry_value before = {0};
+    struct wine_loose_package loose;
     const struct wine_package_data *data;
     struct wine_package_data **dependencies = NULL, *implicit;
     struct package_directory *directories = NULL;
     struct package_removal *removals = NULL, *removal;
     const UINT32 flags = WINE_PACKAGE_FLAG_FRAMEWORK | WINE_PACKAGE_FLAG_IMPLICIT;
     UINT32 count = 1, dependency_count = 0, name_length, i, next;
+    unsigned int ownership;
     PACKAGE_ID id;
     LONG status;
     HKEY key;
     HRESULT hr;
+
+    status = wine_appx_query_loose( user, APPX_LOOSE_MATCH_FULL_NAME, name, &loose );
+    if (!status)
+    {
+        /* The development layout and profile remain with the caller.
+         * This operation retires only the checked registration. */
+        hr = remove_loose_package_generation( user, loose.name, loose.generation );
+        HeapFree( GetProcessHeap(), 0, loose.data );
+        return hr;
+    }
+    if (!wine_appx_loose_unavailable( status )) return HRESULT_FROM_WIN32( status );
 
     status = RegOpenKeyExW( user, WINE_PACKAGE_REGISTRY_KEY, 0,
                             KEY_QUERY_VALUE | KEY_SET_VALUE | KEY_WOW64_64KEY, &key );
@@ -1746,6 +1768,12 @@ static HRESULT remove_package( HKEY user, const WCHAR *name, RemovalOptions opti
         (options == RemovalOptions_PreserveApplicationData && wine_package_is_framework( data )))
     {
         hr = E_NOTIMPL;
+        goto done;
+    }
+    if (FAILED(hr = submit_package_remove( user, APPX_REMOVE_QUERY, NULL, NULL, NULL, NULL, 0, &ownership ))) goto done;
+    if (ownership != APPX_OWNERSHIP_NONE)
+    {
+        hr = wine_package_is_framework( data ) ? remove_owned_framework( user, name, &before ) : E_NOTIMPL;
         goto done;
     }
 
@@ -1816,10 +1844,10 @@ done:
     return hr;
 }
 
-static HRESULT inspect_package_manifest( IAppxPackageReader *reader, const WCHAR *path, HRESULT *extended_error )
+static HRESULT inspect_package_manifest( IAppxPackageReader *reader, WCHAR **name,
+        struct wine_package_data **data, struct wine_package_applicability *applicability,
+        HRESULT *extended_error )
 {
-    struct wine_package_data *data = NULL;
-    WCHAR *name = NULL;
     IAppxFile *file;
     IStream *stream;
     HRESULT hr;
@@ -1828,55 +1856,1597 @@ static HRESULT inspect_package_manifest( IAppxPackageReader *reader, const WCHAR
         return hr;
     if (SUCCEEDED(hr = IAppxFile_GetStream( file, &stream )))
     {
-        hr = package_manifest_read_stream( stream, path, &name, &data, extended_error );
+        hr = package_manifest_read_deployment_stream( stream, name, data, applicability, extended_error );
         IStream_Release( stream );
     }
     IAppxFile_Release( file );
-    free( data );
-    free( name );
     return hr;
 }
 
-static HRESULT inspect_package( IStream *stream, const WCHAR *path, HRESULT *extended_error )
+static HRESULT inspect_signature( HRESULT hr, IAppxFile *signature, HRESULT *extended_error )
 {
-    IAppxPackageReader *reader;
-    IAppxFactory *factory;
+    IStream *stream = NULL;
+
+    if (hr == HRESULT_FROM_WIN32( ERROR_FILE_NOT_FOUND )) return *extended_error = TRUST_E_NOSIGNATURE;
+    if (FAILED(hr)) return hr;
+    if (!signature) return E_UNEXPECTED;
+    hr = IAppxFile_GetStream( signature, &stream );
+    IAppxFile_Release( signature );
+    if (FAILED(hr)) return hr;
+    if (!stream) return E_UNEXPECTED;
+    TRACE( "opened signature footprint stream %p.\n", stream );
+    IStream_Release( stream );
+    return S_OK;
+}
+
+static HRESULT inspect_package( IAppxPackageReader *reader, WCHAR **name,
+        struct wine_package_data **data, struct wine_package_applicability *applicability,
+        HRESULT *extended_error )
+{
     IAppxFile *signature = NULL;
     HRESULT hr;
 
-    if (FAILED(hr = CoCreateInstance( &CLSID_AppxFactory, NULL, CLSCTX_INPROC_SERVER,
-                                     &IID_IAppxFactory, (void **)&factory ))) return hr;
-    hr = IAppxFactory_CreatePackageReader( factory, stream, &reader );
-    IAppxFactory_Release( factory );
+    if (FAILED(hr = inspect_package_manifest( reader, name, data, applicability, extended_error ))) return hr;
+    hr = IAppxPackageReader_GetFootprintFile( reader, APPX_FOOTPRINT_FILE_TYPE_SIGNATURE, &signature );
+    return inspect_signature( hr, signature, extended_error );
+}
+
+static HRESULT inspect_bundle( IAppxBundleReader *reader, HRESULT *extended_error )
+{
+    IAppxBundleManifestReader *manifest;
+    IAppxFile *signature = NULL;
+    HRESULT hr;
+
+    if (FAILED(hr = IAppxBundleReader_GetManifest( reader, &manifest ))) return hr;
+    IAppxBundleManifestReader_Release( manifest );
+    hr = IAppxBundleReader_GetFootprintFile( reader, APPX_BUNDLE_FOOTPRINT_FILE_TYPE_SIGNATURE, &signature );
+    return inspect_signature( hr, signature, extended_error );
+}
+
+struct deployment_preflight
+{
+    HRESULT *extended_error;
+    BOOL *is_bundle;
+    WCHAR *name;
+    struct wine_package_data *data;
+    struct wine_package_applicability applicability;
+};
+
+static HRESULT WINAPI preflight_archive( IAppxPackageReader *package, IAppxBundleReader *bundle, void *context )
+{
+    struct deployment_preflight *preflight = context;
+
+    if (!!package == !!bundle) return E_UNEXPECTED;
+    *preflight->is_bundle = !!bundle;
+    if (bundle) return inspect_bundle( bundle, preflight->extended_error );
+    return inspect_package( package, &preflight->name, &preflight->data,
+                            &preflight->applicability, preflight->extended_error );
+}
+
+static HRESULT check_package_architecture( const struct wine_package_data *data )
+{
+    USHORT machine;
+    MACHINE_ATTRIBUTES attributes;
+    HRESULT hr;
+
+    switch (data->architecture)
+    {
+    case PROCESSOR_ARCHITECTURE_NEUTRAL:
+        return S_OK;
+    case PROCESSOR_ARCHITECTURE_INTEL:
+        machine = IMAGE_FILE_MACHINE_I386;
+        break;
+    case PROCESSOR_ARCHITECTURE_AMD64:
+        machine = IMAGE_FILE_MACHINE_AMD64;
+        break;
+    case PROCESSOR_ARCHITECTURE_ARM:
+        machine = IMAGE_FILE_MACHINE_ARMNT;
+        break;
+    case PROCESSOR_ARCHITECTURE_ARM64:
+        machine = IMAGE_FILE_MACHINE_ARM64;
+        break;
+    default:
+        return HRESULT_FROM_WIN32( ERROR_INSTALL_WRONG_PROCESSOR_ARCHITECTURE );
+    }
+    if (FAILED(hr = GetMachineTypeAttributes( machine, &attributes ))) return hr;
+    TRACE( "package architecture %u machine %#x attributes %#x.\n", data->architecture, machine, attributes );
+    return attributes & UserEnabled ? S_OK : HRESULT_FROM_WIN32( ERROR_INSTALL_WRONG_PROCESSOR_ARCHITECTURE );
+}
+
+static HRESULT get_package_machine_build( HKEY key, DWORD *build )
+{
+    WCHAR text[16];
+    DWORD size = sizeof(text), type, value = 0, i, length;
+    LSTATUS status;
+
+    status = RegGetValueW( key, NULL, L"CurrentBuildNumber", RRF_RT_REG_SZ | RRF_NOEXPAND,
+                           &type, text, &size );
+    if (status == ERROR_UNSUPPORTED_TYPE || status == ERROR_MORE_DATA)
+        return HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
+    if (status)
+        return HRESULT_FROM_WIN32( status );
+    if (type != REG_SZ || size < 2 * sizeof(WCHAR) || size % sizeof(WCHAR) ||
+        text[size / sizeof(WCHAR) - 1]) return HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
+    length = size / sizeof(WCHAR) - 1;
+    for (i = 0; i < length; ++i)
+    {
+        if (text[i] < '0' || text[i] > '9' || value > (65535 - (text[i] - '0')) / 10)
+            return HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
+        value = value * 10 + text[i] - '0';
+    }
+    *build = value;
+    return S_OK;
+}
+
+static HRESULT get_package_machine_dword( HKEY key, const WCHAR *name, DWORD *value )
+{
+    DWORD size = sizeof(*value), type;
+    LSTATUS status;
+
+    *value = 0;
+    status = RegGetValueW( key, NULL, name, RRF_RT_REG_DWORD, &type, value, &size );
+    if (status == ERROR_UNSUPPORTED_TYPE || status == ERROR_MORE_DATA)
+        return HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
+    if (status) return HRESULT_FROM_WIN32( status );
+    if (type != REG_DWORD || size != sizeof(*value)) return HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
+    return S_OK;
+}
+
+static HRESULT get_package_device_family_version( ULONGLONG *version )
+{
+    static const WCHAR key_name[] = L"Software\\Microsoft\\Windows NT\\CurrentVersion";
+    DWORD major, minor, build, revision;
+    HKEY key;
+    LSTATUS status;
+    HRESULT hr;
+
+    if ((status = RegOpenKeyExW( HKEY_LOCAL_MACHINE, key_name, 0, KEY_QUERY_VALUE, &key )))
+        return HRESULT_FROM_WIN32( status );
+    hr = get_package_machine_dword( key, L"CurrentMajorVersionNumber", &major );
+    if (SUCCEEDED(hr)) hr = get_package_machine_dword( key, L"CurrentMinorVersionNumber", &minor );
+    if (SUCCEEDED(hr) && (major > 65535 || minor > 65535))
+        hr = HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
+    if (SUCCEEDED(hr)) hr = get_package_machine_build( key, &build );
+    if (SUCCEEDED(hr))
+    {
+        hr = get_package_machine_dword( key, L"UBR", &revision );
+        if (hr == HRESULT_FROM_WIN32( ERROR_FILE_NOT_FOUND )) revision = 0, hr = S_OK;
+        else if (revision > 65535) hr = HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
+        if (SUCCEEDED(hr))
+            *version = (ULONGLONG)major << 48 | (ULONGLONG)minor << 32 |
+                       (ULONGLONG)build << 16 | revision;
+    }
+    RegCloseKey( key );
+    return hr;
+}
+
+static HRESULT check_package_family( const struct wine_package_applicability *applicability )
+{
+    const struct wine_package_target_family *desktop = NULL, *universal = NULL, *family;
+    ULONGLONG host;
+    UINT32 i;
+    HRESULT hr;
+
+    for (i = 0; i < applicability->family_count; ++i)
+    {
+        family = applicability->families + i;
+        if (!wcsicmp( family->name, L"Windows.Desktop" )) desktop = family;
+        else if (!wcsicmp( family->name, L"Windows.Universal" )) universal = family;
+    }
+    /* A declared Desktop row is authoritative for this device; a lower
+     * Universal minimum must not bypass an incompatible Desktop minimum. */
+    if (!(family = desktop ? desktop : universal))
+        return HRESULT_FROM_WIN32( ERROR_INSTALL_PREREQUISITE_FAILED );
+    if (FAILED(hr = get_package_device_family_version( &host ))) return hr;
+    TRACE( "package family %s minimum %s maximum tested %s, host %s.\n", debugstr_w(family->name),
+           wine_dbgstr_longlong(family->minimum_version), wine_dbgstr_longlong(family->maximum_tested),
+           wine_dbgstr_longlong(host) );
+    if (host < family->minimum_version)
+        return HRESULT_FROM_WIN32( ERROR_INSTALL_PREREQUISITE_FAILED );
+    return S_OK;
+}
+
+static HRESULT check_package_applicability( const struct wine_package_data *data,
+        const struct wine_package_applicability *applicability )
+{
+    HRESULT hr;
+
+    if (FAILED(hr = check_package_architecture( data ))) return hr;
+    return check_package_family( applicability );
+}
+
+static HRESULT check_package_publisher( const struct wine_package_data *data, PCCERT_CONTEXT signer )
+{
+    const WCHAR *publisher = wine_package_string( data, data->publisher );
+    WCHAR *subject;
+    DWORD length, publisher_length = wcslen( publisher ) + 1;
+    HRESULT hr;
+
+    SetLastError( ERROR_SUCCESS );
+    length = CertNameToStrW( X509_ASN_ENCODING, &signer->pCertInfo->Subject,
+                             CERT_X500_NAME_STR | CERT_NAME_STR_REVERSE_FLAG, NULL, 0 );
+    if (!length)
+    {
+        hr = HRESULT_FROM_WIN32( GetLastError() );
+        return FAILED(hr) ? hr : E_FAIL;
+    }
+    if (!(subject = malloc( length * sizeof(*subject) ))) return E_OUTOFMEMORY;
+    if (CertNameToStrW( X509_ASN_ENCODING, &signer->pCertInfo->Subject,
+                        CERT_X500_NAME_STR | CERT_NAME_STR_REVERSE_FLAG, subject, length ) != length)
+    {
+        hr = HRESULT_FROM_WIN32( GetLastError() );
+        if (SUCCEEDED(hr)) hr = E_FAIL;
+    }
+    else
+    {
+        hr = length != publisher_length || memcmp( publisher, subject, length * sizeof(WCHAR) ) ?
+             TRUST_E_SUBJECT_NOT_TRUSTED : S_OK;
+        if (SUCCEEDED(hr))
+            TRACE( "manifest publisher %s matches authenticated signer subject.\n", debugstr_w(publisher) );
+    }
+    free( subject );
+    return hr;
+}
+
+static HRESULT validate_certificate_info_der( PCCERT_CONTEXT cert );
+
+static HRESULT find_unique_certificate_extension( PCCERT_CONTEXT cert, const char *oid,
+                                                  PCERT_EXTENSION *extension )
+{
+    DWORD i;
+    HRESULT hr;
+
+    *extension = NULL;
+    if (FAILED(hr = validate_certificate_info_der( cert ))) return hr;
+    if (cert->pCertInfo->cExtension && !cert->pCertInfo->rgExtension) return CRYPT_E_ASN1_CORRUPT;
+    for (i = 0; i < cert->pCertInfo->cExtension; ++i)
+    {
+        const char *candidate = cert->pCertInfo->rgExtension[i].pszObjId;
+
+        if (!candidate || !*candidate) return CRYPT_E_ASN1_CORRUPT;
+        if (strcmp( candidate, oid )) continue;
+        if (*extension) return CRYPT_E_ASN1_CORRUPT;
+        *extension = &cert->pCertInfo->rgExtension[i];
+    }
+    return S_OK;
+}
+
+static HRESULT read_der_value( const BYTE *encoded, DWORD size, BYTE tag, const BYTE **value,
+                               DWORD *value_size, DWORD *consumed )
+{
+    DWORD header = 2, length, count, i;
+
+    *value = NULL;
+    *value_size = *consumed = 0;
+    if (!encoded || size < 2 || encoded[0] != tag) return CRYPT_E_ASN1_CORRUPT;
+    length = encoded[1];
+    if (length & 0x80)
+    {
+        count = length & 0x7f;
+        if (!count || count > sizeof(DWORD) || size < header + count || !encoded[2])
+            return CRYPT_E_ASN1_CORRUPT;
+        length = 0;
+        for (i = 0; i < count; ++i) length = (length << 8) | encoded[header + i];
+        if (length < 0x80) return CRYPT_E_ASN1_CORRUPT;
+        header += count;
+    }
+    if (length > size - header) return CRYPT_E_ASN1_CORRUPT;
+    *value = encoded + header;
+    *value_size = length;
+    *consumed = header + length;
+    return S_OK;
+}
+
+static HRESULT validate_certificate_info_der( PCCERT_CONTEXT cert )
+{
+    const BYTE *certificate, *tbs;
+    BYTE *encoded = NULL;
+    DWORD certificate_size, tbs_size, certificate_consumed, tbs_consumed, encoded_size = 0;
+    HRESULT hr;
+
+    if (FAILED(hr = read_der_value( cert->pbCertEncoded, cert->cbCertEncoded, 0x30, &certificate,
+                                    &certificate_size, &certificate_consumed )) ||
+        certificate_consumed != cert->cbCertEncoded) return FAILED(hr) ? hr : CRYPT_E_ASN1_CORRUPT;
+    if (FAILED(hr = read_der_value( certificate, certificate_size, 0x30, &tbs,
+                                    &tbs_size, &tbs_consumed ))) return hr;
+    SetLastError( ERROR_SUCCESS );
+    if (!CryptEncodeObjectEx( X509_ASN_ENCODING, X509_CERT_TO_BE_SIGNED, cert->pCertInfo,
+                              CRYPT_ENCODE_ALLOC_FLAG, NULL, &encoded, &encoded_size ))
+    {
+        hr = HRESULT_FROM_WIN32( GetLastError() );
+        return FAILED(hr) ? hr : E_FAIL;
+    }
+    hr = encoded_size == tbs_consumed && !memcmp( encoded, certificate, encoded_size ) ?
+         S_OK : CRYPT_E_ASN1_CORRUPT;
+    LocalFree( encoded );
+    return hr;
+}
+
+static HRESULT inspect_eku_der( const CRYPT_DATA_BLOB *encoded, const BYTE *required, DWORD required_size,
+                                BOOL allow_any, BOOL *allowed, BOOL *lifetime, DWORD *count )
+{
+    static const BYTE any_eku[] = {0x55,0x1d,0x25,0x00};
+    static const BYTE lifetime_signing[] = {0x2b,0x06,0x01,0x04,0x01,0x82,0x37,0x0a,0x03,0x0d};
+    const BYTE *sequence, *oid;
+    DWORD sequence_size, oid_size, consumed, offset = 0, i;
+    BOOL component_start;
+    HRESULT hr;
+
+    *allowed = FALSE;
+    if (lifetime) *lifetime = FALSE;
+    *count = 0;
+    if (FAILED(hr = read_der_value( encoded->pbData, encoded->cbData, 0x30, &sequence,
+                                    &sequence_size, &consumed )) || consumed != encoded->cbData)
+        return FAILED(hr) ? hr : CRYPT_E_ASN1_CORRUPT;
+    while (offset < sequence_size)
+    {
+        if (FAILED(hr = read_der_value( sequence + offset, sequence_size - offset, 0x06,
+                                        &oid, &oid_size, &consumed ))) return hr;
+        if (!oid_size) return CRYPT_E_ASN1_CORRUPT;
+        component_start = TRUE;
+        for (i = 0; i < oid_size; ++i)
+        {
+            if (component_start && oid[i] == 0x80) return CRYPT_E_ASN1_CORRUPT;
+            component_start = !(oid[i] & 0x80);
+        }
+        if (!component_start) return CRYPT_E_ASN1_CORRUPT;
+        if (oid_size == required_size && !memcmp( oid, required, oid_size )) *allowed = TRUE;
+        if (allow_any && oid_size == sizeof(any_eku) && !memcmp( oid, any_eku, oid_size )) *allowed = TRUE;
+        if (lifetime && oid_size == sizeof(lifetime_signing) &&
+            !memcmp( oid, lifetime_signing, oid_size )) *lifetime = TRUE;
+        ++*count;
+        offset += consumed;
+    }
+    return offset == sequence_size ? S_OK : CRYPT_E_ASN1_CORRUPT;
+}
+
+static const BYTE code_signing_eku[] = {0x2b,0x06,0x01,0x05,0x05,0x07,0x03,0x03};
+static const BYTE timestamp_signing_eku[] = {0x2b,0x06,0x01,0x05,0x05,0x07,0x03,0x08};
+
+static HRESULT check_certificate_eku( PCCERT_CONTEXT cert, const BYTE *required_usage,
+                                      DWORD required_size, BOOL leaf,
+                                      BOOL *lifetime_signing )
+{
+    PCERT_EXTENSION extension = NULL;
+    DWORD count;
+    BOOL allowed = FALSE;
+    HRESULT hr;
+
+    if (lifetime_signing) *lifetime_signing = FALSE;
+    if (FAILED(hr = find_unique_certificate_extension( cert, szOID_ENHANCED_KEY_USAGE, &extension ))) return hr;
+    if (!extension) return leaf ? CERT_E_WRONG_USAGE : S_OK;
+    if (FAILED(hr = inspect_eku_der( &extension->Value, required_usage, required_size, !leaf,
+                                     &allowed, lifetime_signing, &count ))) return hr;
+    return allowed ? S_OK : CERT_E_WRONG_USAGE;
+}
+
+static HRESULT check_certificate_key_usage( PCCERT_CONTEXT cert, BYTE required_usage, BOOL required )
+{
+    const BYTE *encoded, *usage;
+    PCERT_EXTENSION extension;
+    DWORD encoded_size, consumed, unused, usage_size, trailing = 0;
+    HRESULT hr;
+
+    if (FAILED(hr = find_unique_certificate_extension( cert, szOID_KEY_USAGE, &extension ))) return hr;
+    if (!extension) return required ? CERT_E_WRONG_USAGE : S_OK;
+    if (FAILED(hr = read_der_value( extension->Value.pbData, extension->Value.cbData, 0x03,
+                                    &encoded, &encoded_size, &consumed ))) return hr;
+    if (consumed != extension->Value.cbData || encoded_size < 2 || encoded_size > 3)
+        return CRYPT_E_ASN1_CORRUPT;
+    unused = encoded[0];
+    usage = encoded + 1;
+    usage_size = encoded_size - 1;
+    if (unused > 7 || (usage[usage_size - 1] & ((1u << unused) - 1)) ||
+        (usage_size == 2 && (usage[1] & ~CERT_DECIPHER_ONLY_KEY_USAGE)))
+        return CRYPT_E_ASN1_CORRUPT;
+    while (trailing < 8 && !(usage[usage_size - 1] & (1u << trailing))) ++trailing;
+    if (trailing == 8 || unused != trailing) return CRYPT_E_ASN1_CORRUPT;
+    return usage[0] & required_usage ? S_OK : CERT_E_WRONG_USAGE;
+}
+
+static HRESULT check_package_leaf_constraints( PCCERT_CONTEXT signer, BOOL *lifetime_signing )
+{
+    HRESULT hr;
+
+    if (FAILED(hr = check_certificate_eku( signer, code_signing_eku, sizeof(code_signing_eku), TRUE,
+                                           lifetime_signing ))) return hr;
+    return check_certificate_key_usage( signer, CERT_DIGITAL_SIGNATURE_KEY_USAGE, TRUE );
+}
+
+static HRESULT certificate_in_system_store( PCCERT_CONTEXT cert, const WCHAR *name, DWORD location, BOOL *found )
+{
+    PCCERT_CONTEXT candidate = NULL;
+    HCERTSTORE store;
+    DWORD error;
+    HRESULT hr = S_OK;
+
+    *found = FALSE;
+    SetLastError( ERROR_SUCCESS );
+    store = CertOpenStore( CERT_STORE_PROV_SYSTEM_W, 0, 0,
+                           location | CERT_STORE_READONLY_FLAG | CERT_STORE_OPEN_EXISTING_FLAG, name );
+    if (!store)
+    {
+        error = GetLastError();
+        if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND || error == CRYPT_E_NOT_FOUND)
+            return S_OK;
+        return error ? HRESULT_FROM_WIN32( error ) : E_FAIL;
+    }
+    for (;;)
+    {
+        SetLastError( ERROR_SUCCESS );
+        candidate = CertEnumCertificatesInStore( store, candidate );
+        if (!candidate)
+        {
+            error = GetLastError();
+            if (error != CRYPT_E_NOT_FOUND) hr = error ? HRESULT_FROM_WIN32( error ) : E_FAIL;
+            break;
+        }
+        if (candidate->cbCertEncoded == cert->cbCertEncoded &&
+            !memcmp( candidate->pbCertEncoded, cert->pbCertEncoded, candidate->cbCertEncoded ))
+        {
+            *found = TRUE;
+            break;
+        }
+    }
+    CertFreeCertificateContext( candidate );
+    CertCloseStore( store, 0 );
+    return hr;
+}
+
+static HRESULT certificate_is_disallowed( PCCERT_CONTEXT cert )
+{
+    BOOL found;
+    HRESULT hr;
+
+    if (FAILED(hr = certificate_in_system_store( cert, L"Disallowed", CERT_SYSTEM_STORE_LOCAL_MACHINE, &found )) ||
+        found) return found ? TRUST_E_EXPLICIT_DISTRUST : hr;
+    if (FAILED(hr = certificate_in_system_store( cert, L"Disallowed", CERT_SYSTEM_STORE_CURRENT_USER, &found )) ||
+        found) return found ? TRUST_E_EXPLICIT_DISTRUST : hr;
+    return S_OK;
+}
+
+static HRESULT check_package_chain_usage( PCCERT_CHAIN_CONTEXT chain, PCCERT_CONTEXT signer,
+                                          const BYTE *required_usage, DWORD required_size )
+{
+    PCERT_SIMPLE_CHAIN simple;
+    PCCERT_CONTEXT cert;
+    DWORD i;
+    HRESULT hr;
+
+    if (!chain->cChain || !chain->rgpChain || !(simple = chain->rgpChain[0]) ||
+        !simple->cElement || !simple->rgpElement || !simple->rgpElement[0]) return E_UNEXPECTED;
+    cert = simple->rgpElement[0]->pCertContext;
+    if (!cert || cert->cbCertEncoded != signer->cbCertEncoded ||
+        memcmp( cert->pbCertEncoded, signer->pbCertEncoded, cert->cbCertEncoded )) return E_UNEXPECTED;
+    for (i = 0; i < simple->cElement; ++i)
+    {
+        if (!simple->rgpElement[i]) return E_UNEXPECTED;
+        cert = simple->rgpElement[i]->pCertContext;
+        if (!cert || FAILED(hr = certificate_is_disallowed( cert ))) return cert ? hr : E_UNEXPECTED;
+        if (i && FAILED(hr = check_certificate_eku( cert, required_usage, required_size,
+                                                    FALSE, NULL ))) return hr;
+    }
+    return S_OK;
+}
+
+static HRESULT check_certificate_chain_policy( LPCSTR policy_oid, PCCERT_CHAIN_CONTEXT chain )
+{
+    CERT_CHAIN_POLICY_STATUS policy_status = {sizeof(policy_status)};
+    CERT_CHAIN_POLICY_PARA policy = {sizeof(policy)};
+    HRESULT hr;
+
+    SetLastError( ERROR_SUCCESS );
+    if (!CertVerifyCertificateChainPolicy( policy_oid, chain, &policy, &policy_status ))
+    {
+        hr = HRESULT_FROM_WIN32( GetLastError() );
+        return FAILED(hr) ? hr : E_FAIL;
+    }
+    return policy_status.dwError;
+}
+
+static HRESULT check_package_chain_trust( const struct wine_appx_authentication_evidence *evidence,
+                                          FILETIME *time )
+{
+    CERT_CHAIN_PARA parameters = {sizeof(parameters)};
+    PCCERT_CHAIN_CONTEXT chain = NULL;
+    LPSTR usage = (char *)szOID_PKIX_KP_CODE_SIGNING;
+    BOOL peer;
+    DWORD error;
+    HRESULT hr;
+
+    if (FAILED(hr = certificate_in_system_store( evidence->signer, L"TrustedPeople",
+                                                  CERT_SYSTEM_STORE_LOCAL_MACHINE, &peer ))) return hr;
+    if (peer)
+    {
+        TRACE( "authenticated signer is an exact Local Machine TrustedPeople certificate.\n" );
+        return CertVerifyTimeValidity( time, evidence->signer->pCertInfo ) ? CERT_E_EXPIRED : S_OK;
+    }
+
+    parameters.RequestedUsage.dwType = USAGE_MATCH_TYPE_AND;
+    parameters.RequestedUsage.Usage.cUsageIdentifier = 1;
+    parameters.RequestedUsage.Usage.rgpszUsageIdentifier = &usage;
+    SetLastError( ERROR_SUCCESS );
+    if (!CertGetCertificateChain( HCCE_LOCAL_MACHINE, evidence->signer, time, evidence->message_store,
+                                  &parameters, CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL |
+                                  CERT_CHAIN_DISABLE_AUTH_ROOT_AUTO_UPDATE, NULL, &chain ))
+    {
+        error = GetLastError();
+        hr = HRESULT_FROM_WIN32( error );
+        return FAILED(hr) ? hr : E_FAIL;
+    }
+    if (chain->TrustStatus.dwErrorStatus) hr = TRUST_E_SUBJECT_NOT_TRUSTED;
+    else hr = check_package_chain_usage( chain, evidence->signer, code_signing_eku,
+                                         sizeof(code_signing_eku) );
+    if (SUCCEEDED(hr)) hr = check_certificate_chain_policy( CERT_CHAIN_POLICY_AUTHENTICODE, chain );
+    if (SUCCEEDED(hr)) TRACE( "authenticated signer passed the Local Machine Authenticode chain policy.\n" );
+    CertFreeCertificateChain( chain );
+    return hr;
+}
+
+static HRESULT check_timestamp_leaf_constraints( PCCERT_CONTEXT signer )
+{
+    PCERT_EXTENSION extension = NULL;
+    DWORD count;
+    BOOL allowed;
+    HRESULT hr;
+
+    if (FAILED(hr = find_unique_certificate_extension( signer, szOID_ENHANCED_KEY_USAGE, &extension ))) return hr;
+    if (!extension || !extension->fCritical) return CERT_E_WRONG_USAGE;
+    if (FAILED(hr = inspect_eku_der( &extension->Value, timestamp_signing_eku,
+                                     sizeof(timestamp_signing_eku), FALSE,
+                                     &allowed, NULL, &count ))) return hr;
+    if (!allowed || count != 1) return CERT_E_WRONG_USAGE;
+    return check_certificate_key_usage( signer, CERT_DIGITAL_SIGNATURE_KEY_USAGE |
+                                        CERT_NON_REPUDIATION_KEY_USAGE, FALSE );
+}
+
+static HRESULT create_timestamp_chain_store( const struct wine_appx_authentication_evidence *evidence,
+                                             HCERTSTORE *store )
+{
+    DWORD error;
+    HRESULT hr;
+
+    *store = NULL;
+    SetLastError( ERROR_SUCCESS );
+    if (!(*store = CertOpenStore( CERT_STORE_PROV_COLLECTION, 0, 0,
+                                  CERT_STORE_CREATE_NEW_FLAG, NULL )))
+    {
+        error = GetLastError();
+        return error ? HRESULT_FROM_WIN32( error ) : E_FAIL;
+    }
+    SetLastError( ERROR_SUCCESS );
+    if (!CertAddStoreToCollection( *store, evidence->timestamp_store, 0, 100 ) ||
+        !CertAddStoreToCollection( *store, evidence->message_store, 0, 50 ))
+    {
+        error = GetLastError();
+        hr = error ? HRESULT_FROM_WIN32( error ) : E_FAIL;
+        CertCloseStore( *store, 0 );
+        *store = NULL;
+        return hr;
+    }
+    return S_OK;
+}
+
+static HRESULT check_timestamp_trust( const struct wine_appx_authentication_evidence *evidence,
+                                      FILETIME *time )
+{
+    CERT_CHAIN_PARA parameters = {sizeof(parameters)};
+    PCCERT_CHAIN_CONTEXT chain = NULL;
+    HCERTSTORE store = NULL;
+    LPSTR usage = (char *)szOID_PKIX_KP_TIMESTAMP_SIGNING;
+    DWORD error;
+    HRESULT hr;
+
+    if (FAILED(hr = check_timestamp_leaf_constraints( evidence->timestamp_signer )) ||
+        FAILED(hr = certificate_is_disallowed( evidence->timestamp_signer )) ||
+        FAILED(hr = create_timestamp_chain_store( evidence, &store ))) return hr;
+    parameters.RequestedUsage.dwType = USAGE_MATCH_TYPE_AND;
+    parameters.RequestedUsage.Usage.cUsageIdentifier = 1;
+    parameters.RequestedUsage.Usage.rgpszUsageIdentifier = &usage;
+    SetLastError( ERROR_SUCCESS );
+    if (!CertGetCertificateChain( HCCE_LOCAL_MACHINE, evidence->timestamp_signer, time, store,
+                                  &parameters, CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL |
+                                  CERT_CHAIN_DISABLE_AUTH_ROOT_AUTO_UPDATE, NULL, &chain ))
+    {
+        error = GetLastError();
+        hr = error ? HRESULT_FROM_WIN32( error ) : E_FAIL;
+    }
+    else if (chain->TrustStatus.dwErrorStatus) hr = TRUST_E_TIME_STAMP;
+    else
+    {
+        hr = check_package_chain_usage( chain, evidence->timestamp_signer, timestamp_signing_eku,
+                                        sizeof(timestamp_signing_eku) );
+        if (SUCCEEDED(hr)) hr = check_certificate_chain_policy( CERT_CHAIN_POLICY_BASE, chain );
+    }
+    if (SUCCEEDED(hr)) TRACE( "RFC 3161 signer passed the Local Machine base chain policy.\n" );
+    CertFreeCertificateChain( chain );
+    CertCloseStore( store, 0 );
+    return hr;
+}
+
+static HRESULT check_package_trust( const struct wine_appx_authentication_evidence *evidence )
+{
+    FILETIME *timestamp = NULL;
+    FILETIME now;
+    BOOL lifetime_signing;
+    HRESULT hr;
+
+    if (FAILED(hr = check_package_leaf_constraints( evidence->signer, &lifetime_signing )) ||
+        FAILED(hr = certificate_is_disallowed( evidence->signer ))) return hr;
+    if (evidence->timestamp || evidence->timestamp_signer || evidence->timestamp_store)
+    {
+        if (!evidence->timestamp || !evidence->timestamp_signer || !evidence->timestamp_store ||
+            !evidence->timestamp->pTimeStamp) return E_UNEXPECTED;
+        timestamp = &evidence->timestamp->pTimeStamp->ftTime;
+        if (!timestamp->dwLowDateTime && !timestamp->dwHighDateTime) return TRUST_E_TIME_STAMP;
+        GetSystemTimeAsFileTime( &now );
+        /* Historical validity cannot pre-authorize a package with a future signing time. */
+        if (CompareFileTime( timestamp, &now ) > 0) return TRUST_E_TIME_STAMP;
+        if (FAILED(hr = check_timestamp_trust( evidence, timestamp ))) return hr;
+        if (lifetime_signing && CertVerifyTimeValidity( NULL, evidence->signer->pCertInfo ))
+            return CERT_E_EXPIRED;
+    }
+    return check_package_chain_trust( evidence, timestamp );
+}
+
+#define PACKAGE_STAGE_MAX_FILE (64u * 1024 * 1024)
+#define PACKAGE_STAGE_MAX_BYTES (256u * 1024 * 1024)
+#define PACKAGE_STAGE_MAX_DEPTH 64
+
+struct package_stage_entry
+{
+    HANDLE handle;
+    WCHAR name[256];
+    SIZE_T size;
+    LONGLONG file_id;
+    unsigned int parent, child, sibling;
+    BOOL directory, seen;
+};
+
+struct package_stage
+{
+    struct package_stage_entry *entries;
+    SIZE_T bytes;
+    unsigned int count;
+    BOOL persistent, adopted, claimed;
+};
+
+static HRESULT stage_status( NTSTATUS status )
+{
+    return HRESULT_FROM_WIN32( RtlNtStatusToDosError( status ) );
+}
+
+static NTSTATUS get_stage_file_id( HANDLE handle, LONGLONG *id )
+{
+    FILE_INTERNAL_INFORMATION info;
+    IO_STATUS_BLOCK io;
+    NTSTATUS status;
+
+    if ((status = NtQueryInformationFile( handle, &io, &info, sizeof(info), FileInternalInformation ))) return status;
+    if (!info.IndexNumber.QuadPart) return STATUS_DATA_ERROR;
+    *id = info.IndexNumber.QuadPart;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS open_stage_parent( HANDLE parent, const WCHAR *component, const WCHAR *path,
+                                   ACCESS_MASK extra_access, HANDLE *out )
+{
+    FILE_BASIC_INFORMATION basic;
+    FILE_ATTRIBUTE_TAG_INFORMATION tag;
+    OBJECT_ATTRIBUTES attr;
+    UNICODE_STRING absolute, relative;
+    IO_STATUS_BLOCK io;
+    NTSTATUS status;
+
+    if (!RtlDosPathNameToNtPathName_U( path, &absolute, NULL, NULL )) return STATUS_OBJECT_PATH_INVALID;
+    InitializeObjectAttributes( &attr, &absolute, OBJ_CASE_INSENSITIVE, NULL, NULL );
+    status = NtQueryAttributesFile( &attr, &basic );
+    if (!status && (basic.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
+        status = STATUS_REPARSE_POINT_ENCOUNTERED;
+    if (parent)
+    {
+        RtlInitUnicodeString( &relative, component );
+        InitializeObjectAttributes( &attr, &relative, OBJ_CASE_INSENSITIVE, parent, NULL );
+    }
+    if (!status)
+        status = NtOpenFile( out, FILE_READ_ATTRIBUTES | FILE_TRAVERSE | FILE_LIST_DIRECTORY | SYNCHRONIZE | extra_access,
+                             &attr, &io, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                             FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT );
+    RtlFreeUnicodeString( &absolute );
+    if (status) return status;
+
+    status = NtQueryInformationFile( *out, &io, &tag, sizeof(tag), FileAttributeTagInformation );
+    if (!status && (tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
+        status = STATUS_REPARSE_POINT_ENCOUNTERED;
+    if (status)
+    {
+        NtClose( *out );
+        *out = NULL;
+    }
+    return status;
+}
+
+static NTSTATUS create_stage_entry( HANDLE parent, const WCHAR *path, BOOL directory, BOOL persistent, HANDLE *out )
+{
+    ACCESS_MASK access = DELETE | SYNCHRONIZE | FILE_READ_ATTRIBUTES;
+    ULONG options = FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT;
+    ULONG share = 0;
+    OBJECT_ATTRIBUTES attr;
+    UNICODE_STRING name;
+    IO_STATUS_BLOCK io;
+
+    access |= directory ? FILE_LIST_DIRECTORY | FILE_TRAVERSE : FILE_READ_DATA | FILE_WRITE_DATA;
+    options |= directory ? FILE_DIRECTORY_FILE : FILE_NON_DIRECTORY_FILE;
+    if (persistent)
+    {
+        share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+        if (directory) access |= READ_CONTROL | WRITE_DAC;
+    }
+    else options |= FILE_DELETE_ON_CLOSE;
+    RtlInitUnicodeString( &name, path );
+    InitializeObjectAttributes( &attr, &name, OBJ_CASE_INSENSITIVE, parent, NULL );
+    return NtCreateFile( out, access, &attr, &io, NULL, 0, share, FILE_CREATE, options, NULL, 0 );
+}
+
+static NTSTATUS open_existing_stage_entry( HANDLE parent, const WCHAR *component, BOOL directory, HANDLE *out )
+{
+    FILE_ATTRIBUTE_TAG_INFORMATION tag;
+    ACCESS_MASK access = DELETE | SYNCHRONIZE | FILE_READ_ATTRIBUTES;
+    ULONG options = FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT;
+    OBJECT_ATTRIBUTES attr;
+    UNICODE_STRING name;
+    IO_STATUS_BLOCK io;
+    NTSTATUS status;
+
+    access |= directory ? FILE_LIST_DIRECTORY | FILE_TRAVERSE | READ_CONTROL | WRITE_DAC : FILE_READ_DATA;
+    options |= directory ? FILE_DIRECTORY_FILE : FILE_NON_DIRECTORY_FILE;
+    RtlInitUnicodeString( &name, component );
+    InitializeObjectAttributes( &attr, &name, OBJ_CASE_INSENSITIVE, parent, NULL );
+    if ((status = NtOpenFile( out, access, &attr, &io, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                              options ))) return status;
+    status = NtQueryInformationFile( *out, &io, &tag, sizeof(tag), FileAttributeTagInformation );
+    if (!status && (tag.FileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE)))
+        status = STATUS_REPARSE_POINT_ENCOUNTERED;
+    if (status)
+    {
+        NtClose( *out );
+        *out = NULL;
+    }
+    return status;
+}
+
+static unsigned int find_stage_entry( const struct package_stage *stage, unsigned int parent, const WCHAR *name )
+{
+    unsigned int index;
+
+    for (index = stage->entries[parent].child; index; index = stage->entries[index].sibling)
+        if (!wcsicmp( name, stage->entries[index].name )) break;
+    return index;
+}
+
+static HRESULT resolve_stage_path( struct package_stage *stage, const WCHAR *path, BOOL create,
+                                   unsigned int *result )
+{
+    const WCHAR *start = path, *end;
+    struct package_stage_entry *entry;
+    unsigned int parent = 0, depth = 0, index;
+    WCHAR name[256];
+    SIZE_T length;
+    NTSTATUS status;
+    BOOL directory;
+
+    if (!path || wcslen( path ) > APPX_FILE_PLAN_MAX_PATH) return HRESULT_FROM_WIN32( ERROR_INVALID_NAME );
+    for (;;)
+    {
+        for (end = start; *end && *end != '/' && *end != '\\'; ++end) {}
+        length = end - start;
+        if (!length || length >= ARRAY_SIZE(name) || ++depth > PACKAGE_STAGE_MAX_DEPTH)
+            return HRESULT_FROM_WIN32( ERROR_INVALID_NAME );
+        memcpy( name, start, length * sizeof(WCHAR) );
+        name[length] = 0;
+        if (!wine_package_valid_manifest_filename( name )) return HRESULT_FROM_WIN32( ERROR_INVALID_NAME );
+        directory = !!*end;
+        index = find_stage_entry( stage, parent, name );
+        if (index)
+        {
+            entry = &stage->entries[index];
+            if (entry->directory != directory || (create && (!directory || wcscmp( entry->name, name ))))
+                return HRESULT_FROM_WIN32( ERROR_DUP_NAME );
+        }
+        else
+        {
+            if (!create) return HRESULT_FROM_WIN32( ERROR_FILE_NOT_FOUND );
+            if (stage->count == APPX_FILE_PLAN_MAX_ENTRIES) return HRESULT_FROM_WIN32( ERROR_BUFFER_OVERFLOW );
+            index = stage->count;
+            entry = &stage->entries[index];
+            if (stage->adopted)
+                status = open_existing_stage_entry( stage->entries[parent].handle, name, directory, &entry->handle );
+            else
+                status = create_stage_entry( stage->entries[parent].handle, name, directory, stage->persistent,
+                                             &entry->handle );
+            if (status) return stage_status( status );
+            memcpy( entry->name, name, (length + 1) * sizeof(WCHAR) );
+            entry->directory = directory;
+            entry->parent = parent;
+            entry->sibling = stage->entries[parent].child;
+            stage->entries[parent].child = index;
+            ++stage->count;
+            if (stage->claimed && (status = get_stage_file_id( entry->handle, &entry->file_id )))
+                return stage_status( status );
+        }
+        if (!directory)
+        {
+            *result = index;
+            return S_OK;
+        }
+        parent = index;
+        start = end + 1;
+    }
+}
+
+static HRESULT WINAPI stage_package_payload( const WCHAR *name, const WCHAR *media_type,
+                                             const BYTE *bytes, SIZE_T size, void *context )
+{
+    struct package_stage *stage = context;
+    BYTE readback[4096];
+    LARGE_INTEGER offset;
+    IO_STATUS_BLOCK io;
+    unsigned int index;
+    SIZE_T position;
+    ULONG length;
+    HANDLE handle;
+    NTSTATUS status;
+    HRESULT hr;
+
+    if (size > PACKAGE_STAGE_MAX_FILE || size > PACKAGE_STAGE_MAX_BYTES - stage->bytes)
+        return HRESULT_FROM_WIN32( ERROR_FILE_TOO_LARGE );
+    if (FAILED(hr = resolve_stage_path( stage, name, TRUE, &index ))) return hr;
+    handle = stage->entries[index].handle;
+    if (size && !stage->adopted)
+    {
+        status = NtWriteFile( handle, NULL, NULL, NULL, &io, bytes, size, NULL, NULL );
+        if (status) return stage_status( status );
+        if (io.Information != size) return HRESULT_FROM_WIN32( ERROR_WRITE_FAULT );
+    }
+    for (position = 0; position < size; position += length)
+    {
+        length = min( size - position, sizeof(readback) );
+        offset.QuadPart = position;
+        status = NtReadFile( handle, NULL, NULL, NULL, &io, readback, length, &offset, NULL );
+        if (status) return stage_status( status );
+        if (io.Information != length || memcmp( readback, bytes + position, length ))
+            return HRESULT_FROM_WIN32( ERROR_DATA_CHECKSUM_ERROR );
+    }
+    stage->entries[index].size = size;
+    stage->bytes += size;
+    return S_OK;
+}
+
+static HRESULT stage_package_manifest( IAppxPackageReader *reader, struct package_stage *stage )
+{
+    IAppxFile *file;
+    IStream *stream;
+    STATSTG stat;
+    BYTE *bytes = NULL;
+    ULONG size;
+    HRESULT hr;
+
+    if (FAILED(hr = IAppxPackageReader_GetFootprintFile( reader, APPX_FOOTPRINT_FILE_TYPE_MANIFEST, &file )))
+        return hr;
+    hr = IAppxFile_GetStream( file, &stream );
+    IAppxFile_Release( file );
+    if (FAILED(hr)) return hr;
+    if (SUCCEEDED(hr = IStream_Stat( stream, &stat, STATFLAG_NONAME )))
+    {
+        if (!stat.cbSize.QuadPart || stat.cbSize.QuadPart > PACKAGE_STAGE_MAX_FILE)
+            hr = HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
+        else if (!(bytes = malloc( stat.cbSize.QuadPart ))) hr = E_OUTOFMEMORY;
+        else if (SUCCEEDED(hr = IStream_Read( stream, bytes, stat.cbSize.QuadPart, &size )))
+        {
+            if (size != stat.cbSize.QuadPart) hr = HRESULT_FROM_WIN32( ERROR_HANDLE_EOF );
+            else hr = stage_package_payload( L"AppxManifest.xml", NULL, bytes, size, stage );
+        }
+    }
+    free( bytes );
+    IStream_Release( stream );
+    return hr;
+}
+
+union stage_directory_info
+{
+    FILE_ID_FULL_DIRECTORY_INFORMATION info;
+    BYTE bytes[offsetof(FILE_ID_FULL_DIRECTORY_INFORMATION, FileName) + 256 * sizeof(WCHAR)];
+};
+
+static NTSTATUS query_stage_child( HANDLE directory, UNICODE_STRING *filter, union stage_directory_info *buffer,
+                                  WCHAR *name, SIZE_T capacity )
+{
+    const FILE_ID_FULL_DIRECTORY_INFORMATION *info = &buffer->info;
+    const SIZE_T offset = offsetof(FILE_ID_FULL_DIRECTORY_INFORMATION, FileName);
+    IO_STATUS_BLOCK io;
+    NTSTATUS status;
+
+    status = NtQueryDirectoryFile( directory, NULL, NULL, NULL, &io, buffer, sizeof(*buffer),
+                                   FileIdFullDirectoryInformation, TRUE, filter, !!filter );
+    if (status) return status;
+    if (io.Information < offset || io.Information > sizeof(*buffer) || !info->FileNameLength ||
+        info->FileNameLength > io.Information - offset || info->FileNameLength >= capacity * sizeof(WCHAR) ||
+        info->FileNameLength % sizeof(WCHAR)) return STATUS_DATA_ERROR;
+    memcpy( name, info->FileName, info->FileNameLength );
+    name[info->FileNameLength / sizeof(WCHAR)] = 0;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS verify_stage_directory( struct package_stage *stage, unsigned int parent )
+{
+    union stage_directory_info buffer;
+    WCHAR name[256];
+    unsigned int index;
+    NTSTATUS status;
+
+    for (;;)
+    {
+        status = query_stage_child( stage->entries[parent].handle, NULL, &buffer, name, ARRAY_SIZE(name) );
+        if (status == STATUS_NO_MORE_FILES) return STATUS_SUCCESS;
+        if (status) return status;
+        if (!wcscmp( name, L"." ) || !wcscmp( name, L".." )) continue;
+        index = find_stage_entry( stage, parent, name );
+        if (!index || stage->entries[index].seen || wcscmp( name, stage->entries[index].name ) ||
+            (buffer.info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) ||
+            !buffer.info.FileId.QuadPart ||
+            (stage->entries[index].file_id && stage->entries[index].file_id != buffer.info.FileId.QuadPart))
+            return STATUS_DATA_ERROR;
+        stage->entries[index].file_id = buffer.info.FileId.QuadPart;
+        stage->entries[index].seen = TRUE;
+    }
+}
+
+static HRESULT verify_package_stage( struct package_stage *stage, const struct wine_package_data *data )
+{
+    FILE_ATTRIBUTE_TAG_INFORMATION tag;
+    FILE_INTERNAL_INFORMATION internal;
+    FILE_STANDARD_INFORMATION standard;
+    IO_STATUS_BLOCK io;
+    unsigned int i, index;
+    NTSTATUS status;
+    HRESULT hr;
+
+    for (i = 0; i < stage->count; ++i)
+    {
+        struct package_stage_entry *entry = &stage->entries[i];
+
+        if (!entry->seen) return HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
+        status = NtQueryInformationFile( entry->handle, &io, &internal, sizeof(internal), FileInternalInformation );
+        if (status) return stage_status( status );
+        if (internal.IndexNumber.QuadPart != entry->file_id) return HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
+        status = NtQueryInformationFile( entry->handle, &io, &tag, sizeof(tag), FileAttributeTagInformation );
+        if (status) return stage_status( status );
+        if ((tag.FileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE)) ||
+            !!(tag.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != entry->directory)
+            return HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
+        if (entry->directory) status = verify_stage_directory( stage, i );
+        else
+        {
+            status = NtQueryInformationFile( entry->handle, &io, &standard, sizeof(standard), FileStandardInformation );
+            if (!status && (standard.NumberOfLinks != 1 || standard.EndOfFile.QuadPart != entry->size))
+                status = STATUS_DATA_ERROR;
+        }
+        if (status) return stage_status( status );
+    }
+    for (i = 0; i < data->application_count; ++i)
+    {
+        const WCHAR *name = wine_package_string( data, data->applications[i].executable );
+
+        if (FAILED(hr = resolve_stage_path( stage, name, FALSE, &index ))) return hr;
+    }
+    return S_OK;
+}
+
+static HRESULT protect_package_stage( HANDLE root, BOOL adopted )
+{
+    PSECURITY_DESCRIPTOR descriptor;
+    DWORD error;
+    PACL acl;
+
+    error = GetSecurityInfo( root, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, &acl, NULL, &descriptor );
+    if (error) return HRESULT_FROM_WIN32( error );
+    if (!acl) error = ERROR_INVALID_ACL;
+    else if (adopted)
+    {
+        SECURITY_DESCRIPTOR_CONTROL control;
+        DWORD revision;
+
+        if (!GetSecurityDescriptorControl( descriptor, &control, &revision )) error = GetLastError();
+        else if (!(control & SE_DACL_PROTECTED)) error = ERROR_INVALID_ACL;
+    }
+    else error = SetSecurityInfo( root, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                                  NULL, NULL, acl, NULL );
+    LocalFree( descriptor );
+    return HRESULT_FROM_WIN32( error );
+}
+
+static HRESULT populate_package_stage( IAppxPackageReader *reader, const struct wine_package_data *data,
+                                        wine_visit_appx_deployment_payloads *visit, struct package_stage *stage )
+{
+    HRESULT hr;
+
+    if (FAILED(hr = stage_package_manifest( reader, stage )) ||
+        FAILED(hr = visit( reader, PACKAGE_STAGE_MAX_FILE, stage_package_payload, stage ))) return hr;
+    hr = verify_package_stage( stage, data );
+    if (SUCCEEDED(hr) && stage->adopted)
+        TRACE( "verified existing framework stage, %u entries, %Iu bytes.\n", stage->count, stage->bytes );
+    return hr;
+}
+
+static void close_package_stage( struct package_stage *stage )
+{
+    unsigned int i = stage->count;
+
+    while (i--)
+    {
+        if (stage->entries[i].handle) NtClose( stage->entries[i].handle );
+        stage->entries[i].handle = NULL;
+    }
+}
+
+static NTSTATUS query_fresh_stage_child( HANDLE parent, const WCHAR *name, union stage_directory_info *buffer,
+                                        WCHAR *found )
+{
+    UNICODE_STRING self = {0}, filter;
+    OBJECT_ATTRIBUTES attr;
+    IO_STATUS_BLOCK io;
+    HANDLE listing;
+    NTSTATUS status;
+
+    /* RestartScan alone does not discard a cached Wine listing for the
+     * same mask. Open a new file object after each namespace transition. */
+    InitializeObjectAttributes( &attr, &self, 0, parent, NULL );
+    if ((status = NtOpenFile( &listing, FILE_LIST_DIRECTORY | SYNCHRONIZE, &attr, &io,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                              FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT )))
+        return status;
+    RtlInitUnicodeString( &filter, name );
+    status = query_stage_child( listing, &filter, buffer, found, 256 );
+    NtClose( listing );
+    return status;
+}
+
+static NTSTATUS check_package_stage_absent( HANDLE parent, const WCHAR *name )
+{
+    union stage_directory_info buffer;
+    WCHAR found[256];
+    NTSTATUS status = query_fresh_stage_child( parent, name, &buffer, found );
+
+    if (status == STATUS_NO_MORE_FILES || status == STATUS_NO_SUCH_FILE) return STATUS_SUCCESS;
+    return status ? status : STATUS_OBJECT_NAME_COLLISION;
+}
+
+static NTSTATUS get_stage_directory_id( HANDLE parent, const WCHAR *name, LONGLONG *id )
+{
+    union stage_directory_info buffer;
+    WCHAR found[256];
+    NTSTATUS status = query_fresh_stage_child( parent, name, &buffer, found );
+
+    if (status) return status;
+    /* Cross-device directory entries have no file ID in Wine enumeration. */
+    if (wcscmp( name, found )) return STATUS_OBJECT_NAME_COLLISION;
+    if (!buffer.info.FileId.QuadPart || !(buffer.info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
+        (buffer.info.FileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE)))
+        return STATUS_DATA_ERROR;
+    *id = buffer.info.FileId.QuadPart;
+    return STATUS_SUCCESS;
+}
+
+static HRESULT prove_package_staging( IAppxPackageReader *reader, const struct wine_package_data *data,
+                                      wine_visit_appx_deployment_payloads *visit )
+{
+    static const WCHAR prefix[] = L".wine-appx-proof-";
+    struct package_stage stage = {0};
+    HANDLE drive = NULL, programs = NULL, apps = NULL, parent;
+    WCHAR name[ARRAY_SIZE(prefix) + 38];
+    GUID guid;
+    NTSTATUS status;
+    HRESULT hr;
+
+    if (FAILED(hr = CoCreateGuid( &guid ))) goto done;
+    wcscpy( name, prefix );
+    if (!StringFromGUID2( &guid, name + ARRAY_SIZE(prefix) - 1, 39 ))
+    {
+        hr = E_UNEXPECTED;
+        goto done;
+    }
+    if ((status = open_stage_parent( NULL, NULL, L"C:\\", 0, &drive )) ||
+        (status = open_stage_parent( drive, L"Program Files", L"C:\\Program Files", 0, &programs ))) goto failed;
+    status = open_stage_parent( programs, L"WindowsApps", PACKAGE_INSTALL_ROOT, 0, &apps );
+    if (status && status != STATUS_OBJECT_NAME_NOT_FOUND && status != STATUS_NO_SUCH_FILE) goto failed;
+    parent = apps ? apps : programs;
+    if (!(stage.entries = calloc( APPX_FILE_PLAN_MAX_ENTRIES, sizeof(*stage.entries) )))
+    {
+        hr = E_OUTOFMEMORY;
+        goto done;
+    }
+    if ((status = create_stage_entry( parent, name, TRUE, FALSE, &stage.entries[0].handle ))) goto failed;
+    stage.count = 1;
+    stage.entries[0].directory = TRUE;
+    stage.entries[0].seen = TRUE;
+    status = get_stage_directory_id( parent, name, &stage.entries[0].file_id );
+    hr = status ? stage_status( status ) : populate_package_stage( reader, data, visit, &stage );
+    if (stage.count)
+    {
+        close_package_stage( &stage );
+        if ((status = check_package_stage_absent( parent, name )))
+        {
+            WARN( "could not confirm stage removal, status %#lx.\n", status );
+            if (SUCCEEDED(hr)) hr = stage_status( status );
+        }
+    }
+    if (SUCCEEDED(hr))
+        TRACE( "verified and removed authenticated package stage, %u entries, %Iu bytes.\n", stage.count, stage.bytes );
+    goto done;
+
+failed:
+    hr = stage_status( status );
+done:
+    if (apps) NtClose( apps );
+    if (programs) NtClose( programs );
+    if (drive) NtClose( drive );
+    free( stage.entries );
+    return hr;
+}
+
+/* Reopen the verified names only after the server reports that no journal
+ * or catalog publication still owns the stage. Validate all identities before
+ * removing any entry. An interrupted worker leaves the stage for recovery. */
+static NTSTATUS reopen_package_stage( struct package_stage *stage, HANDLE parent, const WCHAR *name )
+{
+    const ULONG share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    FILE_INTERNAL_INFORMATION internal;
+    union stage_directory_info buffer;
+    OBJECT_ATTRIBUTES attr;
+    UNICODE_STRING filter;
+    IO_STATUS_BLOCK io;
+    WCHAR found[256];
+    unsigned int i;
+    NTSTATUS status;
+
+    for (i = 0; i < stage->count; ++i)
+    {
+        struct package_stage_entry *entry = &stage->entries[i];
+        HANDLE directory = i ? stage->entries[entry->parent].handle : parent;
+        const WCHAR *component = i ? entry->name : name;
+        ULONG options = FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT;
+        ACCESS_MASK access = DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+
+        RtlInitUnicodeString( &filter, component );
+        if ((status = query_stage_child( directory, &filter, &buffer, found, ARRAY_SIZE(found) ))) return status;
+        if (wcscmp( component, found ) || !entry->file_id || buffer.info.FileId.QuadPart != entry->file_id ||
+            (buffer.info.FileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE)) ||
+            !!(buffer.info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != entry->directory)
+            return STATUS_FILE_LOCK_CONFLICT;
+        options |= entry->directory ? FILE_DIRECTORY_FILE : FILE_NON_DIRECTORY_FILE;
+        if (entry->directory) access |= FILE_LIST_DIRECTORY | FILE_TRAVERSE;
+        InitializeObjectAttributes( &attr, &filter, OBJ_CASE_INSENSITIVE, directory, NULL );
+        if ((status = NtOpenFile( &entry->handle, access, &attr, &io, share, options ))) return status;
+        if ((status = NtQueryInformationFile( entry->handle, &io, &internal, sizeof(internal),
+                                              FileInternalInformation ))) return status;
+        if (internal.IndexNumber.QuadPart != entry->file_id) return STATUS_FILE_LOCK_CONFLICT;
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS remove_package_stage( struct package_stage *stage, HANDLE parent, const WCHAR *name )
+{
+    FILE_DISPOSITION_INFORMATION disposition = {TRUE};
+    NTSTATUS status, first = STATUS_SUCCESS;
+    unsigned int i = stage->count;
+    IO_STATUS_BLOCK io;
+
+    if (!stage->entries[0].handle && (status = reopen_package_stage( stage, parent, name ))) return status;
+    while (i--)
+    {
+        HANDLE handle = stage->entries[i].handle;
+
+        status = NtSetInformationFile( handle, &io, &disposition, sizeof(disposition), FileDispositionInformation );
+        if (status && !first) first = status;
+        NtClose( handle );
+        stage->entries[i].handle = NULL;
+    }
+    return first ? first : check_package_stage_absent( parent, name );
+}
+
+struct framework_stage_location
+{
+    HKEY user;
+    HANDLE target, staging;
+    const WCHAR *leaf;
+    const void *catalog;
+    UINT32 catalog_size;
+};
+
+static void format_stage_sibling( WCHAR *name, const WCHAR *prefix, const BYTE *nonce )
+{
+    static const WCHAR hex[] = L"0123456789abcdef";
+    unsigned int i;
+
+    while (*prefix) *name++ = *prefix++;
+    for (i = 0; i < sizeof(GUID); ++i)
+    {
+        *name++ = hex[nonce[i] >> 4];
+        *name++ = hex[nonce[i] & 15];
+    }
+    *name = 0;
+}
+
+/* Once the empty directory has a durable ownership marker, it can occupy
+ * the canonical name. A crash before then leaves the name available. */
+static HRESULT claim_framework_stage( const struct framework_stage_location *location, struct package_stage *stage )
+{
+    WCHAR sibling[ARRAY_SIZE(L".wine-appx-build-") + 2 * sizeof(GUID)];
+    struct package_stage_entry *root = stage->entries;
+    unsigned int movement;
+    NTSTATUS status;
+    HANDLE handle;
+    HRESULT hr;
+    GUID nonce;
+
+    if (FAILED(hr = CoCreateGuid( &nonce ))) return hr;
+    format_stage_sibling( sibling, L".wine-appx-build-", (const BYTE *)&nonce );
+    if ((status = create_stage_entry( location->staging, sibling, TRUE, TRUE, &handle ))) return stage_status( status );
+    status = get_stage_file_id( handle, &root->file_id );
+    NtClose( handle );
+    if (status) return stage_status( status );
+    root->directory = TRUE;
+    stage->count = 1;
+    hr = submit_package_stage_move( location->user, APPX_STAGE_CLAIM, location->target, location->staging,
+                                    root->file_id, (const BYTE *)&nonce, location->catalog,
+                                    location->catalog_size, &movement );
+    if (SUCCEEDED(hr)) stage->claimed = TRUE;
+    else if (movement == APPX_STAGE_NO_MOVE && (status = remove_package_stage( stage, location->staging, sibling )))
+        WARN( "could not remove unused build stage, status %#lx.\n", status );
+    return hr;
+}
+
+static HRESULT quarantine_framework_stage( const struct framework_stage_location *location, struct package_stage *stage,
+                                           BOOL remove )
+{
+    WCHAR sibling[ARRAY_SIZE(L".wine-appx-quarantine-") + 2 * sizeof(GUID)];
+    unsigned int movement;
+    NTSTATUS status;
+    HRESULT hr;
+    GUID nonce;
+
+    close_package_stage( stage );
+    if (FAILED(hr = CoCreateGuid( &nonce ))) return hr;
+    if (FAILED(hr = submit_package_stage_move( location->user, APPX_STAGE_QUARANTINE, location->target, location->staging,
+                                              stage->entries[0].file_id, (const BYTE *)&nonce, location->catalog,
+                                              location->catalog_size, &movement ))) return hr;
+    /* A previous attempt's stage stays intact. Only this attempt's
+     * recorded entries can be deleted, and only at the new name. */
+    if (!remove) return S_OK;
+    format_stage_sibling( sibling, L".wine-appx-quarantine-", (const BYTE *)&nonce );
+    status = remove_package_stage( stage, location->staging, sibling );
+    return stage_status( status );
+}
+
+static HRESULT read_framework_stage( IAppxPackageReader *reader, const struct wine_package_data *data,
+                                     wine_visit_appx_deployment_payloads *visit,
+                                     const struct framework_stage_location *location, struct package_stage *stage )
+{
+    struct package_stage_entry *root = stage->entries;
+    LONGLONG id;
+    NTSTATUS status;
+    HRESULT hr;
+
+    if ((status = get_stage_directory_id( location->staging, location->leaf, &id ))) return stage_status( status );
+    if (id != root->file_id) return stage_status( STATUS_FILE_LOCK_CONFLICT );
+    if ((status = open_existing_stage_entry( location->staging, location->leaf, TRUE, &root->handle )) ||
+        (status = get_stage_file_id( root->handle, &id ))) return stage_status( status );
+    if (id != root->file_id) return stage_status( STATUS_FILE_LOCK_CONFLICT );
+    root->seen = TRUE;
+    if (FAILED(hr = protect_package_stage( root->handle, stage->adopted ))) return hr;
+    return populate_package_stage( reader, data, visit, stage );
+}
+
+static BOOL framework_stage_mismatch( HRESULT hr )
+{
+    return hr == HRESULT_FROM_WIN32( ERROR_INVALID_ACL ) || hr == HRESULT_FROM_WIN32( ERROR_FILE_NOT_FOUND ) ||
+           hr == HRESULT_FROM_WIN32( ERROR_PATH_NOT_FOUND ) || hr == HRESULT_FROM_WIN32( ERROR_INVALID_DATA ) ||
+           hr == HRESULT_FROM_WIN32( ERROR_HANDLE_EOF ) || hr == HRESULT_FROM_WIN32( ERROR_DATA_CHECKSUM_ERROR ) ||
+           hr == HRESULT_FROM_WIN32( ERROR_CRC );
+}
+
+static BOOL framework_cancel_requested( struct deployment_operation *operation )
+{
+    BOOL requested;
+
+    EnterCriticalSection( &operation->cs );
+    requested = operation->cancel_requested && !operation->install_admitted;
+    LeaveCriticalSection( &operation->cs );
+    return requested;
+}
+
+static HRESULT prepare_framework_stage( struct deployment_operation *operation, IAppxPackageReader *reader,
+                                        const struct wine_package_data *data, wine_visit_appx_deployment_payloads *visit,
+                                        const struct framework_stage_location *location, struct package_stage *stage )
+{
+    struct package_stage_entry *root;
+    NTSTATUS status;
+    HRESULT hr, move_hr;
+
+    if (!(root = stage->entries = calloc( APPX_FILE_PLAN_MAX_ENTRIES, sizeof(*stage->entries) )))
+        return E_OUTOFMEMORY;
+    status = get_stage_directory_id( location->staging, location->leaf, &root->file_id );
+    if (status != STATUS_NO_MORE_FILES && status != STATUS_NO_SUCH_FILE && status != STATUS_OBJECT_NAME_NOT_FOUND)
+    {
+        if (status) return stage_status( status );
+        /* Complete stages, including earlier unmarked ones returned by
+         * cold recovery, can be adopted after exact verification. */
+        stage->adopted = TRUE;
+        root->directory = TRUE;
+        stage->count = 1;
+        hr = read_framework_stage( reader, data, visit, location, stage );
+        if (!framework_stage_mismatch( hr ) || framework_cancel_requested( operation )) return hr;
+        move_hr = quarantine_framework_stage( location, stage, FALSE );
+        if (move_hr == HRESULT_FROM_WIN32( ERROR_NOT_FOUND )) return hr;
+        if (FAILED(move_hr)) return move_hr;
+        memset( stage->entries, 0, stage->count * sizeof(*stage->entries) );
+        stage->count = stage->bytes = 0;
+        stage->adopted = FALSE;
+    }
+    if (framework_cancel_requested( operation )) return HRESULT_FROM_WIN32( ERROR_INSTALL_CANCEL );
+    if (FAILED(hr = claim_framework_stage( location, stage ))) return hr;
+    return read_framework_stage( reader, data, visit, location, stage );
+}
+
+static BOOL allow_framework_transaction( struct deployment_operation *operation )
+{
+    BOOL allowed;
+
+    EnterCriticalSection( &operation->cs );
+    if ((allowed = operation->install_admitted || !operation->cancel_requested)) operation->install_admitted = TRUE;
+    LeaveCriticalSection( &operation->cs );
+    return allowed;
+}
+
+static BOOL framework_install_supported( const struct deployment_operation *operation, const WCHAR *name,
+                                         const struct wine_package_data *data )
+{
+    UINT32 count;
+
+    wine_package_dependencies( data, &count );
+    return operation->add_options == DeploymentOptions_None && wine_package_is_framework( data ) &&
+           !wine_package_is_implicit( data ) && data->architecture == PROCESSOR_ARCHITECTURE_AMD64 && !count &&
+           !*wine_package_string( data, data->resource_id ) && wine_package_valid_manifest_filename( name );
+}
+
+static HRESULT check_framework_catalog( HKEY user, BOOL *key_exists )
+{
+    HKEY key;
+    DWORD count;
+    LONG error;
+
+    *key_exists = FALSE;
+    error = wine_appx_open_catalog_key( user, &key );
+    if (error == ERROR_FILE_NOT_FOUND) return S_OK;
+    if (error) return HRESULT_FROM_WIN32( error );
+    error = RegQueryInfoKeyW( key, NULL, NULL, NULL, NULL, NULL, NULL, &count, NULL, NULL, NULL, NULL );
+    RegCloseKey( key );
+    if (error) return HRESULT_FROM_WIN32( error );
+    *key_exists = TRUE;
+    return count ? E_NOTIMPL : S_OK;
+}
+
+static NTSTATUS open_framework_parents( HANDLE *apps, HANDLE *staging )
+{
+    const ACCESS_MASK access = FILE_ADD_SUBDIRECTORY | FILE_DELETE_CHILD;
+    HANDLE drive = NULL, programs = NULL;
+    NTSTATUS status;
+
+    if (!(status = open_stage_parent( NULL, NULL, L"C:\\", 0, &drive )) &&
+        !(status = open_stage_parent( drive, L"Program Files", L"C:\\Program Files", 0, &programs )) &&
+        !(status = open_stage_parent( programs, L"WindowsApps", PACKAGE_INSTALL_ROOT, access, apps )))
+        status = open_stage_parent( *apps, L".wine-appx-stage", PACKAGE_INSTALL_ROOT L"\\.wine-appx-stage", access,
+                                    staging );
+    if (programs) NtClose( programs );
+    if (drive) NtClose( drive );
+    return status;
+}
+
+static HRESULT retire_framework( HKEY user, unsigned int operation, HANDLE apps, HANDLE staging,
+                                 const void *catalog, UINT32 catalog_size )
+{
+    GUID nonce;
+    HRESULT hr;
+
+    if (FAILED(hr = CoCreateGuid( &nonce ))) return hr;
+    return submit_package_remove( user, operation, apps, staging, (const BYTE *)&nonce, catalog, catalog_size, NULL );
+}
+
+static HRESULT remove_owned_framework( HKEY user, const WCHAR *name, const struct package_registry_value *before )
+{
+    HANDLE apps = NULL, staging = NULL;
+    const void *catalog = NULL;
+    UINT32 catalog_size;
+    NTSTATUS status;
+    HRESULT hr;
+
+    if ((status = open_framework_parents( &apps, &staging ))) hr = stage_status( status );
+    else if (SUCCEEDED(hr = make_package_comparison( name, NULL, TRUE, before, &catalog, &catalog_size )))
+        hr = retire_framework( user, APPX_REMOVE_EXECUTE, apps, staging, catalog, catalog_size );
+    free( (void *)catalog );
+    if (staging) NtClose( staging );
+    if (apps) NtClose( apps );
+    return hr;
+}
+
+static HRESULT install_authenticated_framework( struct deployment_operation *operation, IAppxPackageReader *reader,
+                                                wine_visit_appx_deployment_payloads *visit, const WCHAR *name,
+                                                const struct wine_package_data *data )
+{
+    struct package_registry_value before = {0};
+    struct wine_appx_registry_result result;
+    struct package_install_plan *plan = NULL;
+    struct package_stage stage = {.persistent = TRUE};
+    struct framework_stage_location location = {0};
+    HANDLE apps = NULL, staging = NULL, mutex = NULL;
+    const void *catalog = NULL;
+    BOOL key_exists, remove_stage = TRUE;
+    unsigned int ownership;
+    UINT32 catalog_size;
+    HKEY user = NULL;
+    HRESULT hr, abort_hr, cleanup_hr;
+    NTSTATUS status;
+
+    /* The private prefix operator provisions and owns these parents and
+     * keeps the prefix quiescent. Recovery revalidates them on the server. */
+    if ((status = open_framework_parents( &apps, &staging )))
+    {
+        hr = status == STATUS_OBJECT_NAME_NOT_FOUND || status == STATUS_NO_SUCH_FILE ? E_NOTIMPL : stage_status( status );
+        goto done;
+    }
+    if (FAILED(hr = HRESULT_FROM_WIN32( wine_appx_open_user( KEY_READ | KEY_WRITE, &user ) )) ||
+        FAILED(hr = HRESULT_FROM_WIN32( wine_appx_lock_catalog( &mutex ) )) ||
+        FAILED(hr = recover_package_files( user )) || FAILED(hr = check_framework_catalog( user, &key_exists )) ||
+        FAILED(hr = make_package_comparison( name, data, key_exists, &before, &catalog, &catalog_size )) ||
+        FAILED(hr = submit_package_remove( user, APPX_REMOVE_QUERY, NULL, NULL, NULL, NULL, 0, &ownership ))) goto done;
+    if (ownership == APPX_OWNERSHIP_RETAINED)
+    {
+        if (!allow_framework_transaction( operation ))
+        {
+            hr = HRESULT_FROM_WIN32( ERROR_INSTALL_CANCEL );
+            goto done;
+        }
+        if (FAILED(hr = retire_framework( user, APPX_REMOVE_RECLAIM, apps, staging, catalog, catalog_size ))) goto done;
+    }
+    if ((status = check_package_stage_absent( apps, name )))
+    {
+        hr = stage_status( status );
+        goto done;
+    }
+    location = (struct framework_stage_location){user, apps, staging, name, catalog, catalog_size};
+    if (FAILED(hr = prepare_framework_stage( operation, reader, data, visit, &location, &stage )) ||
+        FAILED(hr = create_package_install_plan( data, stage.entries[0].handle, &plan ))) goto done;
+    if (!allow_framework_transaction( operation ))
+    {
+        hr = HRESULT_FROM_WIN32( ERROR_INSTALL_CANCEL );
+        goto done;
+    }
+
+    hr = submit_package_install( user, APPX_INSTALL_PREPARE, apps, staging, plan, catalog, catalog_size, &result );
+    release_package_install_plan( plan );
+    plan = NULL;
+    remove_stage = result.publication == APPX_REGISTRY_UNPUBLISHED && !(result.state & APPX_REGISTRY_HAS_INTENT);
+    if (result.publication != APPX_REGISTRY_UNPUBLISHED || !(result.state & APPX_REGISTRY_HAS_INTENT))
+    {
+        if (SUCCEEDED(hr)) hr = HRESULT_FROM_WIN32( ERROR_RECOVERY_FAILURE );
+        goto done;
+    }
+
+    close_package_stage( &stage );
+    if (SUCCEEDED(hr) && result.state == APPX_REGISTRY_HAS_INTENT)
+    {
+        hr = submit_package_install( user, APPX_INSTALL_COMMIT, NULL, NULL, NULL, NULL, 0, &result );
+        remove_stage = result.publication == APPX_REGISTRY_UNPUBLISHED && !(result.state & APPX_REGISTRY_HAS_INTENT);
+        if (SUCCEEDED(hr))
+        {
+            if (result.publication == APPX_REGISTRY_PUBLISHED_SYNCED && !result.state)
+                TRACE( "installed authenticated framework %s, %u entries, %Iu bytes.\n", debugstr_w(name),
+                       stage.count, stage.bytes );
+            else hr = HRESULT_FROM_WIN32( ERROR_RECOVERY_FAILURE );
+        }
+    }
+    else if (SUCCEEDED(hr)) hr = HRESULT_FROM_WIN32( ERROR_RECOVERY_FAILURE );
+
+    if (result.publication == APPX_REGISTRY_UNPUBLISHED && (result.state & APPX_REGISTRY_HAS_INTENT))
+    {
+        abort_hr = submit_package_install( user, APPX_INSTALL_ABORT, NULL, NULL, NULL, NULL, 0, &result );
+        remove_stage = SUCCEEDED(abort_hr) && result.publication == APPX_REGISTRY_UNPUBLISHED && !result.state;
+        if (!remove_stage) WARN( "could not settle framework install intent, hr %#lx, publication %u, state %#x.\n",
+                                 abort_hr, result.publication, result.state );
+    }
+
+done:
+    release_package_install_plan( plan );
+    if (remove_stage && stage.claimed && FAILED(cleanup_hr = quarantine_framework_stage( &location, &stage, TRUE )))
+    {
+        WARN( "could not remove owned framework stage, hr %#lx.\n", cleanup_hr );
+        hr = HRESULT_FROM_WIN32( ERROR_RECOVERY_FAILURE );
+    }
+    if (!remove_stage && FAILED(hr))
+        WARN( "framework install ownership remains with the server, hr %#lx.\n", hr );
+    close_package_stage( &stage );
+    free( stage.entries );
+    free( (void *)catalog );
+    if (mutex) wine_appx_unlock_catalog( mutex );
+    if (user) RegCloseKey( user );
+    if (staging) NtClose( staging );
+    if (apps) NtClose( apps );
+    return hr;
+}
+
+static HRESULT inspect_archive( struct deployment_operation *operation, IStream *stream,
+                                HRESULT *extended_error, BOOL *is_bundle )
+{
+    struct deployment_preflight preflight = {extended_error, is_bundle};
+    wine_create_appx_deployment_reader_v4 *create_reader;
+    wine_free_appx_authentication_evidence *free_evidence;
+    wine_visit_appx_deployment_payloads *visit;
+    struct wine_appx_authentication_evidence *evidence = NULL;
+    IAppxPackageReader *package = NULL;
+    IAppxBundleReader *bundle = NULL;
+    IStream *snapshot = NULL;
+    HMODULE packaging;
+    HRESULT hr = E_NOTIMPL;
+
+    if (!(packaging = LoadLibraryExW( L"appxpackaging.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32 )))
+        return HRESULT_FROM_WIN32( GetLastError() );
+    create_reader = (void *)GetProcAddress( packaging, "__wine_create_appx_deployment_reader_v4" );
+    free_evidence = (void *)GetProcAddress( packaging, "__wine_free_appx_authentication_evidence" );
+    visit = (void *)GetProcAddress( packaging, "__wine_visit_appx_deployment_payloads" );
+    if (!create_reader || !free_evidence) TRACE( "deployment authentication evidence ABI unavailable.\n" );
+    else if (SUCCEEDED(hr = create_reader( stream, preflight_archive, &preflight, &package, &bundle,
+                                           &evidence, &snapshot )))
+    {
+        if (!evidence || !evidence->signer || !evidence->message_store || !snapshot ||
+            (!!package == !!bundle) || (!!bundle != *is_bundle)) hr = E_UNEXPECTED;
+        else if (package && (!preflight.name || !preflight.data || !preflight.applicability.family_count ||
+                 !wine_package_validate( preflight.data, preflight.data->size ) ||
+                 !wine_package_value_identity( preflight.name, preflight.data )))
+            hr = E_UNEXPECTED;
+        else if (package) hr = check_package_applicability( preflight.data, &preflight.applicability );
+        if (SUCCEEDED(hr) && package) hr = check_package_publisher( preflight.data, evidence->signer );
+        if (SUCCEEDED(hr) && package) hr = check_package_trust( evidence );
+        if (SUCCEEDED(hr))
+        {
+            if (!package || !visit) hr = E_NOTIMPL;
+            else if (framework_install_supported( operation, preflight.name, preflight.data ))
+                hr = install_authenticated_framework( operation, package, visit, preflight.name, preflight.data );
+            else if (SUCCEEDED(hr = prove_package_staging( package, preflight.data, visit ))) hr = E_NOTIMPL;
+        }
+    }
+    if (snapshot) IStream_Release( snapshot );
+    if (package) IAppxPackageReader_Release( package );
+    if (bundle) IAppxBundleReader_Release( bundle );
+    if (free_evidence) free_evidence( evidence );
+    package_applicability_clear( &preflight.applicability );
+    free( preflight.data );
+    free( preflight.name );
+    FreeLibrary( packaging );
+
     if (hr == OPC_E_ZIP_MISSING_END_OF_CENTRAL_DIRECTORY || hr == OPC_E_MISSING_CONTENT_TYPES)
     {
         *extended_error = HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
         return HRESULT_FROM_WIN32( ERROR_INSTALL_OPEN_PACKAGE_FAILED );
     }
-    if (FAILED(hr)) return hr;
-
-    if (SUCCEEDED(hr = inspect_package_manifest( reader, path, extended_error )))
-    {
-        hr = IAppxPackageReader_GetFootprintFile( reader, APPX_FOOTPRINT_FILE_TYPE_SIGNATURE, &signature );
-        if (hr == HRESULT_FROM_WIN32( ERROR_FILE_NOT_FOUND ))
-            *extended_error = hr = TRUST_E_NOSIGNATURE;
-        else if (SUCCEEDED(hr))
-        {
-            if (signature) IAppxFile_Release( signature );
-            /* A signature footprint is not proof of trust. */
-            hr = E_NOTIMPL;
-        }
-    }
-    IAppxPackageReader_Release( reader );
     return hr;
 }
 
-static HRESULT open_package_file( const WCHAR *path, HRESULT *extended_error )
+static HRESULT open_package_file( struct deployment_operation *operation, HRESULT *extended_error, BOOL *is_bundle )
 {
     IStream *stream;
     HRESULT hr;
 
-    if (FAILED(hr = SHCreateStreamOnFileEx( path, STGM_READ | STGM_SHARE_DENY_WRITE, FILE_ATTRIBUTE_NORMAL,
+    if (FAILED(hr = SHCreateStreamOnFileEx( operation->path, STGM_READ | STGM_SHARE_DENY_WRITE, FILE_ATTRIBUTE_NORMAL,
                                            FALSE, NULL, &stream )))
     {
         if (hr == E_OUTOFMEMORY) return hr;
@@ -1884,15 +3454,17 @@ static HRESULT open_package_file( const WCHAR *path, HRESULT *extended_error )
         return HRESULT_FROM_WIN32( ERROR_INSTALL_OPEN_PACKAGE_FAILED );
     }
 
-    hr = inspect_package( stream, path, extended_error );
+    hr = inspect_archive( operation, stream, extended_error, is_bundle );
     IStream_Release( stream );
     return hr;
 }
 
-static void set_add_package_error_text( struct deployment_operation *impl, HRESULT hr, HRESULT error )
+static void set_add_package_error_text( struct deployment_operation *impl, HRESULT hr, HRESULT error, BOOL is_bundle )
 {
     static const WCHAR signature_error[] =
         L"error 0x800B0100: The app package must be digitally signed for signature validation.";
+    static const WCHAR bundle_signature_error[] =
+        L"error 0x800B0100: The app bundle must be digitally signed for signature validation.";
     static const WCHAR format[] = L"error 0x%08lX: Opening the package from location %s failed.";
     const WCHAR *name = PathFindFileNameW( impl->path );
     size_t size = wcslen( name ) + ARRAY_SIZE(format) + 8;
@@ -1901,7 +3473,10 @@ static void set_add_package_error_text( struct deployment_operation *impl, HRESU
 
     if (error == TRUST_E_NOSIGNATURE)
     {
-        WindowsCreateString( signature_error, ARRAY_SIZE(signature_error) - 1, &impl->result->error_text );
+        if (is_bundle)
+            WindowsCreateString( bundle_signature_error, ARRAY_SIZE(bundle_signature_error) - 1, &impl->result->error_text );
+        else
+            WindowsCreateString( signature_error, ARRAY_SIZE(signature_error) - 1, &impl->result->error_text );
         return;
     }
     if (hr != HRESULT_FROM_WIN32( ERROR_INSTALL_OPEN_PACKAGE_FAILED )) return;
@@ -1916,8 +3491,9 @@ static void CALLBACK deployment_callback( TP_CALLBACK_INSTANCE *instance, void *
     struct deployment_operation *impl = context;
     struct wine_package_data *data = NULL;
     HANDLE deployment_mutex = NULL;
+    HANDLE directory = NULL, manifest = NULL;
     WCHAR *name = NULL;
-    BOOL completed, canceled;
+    BOOL admitted = FALSE, completed = FALSE, canceled = FALSE, is_bundle = FALSE;
     HRESULT hr, init_hr, extended_error = S_OK;
 
     TRACE( "operation %p, kind %u.\n", impl, impl->kind );
@@ -1928,17 +3504,31 @@ static void CALLBACK deployment_callback( TP_CALLBACK_INSTANCE *instance, void *
         EnterCriticalSection( &impl->cs );
         canceled = impl->cancel_requested;
         LeaveCriticalSection( &impl->cs );
-        if (!canceled && impl->kind == DEPLOYMENT_ADD) hr = open_package_file( impl->path, &extended_error );
+        if (!canceled && impl->kind == DEPLOYMENT_ADD) hr = open_package_file( impl, &extended_error, &is_bundle );
         else if (!canceled && impl->kind == DEPLOYMENT_REGISTER)
         {
-            hr = package_manifest_read( impl->path, &name, &data, &extended_error );
+            hr = package_manifest_read_registration( impl->path, &name, &data, &directory, &manifest, &extended_error );
             /* A decoded declaration cannot be published until activation
              * and executable admission can honor its package ownership. */
             if (SUCCEEDED(hr) && data->format == WINE_PACKAGE_DATA_VERSION_4) hr = E_NOTIMPL;
+            if (SUCCEEDED(hr) && directory)
+                hr = HRESULT_FROM_WIN32( wine_appx_lock_catalog( &deployment_mutex ) );
+        }
+        else if (!canceled && impl->kind == DEPLOYMENT_REMOVE)
+        {
+            /* Keep Cancel responsive while waiting for deployment admission. */
+            hr = HRESULT_FROM_WIN32( wine_appx_lock_catalog( &deployment_mutex ) );
         }
     }
+    if (!canceled && SUCCEEDED(hr) && impl->kind != DEPLOYMENT_ADD && !deployment_mutex)
+        hr = HRESULT_FROM_WIN32( wine_appx_lock_catalog( &deployment_mutex ) );
+
+    /* Decide cancellation or admission while holding the operation lock, but
+     * never hold it across catalog recovery or registration. IAsyncInfo status
+     * and cancellation must remain observable while the admitted transaction
+     * performs file, ACL, registry, and server work. */
     EnterCriticalSection( &impl->cs );
-    if (impl->cancel_requested)
+    if (impl->cancel_requested && !impl->install_admitted && hr != HRESULT_FROM_WIN32( ERROR_RECOVERY_FAILURE ))
     {
         impl->error = S_OK;
         InterlockedExchange( &impl->result->error, HRESULT_FROM_WIN32( ERROR_INSTALL_CANCEL ) );
@@ -1946,30 +3536,39 @@ static void CALLBACK deployment_callback( TP_CALLBACK_INSTANCE *instance, void *
     }
     else
     {
-        if (impl->kind == DEPLOYMENT_ADD)
+        if (impl->kind == DEPLOYMENT_ADD && FAILED(extended_error))
+            set_add_package_error_text( impl, hr, extended_error, is_bundle );
+        if (impl->kind != DEPLOYMENT_ADD && SUCCEEDED(hr))
+            admitted = impl->install_admitted = TRUE;
+        else
         {
-            if (FAILED(extended_error)) set_add_package_error_text( impl, hr, extended_error );
+            impl->error = hr;
+            InterlockedExchange( &impl->result->error, FAILED(extended_error) ? extended_error : hr );
+            impl->status = FAILED(hr) ? Error : Completed;
+            completed = impl->status == Completed;
         }
-        else if (SUCCEEDED(hr))
+    }
+    LeaveCriticalSection( &impl->cs );
+
+    if (admitted)
+    {
+        hr = recover_package_files( impl->user );
+        if (SUCCEEDED(hr))
         {
-            hr = HRESULT_FROM_WIN32( wine_appx_lock_catalog( &deployment_mutex ) );
-            if (SUCCEEDED(hr))
-            {
-                hr = recover_package_files( impl->user );
-                if (SUCCEEDED(hr))
-                {
-                    if (impl->kind == DEPLOYMENT_REMOVE) hr = remove_package( impl->user, impl->path, impl->removal_options );
-                    else hr = register_package( impl->user, name, data );
-                }
-                wine_appx_unlock_catalog( deployment_mutex );
-            }
+            if (impl->kind == DEPLOYMENT_REMOVE) hr = remove_package( impl->user, impl->path, impl->removal_options );
+            else if (directory) hr = register_loose_package_receipt_locked( impl->user, data, directory );
+            else hr = register_package( impl->user, name, data );
         }
+        EnterCriticalSection( &impl->cs );
         impl->error = hr;
         InterlockedExchange( &impl->result->error, FAILED(extended_error) ? extended_error : hr );
         impl->status = FAILED(hr) ? Error : Completed;
+        completed = impl->status == Completed;
+        LeaveCriticalSection( &impl->cs );
     }
-    completed = impl->status == Completed;
-    LeaveCriticalSection( &impl->cs );
+    if (deployment_mutex) wine_appx_unlock_catalog( deployment_mutex );
+    if (manifest) NtClose( manifest );
+    if (directory) NtClose( directory );
     free( data );
     free( name );
     if (completed) report_progress( impl, 100 );
@@ -1978,7 +3577,7 @@ static void CALLBACK deployment_callback( TP_CALLBACK_INSTANCE *instance, void *
     operation_Release( &impl->IAsyncOperationWithProgress_DeploymentResult_DeploymentProgress_iface );
 }
 
-HRESULT deployment_operation_create( const WCHAR *path, enum deployment_kind kind, RemovalOptions options, deployment_async **out )
+HRESULT deployment_operation_create( const WCHAR *path, enum deployment_kind kind, unsigned int options, deployment_async **out )
 {
     static LONG next_id;
     struct deployment_operation *impl;
@@ -2011,7 +3610,8 @@ HRESULT deployment_operation_create( const WCHAR *path, enum deployment_kind kin
     do impl->id = InterlockedIncrement( &next_id ); while (!impl->id);
     impl->status = Started;
     impl->kind = kind;
-    impl->removal_options = options;
+    if (kind == DEPLOYMENT_ADD) impl->add_options = options;
+    else if (kind == DEPLOYMENT_REMOVE) impl->removal_options = options;
     InitializeCriticalSectionEx( &impl->cs, 0, 0 );
     hr = CoCreateGuid( &impl->result->activity_id );
     if (SUCCEEDED(hr) && kind != DEPLOYMENT_ADD &&

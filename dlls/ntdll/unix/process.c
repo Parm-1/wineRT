@@ -68,6 +68,7 @@
 #include "unix_private.h"
 #include "wine/condrv.h"
 #include "wine/server.h"
+#include "wine/startup_image.h"
 #include "wine/debug.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(process);
@@ -260,7 +261,8 @@ static NTSTATUS get_non_pe_file_info( int fd, struct pe_image_info *info )
  *           get_pe_file_info
  */
 static unsigned int get_pe_file_info( OBJECT_ATTRIBUTES *attr, UNICODE_STRING *nt_name,
-                                      char **unix_name, HANDLE *handle, struct pe_image_info *info )
+                                      char **unix_name, HANDLE *handle, struct pe_image_info *info,
+                                      BOOL bound_image )
 {
     unsigned int status;
     HANDLE mapping;
@@ -288,9 +290,10 @@ static unsigned int get_pe_file_info( OBJECT_ATTRIBUTES *attr, UNICODE_STRING *n
         }
         SERVER_END_REQ;
         NtClose( mapping );
-        if (info->image_charact & IMAGE_FILE_DLL) return STATUS_INVALID_IMAGE_FORMAT;
+        if (info->image_charact & IMAGE_FILE_DLL ||
+            (bound_image && (info->wine_builtin || info->wine_fakedll))) return STATUS_INVALID_IMAGE_FORMAT;
     }
-    else if (status == STATUS_INVALID_IMAGE_NOT_MZ || status == STATUS_INVALID_IMAGE_WIN_16)
+    else if (!bound_image && (status == STATUS_INVALID_IMAGE_NOT_MZ || status == STATUS_INVALID_IMAGE_WIN_16))
     {
         int unix_fd, needs_close;
 
@@ -302,7 +305,7 @@ static unsigned int get_pe_file_info( OBJECT_ATTRIBUTES *attr, UNICODE_STRING *n
     }
 
  done:
-    if (status && is_prefix_bootstrap && is_system_dir_path( attr->ObjectName, &info->machine ))
+    if (status && !bound_image && is_prefix_bootstrap && is_system_dir_path( attr->ObjectName, &info->machine ))
     {
         TRACE( "assuming %04x builtin for %s\n", info->machine, debugstr_us(attr->ObjectName));
         return STATUS_SUCCESS;
@@ -701,7 +704,7 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
     ULONG process_id, thread_id;
     USHORT machine = 0;
     unsigned int desktop_policy = 0;
-    HANDLE parent = 0, debug = 0, token = 0;
+    HANDLE parent = 0, debug = 0, token = 0, expected_image = 0;
     UNICODE_STRING nt_name, path = {0};
     OBJECT_ATTRIBUTES attr, empty_attr = { sizeof(empty_attr) };
     SIZE_T i, attr_count = (ps_attr->TotalLength - sizeof(ps_attr->TotalLength)) / sizeof(PS_ATTRIBUTE);
@@ -736,6 +739,11 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
         case PS_ATTRIBUTE_TOKEN:
             token = ps_attr->Attributes[i].ValuePtr;
             break;
+        case PS_ATTRIBUTE_WINE_STARTUP_IMAGE:
+            if (expected_image || ps_attr->Attributes[i].Size != sizeof(expected_image) ||
+                !ps_attr->Attributes[i].ValuePtr) return STATUS_INVALID_PARAMETER;
+            expected_image = ps_attr->Attributes[i].ValuePtr;
+            break;
         case PS_ATTRIBUTE_HANDLE_LIST:
             if (process_flags & PROCESS_CREATE_FLAGS_INHERIT_HANDLES)
                 handles_attr = &ps_attr->Attributes[i];
@@ -765,9 +773,10 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
     unixdir = get_unix_curdir( params );
 
     InitializeObjectAttributes( &attr, &path, OBJ_CASE_INSENSITIVE, 0, 0 );
-    if ((status = get_pe_file_info( &attr, &nt_name, &unix_name, &file_handle, &pe_info )))
+    if ((status = get_pe_file_info( &attr, &nt_name, &unix_name, &file_handle, &pe_info, !!expected_image )))
     {
-        if (status == STATUS_INVALID_IMAGE_NOT_MZ && !fork_and_exec( &attr, unix_name, unixdir, params ))
+        if (!expected_image && status == STATUS_INVALID_IMAGE_NOT_MZ &&
+            !fork_and_exec( &attr, unix_name, unixdir, params ))
         {
             *process_handle_ptr = *thread_handle_ptr = 0;
             memset( info, 0, sizeof(*info) );
@@ -837,6 +846,11 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
         req->handles_size   = handles_size;
         req->jobs_size      = jobs_size;
         req->desktop_policy = desktop_policy;
+        if (expected_image)
+        {
+            req->expected_image = wine_server_obj_handle( expected_image );
+            req->image_file = wine_server_obj_handle( file_handle );
+        }
         wine_server_add_data( req, objattr, attr_len );
         wine_server_add_data( req, handles, handles_size );
         wine_server_add_data( req, jobs, jobs_size );

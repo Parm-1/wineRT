@@ -29,9 +29,11 @@ struct storage_file
     IRandomAccessStreamReference IRandomAccessStreamReference_iface;
     LONG ref;
     HSTRING path;
+    HANDLE package_root;
+    UINT32 relative_offset;
 };
 
-static HRESULT open_file( HSTRING path, DWORD access, DWORD flags, HANDLE *out )
+static HRESULT open_file( HSTRING path, DWORD access, DWORD sharing, DWORD flags, HANDLE *out )
 {
     BY_HANDLE_FILE_INFORMATION info;
     HANDLE file;
@@ -39,8 +41,7 @@ static HRESULT open_file( HSTRING path, DWORD access, DWORD flags, HANDLE *out )
     HRESULT hr;
 
     file = CreateFileW( WindowsGetStringRawBuffer( path, NULL ), access,
-                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
-                        flags, NULL );
+                        sharing, NULL, OPEN_EXISTING, flags, NULL );
     if (file == INVALID_HANDLE_VALUE)
     {
         error = GetLastError();
@@ -97,6 +98,7 @@ static ULONG WINAPI storage_file_Release( IStorageFile *iface )
 
     if (!ref)
     {
+        if (impl->package_root) CloseHandle( impl->package_root );
         WindowsDeleteString( impl->path );
         free( impl );
     }
@@ -384,7 +386,14 @@ static HRESULT open_sequential_callback( IUnknown *invoker, IUnknown *param, PRO
     HRESULT hr;
 
     if (!called_async) return STATUS_PENDING;
-    if (FAILED(hr = open_file( impl->path, GENERIC_READ, FILE_FLAG_SEQUENTIAL_SCAN, &file ))) return hr;
+    if (impl->package_root)
+    {
+        const WCHAR *path = WindowsGetStringRawBuffer( impl->path, NULL ) + impl->relative_offset;
+        hr = storage_file_open_package_path( impl->package_root, path, GENERIC_READ, &file );
+    }
+    else hr = open_file( impl->path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                         FILE_FLAG_SEQUENTIAL_SCAN, &file );
+    if (FAILED(hr)) return hr;
     if (FAILED(hr = file_input_stream_create( file, &stream )))
     {
         CloseHandle( file );
@@ -421,15 +430,10 @@ static const IInputStreamReferenceVtbl storage_file_sequential_vtbl =
     storage_file_sequential_OpenSequentialReadAsync,
 };
 
-HRESULT storage_file_create( HSTRING path, IStorageFile **out )
+static HRESULT create_storage_file( HSTRING path, HANDLE root, UINT32 relative_offset, IStorageFile **out )
 {
     struct storage_file *impl;
-    HANDLE file;
     HRESULT hr;
-
-    /* The lookup checks the file at its path but does not keep a handle open. */
-    if (FAILED(hr = open_file( path, FILE_READ_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS, &file ))) return hr;
-    CloseHandle( file );
 
     if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
     if (FAILED(hr = WindowsDuplicateString( path, &impl->path )))
@@ -442,7 +446,228 @@ HRESULT storage_file_create( HSTRING path, IStorageFile **out )
     impl->IStorageItem_iface.lpVtbl = &storage_file_item_vtbl;
     impl->IInputStreamReference_iface.lpVtbl = &storage_file_sequential_vtbl;
     impl->IRandomAccessStreamReference_iface.lpVtbl = &storage_file_random_access_vtbl;
+    impl->package_root = root;
+    impl->relative_offset = relative_offset;
     impl->ref = 1;
     *out = &impl->IStorageFile_iface;
     return S_OK;
 }
+
+HRESULT storage_file_create( HSTRING path, IStorageFile **out )
+{
+    HANDLE file;
+    HRESULT hr;
+
+    if (FAILED(hr = open_file( path, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               FILE_FLAG_BACKUP_SEMANTICS, &file ))) return hr;
+    CloseHandle( file );
+    return create_storage_file( path, NULL, 0, out );
+}
+
+HRESULT storage_file_open_for_write( IStorageFile *file, HANDLE *out )
+{
+    struct storage_file *impl;
+
+    if (file->lpVtbl != &storage_file_vtbl) return E_NOTIMPL;
+    impl = impl_from_IStorageFile( file );
+    if (impl->package_root) return E_ACCESSDENIED;
+    return open_file( impl->path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, FILE_ATTRIBUTE_NORMAL, out );
+}
+
+/* The StorageFile takes ownership of root only on success. */
+HRESULT storage_file_create_from_package( HANDLE root, HSTRING path, UINT32 relative_offset, IStorageFile **out )
+{
+    const WCHAR *relative = WindowsGetStringRawBuffer( path, NULL ) + relative_offset;
+    HANDLE file;
+    HRESULT hr;
+
+    if (FAILED(hr = storage_file_open_package_path( root, relative, FILE_READ_ATTRIBUTES, &file ))) return hr;
+    CloseHandle( file );
+    return create_storage_file( path, root, relative_offset, out );
+}
+
+struct storage_file_factory
+{
+    IActivationFactory IActivationFactory_iface;
+    IStorageFileStatics IStorageFileStatics_iface;
+    LONG ref;
+};
+
+static inline struct storage_file_factory *factory_from_IActivationFactory( IActivationFactory *iface )
+{
+    return CONTAINING_RECORD( iface, struct storage_file_factory, IActivationFactory_iface );
+}
+
+static HRESULT WINAPI factory_QueryInterface( IActivationFactory *iface, REFIID iid, void **out )
+{
+    struct storage_file_factory *factory = factory_from_IActivationFactory( iface );
+
+    if (!out) return E_POINTER;
+    *out = NULL;
+    if (IsEqualIID( iid, &IID_IUnknown ) || IsEqualIID( iid, &IID_IInspectable ) ||
+        IsEqualIID( iid, &IID_IAgileObject ) || IsEqualIID( iid, &IID_IActivationFactory ))
+        *out = iface;
+    else if (IsEqualIID( iid, &IID_IStorageFileStatics ))
+        *out = &factory->IStorageFileStatics_iface;
+    else return E_NOINTERFACE;
+
+    IActivationFactory_AddRef( iface );
+    return S_OK;
+}
+
+static ULONG WINAPI factory_AddRef( IActivationFactory *iface )
+{
+    return InterlockedIncrement( &factory_from_IActivationFactory( iface )->ref );
+}
+
+static ULONG WINAPI factory_Release( IActivationFactory *iface )
+{
+    return InterlockedDecrement( &factory_from_IActivationFactory( iface )->ref );
+}
+
+static HRESULT WINAPI factory_GetIids( IActivationFactory *iface, ULONG *count, IID **iids )
+{
+    if (!count || !iids) return E_POINTER;
+    *count = 0;
+    if (!(*iids = CoTaskMemAlloc( 2 * sizeof(**iids) ))) return E_OUTOFMEMORY;
+    (*iids)[0] = IID_IActivationFactory;
+    (*iids)[1] = IID_IStorageFileStatics;
+    *count = 2;
+    return S_OK;
+}
+
+static HRESULT WINAPI factory_GetRuntimeClassName( IActivationFactory *iface, HSTRING *name )
+{
+    return WindowsCreateString( RuntimeClass_Windows_Storage_StorageFile,
+                                ARRAY_SIZE(RuntimeClass_Windows_Storage_StorageFile) - 1, name );
+}
+
+static HRESULT WINAPI factory_GetTrustLevel( IActivationFactory *iface, TrustLevel *level )
+{
+    if (!level) return E_POINTER;
+    *level = BaseTrust;
+    return S_OK;
+}
+
+static HRESULT WINAPI factory_ActivateInstance( IActivationFactory *iface, IInspectable **out )
+{
+    if (out) *out = NULL;
+    return E_NOTIMPL;
+}
+
+static const IActivationFactoryVtbl storage_file_factory_vtbl =
+{
+    factory_QueryInterface,
+    factory_AddRef,
+    factory_Release,
+    factory_GetIids,
+    factory_GetRuntimeClassName,
+    factory_GetTrustLevel,
+    factory_ActivateInstance,
+};
+
+DEFINE_IINSPECTABLE( statics, IStorageFileStatics, struct storage_file_factory, IActivationFactory_iface )
+
+static HRESULT WINAPI statics_GetFileFromApplicationUriAsync( IStorageFileStatics *iface, IUriRuntimeClass *uri,
+        IAsyncOperation_StorageFile **out )
+{
+    TRACE( "iface %p, uri %p, out %p.\n", iface, uri, out );
+    return storage_file_get_from_application_uri( uri, out );
+}
+
+struct file_lookup_params
+{
+    IUnknown IUnknown_iface;
+    LONG ref;
+    HSTRING path;
+};
+
+static void file_lookup_params_destroy( struct file_lookup_params *params )
+{
+    WindowsDeleteString( params->path );
+    free( params );
+}
+
+DEFINE_ASYNC_PARAMS( file_lookup_params )
+
+static HRESULT file_lookup_callback( IUnknown *invoker, IUnknown *param, PROPVARIANT *result, BOOL called_async )
+{
+    struct file_lookup_params *params = file_lookup_params_from_IUnknown( param );
+    IStorageFile *file;
+    HRESULT hr;
+
+    if (!called_async) return STATUS_PENDING;
+    if (FAILED(hr = storage_file_create( params->path, &file ))) return hr;
+    result->vt = VT_UNKNOWN;
+    result->punkVal = (IUnknown *)file;
+    return S_OK;
+}
+
+static HRESULT WINAPI statics_GetFileFromPathAsync( IStorageFileStatics *iface, HSTRING path,
+        IAsyncOperation_StorageFile **out )
+{
+    struct file_lookup_params *params;
+    const WCHAR *buffer;
+    UINT32 length;
+    HRESULT hr;
+
+    TRACE( "iface %p, path %s, out %p.\n", iface, debugstr_hstring( path ), out );
+
+    if (!out) return E_POINTER;
+    *out = NULL;
+    buffer = WindowsGetStringRawBuffer( path, &length );
+    if (wcslen( buffer ) != length || wcschr( buffer, '/' ) ||
+            !storage_is_absolute_path( buffer, length )) return E_INVALIDARG;
+    if (FAILED(hr = storage_check_thread_token())) return hr;
+
+    if (!(params = file_lookup_params_alloc())) return E_OUTOFMEMORY;
+    if (SUCCEEDED(hr = WindowsDuplicateString( path, &params->path )))
+        hr = async_operation_storage_file_create( NULL, &params->IUnknown_iface, file_lookup_callback, out );
+    IUnknown_Release( &params->IUnknown_iface );
+    return hr;
+}
+
+#define STATICS_STUB( method, args ) \
+static HRESULT WINAPI statics_##method args \
+{ \
+    FIXME( "iface %p, out %p stub!\n", iface, out ); \
+    if (out) *out = NULL; \
+    return E_NOTIMPL; \
+}
+
+STATICS_STUB( CreateStreamedFileAsync, (IStorageFileStatics *iface, HSTRING name,
+        IStreamedFileDataRequestedHandler *handler, IRandomAccessStreamReference *thumbnail,
+        IAsyncOperation_StorageFile **out) )
+STATICS_STUB( ReplaceWithStreamedFileAsync, (IStorageFileStatics *iface, IStorageFile *file,
+        IStreamedFileDataRequestedHandler *handler, IRandomAccessStreamReference *thumbnail,
+        IAsyncOperation_StorageFile **out) )
+STATICS_STUB( CreateStreamedFileFromUriAsync, (IStorageFileStatics *iface, HSTRING name,
+        IUriRuntimeClass *uri, IRandomAccessStreamReference *thumbnail, IAsyncOperation_StorageFile **out) )
+STATICS_STUB( ReplaceWithStreamedFileFromUriAsync, (IStorageFileStatics *iface, IStorageFile *file,
+        IUriRuntimeClass *uri, IRandomAccessStreamReference *thumbnail, IAsyncOperation_StorageFile **out) )
+#undef STATICS_STUB
+
+static const IStorageFileStaticsVtbl storage_file_statics_vtbl =
+{
+    statics_QueryInterface,
+    statics_AddRef,
+    statics_Release,
+    statics_GetIids,
+    statics_GetRuntimeClassName,
+    statics_GetTrustLevel,
+    statics_GetFileFromPathAsync,
+    statics_GetFileFromApplicationUriAsync,
+    statics_CreateStreamedFileAsync,
+    statics_ReplaceWithStreamedFileAsync,
+    statics_CreateStreamedFileFromUriAsync,
+    statics_ReplaceWithStreamedFileFromUriAsync,
+};
+
+static struct storage_file_factory storage_file_factory =
+{
+    { &storage_file_factory_vtbl },
+    { &storage_file_statics_vtbl },
+    1,
+};
+
+IActivationFactory *storage_file_activation_factory = &storage_file_factory.IActivationFactory_iface;

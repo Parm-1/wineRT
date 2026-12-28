@@ -171,6 +171,7 @@ struct d3dkmt_adapter
 {
     struct d3dkmt_object obj;
     struct vulkan_physical_device *physical_device;
+    LUID luid;
 };
 
 struct d3dkmt_device
@@ -761,6 +762,7 @@ NTSTATUS WINAPI NtGdiDdDDIOpenAdapterFromLuid( D3DKMT_OPENADAPTERFROMLUID *desc 
     else adapter->physical_device = get_vulkan_physical_device( instance, &desc->AdapterLuid );
     if (!adapter->physical_device) WARN( "Failed to find Vulkan physical device\n" );
 
+    adapter->luid = desc->AdapterLuid;
     desc->hAdapter = adapter->obj.local;
     return STATUS_SUCCESS;
 }
@@ -818,6 +820,37 @@ NTSTATUS WINAPI NtGdiDdDDIQueryAdapterInfo( D3DKMT_QUERYADAPTERINFO *desc )
 
     switch (desc->Type)
     {
+    case KMTQAITYPE_ADAPTERTYPE:
+    {
+        struct d3dkmt_adapter *adapter;
+        struct vulkan_physical_device *physical;
+        VkPhysicalDeviceProperties2 properties = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+        UINT value = 0, source_count;
+
+        if (desc->PrivateDriverDataSize != sizeof(value)) return STATUS_INVALID_PARAMETER;
+        if (!(adapter = get_d3dkmt_adapter( desc->hAdapter ))) return STATUS_INVALID_PARAMETER;
+        if (!(physical = adapter->physical_device)) return STATUS_NOT_IMPLEMENTED;
+        if (!get_gpu_source_count_from_luid( &adapter->luid, &source_count )) return STATUS_INVALID_PARAMETER;
+
+        physical->instance->p_vkGetPhysicalDeviceProperties2KHR( physical->host.physical_device, &properties );
+        /* Rendering support is established by a graphics queue, not by GPU vendor. */
+        {
+            VkQueueFamilyProperties *queues;
+            uint32_t count = 0, i;
+            physical->instance->p_vkGetPhysicalDeviceQueueFamilyProperties( physical->host.physical_device,
+                    &count, NULL );
+            if (!(queues = calloc( count ? count : 1, sizeof(*queues) ))) return STATUS_NO_MEMORY;
+            physical->instance->p_vkGetPhysicalDeviceQueueFamilyProperties( physical->host.physical_device,
+                    &count, queues );
+            for (i = 0; i < count; ++i)
+                if (queues[i].queueCount && (queues[i].queueFlags & VK_QUEUE_GRAPHICS_BIT)) value |= 1;
+            free( queues );
+        }
+        if (source_count) value |= 2;
+        if (properties.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU) value |= 4;
+        *(UINT *)desc->pPrivateDriverData = value;
+        return STATUS_SUCCESS;
+    }
     case KMTQAITYPE_CHECKDRIVERUPDATESTATUS:
     {
         BOOL *value = desc->pPrivateDriverData;
@@ -2034,6 +2067,57 @@ failed:
     WARN( "Failed to create resource, status %#x\n", status );
     d3dkmt_resource_free( resource );
     return 0;
+}
+
+NTSTATUS d3dkmt_create_resource_with_data( int fd, const void *data, UINT size, D3DKMT_HANDLE *local )
+{
+    struct d3dkmt_resource *resource;
+    struct d3dkmt_object *allocation;
+    NTSTATUS status;
+
+    *local = 0;
+    if ((status = d3dkmt_resource_create( fd, TRUE, data, size, &resource ))) return status;
+    if ((status = d3dkmt_allocation_alloc( &allocation )))
+    {
+        d3dkmt_resource_free( resource );
+        return status;
+    }
+    resource->allocation = allocation->local;
+    *local = resource->obj.local;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS d3dkmt_open_resource_with_data( HANDLE shared, void *data, UINT size, D3DKMT_HANDLE *local )
+{
+    struct d3dkmt_resource *resource;
+    struct d3dkmt_object *allocation;
+    OBJECT_BASIC_INFORMATION info;
+    HANDLE retained;
+    UINT actual_size;
+    NTSTATUS status;
+
+    *local = 0;
+    if ((status = NtDuplicateObject( GetCurrentProcess(), shared, GetCurrentProcess(),
+                                    &retained, 0, 0, DUPLICATE_SAME_ACCESS ))) return status;
+    status = NtQueryObject( retained, ObjectBasicInformation, &info, sizeof(info), NULL );
+    /* Import binds writable storage (DXGI_SHARED_RESOURCE_WRITE). */
+    if (!status && !(info.GrantedAccess & 1)) status = STATUS_ACCESS_DENIED;
+    if (!status) status = d3dkmt_object_query( D3DKMT_RESOURCE, 0, retained, &actual_size );
+    if (!status && actual_size != size) status = STATUS_INVALID_PARAMETER;
+    if (!status) status = d3dkmt_resource_open( 0, retained, data, &actual_size, &resource );
+    NtClose( retained );
+    if (status) return status;
+
+    if (actual_size != size) status = STATUS_INVALID_PARAMETER;
+    else status = d3dkmt_allocation_alloc( &allocation );
+    if (status)
+    {
+        d3dkmt_resource_free( resource );
+        return status;
+    }
+    resource->allocation = allocation->local;
+    *local = resource->obj.local;
+    return STATUS_SUCCESS;
 }
 
 /* open a D3DKMT global or shared resource */

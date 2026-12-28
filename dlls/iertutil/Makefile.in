@@ -6,4 +6,5 @@ SOURCES = \
 	classes.idl \
 	iertutil_classes.idl \
 	main.c \
+	query.c \
 	uri.c

@@ -1314,6 +1314,7 @@ enum
     NtUserGetFullWindowHandle,
     NtUserIsCurrentProcessWindow,
     NtUserIsCurrentThreadWindow,
+    NtUserCallHwnd_IsWindowInDestroy,
 };
 
 static inline void NtUserActivateOtherWindow( HWND hwnd )
@@ -1738,5 +1739,12 @@ static inline LONG_PTR NtUserSetPrivateData( HWND hwnd, UINT offset, UINT size, 
     struct set_private_data_params params = { .offset = offset, .size = size, .value = value };
     return NtUserCallHwndParam( hwnd, (UINT_PTR)&params, NtUserCallHwndParam_SetPrivateData );
 }
+
+W32KAPI NTSTATUS WINAPI NtCloseCompositionInputSink( HANDLE sink );
+W32KAPI NTSTATUS WINAPI NtCreateCompositionInputSink( const void *info, HANDLE *sink );
+W32KAPI NTSTATUS WINAPI NtQueryCompositionInputSinkLuid( HANDLE sink, LUID *luid );
+W32KAPI NTSTATUS WINAPI NtDCompositionCreateSharedResourceHandle( ULONG resource_type, HANDLE *handle );
+W32KAPI NTSTATUS WINAPI NtWineDCompAttach( void *buffer, UINT size );
+W32KAPI NTSTATUS WINAPI NtUserWineSharedTexture( UINT operation, void *params, UINT size );
 
 #endif /* _NTUSER_ */

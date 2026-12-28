@@ -2715,6 +2715,83 @@ NTSTATUS WINAPI NtReleaseKeyedEvent( HANDLE handle, const void *key,
 
 
 /***********************************************************************
+ *             NtCreateWaitCompletionPacket (NTDLL.@)
+ */
+NTSTATUS WINAPI NtCreateWaitCompletionPacket( HANDLE *handle, ACCESS_MASK access,
+                                              OBJECT_ATTRIBUTES *attr )
+{
+    unsigned int status;
+    data_size_t len;
+    struct object_attributes *objattr;
+
+    TRACE( "(%p, %x, %p)\n", handle, access, attr );
+
+    *handle = 0;
+    if ((status = wine_server_alloc_object_attributes( attr, &objattr, &len ))) return status;
+
+    SERVER_START_REQ( create_wait_completion )
+    {
+        req->access = access;
+        wine_server_add_data( req, objattr, len );
+        status = wine_server_call( req );
+        *handle = wine_server_ptr_handle( reply->handle );
+    }
+    SERVER_END_REQ;
+
+    free( objattr );
+    return status;
+}
+
+/***********************************************************************
+ *             NtAssociateWaitCompletionPacket (NTDLL.@)
+ */
+NTSTATUS WINAPI NtAssociateWaitCompletionPacket( HANDLE packet, HANDLE completion,
+                                                 HANDLE target, void *key, void *apc,
+                                                 NTSTATUS completion_status,
+                                                 ULONG_PTR information,
+                                                 BOOLEAN *already_signaled )
+{
+    unsigned int status;
+
+    TRACE( "(%p, %p, %p, %p, %p, %x, %lx, %p)\n", packet, completion, target,
+           key, apc, completion_status, information, already_signaled );
+
+    SERVER_START_REQ( associate_wait_completion )
+    {
+        req->packet = wine_server_obj_handle( packet );
+        req->completion = wine_server_obj_handle( completion );
+        req->target = wine_server_obj_handle( target );
+        req->ckey = wine_server_client_ptr( key );
+        req->cvalue = wine_server_client_ptr( apc );
+        req->status = completion_status;
+        req->information = information;
+        status = wine_server_call( req );
+        if (!status && already_signaled) *already_signaled = reply->already_signaled;
+    }
+    SERVER_END_REQ;
+    return status;
+}
+
+/***********************************************************************
+ *             NtCancelWaitCompletionPacket (NTDLL.@)
+ */
+NTSTATUS WINAPI NtCancelWaitCompletionPacket( HANDLE packet, BOOLEAN remove_signaled )
+{
+    unsigned int status;
+
+    TRACE( "(%p, %u)\n", packet, remove_signaled );
+
+    SERVER_START_REQ( cancel_wait_completion )
+    {
+        req->packet = wine_server_obj_handle( packet );
+        req->remove_signaled = remove_signaled;
+        status = wine_server_call( req );
+    }
+    SERVER_END_REQ;
+    return status;
+}
+
+/***********************************************************************
  *             NtCreateIoCompletion (NTDLL.@)
  */
 NTSTATUS WINAPI NtCreateIoCompletion( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBUTES *attr,
@@ -2972,12 +3049,9 @@ NTSTATUS WINAPI NtQueryIoCompletion( HANDLE handle, IO_COMPLETION_INFORMATION_CL
 }
 
 
-/***********************************************************************
- *             NtCreateSection (NTDLL.@)
- */
-NTSTATUS WINAPI NtCreateSection( HANDLE *handle, ACCESS_MASK access, const OBJECT_ATTRIBUTES *attr,
-                                 const LARGE_INTEGER *size, ULONG protect,
-                                 ULONG sec_flags, HANDLE file )
+static NTSTATUS create_section( HANDLE *handle, ACCESS_MASK access, const OBJECT_ATTRIBUTES *attr,
+                                const LARGE_INTEGER *size, ULONG protect, ULONG sec_flags, HANDLE file,
+                                BOOL startup_image )
 {
     unsigned int ret;
     unsigned int file_access;
@@ -3016,6 +3090,7 @@ NTSTATUS WINAPI NtCreateSection( HANDLE *handle, ACCESS_MASK access, const OBJEC
         req->file_handle = wine_server_obj_handle( file );
         req->file_access = file_access;
         req->size        = size ? size->QuadPart : 0;
+        req->startup_image = startup_image;
         wine_server_add_data( req, objattr, len );
         ret = wine_server_call( req );
         *handle = wine_server_ptr_handle( reply->handle );
@@ -3024,6 +3099,22 @@ NTSTATUS WINAPI NtCreateSection( HANDLE *handle, ACCESS_MASK access, const OBJEC
 
     free( objattr );
     return ret;
+}
+
+NTSTATUS create_startup_image_section( HANDLE *section, ACCESS_MASK access, HANDLE file )
+{
+    return create_section( section, access, NULL, NULL, PAGE_EXECUTE_READ, SEC_IMAGE, file, TRUE );
+}
+
+
+/***********************************************************************
+ *             NtCreateSection (NTDLL.@)
+ */
+NTSTATUS WINAPI NtCreateSection( HANDLE *handle, ACCESS_MASK access, const OBJECT_ATTRIBUTES *attr,
+                                 const LARGE_INTEGER *size, ULONG protect,
+                                 ULONG sec_flags, HANDLE file )
+{
+    return create_section( handle, access, attr, size, protect, sec_flags, file, FALSE );
 }
 
 

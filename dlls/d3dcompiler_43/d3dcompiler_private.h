@@ -49,6 +49,8 @@
 /* TRACE helper functions */
 const char *debug_d3dcompiler_d3d_blob_part(D3D_BLOB_PART part);
 
+HRESULT d3d11_module_create(const void *data, SIZE_T size, ID3D11Module **module);
+
 enum shader_type
 {
     ST_UNKNOWN,

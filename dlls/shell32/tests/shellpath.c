@@ -1902,6 +1902,27 @@ if (0) { /* crashes */
     ok(path != NULL, "expected path != NULL\n");
     CoTaskMemFree(path);
 
+    path = NULL;
+    hr = pSHGetKnownFolderPath(&FOLDERID_RoamingAppData, KF_FLAG_DEFAULT, NULL, &path);
+    ok(hr == S_OK, "expected S_OK, got 0x%08lx\n", hr);
+    ok(path != NULL, "expected path != NULL\n");
+
+    path2 = (void *)0xdeadbeef;
+    hr = pSHGetKnownFolderPath(&FOLDERID_RoamingAppData,
+            KF_FLAG_NO_APPCONTAINER_REDIRECTION, NULL, &path2);
+    ok(hr == S_OK, "expected S_OK, got 0x%08lx\n", hr);
+    ok(path2 != NULL, "expected path != NULL\n");
+    if (path && path2)
+        ok(!lstrcmpiW(path, path2), "expected equal paths: %s, %s\n",
+                wine_dbgstr_w(path), wine_dbgstr_w(path2));
+    CoTaskMemFree(path2);
+
+    path2 = (void *)0xdeadbeef;
+    hr = pSHGetKnownFolderPath(&FOLDERID_RoamingAppData, 0x1, NULL, &path2);
+    ok(hr == E_INVALIDARG, "expected E_INVALIDARG, got 0x%08lx\n", hr);
+    ok(path2 == NULL, "expected path == NULL, got %p\n", path2);
+    CoTaskMemFree(path);
+
     for (i = 0; i < ARRAY_SIZE(known_folders); ++i)
     {
         const KNOWNFOLDERID *folder_id = known_folders[i].folderId;

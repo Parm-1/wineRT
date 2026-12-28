@@ -41,6 +41,7 @@
 
 #include "kernelbase.h"
 #include "wine/appmodel.h"
+#include "wine/appx_loose.h"
 #include "wine/appx_recovery.h"
 #include "wine/debug.h"
 #include "wine/list.h"
@@ -1690,6 +1691,7 @@ LONG WINAPI DECLSPEC_HOTPATCH GetPackagesByPackageFamily(const WCHAR *family_nam
     struct package_name_entry { struct package_name_entry *next; WCHAR name[1]; } *entry, *next, *list = NULL;
     WCHAR name[PACKAGE_FULL_NAME_MAX_LENGTH + 1], family[PACKAGE_FAMILY_NAME_MAX_LENGTH + 1];
     struct wine_package_data *data = NULL;
+    struct wine_loose_package loose;
     UINT32 capacity, chars, total = 0, needed = 0, i;
     DWORD index, length;
     HANDLE mutex;
@@ -1702,7 +1704,24 @@ LONG WINAPI DECLSPEC_HOTPATCH GetPackagesByPackageFamily(const WCHAR *family_nam
     capacity = *count;
     chars = *buffer_len;
     if ((status = wine_appx_lock_catalog( &mutex ))) return status;
-    status = wine_appx_open_catalog( &key );
+    status = wine_appx_query_current_loose( APPX_LOOSE_MATCH_FAMILY, family_name, &loose );
+    if (!status)
+    {
+        total = 1;
+        needed = wcslen( loose.name ) + 1;
+        *count = total;
+        *buffer_len = needed;
+        if (chars < needed) status = ERROR_INSUFFICIENT_BUFFER;
+        else if (capacity)
+        {
+            full_names[0] = buffer;
+            memcpy( buffer, loose.name, needed * sizeof(WCHAR) );
+        }
+        HeapFree( GetProcessHeap(), 0, loose.data );
+        wine_appx_unlock_catalog( mutex );
+        return status;
+    }
+    if (wine_appx_loose_unavailable( status )) status = wine_appx_open_catalog( &key );
     if (status == ERROR_FILE_NOT_FOUND) status = ERROR_SUCCESS;
     else if (!status)
     {
@@ -1766,6 +1785,35 @@ LONG WINAPI DECLSPEC_HOTPATCH GetPackagesByPackageFamily(const WCHAR *family_nam
     return status;
 }
 
+/* Call under the deployment mutex. Retain the legacy key only when the
+ * caller needs to resolve dependencies from the same catalog. */
+static LONG read_development_package( const WCHAR *name, struct wine_package_data **data, HKEY *catalog )
+{
+    struct wine_loose_package loose;
+    HKEY key;
+    LONG status;
+
+    *data = NULL;
+    if (catalog) *catalog = NULL;
+    status = wine_appx_query_current_loose( APPX_LOOSE_MATCH_FULL_NAME, name, &loose );
+    if (!status)
+    {
+        if (catalog && wine_package_has_dependencies( loose.data ) && (status = wine_appx_open_catalog( catalog )))
+        {
+            HeapFree( GetProcessHeap(), 0, loose.data );
+            return status;
+        }
+        *data = loose.data;
+        return ERROR_SUCCESS;
+    }
+    if (!wine_appx_loose_unavailable( status )) return status;
+    if ((status = wine_appx_open_catalog( &key ))) return status;
+    status = wine_package_read( key, name, data );
+    if (!status && catalog) *catalog = key;
+    else RegCloseKey( key );
+    return status;
+}
+
 /***********************************************************************
  *         GetPackagePathByFullName   (kernelbase.@)
  */
@@ -1775,7 +1823,6 @@ LONG WINAPI GetPackagePathByFullName(const WCHAR *name, UINT32 *len, WCHAR *path
     const WCHAR *value;
     UINT32 required, capacity;
     HANDLE mutex;
-    HKEY key;
     LONG status;
 
     if (!len || !name || (!path && *len))
@@ -1783,11 +1830,7 @@ LONG WINAPI GetPackagePathByFullName(const WCHAR *name, UINT32 *len, WCHAR *path
 
     TRACE( "name %s, len %p, path %p.\n", debugstr_w(name), len, path );
     if ((status = wine_appx_lock_catalog( &mutex ))) return status;
-    if (!(status = wine_appx_open_catalog( &key )))
-    {
-        status = wine_package_read( key, name, &data );
-        RegCloseKey( key );
-    }
+    status = read_development_package( name, &data, NULL );
     wine_appx_unlock_catalog( mutex );
     if (status) return status == ERROR_FILE_NOT_FOUND ? ERROR_NOT_FOUND : status;
     value = wine_package_string( data, data->path );
@@ -1919,12 +1962,11 @@ static LONG read_package_info_reference( const WCHAR *name, struct package_info_
     LONG status;
 
     if ((status = wine_appx_lock_catalog( &mutex ))) return status;
-    if (!(status = wine_appx_open_catalog( &key )))
+    if (!(status = read_development_package( name, &reference->package, &key )))
     {
-        status = wine_package_read( key, name, &reference->package );
-        if (!status) status = wine_package_resolve_dependencies( key, reference->package,
-            &reference->dependencies, &reference->dependency_count );
-        RegCloseKey( key );
+        status = wine_package_resolve_dependencies( key, reference->package,
+                    &reference->dependencies, &reference->dependency_count );
+        if (key) RegCloseKey( key );
     }
     wine_appx_unlock_catalog( mutex );
     return status;
@@ -2051,7 +2093,8 @@ static const UINT32 package_info_filters = PACKAGE_FILTER_HEAD | PACKAGE_FILTER_
 static LONG validate_package_info_query( UINT32 flags, UINT32 *length, BYTE *buffer, UINT32 *count )
 {
     if (!length || (!buffer && *length) || (buffer && !count)) return ERROR_INVALID_PARAMETER;
-    if (flags & ~(package_info_filters | PACKAGE_FILTER_STATIC | PACKAGE_INFORMATION_FULL)) return ERROR_NOT_SUPPORTED;
+    if (flags & ~(package_info_filters | PACKAGE_FILTER_STATIC | PACKAGE_FILTER_DYNAMIC | PACKAGE_INFORMATION_FULL))
+        return ERROR_NOT_SUPPORTED;
     return ERROR_SUCCESS;
 }
 
@@ -2189,7 +2232,6 @@ static LONG package_id_from_development_full_name( const WCHAR *full_name, UINT3
     WCHAR canonical[PACKAGE_FULL_NAME_MAX_LENGTH + 1];
     PACKAGE_ID id = {0};
     UINT32 chars = ARRAY_SIZE(canonical);
-    HKEY key;
     HANDLE mutex;
     LONG status;
 
@@ -2197,11 +2239,7 @@ static LONG package_id_from_development_full_name( const WCHAR *full_name, UINT3
     if ((status = wine_appx_lock_catalog( &mutex ))) return status;
     /* Use the effective user's catalog, as development registration does.
      * Catalog readability is not a complete native package-access check. */
-    if (!(status = wine_appx_open_catalog( &key )))
-    {
-        status = wine_package_read( key, full_name, &data );
-        RegCloseKey( key );
-    }
+    status = read_development_package( full_name, &data, NULL );
     if (!status)
     {
         wine_package_fill_id( data, &id );
@@ -2306,6 +2344,49 @@ LONG WINAPI PackageIdFromFullName(const WCHAR *full_name, UINT32 flags, UINT32 *
     id->publisherId[len] = 0;
 
     return ERROR_SUCCESS;
+}
+
+/***********************************************************************
+ *         PackageFamilyNameFromFullName   (kernelbase.@)
+ */
+LONG WINAPI PackageFamilyNameFromFullName(const WCHAR *full_name, UINT32 *length, WCHAR *family_name)
+{
+    UINT32 package_id_length = 0, available, required;
+    PACKAGE_ID *id;
+    LONG ret;
+
+    TRACE("full_name %s, length %p/%u, family_name %p.\n", debugstr_w(full_name),
+            length, length ? *length : 0, family_name);
+
+    if (!full_name || !length || (!family_name && *length)) return ERROR_INVALID_PARAMETER;
+
+    ret = PackageIdFromFullName(full_name, 0, &package_id_length, NULL);
+    if (ret != ERROR_INSUFFICIENT_BUFFER) return ret;
+    if (!(id = RtlAllocateHeap(GetProcessHeap(), 0, package_id_length)))
+        return ERROR_NOT_ENOUGH_MEMORY;
+    if ((ret = PackageIdFromFullName(full_name, 0, &package_id_length, (BYTE *)id)))
+    {
+        RtlFreeHeap(GetProcessHeap(), 0, id);
+        return ret;
+    }
+
+    required = lstrlenW(id->name) + 1 + lstrlenW(id->publisherId) + 1;
+    available = *length;
+    *length = required;
+    if (!family_name || available < required)
+        ret = ERROR_INSUFFICIENT_BUFFER;
+    else
+    {
+        WCHAR *next;
+
+        lstrcpyW(family_name, id->name);
+        next = family_name + lstrlenW(family_name);
+        *next++ = '_';
+        lstrcpyW(next, id->publisherId);
+        ret = ERROR_SUCCESS;
+    }
+    RtlFreeHeap(GetProcessHeap(), 0, id);
+    return ret;
 }
 
 /***********************************************************************

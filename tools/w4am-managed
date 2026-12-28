@@ -9,12 +9,14 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import pwd
 import re
 import shutil
 import stat
 import subprocess
 import sys
 import time
+from urllib.parse import quote
 import uuid
 
 UNIT = "wine-w4am-managed.service"
@@ -23,10 +25,43 @@ INSTALLED = Path("/opt/wine-w4am")
 RELEASE = Path("/usr/share/wine-w4am/managed-release.json")
 FORMAT = 1
 SOURCE_ARCHIVE = "share/doc/wine-w4am/source.tar.gz"
+MAX_ROUTING_RECORD = 1024
+# The digest is over the canonical release record shipped in the exact archive.
+# Keep this list to audited preview predecessors with the v1 managed layout.
+PREDECESSOR_RELEASES = {
+    "54c4ac507d8f04066f73c4afb865b3e53c0f7c76d0813b46bf2ffff0223e3af7": (
+        "11.22.r1795261229.gfb24c4c19a72-1", "fb24c4c19a72437e8fb83c3bb9add874c95811b9"),
+    "c2ae731cf115620a33ae872c9a5366a16728081de33d02636a5adf1a54901641": (
+        "11.22.r1795872937.g626e3d9b4e76-1", "626e3d9b4e76d3e9339b3217d63fa054c72c5c14"),
+    "0ea0007456d1d41915a1c57a2703c68c361ab1213c0e750718c3e5bdcb96b5a1": (
+        "11.22.r1796896838.gd431096c719c-1", "d431096c719c102d14856e3ed1e83369fb1860b6"),
+    "7525c6efa7f8a0bab05695980e9ebb369f74bcb37352009b9b6af9a7727218c8": (
+        "11.22.r1796902259.g1e81adc2f013-1", "1e81adc2f0136aab68bcf66084ba0dd2723d7b22"),
+    "e1b592afbfb6e9f40ad1c61db769701a4a789476c2133af55eef79c9bbedab43": (
+        "11.22.r1796908755.gb29118b0f98b-1", "b29118b0f98b7a9c0779626cfd1014bde0f70392"),
+    "3c4c7797e899c807a595ca6f16f774f30b8ac2149f2a08009a5dbae01cd28f94": (
+        "11.22.r1796956561.g79b0b34f9c90-1", "79b0b34f9c905c3bd2a4d82f5754612f552dbc7a"),
+    "139998fb56bc8c2dfd5eaaac58387e5af034fcdd497fd1ceee3cbdb7e8b5984a": (
+        "11.22.r1797018534.g9b97913f9128-1", "9b97913f91282f7429b9ae7b96188e3c422ff71a"),
+}
+# These exact releases predate durable predecessor-route snapshots. Their
+# first migration can therefore be reconstructed from the route's rollback
+# pair. Keep this separate from PREDECESSOR_RELEASES: admitting a future
+# release must not also waive the snapshot required from its producer.
+LEGACY_ROUTE_SNAPSHOT_OPTIONAL = frozenset({
+    "54c4ac507d8f04066f73c4afb865b3e53c0f7c76d0813b46bf2ffff0223e3af7",
+    "c2ae731cf115620a33ae872c9a5366a16728081de33d02636a5adf1a54901641",
+    "0ea0007456d1d41915a1c57a2703c68c361ab1213c0e750718c3e5bdcb96b5a1",
+    "7525c6efa7f8a0bab05695980e9ebb369f74bcb37352009b9b6af9a7727218c8",
+    "e1b592afbfb6e9f40ad1c61db769701a4a789476c2133af55eef79c9bbedab43",
+})
 DESKTOP_ENV = ("DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR",
                "DBUS_SESSION_BUS_ADDRESS", "PULSE_SERVER", "LANG", "LC_ALL", "LC_CTYPE")
+COMPATIBILITY_ENV = "WINE_WINRT_UNIVERSAL_API_CONTRACT_MAJOR"
+COMPATIBILITY_MAJOR = "12"
 SYSTEM_ENV = {"PATH": "/usr/bin", "LC_ALL": "C"}
 FICLONE = 0x40049409  # Linux FICLONE on x86_64.
+SHELL_FOLDERS = {"Desktop", "Documents", "Downloads", "Music", "Pictures", "Templates", "Videos"}
 
 
 class ManagedError(ValueError):
@@ -138,10 +173,14 @@ def verify_runtime(root, release, uid, *, installed=False):
         raise ManagedError(f"Runtime inventory mismatch: {root}")
 
 
+def runtime_copy_reserve(release):
+    return (sum(entry[2] for entry in release["inventory"].values()
+                if entry[0] == "file") + 128 * 1024**2)
+
+
 def copy_runtime(release, target):
     entries = release["inventory"]
-    assume_copy = sum(entry[2] for entry in entries.values() if entry[0] == "file")
-    if shutil.disk_usage(target.parent).free < assume_copy + 128 * 1024**2:
+    if shutil.disk_usage(target.parent).free < runtime_copy_reserve(release):
         raise ManagedError("Insufficient space for the runtime and a fresh profile")
     target.mkdir(mode=0o700)
     cloning = True
@@ -166,6 +205,11 @@ def copy_runtime(release, target):
                 if not cloning:
                     shutil.copyfileobj(src, dst, length=1024 * 1024)
                 os.fchmod(dst.fileno(), mode)
+                if name == "share/wine/wine.inf":
+                    # Wineboot uses the INF mtime to decide when a prefix needs updating.
+                    dst.flush()
+                    os.utime(dst.fileno(), ns=(os.fstat(dst.fileno()).st_atime_ns,
+                                               os.fstat(src.fileno()).st_mtime_ns))
     print(f"Runtime staged (last file used {'reflink' if cloning else 'byte copy'}).", flush=True)
 
 
@@ -205,11 +249,15 @@ def sync_generation(root):
         sync_directory(directory)
 
 
-def write_record(path, value):
+def write_bytes(path, data):
     with path.open("xb") as stream:
-        stream.write(encode(value))
+        stream.write(data)
         stream.flush()
         os.fsync(stream.fileno())
+
+
+def write_record(path, value):
+    write_bytes(path, encode(value))
 
 
 def verify_controller():
@@ -239,7 +287,7 @@ def drain(runtime, prefix, env, count):
     print("Wine cohort closed (one controller task).", flush=True)
 
 
-def wine_env(generation, desktop):
+def wine_env(generation, desktop, compatibility=None):
     home = generation / "home"
     env = {**SYSTEM_ENV, **desktop, "HOME": str(home),
            "XDG_CONFIG_HOME": str(home / ".config"), "XDG_DATA_HOME": str(home / ".local/share"),
@@ -248,12 +296,15 @@ def wine_env(generation, desktop):
            "WINESERVER": str(generation / "runtime/bin/wineserver"),
            "W4AM_MANAGED_RUNTIME": "1",
            "WINEDLLOVERRIDES": "mscoree,mshtml,winemenubuilder.exe=d"}
+    if compatibility is not None:
+        env[COMPATIBILITY_ENV] = compatibility
     return env
 
 
-def run_wine(generation, env, args, *, readback=False):
+def run_wine(generation, env, args, *, readback=False, timeout=None):
     return subprocess.run([generation / "runtime/bin/wine", *args], cwd=generation,
-                          env=env, check=True, stdout=subprocess.PIPE if readback else None).stdout
+                          env=env, check=True, timeout=timeout,
+                          stdout=subprocess.PIPE if readback else None).stdout
 
 
 def verify_profile(generation):
@@ -273,19 +324,17 @@ def verify_profile(generation):
     # This controller sets HOME inside the selected generation.
     users = drive / "users"
     require_directory(users, os.getuid())
-    shell_folders = {"Desktop", "Documents", "Downloads", "Music",
-                     "Pictures", "Templates", "Videos"}
     for user in users.iterdir():
         require_directory(user, os.getuid())
-        for name in shell_folders:
+        for name in SHELL_FOLDERS:
             path = user / name
             if path.is_symlink() and not path.resolve().is_relative_to(generation):
                 raise ManagedError(f"Managed shell folder leaves this generation: {path}")
 
 
-def prepare_profile(generation, count):
+def prepare_profile(generation, count, compatibility=None):
     require_directory(generation / "home", os.getuid(), private=True)
-    env = wine_env(generation, {})
+    env = wine_env(generation, {}, compatibility)
     key = r"HKCU\Software\WineW4AM\ManagedActivation"
     token = generation.name
     args = ("reg.exe", "add", key, "/v", "Generation", "/t", "REG_SZ", "/d", token, "/f")
@@ -328,6 +377,72 @@ def pair_record(name, raw, release):
             "inventory_sha256": release["inventory_sha256"]}
 
 
+def read_routing_record(path):
+    raw = read_regular(path, os.getuid(), size=MAX_ROUTING_RECORD + 1)
+    if len(raw) > MAX_ROUTING_RECORD:
+        raise ManagedError("Oversized managed routing record. Preserve the profile for recovery.")
+    return raw
+
+
+def verify_generation_records(generation, pair, raw, *, canonical=False, require_receipt=False):
+    expected = {"format": FORMAT, "pair": pair}
+    ready = read_routing_record(generation / "ready.json")
+    if (ready != encode(expected) if canonical else json.loads(ready) != expected):
+        raise ManagedError("Active route lacks its matching ready record")
+    # The receipt is optional for v1 and never establishes trust.
+    try:
+        saved_release = read_regular(generation / "release.json", os.getuid(), size=len(raw) + 1)
+    except FileNotFoundError:
+        if require_receipt:
+            raise ManagedError("Migrated generation lacks its release receipt") from None
+        return
+    if saved_release != raw:
+        raise ManagedError("Active profile has a mismatched release receipt")
+
+
+def verify_predecessor(root, route_raw, active):
+    """Identify an archive-bound v1 predecessor without changing the profile."""
+    digest = active.get("release_sha256")
+    if not isinstance(digest, str) or digest not in PREDECESSOR_RELEASES:
+        return None
+    require_directory(root, os.getuid(), private=True)
+    names = route_lineage(root, route_raw)
+    if {path.name for path in root.iterdir()} != {"route.json"} | names:
+        return None
+    return verify_predecessor_pair(root, active, migrated=len(names) > 1)
+
+
+def verify_predecessor_pair(root, active, *, migrated=False):
+    name = generation_name(active.get("generation"))
+    digest = active.get("release_sha256")
+    if not isinstance(digest, str) or digest not in PREDECESSOR_RELEASES:
+        raise ManagedError("Unknown managed predecessor release")
+    generation = root / name
+    require_directory(generation, os.getuid(), private=True)
+    entries = {path.name for path in generation.iterdir()}
+    required = {"runtime", "home", "prefix", "ready.json"}
+    allowed = required | {"release.json"}
+    if migrated:
+        required = allowed
+        allowed = required | {"previous-route.json"}
+    if not required <= entries <= allowed:
+        raise ManagedError("Unrecognized predecessor profile layout. Preserve it for recovery.")
+    if any(Path(path).is_relative_to(root) for path in mount_points()):
+        raise ManagedError("Mount inside predecessor profile. Preserve it for recovery.")
+    runtime = generation / "runtime"
+    require_directory(runtime, os.getuid(), private=True)
+    version, revision = PREDECESSOR_RELEASES[digest]
+    release = release_record(version, revision, inventory(runtime, uid=os.getuid()))
+    raw = encode(release)
+    pair = pair_record(name, raw, release)
+    if pair["release_sha256"] != digest or active != pair:
+        raise ManagedError("Predecessor runtime or route does not match its archive pin")
+    verify_generation_records(generation, pair, raw, canonical=True, require_receipt=migrated)
+    verify_profile(generation)
+    require_directory(generation / "home", os.getuid(), private=True)
+    return generation, raw, release
+
+
 def forget_preparation(root, name):
     pending = root / "preparing-v1"
     if not os.path.lexists(root / "route.json") and os.readlink(pending) == name:
@@ -358,17 +473,19 @@ def active_generation(root, raw, release, *, failed_stage=None):
         return None
     stage_files = {pending.name, stage, f".{stage}.route"} if stage else set()
     if route.name in names:
-        record = json.loads(read_regular(route, os.getuid()))
-        name = generation_name(record["active"]["generation"])
+        route_raw = read_routing_record(route)
+        record = json.loads(route_raw)
+        active = record.get("active") if isinstance(record, dict) else None
+        if not isinstance(active, dict):
+            raise ManagedError("Unrecognized managed route. Preserve it for recovery.")
+        name = generation_name(active.get("generation"))
         pair = pair_record(name, raw, release)
         if (record != {"format": FORMAT, "active": pair, "rollback": None}
                 or (stage and stage != name) or names - {route.name, name, pending.name}):
             raise ManagedError("Unknown route or different installed release; preserve the profile for recovery")
         generation = root / name
         require_directory(generation, os.getuid(), private=True)
-        ready = json.loads(read_regular(generation / "ready.json", os.getuid()))
-        if ready != {"format": FORMAT, "pair": pair}:
-            raise ManagedError("Active route lacks its matching ready record")
+        verify_generation_records(generation, pair, raw)
         verify_runtime(generation / "runtime", release, os.getuid())
         verify_profile(generation)
         require_directory(generation / "home", os.getuid(), private=True)
@@ -418,7 +535,441 @@ def mount_points():
         yield re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), field)
 
 
-def prepare(root, raw, release, count):
+def profile_copy_paths(root):
+    yield root
+    directories = [root]
+    while directories:
+        with os.scandir(directories.pop()) as children:
+            for child in children:
+                path = Path(child.path)
+                yield path
+                if child.is_dir(follow_symlinks=False):
+                    directories.append(path)
+
+
+def profile_copy_entries(generation, device):
+    uid = os.getuid()
+    entries = {}
+    for root in (generation / "prefix", generation / "home"):
+        require_directory(root, uid, private=True)
+        for path in profile_copy_paths(root):
+            info = path.lstat()
+            if info.st_uid != uid or info.st_dev != device:
+                raise ManagedError("Unsupported profile entry ownership or device")
+            target = None
+            if stat.S_ISLNK(info.st_mode) and info.st_nlink == 1:
+                target = os.readlink(path)
+            elif (info.st_mode & 0o7022 or not (stat.S_ISDIR(info.st_mode)
+                  or (stat.S_ISREG(info.st_mode) and info.st_nlink == 1))):
+                raise ManagedError("Unsupported profile entry type, permissions or link count")
+            xattrs = os.listxattr(path, follow_symlinks=False)
+            if {"user.WINEREPARSE", "security.capability"}.intersection(xattrs):
+                raise ManagedError("Unsupported reparse point or privileged profile entry")
+            attrs = {name: os.getxattr(path, name, follow_symlinks=False) for name in xattrs}
+            entries[path.relative_to(generation)] = (info, target, attrs)
+    return entries
+
+
+def standard_port_link(relative, target):
+    # Match the Linux paths created by MountMgr's port detection. The clone
+    # preserves these links without opening their device targets.
+    if relative.parent != Path("prefix/dosdevices"):
+        return False
+    port = re.fullmatch(r"(com|lpt)([1-9][0-9]{0,2})", relative.name)
+    if not port or int(port.group(2)) > 256:
+        return False
+    kind = r"tty(?:S|USB|ACM)" if port.group(1) == "com" else "lp"
+    return bool(re.fullmatch(rf"/dev/{kind}(?:0|[1-9][0-9]*)", target))
+
+
+def fontconfig_cache_link(entries, relative, target):
+    # Fontconfig creates compatibility aliases for earlier cache versions.
+    # Check the recorded sibling without following a link in either generation.
+    if relative.parent != Path("home/.cache/fontconfig"):
+        return False
+    alias = re.fullmatch(r"([0-9a-f]{32}-le64\.cache-)([0-9]+)", relative.name)
+    if not alias or not target.startswith(alias[1]):
+        return False
+    version = target[len(alias[1]):]
+    if not re.fullmatch(r"[0-9]+", version) or int(version) <= int(alias[2]):
+        return False
+    sibling = entries.get(relative.parent / target)
+    return sibling is not None and stat.S_ISREG(sibling[0].st_mode)
+
+
+def profile_copy_links(entries, predecessor, stage):
+    drive = Path("prefix/drive_c")
+    c_mapping = Path("prefix/dosdevices/c:")
+    z_mapping = Path("prefix/dosdevices/z:")
+    if (c_mapping not in entries or entries[c_mapping][1] != "../drive_c"
+            or drive not in entries or not stat.S_ISDIR(entries[drive][0].st_mode)
+            or (z_mapping in entries and entries[z_mapping][1] != "/")):
+        raise ManagedError("Unsupported profile drive mapping")
+    replacements = {}
+    home = predecessor / "home"
+    for relative, (_, target, attrs) in entries.items():
+        if target is None or relative in (c_mapping, z_mapping):
+            continue
+        if not attrs and (standard_port_link(relative, target) or fontconfig_cache_link(entries, relative, target)):
+            continue
+        destination = Path(target)
+        if (len(relative.parts) != 5 or relative.parts[:3] != ("prefix", "drive_c", "users")
+                or relative.name not in SHELL_FOLDERS or attrs or str(destination) != target
+                or not destination.is_relative_to(home) or ".." in destination.parts):
+            raise ManagedError("Unsupported profile link")
+        home_entry = destination.relative_to(predecessor)
+        if home_entry not in entries or not stat.S_ISDIR(entries[home_entry][0].st_mode):
+            raise ManagedError("Profile shell folder must point to a private home directory")
+        replacements[relative] = str(stage / home_entry)
+    return replacements
+
+
+def profile_copy_metadata(info):
+    return info.st_mode, info.st_uid, info.st_gid, info.st_mtime_ns
+
+
+def replace_migration_bootstrap(predecessor, stage):
+    uid = os.getuid()
+    module_dir = Path("runtime/lib/wine/x86_64-windows")
+    system_dir = stage / "prefix/drive_c/windows/system32"
+    for generation in (predecessor, stage):
+        path = generation
+        for part in module_dir.parts:
+            path /= part
+            require_directory(path, uid)
+    path = stage
+    for part in system_dir.relative_to(stage).parts:
+        path /= part
+        require_directory(path, uid)
+
+    with contextlib.ExitStack() as stack:
+        changes = []
+        for name in ("wineboot.exe", "setupapi.dll"):
+            former = read_regular(predecessor / module_dir / name, uid)
+            replacement = read_regular(stage / module_dir / name, uid)
+            fd = os.open(system_dir / name, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
+            stream = stack.enter_context(os.fdopen(fd, "r+b"))
+            info = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                    or info.st_uid != uid or info.st_mode & 0o7022
+                    or stream.read(len(former) + 1) != former):
+                raise ManagedError(f"Staged bootstrap file differs from the retained runtime: {name}")
+            changes.append((stream, replacement))
+        for stream, replacement in changes:
+            stream.seek(0)
+            stream.write(replacement)
+            stream.truncate()
+            stream.flush()
+            os.fsync(stream.fileno())
+
+
+# All Wine refresh work runs in one private namespace with no desktop or network.
+MIGRATION_STAGE_SCRIPT = r"""
+set -euo pipefail
+former=$1
+replacement=$2
+wine=$3
+stamp=$4
+retained=$5
+former_stamp=$6
+app_id=$7
+key='HKCU\Software\WineW4AM\ManagedActivation'
+test ! -e "$retained"
+test ! -L "$retained"
+test ! -e /dev/snd
+test ! -e /dev/dri
+test -z "$(awk 'NR > 2 && $1 != "lo:" {print}' /proc/net/dev)"
+mkdir -m700 "$XDG_RUNTIME_DIR"
+
+run() { timeout -k 2s 30s "$wine" "$@" 2>/dev/null; }
+close_wine() {
+    timeout -k 2s 15s "$WINESERVER" -w >/dev/null 2>&1
+    for process in /proc/[0-9]*; do
+        case "$process" in /proc/1|/proc/"$$") ;; *) return 1 ;; esac
+    done
+}
+witness() {
+    local content
+    run reg.exe query "$key" /v Generation |
+        tr -d '\r' | awk -v expected="$1" '
+            $1 == "Generation" && $2 == "REG_SZ" && $3 == expected && NF == 3 { found++ }
+            END { exit found != 1 }
+        '
+    content=$(run cmd.exe /d /c 'type C:\.wine-w4am-ready' | tr -d '\r')
+    test "$content" = "$1"
+}
+for phase in preflight prefiles prereg files; do
+    printf 'Checking managed Wine refresh phase %s.\n' "$phase"
+    W4AM_MANAGED_REFRESH_PHASE="$phase" run cmd.exe /d /c 'exit 79' >/dev/null
+    close_wine
+done
+runtime="$PWD/runtime"
+system="$WINEPREFIX/drive_c/windows/system32"
+cmp "$runtime/lib/wine/x86_64-windows/winedevice.exe" "$system/winedevice.exe"
+cmp "$runtime/lib/wine/x86_64-windows/mountmgr.sys" "$system/drivers/mountmgr.sys"
+cmp "$runtime/share/wine/winmd/windows.graphics.winmd" "$system/winmetadata/windows.graphics.winmd"
+
+test "$(tr -d '\r' < "$WINEPREFIX/.update-timestamp")" = "$former_stamp"
+witness "$former"
+close_wine
+test "$(tr -d '\r' < "$WINEPREFIX/.update-timestamp")" = "$stamp"
+
+run reg.exe add "$key" /v Generation /t REG_SZ /d "$replacement" /f >/dev/null
+run cmd.exe /d /c "echo $replacement>C:\\.wine-w4am-ready" >/dev/null
+close_wine
+witness "$replacement"
+close_wine
+if test -n "$app_id"; then
+    programs="$runtime/lib/wine/x86_64-windows"
+    echo 'Rebinding the staged loose package registration.'
+    name=$(timeout -k 2s 80s "$wine" "$programs/w4amregister.exe" rebind-loose "$app_id" | tr -d '\r')
+    test -n "$name"
+    close_wine
+    timeout -k 2s 30s "$wine" "$programs/w4amactivate.exe" --check-loose "$app_id" "$name"
+    close_wine
+fi
+test "$(tr -d '\r' < "$WINEPREFIX/.update-timestamp")" = "$stamp"
+"""
+
+
+def refresh_migration_stage(predecessor, stage, count, app_id, compatibility=None):
+    """Refresh a closed private clone. The caller owns status and stage cleanup."""
+    uid, gid = os.getuid(), os.getgid()
+    if (stage == predecessor or not stage.is_absolute() or stage.parent != predecessor.parent
+            or stage.parent.resolve(strict=True) != stage.parent
+            or any(stage.is_relative_to(path) for path in (Path("/usr"), Path("/lib"), Path("/lib64"),
+                                                            Path("/bin"), Path("/etc"), Path("/dev"),
+                                                            Path("/proc"), Path("/sys")))):
+        raise ManagedError("Unsupported managed refresh sandbox location")
+    for path in (predecessor, stage):
+        require_directory(path, uid, private=True)
+    if count.read_text().strip() != "1":
+        raise ManagedError("Managed migration requires an exclusive controller")
+    if not os.access("/usr/bin/bwrap", os.X_OK):
+        raise ManagedError("Managed profile migration requires bubblewrap")
+    if any(Path(path).is_relative_to(stage) for path in mount_points()):
+        raise ManagedError("Mounted entries are unsupported in a managed refresh")
+
+    former, replacement = generation_name(predecessor.name), generation_name(stage.name)
+    inf = Path("runtime/share/wine/wine.inf")
+    marker = stage / "prefix/.update-timestamp"
+    former_stamp, stamp = ((root / inf).stat().st_mtime_ns // 10**9 for root in (predecessor, stage))
+    if (former_stamp == stamp or read_regular(marker, uid, size=64)
+            not in (f"{former_stamp}\n".encode(), f"{former_stamp}\r\n".encode())):
+        raise ManagedError("Managed refresh requires an inherited, distinct Wine INF stamp")
+
+    username = pwd.getpwuid(uid).pw_name
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", username):
+        raise ManagedError("Unsupported account name for managed refresh")
+
+    env = {**wine_env(stage, {}, compatibility), "XDG_RUNTIME_DIR": "/tmp/wine-runtime", "WINEDEBUG": "-all"}
+    replace_migration_bootstrap(predecessor, stage)
+    with (os.fdopen(os.memfd_create("wine-refresh-passwd"), "w+b") as passwd,
+          os.fdopen(os.memfd_create("wine-refresh-group"), "w+b") as group):
+        passwd.write(f"{username}:x:{uid}:{gid}::/nonexistent:/usr/bin/false\n".encode())
+        group.write(f"{username}:x:{gid}:\n".encode())
+        passwd.seek(0)
+        group.seek(0)
+        command = ["/usr/bin/bwrap", "--unshare-all", "--unshare-user", "--disable-userns",
+                   "--cap-drop", "ALL", "--new-session", "--die-with-parent", "--clearenv",
+                   "--ro-bind", "/usr", "/usr", "--symlink", "usr/lib", "/lib",
+                   "--symlink", "usr/lib", "/lib64", "--symlink", "usr/bin", "/bin",
+                   "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
+                   "--tmpfs", "/run", "--tmpfs", "/sys",
+                   "--ro-bind-data", str(passwd.fileno()), "/etc/passwd",
+                   "--ro-bind-data", str(group.fileno()), "/etc/group",
+                   "--bind", str(stage), str(stage), "--ro-bind", str(stage / "runtime"), str(stage / "runtime"),
+                   "--chdir", str(stage)]
+        for name, value in env.items():
+            command.extend(("--setenv", name, value))
+        command.extend(("--", "/usr/bin/bash", "-c", MIGRATION_STAGE_SCRIPT, "w4am-refresh",
+                        former, replacement, stage / "runtime/bin/wine", str(stamp), predecessor,
+                        str(former_stamp), app_id))
+        try:
+            subprocess.run(command, env=SYSTEM_ENV, stdin=subprocess.DEVNULL,
+                           pass_fds=(passwd.fileno(), group.fileno()), timeout=360, check=True)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+            raise ManagedError("Isolated managed Wine refresh failed") from error
+        finally:
+            limit = time.monotonic() + 15
+            while count.read_text().strip() != "1":
+                if time.monotonic() >= limit:
+                    raise ManagedError("Managed refresh still owns live tasks; preserve the staged profile")
+                time.sleep(0.05)
+
+    if read_regular(marker, uid, size=64) not in (f"{stamp}\n".encode(), f"{stamp}\r\n".encode()):
+        raise ManagedError("Managed refresh did not retain the new Wine INF stamp")
+    verify_profile(stage)
+
+
+def clone_profile(predecessor, stage, *, reserve=0):
+    """Copy closed profile data. Caller owns custody and failed-stage cleanup."""
+    uid = os.getuid()
+    if (not isinstance(reserve, int) or reserve < 0):
+        raise ManagedError("Invalid managed profile space reservation")
+    if (predecessor == stage or predecessor.parent != stage.parent or not stage.is_absolute()
+            or stage.parent.resolve(strict=True) != stage.parent):
+        raise ManagedError("Managed profile copies require distinct sibling directories")
+    require_directory(stage.parent, uid, private=True)
+    original = require_directory(predecessor, uid, private=True)
+    private_stage = require_directory(stage, uid, private=True)
+    if any(Path(path).is_relative_to(predecessor) or Path(path).is_relative_to(stage)
+           for path in mount_points()):
+        raise ManagedError("Mounted entries are unsupported in a managed profile copy")
+    if original.st_dev != private_stage.st_dev or any(stage.iterdir()):
+        raise ManagedError("Managed profile copy requires an empty stage on the same device")
+
+    before = profile_copy_entries(predecessor, original.st_dev)
+    replacements = profile_copy_links(before, predecessor, stage)
+    # Reflinks are an optimization, not an admission contract. Reserve the
+    # logical regular-file size so cp can safely fall back to a byte copy.
+    copy_size = sum(info.st_size for info, _, _ in before.values()
+                    if stat.S_ISREG(info.st_mode))
+    if shutil.disk_usage(stage.parent).free < copy_size + reserve:
+        raise ManagedError("Insufficient space for the migrated profile and runtime")
+    subprocess.run(("/usr/bin/cp", "--recursive", "--no-dereference", "--one-file-system",
+                    "--reflink=auto", "--preserve=mode,ownership,timestamps,xattr", "--",
+                    predecessor / "prefix", predecessor / "home", stage),
+                   env=SYSTEM_ENV, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+    copied = profile_copy_entries(stage, private_stage.st_dev)
+    if before.keys() != copied.keys():
+        raise ManagedError("Copied profile paths do not match")
+    for relative, (info, target, attrs) in before.items():
+        clone, clone_target, clone_attrs = copied[relative]
+        if (os.path.samestat(info, clone) or profile_copy_metadata(info) != profile_copy_metadata(clone)
+                or target != clone_target or attrs != clone_attrs
+                or (stat.S_ISREG(info.st_mode) and info.st_size != clone.st_size)):
+            raise ManagedError("Copied profile entry does not match")
+
+    # Recreate only the known shell-folder links, without following their targets.
+    for relative, replacement in replacements.items():
+        link = stage / relative
+        info = copied[relative][0]
+        link.unlink()
+        link.symlink_to(replacement)
+        os.chown(link, -1, info.st_gid, follow_symlinks=False)
+        os.utime(link, ns=(info.st_atime_ns, info.st_mtime_ns), follow_symlinks=False)
+    for relative in {path.parent for path in replacements}:
+        info = copied[relative][0]
+        os.utime(stage / relative, ns=(info.st_atime_ns, info.st_mtime_ns), follow_symlinks=False)
+
+    after = profile_copy_entries(predecessor, original.st_dev)
+    if before.keys() != after.keys() or any(
+            not os.path.samestat(info, after[relative][0])
+            or info.st_ctime_ns != after[relative][0].st_ctime_ns
+            or (target, attrs) != after[relative][1:]
+            for relative, (info, target, attrs) in before.items()):
+        raise ManagedError("Retained profile changed during the copy")
+
+
+def loose_setup_request(args):
+    webview = None
+    if "--webview2-fixed" in args:
+        option = args.index("--webview2-fixed")
+        fixed = args[option + 1:]
+        args = args[:option]
+        if (not 2 <= len(fixed) <= 9
+                or not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}", fixed[0])
+                or len(set(fixed[1:])) != len(fixed[1:])
+                or any(not re.fullmatch(r"[A-Za-z0-9_.!+-]{1,128}", name)
+                       for name in fixed[1:])):
+            raise ManagedError(
+                "--webview2-fixed requires DIRECTORY and one to eight distinct policy names")
+        webview = fixed[0], tuple(fixed[1:])
+    if not 2 <= len(args) <= 9:
+        raise ManagedError("--setup-loose requires LAYOUT and one to eight ordered manifests")
+    layout = Path(args[0])
+    manifests = tuple(args[1:])
+    if (not layout.is_absolute() or len(set(manifests)) != len(manifests)
+            or any(not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9._-]*/AppxManifest\.xml", path)
+                   for path in manifests)):
+        raise ManagedError("Expected an absolute layout and distinct DIRECTORY/AppxManifest.xml paths")
+    return layout, manifests, webview
+
+
+def configure_webview2(generation, env, directory, names):
+    runtime = rf"C:\w4am-layout\{directory}"
+    data = r"C:\w4am-webview-data"
+    policy = r"HKLM\Software\Policies\Microsoft\Edge\WebView2"
+    for setting, value in (("BrowserExecutableFolder", runtime),
+                           ("UserDataFolder", data)):
+        key = policy + "\\" + setting
+        for name in names:
+            run_wine(generation, env, ("reg.exe", "add", key, "/v", name,
+                                      "/t", "REG_SZ", "/d", value, "/f"))
+            result = run_wine(generation, env, ("reg.exe", "query", key, "/v", name),
+                              readback=True)
+            expected = name.encode() + b" REG_SZ " + value.encode()
+            if expected not in [b" ".join(line.split()) for line in result.splitlines()]:
+                raise ManagedError(f"WebView2 policy did not reopen: {setting}/{name}")
+
+
+def verify_webview2_files(generation, directory):
+    root = generation / "prefix/drive_c/w4am-layout" / directory
+    for path in (root / "msedgewebview2.exe",
+                 root / "EBWebView/x64/EmbeddedBrowserWebView.dll"):
+        info = path.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_nlink != 1 or info.st_mode & 0o022):
+            raise ManagedError("Fixed WebView2 runtime is not safely retained in this profile")
+
+
+def verify_webview2(generation, count, webview, compatibility=None):
+    directory, names = webview
+    verify_webview2_files(generation, directory)
+    env = wine_env(generation, {}, compatibility)
+    runtime = rf"C:\w4am-layout\{directory}"
+    data = r"C:\w4am-webview-data"
+    policy = r"HKLM\Software\Policies\Microsoft\Edge\WebView2"
+    try:
+        for setting, value in (("BrowserExecutableFolder", runtime),
+                               ("UserDataFolder", data)):
+            key = policy + "\\" + setting
+            for name in names:
+                result = run_wine(generation, env, ("reg.exe", "query", key, "/v", name),
+                                  readback=True)
+                expected = name.encode() + b" REG_SZ " + value.encode()
+                if expected not in [b" ".join(line.split()) for line in result.splitlines()]:
+                    raise ManagedError(f"WebView2 policy does not match: {setting}/{name}")
+    finally:
+        drain(generation / "runtime", generation / "prefix", env, count)
+
+
+def register_loose_layout(generation, count, setup, compatibility=None):
+    layout, manifests, webview = setup
+    uid = os.getuid()
+    require_directory(layout, uid, private=True)
+    expected = inventory(layout, uid=uid)
+    if (any(entry[0] == "link" for entry in expected.values())
+            or any(expected.get(path, [None])[0] != "file" for path in manifests)):
+        raise ManagedError("Loose layout contains links or is missing a requested manifest")
+    if webview is not None:
+        directory, _ = webview
+        required = (f"{directory}/msedgewebview2.exe",
+                    f"{directory}/EBWebView/x64/EmbeddedBrowserWebView.dll")
+        if (expected.get(directory, [None])[0] != "dir"
+                or any(expected.get(path, [None])[0] != "file" for path in required)):
+            raise ManagedError("Fixed WebView2 runtime is missing required x64 files")
+
+    target = generation / "prefix/drive_c/w4am-layout"
+    shutil.copytree(layout, target, symlinks=True)
+    require_directory(target, uid, private=True)
+    if inventory(target, uid=uid) != expected:
+        raise ManagedError("Loose layout changed during staging")
+    env = wine_env(generation, {}, compatibility)
+    registrar = generation / "runtime/lib/wine/x86_64-windows/w4amregister.exe"
+    try:
+        for path in manifests:
+            uri = "file:///C:/w4am-layout/" + quote(path)
+            run_wine(generation, env, (registrar, "register", uri), timeout=45)
+        if webview is not None:
+            configure_webview2(generation, env, *webview)
+    finally:
+        drain(generation / "runtime", generation / "prefix", env, count)
+    verify_profile(generation)
+
+
+def prepare(root, raw, release, count, *, setup=None, compatibility=None):
     verify_runtime(INSTALLED, release, 0, installed=True)
     generation = root / f"generation-{uuid.uuid4().hex}"
     pending = root / "preparing-v1"
@@ -435,11 +986,14 @@ def prepare(root, raw, release, count):
         verify_runtime(generation / "runtime", release, os.getuid())
         if installed_release()[0] != raw:
             raise ManagedError("Installed release changed during staging; retry after packaging is complete")
-        prepare_profile(generation, count)
+        prepare_profile(generation, count, compatibility)
+        if setup is not None:
+            register_loose_layout(generation, count, setup, compatibility)
         verify_runtime(INSTALLED, release, 0, installed=True)
         if installed_release()[0] != raw:
             raise ManagedError("Installed release changed during preparation; retry after packaging is complete")
         pair = pair_record(generation.name, raw, release)
+        write_bytes(generation / "release.json", raw)
         write_record(generation / "ready.json", {"format": FORMAT, "pair": pair})
         sync_generation(generation)
         sync_directory(root)
@@ -466,13 +1020,345 @@ def prepare(root, raw, release, count):
         raise
 
 
+def migration_paths(root, name):
+    # The durable intent binds the old route. Its second link enrolls the stage's inode.
+    return root / "migrating-v1", root / "migration-owner-v1", root / f".{name}.route"
+
+
+def migration_link(path):
+    info = path.lstat()
+    if not stat.S_ISLNK(info.st_mode) or info.st_uid != os.getuid():
+        raise ManagedError("Unrecognized migration marker. Preserve the profiles for recovery.")
+    return os.readlink(path)
+
+
+def old_route(pair):
+    return encode({"format": FORMAT, "active": pair, "rollback": None})
+
+
+def previous_route(generation, active, rollback):
+    try:
+        return read_routing_record(generation / "previous-route.json")
+    except FileNotFoundError:
+        # Only a migration made by an explicitly pre-snapshot release can
+        # legitimately lack this record. Do not truncate a newer route chain
+        # after corruption or partial deletion.
+        if active.get("release_sha256") not in LEGACY_ROUTE_SNAPSHOT_OPTIONAL:
+            raise ManagedError("Migrated generation lacks its predecessor route") from None
+        return old_route(rollback)
+
+
+def route_lineage(root, route_raw):
+    """Validate the saved route chain without opening any retained prefix."""
+    if any(Path(path).is_relative_to(root) for path in mount_points()):
+        raise ManagedError("Mount inside managed route lineage. Preserve it for recovery.")
+    seen = set()
+    expected = None
+    uid = os.getuid()
+    while True:
+        record = json.loads(route_raw)
+        if not isinstance(record, dict):
+            raise ManagedError("Unrecognized managed route")
+        active, rollback = record.get("active"), record.get("rollback")
+        if (not isinstance(active, dict) or (expected is not None and active != expected)
+                or set(active) != {"generation", "release_sha256", "inventory_sha256"}
+                or any(not isinstance(active[field], str) or not re.fullmatch("[0-9a-f]{64}", active[field])
+                       for field in ("release_sha256", "inventory_sha256"))
+                or route_raw != encode({"format": FORMAT, "active": active, "rollback": rollback})):
+            raise ManagedError("Unrecognized managed route lineage")
+        name = generation_name(active["generation"])
+        if name in seen:
+            raise ManagedError("Repeated generation in managed route lineage")
+        seen.add(name)
+        generation = root / name
+        require_directory(generation, uid, private=True)
+        if expected is not None and read_routing_record(generation / "ready.json") != encode(
+                {"format": FORMAT, "pair": active}):
+            raise ManagedError("Retained generation lacks its matching ready record")
+        if rollback is None:
+            if os.path.lexists(generation / "previous-route.json"):
+                raise ManagedError("Unexpected route snapshot in an original generation")
+            return seen
+        if not isinstance(rollback, dict):
+            raise ManagedError("Unrecognized retained generation")
+        expected = rollback
+        route_raw = previous_route(generation, active, rollback)
+
+
+def verify_closed_predecessor(generation, count, compatibility=None):
+    if count.read_text().strip() != "1":
+        raise ManagedError("Managed profile update requires a closed Wine session")
+    # Keep the normal post-activation wait open-ended. Only this check of a
+    # predecessor that should already be closed has a timeout.
+    try:
+        result = subprocess.run([generation / "runtime/bin/wineserver", "-w"],
+                                cwd=generation, env=wine_env(generation, {}, compatibility),
+                                stderr=subprocess.PIPE, check=True, timeout=5)
+    except subprocess.TimeoutExpired as error:
+        raise ManagedError("The previous Wine session is still open") from error
+    if result.stderr or count.read_text().strip() != "1":
+        raise ManagedError("Could not confirm that the previous Wine session is closed")
+
+
+def open_migrated(root, raw, release, route_raw, record, *, markers=()):
+    active, rollback = record.get("active"), record.get("rollback")
+    if not isinstance(active, dict) or not isinstance(rollback, dict):
+        raise ManagedError("Unrecognized migrated route")
+    name = generation_name(active.get("generation"))
+    digest = rollback.get("release_sha256")
+    if (not isinstance(digest, str) or digest not in PREDECESSOR_RELEASES
+            or active != pair_record(name, raw, release)):
+        raise ManagedError("Migrated route needs its matching package and retained profile")
+    names = route_lineage(root, route_raw)
+    if ({path.name for path in root.iterdir()} - set(markers)) != {"route.json"} | names:
+        raise ManagedError("Unexpected data beside migrated profiles")
+    generation = root / name
+    require_directory(generation, os.getuid(), private=True)
+    verify_generation_records(generation, active, raw, canonical=True, require_receipt=True)
+    verify_runtime(generation / "runtime", release, os.getuid())
+    verify_profile(generation)
+    require_directory(generation / "home", os.getuid(), private=True)
+    return generation
+
+
+def discard_migration_stage(stage, info):
+    if not shutil.rmtree.avoids_symlink_attacks or any(
+            Path(path).is_relative_to(stage) for path in mount_points()):
+        raise ManagedError("Cannot safely remove the staged profile")
+    # The clone and Wine may leave owned directories read-only. Restore
+    # access in this enrolled stage only, before descending into each one.
+    mode = stat.S_IMODE(info.st_mode)
+    if mode & 0o700 != 0o700:
+        os.chmod(stage, mode | 0o700, follow_symlinks=False)
+    for _, dirs, _, fd in os.fwalk(stage, follow_symlinks=False, onerror=raise_walk_error):
+        for name in dirs:
+            child = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            if not stat.S_ISDIR(child.st_mode):
+                continue
+            if child.st_uid != os.getuid() or child.st_dev != info.st_dev:
+                raise ManagedError("Unexpected directory ownership in the staged profile")
+            mode = stat.S_IMODE(child.st_mode)
+            if mode & 0o700 != 0o700:
+                os.chmod(name, mode | 0o700, dir_fd=fd, follow_symlinks=False)
+    shutil.rmtree(stage)
+
+
+def finish_migration_intent(root, pending, owner):
+    # Settle the route or stage removal before retiring either marker.
+    sync_directory(root)
+    if os.path.lexists(owner):
+        owner.unlink()
+        sync_directory(root)
+    pending.unlink()
+    sync_directory(root)
+
+
+def recover_migration(root, raw, release, count):
+    pending = root / "migrating-v1"
+    if not os.path.lexists(pending):
+        return
+    if count.read_text().strip() != "1" or any(Path(p).is_relative_to(root) for p in mount_points()):
+        raise ManagedError("Could not recover an in-use or mounted profile update")
+    digest, separator, stage_name = migration_link(pending).partition(":")
+    if not separator or not re.fullmatch("[0-9a-f]{64}", digest):
+        raise ManagedError("Unrecognized migration intent")
+    stage = root / generation_name(stage_name)
+    _, owner, replacement = migration_paths(root, stage.name)
+    route_raw = read_routing_record(root / "route.json")
+    record = json.loads(route_raw)
+    if not isinstance(record, dict) or not isinstance(record.get("active"), dict):
+        raise ManagedError("Unrecognized route during migration recovery")
+    active = record["active"]
+    if active.get("generation") == stage.name:
+        rollback = record.get("rollback")
+        if not isinstance(rollback, dict):
+            raise ManagedError("Published migration lacks its retained generation")
+        if active.get("release_sha256") == sha256(raw):
+            open_migrated(root, raw, release, route_raw, record, markers={pending.name, owner.name})
+        else:
+            # A newer release can be installed before an interrupted
+            # publication retires its markers.
+            names = route_lineage(root, route_raw)
+            if ({path.name for path in root.iterdir()} - {pending.name, owner.name}) != {"route.json"} | names:
+                raise ManagedError("Unexpected data beside the published migration")
+            verify_predecessor_pair(root, active, migrated=True)
+        former_route = previous_route(stage, active, rollback)
+        if sha256(former_route) != digest:
+            raise ManagedError("Published route does not match the migration intent")
+        verify_predecessor_pair(root, rollback, migrated=json.loads(former_route)["rollback"] is not None)
+        if os.path.lexists(owner):
+            info = stage.lstat()
+            if migration_link(owner) != f"{info.st_dev}:{info.st_ino}":
+                raise ManagedError("Published generation does not match the migration intent")
+    else:
+        names = route_lineage(root, route_raw)
+        if (stage.name in names or sha256(route_raw) != digest
+                or {path.name for path in root.iterdir()} - names - {
+                    "route.json", pending.name, owner.name, stage.name, replacement.name}):
+            raise ManagedError("Retained route does not match the migration intent")
+        verify_predecessor_pair(root, active, migrated=len(names) > 1)
+        identity = migration_link(owner) if os.path.lexists(owner) else None
+        if identity is not None and not re.fullmatch("[0-9]+:[0-9]+", identity):
+            raise ManagedError("Unrecognized staged owner. Preserve it for recovery.")
+        if os.path.lexists(replacement):
+            if identity is None:
+                raise ManagedError("Unexpected replacement route without a staged owner")
+            read_routing_record(replacement)
+        if os.path.lexists(stage):
+            info = require_directory(stage, os.getuid(), private=True)
+            if identity is None:
+                # A crash between mkdir and enrolling the inode can leave
+                # only an empty directory. Never recursively remove it.
+                stage.rmdir()
+            elif identity == f"{info.st_dev}:{info.st_ino}":
+                discard_migration_stage(stage, info)
+            else:
+                raise ManagedError("Unrecognized staged generation. Preserve it for recovery.")
+        if os.path.lexists(replacement):
+            replacement.unlink()
+    finish_migration_intent(root, pending, owner)
+
+
+def migrate_generation(root, raw, release, count, route_raw, old_pair, predecessor, app_id,
+                       compatibility=None, required_webview=None):
+    verify_runtime(INSTALLED, release, 0, installed=True)
+    verify_closed_predecessor(predecessor, count, compatibility)
+    layout = predecessor / "prefix/drive_c/w4am-layout"
+    if os.path.lexists(layout):
+        require_directory(layout, os.getuid(), private=True)
+        if not app_id:
+            raise ManagedError("Open the registered application to migrate its managed profile")
+    elif app_id:
+        raise ManagedError("Managed application layout is missing. Preserve the profile for recovery.")
+    stage = root / f"generation-{uuid.uuid4().hex}"
+    pending, owner, replacement = migration_paths(root, stage.name)
+    if os.path.lexists(stage):
+        raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), stage)
+    pending.symlink_to(f"{sha256(route_raw)}:{stage.name}")
+    try:
+        sync_directory(root)
+        stage.mkdir(mode=0o700)
+        identity = stage.lstat()
+        owner.symlink_to(f"{identity.st_dev}:{identity.st_ino}")
+        sync_directory(root)
+        clone_profile(predecessor, stage, reserve=runtime_copy_reserve(release))
+        copy_runtime(release, stage / "runtime")
+        verify_runtime(stage / "runtime", release, os.getuid())
+        if installed_release()[0] != raw:
+            raise ManagedError("Installed release changed during migration staging")
+        refresh_migration_stage(predecessor, stage, count, app_id, compatibility)
+        if required_webview is not None:
+            env = wine_env(stage, {}, compatibility)
+            try:
+                configure_webview2(stage, env, *required_webview)
+            finally:
+                drain(stage / "runtime", stage / "prefix", env, count)
+        verify_closed_predecessor(predecessor, count, compatibility)
+        verify_profile(stage)
+        verify_runtime(INSTALLED, release, 0, installed=True)
+        if installed_release()[0] != raw or read_routing_record(root / "route.json") != route_raw:
+            raise ManagedError("Release or retained route changed before migration publication")
+        pair = pair_record(stage.name, raw, release)
+        write_bytes(stage / "release.json", raw)
+        write_record(stage / "ready.json", {"format": FORMAT, "pair": pair})
+        write_bytes(stage / "previous-route.json", route_raw)
+        sync_generation(stage)
+        write_record(replacement, {"format": FORMAT, "active": pair, "rollback": old_pair})
+        sync_directory(root)
+        os.replace(replacement, root / "route.json")
+        finish_migration_intent(root, pending, owner)
+    except Exception:
+        try:
+            recover_migration(root, raw, release, count)
+        except (OSError, ValueError) as error:
+            print(f"Deferred managed migration recovery: {error}", file=sys.stderr)
+        raise
+    print(f"Activated migrated pair {stage.name}. The previous generation is retained.", flush=True)
+    return stage
+
+
+def select_generation(root, raw, release, count, app_id, compatibility=None,
+                      required_webview=None):
+    recover_migration(root, raw, release, count)
+    route = root / "route.json"
+    if os.path.lexists(route):
+        route_raw = read_routing_record(route)
+        record = json.loads(route_raw)
+        if isinstance(record, dict):
+            active = record.get("active")
+            if isinstance(active, dict) and active.get("release_sha256") != sha256(raw):
+                predecessor = verify_predecessor(root, route_raw, active)
+                if predecessor is not None:
+                    if required_webview is not None:
+                        try:
+                            verify_webview2_files(predecessor[0], required_webview[0])
+                        except (OSError, ValueError):
+                            raise ManagedError(
+                                "Predecessor profile lacks the required fixed WebView2 runtime; "
+                                "preserve it and perform fresh setup") from None
+                    return migrate_generation(root, raw, release, count, route_raw, active,
+                                              predecessor[0], app_id, compatibility,
+                                              required_webview)
+            if record.get("rollback") is not None:
+                return open_migrated(root, raw, release, route_raw, record)
+    return active_generation(root, raw, release)
+
+
+def profile_request(args):
+    if args[:1] != ["--profile"]:
+        return "wine-w4am-managed", args
+    if (len(args) < 3 or not re.fullmatch(r"[a-z][a-z0-9-]{0,31}", args[1])
+            or args[2] not in ("--app-id", "--setup-loose")):
+        raise ManagedError("--profile requires a profile name and --app-id or --setup-loose")
+    return f"wine-w4am-managed-{args[1]}", args[2:]
+
+
+def app_launch_request(args):
+    if args[:1] != ["--app-id"] or len(args) < 2 or not args[1]:
+        raise ManagedError("--app-id requires exactly one nonempty AUMID")
+    webview = None
+    if len(args) > 2:
+        if args[2:3] != ["--require-webview2-fixed"]:
+            raise ManagedError("Unexpected managed app launch option")
+        fixed = args[3:]
+        if (not 2 <= len(fixed) <= 9
+                or not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}", fixed[0])
+                or len(set(fixed[1:])) != len(fixed[1:])
+                or any(not re.fullmatch(r"[A-Za-z0-9_.!+-]{1,128}", name)
+                       for name in fixed[1:])):
+            raise ManagedError(
+                "--require-webview2-fixed requires DIRECTORY and distinct policy names")
+        webview = fixed[0], tuple(fixed[1:])
+    return args[1], webview
+
+
+def managed_action(args):
+    if args[:1] == ["--app-id"]:
+        app_id, webview = app_launch_request(args)
+        return "app", app_id, webview
+    if args[:1] == ["--setup-loose"]:
+        return "setup", "", loose_setup_request(args[1:])
+    return "program", "", None
+
+
 def service(data, desktop, args):
     count = verify_controller()
-    if not data.is_absolute() or set(desktop) - set(DESKTOP_ENV):
+    if (not data.is_absolute() or set(desktop) - {*DESKTOP_ENV, COMPATIBILITY_ENV}
+            or (COMPATIBILITY_ENV in desktop and desktop[COMPATIBILITY_ENV] != COMPATIBILITY_MAJOR)):
         raise ManagedError("Invalid managed launch request")
     raw, release = installed_release()
+    compatibility = desktop.get(COMPATIBILITY_ENV)
     data = data.resolve()
-    root = data / "wine-w4am-managed"
+    directory, args = profile_request(args)
+    root = data / directory
+    kind, app_id, request = managed_action(args)
+    app_launch = kind == "app"
+    required_webview = request if app_launch else None
+    if app_launch:
+        if os.path.lexists(root):
+            require_directory(root, os.getuid(), private=True)
+        if not os.path.lexists(root / "route.json"):
+            raise ManagedError("No managed profile is ready. Complete app setup before launching.")
     if not os.path.lexists(root) or (not root.is_symlink() and root.is_dir() and
                                      "route.json" not in os.listdir(root)):
         check_legacy(data)
@@ -481,18 +1367,32 @@ def service(data, desktop, args):
         root.mkdir(mode=0o700)
     require_directory(root, os.getuid(), private=True)
     sync_directory(data)
-    generation = active_generation(root, raw, release)
+    setup = request if kind == "setup" else None
+    if setup is not None and os.path.lexists(root / "route.json"):
+        raise ManagedError("Loose setup requires a fresh managed profile")
+    generation = select_generation(root, raw, release, count,
+                                   app_id, compatibility, required_webview)
+    if setup is not None:
+        if generation is not None:
+            raise ManagedError("Loose setup requires a fresh managed profile")
+        prepare(root, raw, release, count, setup=setup, compatibility=compatibility)
+        return
     if generation is None:
-        generation = prepare(root, raw, release, count)
+        if app_launch:
+            raise ManagedError("No managed profile is ready. Complete app setup before launching.")
+        generation = prepare(root, raw, release, count, compatibility=compatibility)
+    if required_webview is not None:
+        verify_webview2(generation, count, required_webview, compatibility)
     env = wine_env(generation, desktop)
     try:
-        run_wine(generation, env, args)
+        run_wine(generation, env, ["w4amactivate.exe", app_id] if app_launch else args)
     finally:
         drain(generation / "runtime", generation / "prefix", env, count)
 
 
 def desktop_environment():
-    desktop = {key: os.environ[key] for key in DESKTOP_ENV if key in os.environ}
+    desktop = {key: os.environ[key] for key in (*DESKTOP_ENV, COMPATIBILITY_ENV)
+               if key in os.environ}
     if desktop.get("DISPLAY"):
         # Xau looks in the caller's HOME by default. Wine itself uses a
         # generation-private HOME and a different working directory.
@@ -505,6 +1405,7 @@ def desktop_environment():
 
 
 def launch(args):
+    _, action = profile_request(args)
     data = Path(os.environ.get("XDG_DATA_HOME", ""))
     if not data.is_absolute():
         data = Path(os.environ["HOME"]) / ".local/share"
@@ -522,10 +1423,14 @@ def launch(args):
                "--property=TasksAccounting=yes", "--property=Restart=no",
                "--property=Delegate=no", "--property=UMask=0077",
                "--property=StandardInput=null",
-               "--property=StandardOutput=journal", "--property=StandardError=journal",
+               "--property=StandardOutput=journal", "--property=StandardError=journal"]
+    if action[:1] == ["--setup-loose"]:
+        # WinRT status/cancellation and Wine shutdown can block in another process.
+        command.extend(("--property=RuntimeMaxSec=300s", "--property=TimeoutStopSec=10s"))
+    command.extend([
                "--property=UnsetEnvironment=LD_PRELOAD LD_AUDIT LD_LIBRARY_PATH",
                "--", str(Path(__file__).resolve()), "--service", str(data),
-               encode(desktop).decode(), *(args or ["winecfg.exe"])]
+               encode(desktop).decode(), *(args or ["winecfg.exe"])])
     result = subprocess.run(command, env=manager_env)
     if result.returncode:
         print(f"Managed launch could not complete. If a session is already open, close it normally. "
@@ -542,14 +1447,18 @@ def main():
             return 0
         if args == ["--help"]:
             print(__doc__ + "\nUsage: wine-w4am-managed [WINDOWS_PROGRAM [ARG ...]]"
-                  "\n       wine-w4am-managed --app-id AUMID")
+                  "\n       wine-w4am-managed [--profile NAME] --app-id AUMID"
+                  " [--require-webview2-fixed DIRECTORY POLICY_NAME [POLICY_NAME ...]]"
+                  "\n       wine-w4am-managed [--profile NAME] --setup-loose LAYOUT MANIFEST [MANIFEST ...]"
+                  " [--webview2-fixed DIRECTORY POLICY_NAME [POLICY_NAME ...]]")
             return 0
-        if args[:1] == ["--app-id"]:
-            if len(args) != 2 or not args[1]:
-                raise ManagedError("--app-id requires exactly one nonempty AUMID")
-            args = ["w4amactivate.exe", args[1]]
+        _, action = profile_request(args)
+        if action[:1] == ["--app-id"]:
+            app_launch_request(action)
+        if action[:1] == ["--setup-loose"]:
+            loose_setup_request(action[1:])
         return launch(args)
-    except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.CalledProcessError) as error:
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError) as error:
         print(f"Managed Wine: {error}", file=sys.stderr)
         return 1
 

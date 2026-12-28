@@ -159,8 +159,6 @@ CLIENT_UNSUPPORTED( client, PostAsync, IHttpClient,
                     IUriRuntimeClass *uri, http_content *content, response_operation **value )
 CLIENT_UNSUPPORTED( client, PutAsync, IHttpClient,
                     IUriRuntimeClass *uri, http_content *content, response_operation **value )
-CLIENT_UNSUPPORTED( client, SendRequestAsync, IHttpClient,
-                    IHttpRequestMessage *request, response_operation **value )
 CLIENT_UNSUPPORTED( client, SendRequestWithOptionAsync, IHttpClient,
                     IHttpRequestMessage *request, HttpCompletionOption option, response_operation **value )
 CLIENT_UNSUPPORTED( client, get_DefaultRequestHeaders, IHttpClient,
@@ -182,15 +180,47 @@ CLIENT_UNSUPPORTED( client2, TryPostAsync, IHttpClient2,
                     IUriRuntimeClass *uri, http_content *content, request_result_operation **value )
 CLIENT_UNSUPPORTED( client2, TryPutAsync, IHttpClient2,
                     IUriRuntimeClass *uri, http_content *content, request_result_operation **value )
-CLIENT_UNSUPPORTED( client2, TrySendRequestAsync, IHttpClient2,
-                    IHttpRequestMessage *request, request_result_operation **value )
-CLIENT_UNSUPPORTED( client2, TrySendRequestAsync2, IHttpClient2,
-                    IHttpRequestMessage *request, HttpCompletionOption option, request_result_operation **value )
 
 CLIENT_UNSUPPORTED( client3, get_DefaultPrivacyAnnotation, IHttpClient3,
                     HSTRING *value )
 
 #undef CLIENT_UNSUPPORTED
+
+static HRESULT WINAPI client_SendRequestAsync( IHttpClient *iface, IHttpRequestMessage *request, response_operation **out )
+{
+    struct http_client *impl = impl_from_IHttpClient( iface );
+
+    if (!out) return E_POINTER;
+    *out = NULL;
+    if (!request) return E_INVALIDARG;
+    if (InterlockedCompareExchange( &impl->closed, 0, 0 )) return RO_E_CLOSED;
+    return IHttpFilter_SendRequestAsync( impl->filter, request, out );
+}
+
+static HRESULT WINAPI client2_TrySendRequestAsync( IHttpClient2 *iface, IHttpRequestMessage *request,
+        request_result_operation **value )
+{
+    struct http_client *impl = impl_from_IHttpClient2( iface );
+
+    if (!value) return E_POINTER;
+    *value = NULL;
+    if (!request) return E_INVALIDARG;
+    if (InterlockedCompareExchange( &impl->closed, 0, 0 )) return RO_E_CLOSED;
+    return http_try_send( impl->filter, request, value );
+}
+
+static HRESULT WINAPI client2_TrySendRequestAsync2( IHttpClient2 *iface, IHttpRequestMessage *request,
+        HttpCompletionOption option, request_result_operation **value )
+{
+    if (option == HttpCompletionOption_ResponseContentRead)
+        return client2_TrySendRequestAsync( iface, request, value );
+
+    if (!value) return E_POINTER;
+    *value = NULL;
+    if (option != HttpCompletionOption_ResponseHeadersRead) return E_INVALIDARG;
+    FIXME( "ResponseHeadersRead is not supported.\n" );
+    return E_NOTIMPL;
+}
 
 static HRESULT WINAPI client3_put_DefaultPrivacyAnnotation( IHttpClient3 *iface, HSTRING value )
 {

@@ -81,6 +81,7 @@
 #define TAG_FXLC VKD3D_MAKE_TAG('F', 'X', 'L', 'C')
 #define TAG_ISG1 VKD3D_MAKE_TAG('I', 'S', 'G', '1')
 #define TAG_ISGN VKD3D_MAKE_TAG('I', 'S', 'G', 'N')
+#define TAG_LFS0 VKD3D_MAKE_TAG('L', 'F', 'S', '0')
 #define TAG_OSG1 VKD3D_MAKE_TAG('O', 'S', 'G', '1')
 #define TAG_OSG5 VKD3D_MAKE_TAG('O', 'S', 'G', '5')
 #define TAG_OSGN VKD3D_MAKE_TAG('O', 'S', 'G', 'N')

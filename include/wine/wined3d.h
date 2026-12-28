@@ -2785,6 +2785,11 @@ ULONG __cdecl wined3d_rasterizer_state_incref(struct wined3d_rasterizer_state *s
 
 void __cdecl wined3d_resource_get_desc(const struct wined3d_resource *resource,
         struct wined3d_resource_desc *desc);
+struct wine_shared_texture_desc;
+HRESULT __cdecl wined3d_shared_texture_get_desc(HANDLE handle, struct wine_shared_texture_desc *desc);
+HRESULT __cdecl wined3d_resource_get_shared_resource(struct wined3d_resource *resource,
+        const struct wine_shared_texture_desc *desc, unsigned int *local);
+HRESULT __cdecl wined3d_resource_open_shared(struct wined3d_resource *resource, HANDLE handle);
 void * __cdecl wined3d_resource_get_parent(const struct wined3d_resource *resource);
 unsigned int __cdecl wined3d_resource_get_priority(const struct wined3d_resource *resource);
 unsigned int __cdecl wined3d_resource_get_sub_resource_count(struct wined3d_resource *resource);

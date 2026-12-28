@@ -93,9 +93,12 @@ static void test_ActivationFactories(void)
     hr = RoInitialize(RO_INIT_MULTITHREADED);
     ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
 
+    factory = (void *)0xdeadbeef;
     hr = RoGetActivationFactory(str2, &IID_IActivationFactory, (void **)&factory);
     ok(hr == REGDB_E_CLASSNOTREG, "Unexpected hr %#lx.\n", hr);
 
+    ok(!factory, "Got factory %p.\n", factory);
+    factory = NULL;
     hr = RoGetActivationFactory(str, &IID_IActivationFactory, (void **)&factory);
     todo_wine ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
     if(factory)
@@ -308,6 +311,10 @@ static void test_implicit_mta(void)
     WaitForSingleObject(mta_init_thread_init_done_event, INFINITE);
     check_thread_apartment(S_OK);
 
+    hr = RoGetActivationFactory(str, &IID_IActivationFactory, (void **)&factory);
+    ok(hr == REGDB_E_CLASSNOTREG, "got %#lx.\n", hr);
+    /* Repeat without an explicit caller apartment. Both calls share one
+     * implicit reference, which the later STA uninitialization releases. */
     hr = RoGetActivationFactory(str, &IID_IActivationFactory, (void **)&factory);
     ok(hr == REGDB_E_CLASSNOTREG, "got %#lx.\n", hr);
     check_thread_apartment(S_OK);

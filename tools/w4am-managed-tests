@@ -1,0 +1,419 @@
+#!/usr/bin/env python3
+"""Focused regression checks for managed profile route lineage and recovery."""
+# SPDX-License-Identifier: LGPL-2.1-or-later
+
+import json
+import runpy
+import shutil
+from pathlib import Path
+import tempfile
+import unittest
+from unittest import mock
+
+
+managed = runpy.run_path(str(Path(__file__).with_name("w4am-managed")),
+                         run_name="metadata_only")
+ManagedError = managed["ManagedError"]
+encode = managed["encode"]
+sha256 = managed["sha256"]
+
+
+class ManagedCompatibilityEnvironment(unittest.TestCase):
+    def test_compatibility_profile_is_opt_in(self):
+        environment = managed["desktop_environment"]
+        with mock.patch.dict(environment.__globals__["os"].environ, {}, clear=True):
+            self.assertEqual(environment(), {})
+        with mock.patch.dict(environment.__globals__["os"].environ, {
+                managed["COMPATIBILITY_ENV"]: "12"}, clear=True):
+            self.assertEqual(environment(), {managed["COMPATIBILITY_ENV"]: "12"})
+
+    def test_compatibility_profile_enters_every_wine_environment_explicitly(self):
+        environment = managed["wine_env"](managed["Path"]("/private/generation"), {}, "12")
+        self.assertEqual(environment[managed["COMPATIBILITY_ENV"]], "12")
+        self.assertNotIn(managed["COMPATIBILITY_ENV"],
+                         managed["wine_env"](managed["Path"]("/private/generation"), {}))
+
+    def test_service_rejects_an_invalid_compatibility_profile_before_state_access(self):
+        with mock.patch.dict(managed["service"].__globals__, {
+                "verify_controller": mock.Mock(return_value=None)}):
+            with self.assertRaisesRegex(ManagedError, "Invalid managed launch request"):
+                managed["service"](managed["Path"]("/private/data"),
+                                   {managed["COMPATIBILITY_ENV"]: "11"}, [])
+
+
+class ManagedLooseSetupBoundary(unittest.TestCase):
+    def test_webview2_policy_contract_is_explicit_and_bounded(self):
+        setup = managed["loose_setup_request"]([
+            "/private/layout", "framework/AppxManifest.xml", "app/AppxManifest.xml",
+            "--webview2-fixed", "webview2",
+            "Example.Package_family!App", "Example.exe",
+        ])
+        self.assertEqual(
+            setup,
+            (Path("/private/layout"),
+             ("framework/AppxManifest.xml", "app/AppxManifest.xml"),
+             ("webview2", ("Example.Package_family!App", "Example.exe"))),
+        )
+
+    def test_webview2_policy_contract_rejects_paths_and_duplicate_names(self):
+        cases = (
+            ["/private/layout", "app/AppxManifest.xml", "--webview2-fixed",
+             "nested/webview2", "Example.exe"],
+            ["/private/layout", "app/AppxManifest.xml", "--webview2-fixed",
+             "webview2", "Example.exe", "Example.exe"],
+            ["/private/layout", "app/AppxManifest.xml", "--webview2-fixed",
+             "webview2", r"bad\name"],
+        )
+        for arguments in cases:
+            with self.subTest(arguments=arguments), self.assertRaises(ManagedError):
+                managed["loose_setup_request"](arguments)
+
+    def test_webview2_policy_reopens_each_exact_value(self):
+        calls = []
+
+        def run_wine(generation, environment, arguments, *, readback=False, timeout=None):
+            calls.append((arguments, readback))
+            if readback:
+                value = (rf"C:\w4am-layout\webview2" if "BrowserExecutableFolder" in arguments[2]
+                         else r"C:\w4am-webview-data")
+                return f"    {arguments[-1]}    REG_SZ    {value}\r\n".encode()
+            return None
+
+        with mock.patch.dict(managed["configure_webview2"].__globals__,
+                             {"run_wine": run_wine}):
+            managed["configure_webview2"](
+                Path("/private/generation"), {}, "webview2", ("Example.exe",))
+        self.assertEqual(calls[0][0][:4],
+                         ("reg.exe", "add",
+                          r"HKLM\Software\Policies\Microsoft\Edge\WebView2\BrowserExecutableFolder",
+                          "/v"))
+        self.assertEqual([readback for _, readback in calls],
+                         [False, True, False, True])
+
+    def test_app_launch_can_require_the_same_fixed_runtime_contract(self):
+        self.assertEqual(
+            managed["app_launch_request"]([
+                "--app-id", "Example.Package!App", "--require-webview2-fixed",
+                "webview2", "Example.Package!App", "Example.exe",
+            ]),
+            ("Example.Package!App",
+             ("webview2", ("Example.Package!App", "Example.exe"))),
+        )
+
+    def test_app_launch_rejects_unbounded_runtime_options(self):
+        with self.assertRaises(ManagedError):
+            managed["app_launch_request"]([
+                "--app-id", "Example.Package!App", "--unknown", "value",
+            ])
+
+    def test_managed_actions_preserve_ordinary_windows_programs(self):
+        self.assertEqual(
+            managed["managed_action"](["winecfg.exe", "--fixture"]),
+            ("program", "", None),
+        )
+
+
+def route(active, rollback=None):
+    return encode({"format": 1, "active": active, "rollback": rollback})
+
+
+class ManagedRouteBoundary(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory(prefix="w4am-managed-test-")
+        self.root = Path(self.temporary.name) / "managed"
+        self.root.mkdir(mode=0o700)
+        self.count = self.root.parent / "count"
+        self.count.write_text("1\n")
+        self.globals = managed["previous_route"].__globals__
+        self.allow = managed["PREDECESSOR_RELEASES"].copy()
+        self.legacy = self.globals["LEGACY_ROUTE_SNAPSHOT_OPTIONAL"]
+
+    def tearDown(self):
+        managed["PREDECESSOR_RELEASES"].clear()
+        managed["PREDECESSOR_RELEASES"].update(self.allow)
+        self.globals["LEGACY_ROUTE_SNAPSHOT_OPTIONAL"] = self.legacy
+        self.temporary.cleanup()
+
+    def generation(self, number, *, previous=None, legacy_snapshot=False):
+        name = f"generation-{number:032x}"
+        home = self.root / name
+        (home / "runtime").mkdir(parents=True, mode=0o700)
+        home.chmod(0o700)
+        (home / "runtime" / "file").write_text(f"synthetic runtime {number}\n")
+        (home / "home").mkdir(mode=0o700)
+        prefix = home / "prefix"
+        prefix.mkdir(mode=0o700)
+        (prefix / "drive_c" / "users").mkdir(parents=True)
+        (prefix / "dosdevices").mkdir()
+        (prefix / "dosdevices" / "c:").symlink_to("../drive_c")
+        for hive in ("system.reg", "user.reg", "userdef.reg"):
+            (prefix / hive).write_bytes(b"WINE REGISTRY Version 2\n")
+        release = managed["release_record"](
+            f"synthetic-{number}", f"{number:040x}", managed["inventory"](home / "runtime"))
+        raw = encode(release)
+        pair = managed["pair_record"](name, raw, release)
+        (home / "release.json").write_bytes(raw)
+        (home / "ready.json").write_bytes(encode({"format": 1, "pair": pair}))
+        if previous is not None:
+            (home / "previous-route.json").write_bytes(previous)
+        managed["PREDECESSOR_RELEASES"][pair["release_sha256"]] = (
+            release["version"], release["revision"])
+        if legacy_snapshot:
+            self.globals["LEGACY_ROUTE_SNAPSHOT_OPTIONAL"] |= {pair["release_sha256"]}
+        return home, pair, raw, release
+
+    def markers(self, stage, retained, *, wrong_owner=False):
+        pending, owner, replacement = managed["migration_paths"](self.root, stage.name)
+        pending.symlink_to(f"{sha256(retained)}:{stage.name}")
+        info = stage.lstat()
+        owner.symlink_to(f"{info.st_dev}:{info.st_ino + int(wrong_owner)}")
+        return pending, owner, replacement
+
+    def assert_rejected(self, action):
+        with self.assertRaises(ManagedError):
+            action()
+
+    def test_integrated_preview_receipt_is_exactly_admitted(self):
+        self.assertEqual(
+            managed["PREDECESSOR_RELEASES"][
+                "e1b592afbfb6e9f40ad1c61db769701a4a789476c2133af55eef79c9bbedab43"],
+            ("11.22.r1796908755.gb29118b0f98b-1",
+             "b29118b0f98b7a9c0779626cfd1014bde0f70392"))
+
+    def test_fontfallback_preview_is_admitted_without_legacy_waiver(self):
+        digest = "3c4c7797e899c807a595ca6f16f774f30b8ac2149f2a08009a5dbae01cd28f94"
+        self.assertEqual(
+            managed["PREDECESSOR_RELEASES"][digest],
+            ("11.22.r1796956561.g79b0b34f9c90-1",
+             "79b0b34f9c905c3bd2a4d82f5754612f552dbc7a"))
+        self.assertNotIn(digest, self.globals["LEGACY_ROUTE_SNAPSHOT_OPTIONAL"])
+
+    def test_fixed_runtime_preview_requires_route_snapshot_after_migration(self):
+        digest = "139998fb56bc8c2dfd5eaaac58387e5af034fcdd497fd1ceee3cbdb7e8b5984a"
+        self.assertEqual(
+            managed["PREDECESSOR_RELEASES"][digest],
+            ("11.22.r1797018534.g9b97913f9128-1",
+             "9b97913f91282f7429b9ae7b96188e3c422ff71a"))
+        _, original, _, _ = self.generation(1)
+        current, active, _, _ = self.generation(2)
+        active["release_sha256"] = digest
+        self.assert_rejected(lambda: managed["route_lineage"](self.root, route(active, original)))
+        (current / "previous-route.json").write_bytes(route(original))
+        self.assertEqual(managed["route_lineage"](self.root, route(active, original)),
+                         {original["generation"], active["generation"]})
+
+    def test_future_admission_does_not_imply_legacy_snapshot_waiver(self):
+        _, predecessor, _, _ = self.generation(1)
+        admitted, current, _, _ = self.generation(2)
+        current_route = route(current, predecessor)
+        self.assertNotIn(current["release_sha256"],
+                         self.globals["LEGACY_ROUTE_SNAPSHOT_OPTIONAL"])
+        self.assert_rejected(lambda: managed["route_lineage"](
+            self.root, current_route))
+        (admitted / "previous-route.json").write_bytes(route(predecessor))
+        self.assertEqual(managed["route_lineage"](self.root, current_route),
+                         {admitted.name, predecessor["generation"]})
+
+    def test_successive_route_reopens_and_selects_next_predecessor(self):
+        original, first_pair, _, _ = self.generation(1)
+        first, second_pair, _, _ = self.generation(2, legacy_snapshot=True)
+        route_ab = route(second_pair, first_pair)
+        (self.root / "route.json").write_bytes(route_ab)
+        self.assertEqual(managed["verify_predecessor"](
+            self.root, route_ab, second_pair)[0], first)
+
+        second, third_pair, raw_third, release_third = self.generation(3, previous=route_ab)
+        route_bc = route(third_pair, second_pair)
+        (self.root / "route.json").write_bytes(route_bc)
+        self.assertEqual(managed["verify_predecessor"](
+            self.root, route_bc, third_pair)[0], second)
+
+        requested = []
+
+        def record_migration(root, raw, release, count, before, pair, predecessor, app_id,
+                             compatibility=None, required_webview=None):
+            requested.append((root, raw, release, count, before, pair, predecessor, app_id,
+                              compatibility, required_webview))
+            return predecessor
+
+        select = managed["select_generation"]
+        with mock.patch.dict(select.__globals__, {"migrate_generation": record_migration}):
+            self.assertEqual(select(self.root, raw_third, release_third,
+                                    self.count, "fixture!App"), second)
+            self.assertFalse(requested)
+            newer = managed["release_record"]("synthetic-4", "4" * 40, {})
+            raw_newer = encode(newer)
+            self.assertEqual(select(self.root, raw_newer, newer,
+                                    self.count, "fixture!App", "12"), second)
+        self.assertEqual(requested, [(self.root, raw_newer, newer, self.count,
+                                      route_bc, third_pair, second, "fixture!App", "12", None)])
+        self.assertTrue(original.is_dir() and first.is_dir() and second.is_dir())
+
+    def test_interrupted_second_update_removes_only_enrolled_stage(self):
+        original, first_pair, _, _ = self.generation(1)
+        first, second_pair, raw_second, release_second = self.generation(
+            2, legacy_snapshot=True)
+        retained = route(second_pair, first_pair)
+        (self.root / "route.json").write_bytes(retained)
+        stage = self.root / "generation-00000000000000000000000000000003"
+        stage.mkdir(mode=0o700)
+        (stage / "partial").write_bytes(b"fixture")
+        pending, owner, replacement = self.markers(stage, retained, wrong_owner=True)
+        replacement.write_bytes(retained)
+
+        self.assert_rejected(lambda: managed["recover_migration"](
+            self.root, raw_second, release_second, self.count))
+        self.assertTrue(stage.is_dir() and pending.is_symlink())
+        owner.unlink()
+        info = stage.lstat()
+        owner.symlink_to(f"{info.st_dev}:{info.st_ino}")
+        managed["recover_migration"](self.root, raw_second, release_second, self.count)
+
+        self.assertFalse(any(path.exists() or path.is_symlink()
+                             for path in (stage, pending, owner, replacement)))
+        self.assertEqual((self.root / "route.json").read_bytes(), retained)
+        self.assertTrue(original.is_dir() and first.is_dir())
+
+    def test_published_second_update_recovers_before_or_after_package_change(self):
+        original, first_pair, _, _ = self.generation(1)
+        first, second_pair, _, _ = self.generation(2, legacy_snapshot=True)
+        former = route(second_pair, first_pair)
+        second, third_pair, raw_third, release_third = self.generation(3, previous=former)
+        published = route(third_pair, second_pair)
+        (self.root / "route.json").write_bytes(published)
+
+        pending, owner, _ = self.markers(second, former)
+        managed["recover_migration"](self.root, raw_third, release_third, self.count)
+        self.assertFalse(pending.is_symlink() or owner.is_symlink())
+        self.assertEqual(managed["verify_predecessor"](
+            self.root, published, third_pair)[0], second)
+
+        pending, owner, _ = self.markers(second, former)
+        newer = managed["release_record"]("synthetic-4", "4" * 40, {})
+        managed["recover_migration"](self.root, encode(newer), newer, self.count)
+        self.assertFalse(pending.is_symlink() or owner.is_symlink())
+        self.assertEqual((self.root / "route.json").read_bytes(), published)
+        self.assertTrue(original.is_dir() and first.is_dir() and second.is_dir())
+
+    def test_wrong_cyclic_and_incomplete_lineage_is_rejected(self):
+        original, first_pair, _, _ = self.generation(1)
+        first, second_pair, _, _ = self.generation(2, legacy_snapshot=True)
+        former = route(second_pair, first_pair)
+        second, third_pair, _, _ = self.generation(3, previous=former)
+        published = route(third_pair, second_pair)
+        (self.root / "route.json").write_bytes(published)
+
+        (second / "previous-route.json").write_bytes(route(first_pair, second_pair))
+        self.assert_rejected(lambda: managed["verify_predecessor"](
+            self.root, published, third_pair))
+        (second / "previous-route.json").write_bytes(route(second_pair, third_pair))
+        self.assert_rejected(lambda: managed["verify_predecessor"](
+            self.root, published, third_pair))
+        (second / "previous-route.json").unlink()
+        shutil.rmtree(original)
+        self.assert_rejected(lambda: managed["verify_predecessor"](
+            self.root, published, third_pair))
+        self.assertTrue(first.is_dir() and second.is_dir())
+
+    def test_profile_copy_preserves_fontconfig_cache_aliases(self):
+        predecessor, _, _, _ = self.generation(1)
+        stage = self.root / "stage"
+        stage.mkdir(mode=0o700)
+        cache = Path("home/.cache/fontconfig")
+        (predecessor / cache).mkdir(parents=True)
+        stem = "a" * 32 + "-le64.cache-"
+        (predecessor / cache / (stem + "12")).write_bytes(b"cache")
+        alias = cache / (stem + "9")
+        (predecessor / alias).symlink_to(stem + "12")
+
+        managed["clone_profile"](predecessor, stage)
+        self.assertEqual((stage / alias).readlink(), Path(stem + "12"))
+        (stage / alias).write_bytes(b"updated")
+        self.assertEqual((predecessor / alias).read_bytes(), b"cache")
+
+    def test_profile_copy_rejects_unrelated_cache_links(self):
+        predecessor, _, _, _ = self.generation(1)
+        stage = self.root / "stage"
+        stage.mkdir(mode=0o700)
+        cache = predecessor / "home/.cache/fontconfig"
+        cache.mkdir(parents=True)
+        stem = "a" * 32 + "-le64.cache-"
+        other = "b" * 32 + "-le64.cache-12"
+        (cache / other).touch()
+        (cache / (stem + "12")).touch()
+        (cache / (stem + "11")).symlink_to(stem + "12")
+        (cache / (stem + "10")).mkdir()
+        alias = cache / (stem + "9")
+        for target in (other, stem + "13", stem + "11", stem + "10",
+                       "../fontconfig/" + stem + "12", str(cache / (stem + "12"))):
+            with self.subTest(target=target):
+                alias.symlink_to(target)
+                self.assert_rejected(lambda: managed["clone_profile"](predecessor, stage))
+                alias.unlink()
+                self.assertFalse(any(stage.iterdir()))
+
+    def test_profile_copy_rejects_insufficient_space_before_copying(self):
+        predecessor, _, _, _ = self.generation(1)
+        stage = self.root / "generation-00000000000000000000000000000002"
+        stage.mkdir(mode=0o700)
+        copy = mock.Mock()
+        with (mock.patch.object(managed["shutil"], "disk_usage",
+                                return_value=mock.Mock(free=0)),
+              mock.patch.object(managed["subprocess"], "run", copy)):
+            self.assert_rejected(lambda: managed["clone_profile"](
+                predecessor, stage, reserve=128 * 1024**2))
+        copy.assert_not_called()
+        self.assertFalse(any(stage.iterdir()))
+
+    def test_migration_producer_saves_each_predecessor_route(self):
+        original, original_pair, _, _ = self.generation(1)
+        first_release = managed["release_record"](
+            "producer-2", "2" * 40,
+            {"runtime.bin": ["file", 0o644, 4096, "0" * 64]})
+        first_raw = encode(first_release)
+        installed = {"raw": first_raw, "release": first_release}
+
+        reservations = []
+
+        def clone_profile(_predecessor, stage, *, reserve):
+            reservations.append(reserve)
+            (stage / "home").mkdir(mode=0o700)
+            (stage / "prefix").mkdir(mode=0o700)
+
+        def copy_runtime(_release, target):
+            target.mkdir(mode=0o700)
+
+        replacements = {
+            "clone_profile": clone_profile,
+            "copy_runtime": copy_runtime,
+            "installed_release": lambda: (installed["raw"], installed["release"]),
+            "refresh_migration_stage": lambda *_args: None,
+            "verify_closed_predecessor": lambda *_args: None,
+            "verify_profile": lambda *_args: None,
+            "verify_runtime": lambda *_args, **_kwargs: None,
+        }
+        migrate = managed["migrate_generation"]
+        original_route = route(original_pair)
+        (self.root / "route.json").write_bytes(original_route)
+        with mock.patch.dict(migrate.__globals__, replacements):
+            first = migrate(self.root, first_raw, first_release, self.count,
+                            original_route, original_pair, original, "")
+        first_route = (self.root / "route.json").read_bytes()
+        self.assertEqual((first / "previous-route.json").read_bytes(), original_route)
+
+        first_pair = json.loads(first_route)["active"]
+        second_release = managed["release_record"](
+            "producer-3", "3" * 40,
+            {"runtime.bin": ["file", 0o644, 8192, "1" * 64]})
+        second_raw = encode(second_release)
+        installed.update(raw=second_raw, release=second_release)
+        with mock.patch.dict(migrate.__globals__, replacements):
+            second = migrate(self.root, second_raw, second_release, self.count,
+                             first_route, first_pair, first, "")
+        self.assertEqual((second / "previous-route.json").read_bytes(), first_route)
+        self.assertEqual(reservations, [128 * 1024**2 + 4096,
+                                        128 * 1024**2 + 8192])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

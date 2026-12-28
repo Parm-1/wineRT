@@ -139,6 +139,7 @@ enum vkd3d_shader_structure_type
      * \since 2.0
      */
     VKD3D_SHADER_STRUCTURE_TYPE_SCAN_DENORMAL_MODE_INFO,
+    VKD3D_SHADER_STRUCTURE_TYPE_DXBC_LINK_INFO,
 
     VKD3D_FORCE_32_BIT_ENUM(VKD3D_SHADER_STRUCTURE_TYPE),
 };
@@ -2769,6 +2770,59 @@ struct vkd3d_shader_dxbc_desc
     struct vkd3d_shader_dxbc_section_desc *sections;
 };
 
+/* Wine-private D3D11 function-linking input. */
+enum vkd3d_shader_dxbc_link_stage
+{
+    VKD3D_SHADER_DXBC_LINK_STAGE_PIXEL,
+};
+
+enum vkd3d_shader_dxbc_link_register_type
+{
+    VKD3D_SHADER_DXBC_LINK_REGISTER_INPUT,
+    VKD3D_SHADER_DXBC_LINK_REGISTER_OUTPUT,
+    VKD3D_SHADER_DXBC_LINK_REGISTER_TEMP,
+};
+
+struct vkd3d_shader_dxbc_link_function
+{
+    struct vkd3d_shader_code source;
+    const unsigned int *input_register_map;
+    const enum vkd3d_shader_dxbc_link_register_type *input_register_types;
+    unsigned int input_register_map_count;
+    const unsigned int *output_register_map;
+    const enum vkd3d_shader_dxbc_link_register_type *output_register_types;
+    unsigned int output_register_map_count;
+};
+
+struct vkd3d_shader_dxbc_link_output_copy
+{
+    unsigned int temporary_register;
+    unsigned int output_register;
+    unsigned int write_mask;
+};
+
+struct vkd3d_shader_dxbc_link_info
+{
+    enum vkd3d_shader_structure_type type;
+    const void *next;
+    enum vkd3d_shader_dxbc_link_stage stage;
+    unsigned int major_version;
+    unsigned int minor_version;
+    struct vkd3d_shader_signature input_signature;
+    const unsigned int *input_interpolation_modes;
+    struct vkd3d_shader_signature output_signature;
+    const unsigned int *input_register_map;
+    unsigned int input_register_map_count;
+    const unsigned int *output_register_map;
+    unsigned int output_register_map_count;
+    const struct vkd3d_shader_dxbc_link_function *functions;
+    unsigned int function_count;
+    const struct vkd3d_shader_dxbc_link_output_copy *output_copies;
+    unsigned int output_copy_count;
+};
+
+#define VKD3D_SHADER_DXBC_LINK_UNUSED_REGISTER (~0u)
+
 /**
  * A mask selecting one component from a vkd3d-shader swizzle. The component has
  * type \ref vkd3d_shader_swizzle_component.
@@ -3508,6 +3562,9 @@ VKD3D_SHADER_API int vkd3d_shader_parse_dxbc(const struct vkd3d_shader_code *dxb
  */
 VKD3D_SHADER_API int vkd3d_shader_serialize_dxbc(size_t section_count,
         const struct vkd3d_shader_dxbc_section_desc *sections, struct vkd3d_shader_code *dxbc, char **messages);
+
+VKD3D_SHADER_API int vkd3d_shader_link_d3d11(const struct vkd3d_shader_dxbc_link_info *link_info,
+        struct vkd3d_shader_code *out, char **messages);
 
 /**
  * Free members of struct vkd3d_shader_scan_signature_info allocated by

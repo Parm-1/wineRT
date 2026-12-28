@@ -734,6 +734,17 @@ end:
     return hconnect;
 }
 
+static void request_handle_closing( struct object_header *hdr )
+{
+    struct request *request = (struct request *)hdr;
+
+    AcquireSRWLockExclusive( &request->netconn_lock );
+    InterlockedExchange( &request->closing, TRUE );
+    if (request->netconn && !request->connection_upgraded)
+        netconn_cancel_io( request->netconn );
+    ReleaseSRWLockExclusive( &request->netconn_lock );
+}
+
 static void request_destroy( struct object_header *hdr )
 {
     struct request *request = (struct request *)hdr;
@@ -1436,7 +1447,7 @@ static BOOL request_set_option( struct object_header *hdr, DWORD option, void *b
 
 static const struct object_vtbl request_vtbl =
 {
-    NULL,
+    request_handle_closing,
     request_destroy,
     request_query_option,
     request_set_option

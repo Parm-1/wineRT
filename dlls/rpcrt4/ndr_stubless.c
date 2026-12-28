@@ -1213,6 +1213,9 @@ static LONG_PTR *stub_do_args(MIDL_STUB_MESSAGE *pStubMsg,
     return retval_ptr;
 }
 
+static const RPC_SYNTAX_IDENTIFIER ndr32_syntax_id =
+    {{0x8a885d04, 0x1ceb, 0x11c9, {0x9f, 0xe8, 0x08, 0x00, 0x2b, 0x10, 0x48, 0x60}}, {2, 0}};
+
 /***********************************************************************
  *            NdrStubCall2 [RPCRT4.@]
  *
@@ -1474,6 +1477,24 @@ LONG WINAPI NdrStubCall2(
     free(args);
 
     return S_OK;
+}
+
+/***********************************************************************
+ *            NdrStubCall3 [RPCRT4.@]
+ */
+LONG WINAPI NdrStubCall3(struct IRpcStubBuffer *pThis, struct IRpcChannelBuffer *pChannel,
+                         PRPC_MESSAGE pRpcMsg, DWORD *pdwStubPhase)
+{
+    if (!pRpcMsg->TransferSyntax ||
+        !memcmp(pRpcMsg->TransferSyntax, &ndr32_syntax_id, sizeof(ndr32_syntax_id)))
+        return NdrStubCall2(pThis, pChannel, pRpcMsg, pdwStubPhase);
+
+    FIXME("Server transfer syntax %s version %u.%u is not supported.\n",
+          debugstr_guid(&pRpcMsg->TransferSyntax->SyntaxGUID),
+          pRpcMsg->TransferSyntax->SyntaxVersion.MajorVersion,
+          pRpcMsg->TransferSyntax->SyntaxVersion.MinorVersion);
+    RpcRaiseException(RPC_X_WRONG_STUB_VERSION);
+    return 0;
 }
 
 /***********************************************************************
@@ -2168,9 +2189,6 @@ RPC_STATUS NdrpCompleteAsyncServerCall(RPC_ASYNC_STATE *pAsync, void *Reply)
 
 #ifdef _WIN64
 
-static const RPC_SYNTAX_IDENTIFIER ndr_syntax_id =
-    {{0x8a885d04, 0x1ceb, 0x11c9, {0x9f, 0xe8, 0x08, 0x00, 0x2b, 0x10, 0x48, 0x60}}, {2, 0}};
-
 LONG_PTR CDECL ndr64_client_call( MIDL_STUBLESS_PROXY_INFO *info,
         ULONG proc, void *retval, void **stack_top )
 {
@@ -2185,7 +2203,7 @@ LONG_PTR CDECL ndr64_client_call( MIDL_STUBLESS_PROXY_INFO *info,
 
         TRACE("Found syntax %s, version %u.%u.\n", debugstr_guid(&id->SyntaxGUID),
                 id->SyntaxVersion.MajorVersion, id->SyntaxVersion.MinorVersion);
-        if (!memcmp(id, &ndr_syntax_id, sizeof(RPC_SYNTAX_IDENTIFIER)))
+        if (!memcmp(id, &ndr32_syntax_id, sizeof(ndr32_syntax_id)))
         {
             if (retval)
                 FIXME("Complex return types are not supported.\n");
@@ -2254,7 +2272,7 @@ LONG_PTR CDECL ndr64_async_client_call( MIDL_STUBLESS_PROXY_INFO *info,
 
         TRACE("Found syntax %s, version %u.%u.\n", debugstr_guid(&id->SyntaxGUID),
                 id->SyntaxVersion.MajorVersion, id->SyntaxVersion.MinorVersion);
-        if (!memcmp(id, &ndr_syntax_id, sizeof(RPC_SYNTAX_IDENTIFIER)))
+        if (!memcmp(id, &ndr32_syntax_id, sizeof(ndr32_syntax_id)))
         {
             if (retval)
                 FIXME("Complex return types are not supported.\n");

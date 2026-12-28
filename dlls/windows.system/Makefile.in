@@ -1,0 +1,6 @@
+MODULE = windows.system.dll
+IMPORTS = combase shell32 uuid
+
+SOURCES = \
+	classes.idl \
+	launcher.c

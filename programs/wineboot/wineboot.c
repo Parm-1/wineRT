@@ -71,6 +71,7 @@
 #include <wine/list.h>
 #include <wine/asm.h>
 #include <wine/debug.h>
+#include <wine/appx_recovery.h>
 
 #include <shlobj.h>
 #include <shobjidl.h>
@@ -1827,6 +1828,137 @@ static void usage( int status )
     exit( status );
 }
 
+static BOOL managed_refresh_catalog_settled(void)
+{
+    unsigned int state;
+    NTSTATUS status;
+    BOOL valid;
+    HKEY user;
+    LONG error;
+
+    if ((error = wine_appx_open_user( KEY_QUERY_VALUE | KEY_CREATE_SUB_KEY, &user )))
+    {
+        WINE_ERR( "Managed refresh could not open the effective user hive, error %ld\n", error );
+        return FALSE;
+    }
+
+    /* A pending plan refers to the original filesystem objects. Do not
+     * request recovery or copy its path and topology into the launcher. */
+    SERVER_START_REQ( describe_appx_file_transaction )
+    {
+        req->user = wine_server_obj_handle( user );
+        status = wine_server_call( req );
+        state = reply->state;
+        valid = reply->cookie == APPX_REGISTRY_REPLY_COOKIE &&
+                !wine_server_reply_size( reply ) && !reply->tree_count && !reply->count &&
+                !reply->has_outside && !reply->root_access && !reply->path_size;
+    }
+    SERVER_END_REQ;
+    RegCloseKey( user );
+
+    if (status || state || !valid)
+    {
+        WINE_ERR( "Managed refresh requires a settled AppX catalog, status %08lx state %u\n", status, state );
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static int managed_refresh_preflight(void)
+{
+    static const WCHAR session[] = L"System\\CurrentControlSet\\Control\\Session Manager";
+    static const WCHAR pending[] = L"PendingFileRenameOperations";
+    WCHAR path[MAX_PATH];
+    HKEY key;
+    LONG status;
+    UINT len;
+
+    status = RegOpenKeyExW( HKEY_LOCAL_MACHINE, session, 0, KEY_QUERY_VALUE | KEY_WOW64_64KEY, &key );
+    if (status)
+    {
+        WINE_ERR( "Managed refresh could not open Session Manager, error %ld\n", status );
+        return 1;
+    }
+    status = RegQueryValueExW( key, pending, NULL, NULL, NULL, NULL );
+    RegCloseKey( key );
+    if (status != ERROR_FILE_NOT_FOUND)
+    {
+        WINE_ERR( "Managed refresh requires no inherited pending renames, query result %ld\n", status );
+        return 1;
+    }
+
+    /* The private profile API can read legacy rename work from the registry. */
+    status = RegOpenKeyExW( HKEY_LOCAL_MACHINE,
+            L"Software\\Microsoft\\Windows NT\\CurrentVersion\\IniFileMapping\\wininit.ini",
+            0, KEY_READ | KEY_WOW64_64KEY, &key );
+    if (!status) RegCloseKey( key );
+    if (status != ERROR_FILE_NOT_FOUND && status != ERROR_PATH_NOT_FOUND)
+    {
+        WINE_ERR( "Managed refresh requires no wininit.ini registry mapping, open result %ld\n", status );
+        return 1;
+    }
+
+    len = GetWindowsDirectoryW( path, ARRAY_SIZE(path) );
+    if (!len || len > ARRAY_SIZE(path) - ARRAY_SIZE(L"\\wininit.ini")) return 1;
+    memcpy( path + len, L"\\wininit.ini", sizeof(L"\\wininit.ini") );
+    if (GetFileAttributesW( path ) != INVALID_FILE_ATTRIBUTES || GetLastError() != ERROR_FILE_NOT_FOUND)
+    {
+        WINE_ERR( "Managed refresh could not verify that wininit.ini is absent\n" );
+        return 1;
+    }
+    if (!managed_refresh_catalog_settled()) return 1;
+    WINE_MESSAGE( "Managed refresh preflight passed\n" );
+    return 0;
+}
+
+static int managed_refresh( const WCHAR *expected_phase, const char *stage, const char *description )
+{
+    HRESULT (WINAPI *refresh)(HINF);
+    WCHAR phase[16] = {0}, bootstrap[2], *path;
+    HMODULE setupapi;
+    HINF inf;
+    HRESULT hr;
+
+    if (GetEnvironmentVariableW( L"WINEBOOTSTRAPMODE", bootstrap, ARRAY_SIZE(bootstrap) ) != 1 || bootstrap[0] != '1' ||
+        GetEnvironmentVariableW( L"W4AM_MANAGED_REFRESH_PHASE", phase, ARRAY_SIZE(phase) ) >= ARRAY_SIZE(phase) ||
+        wcscmp( phase, expected_phase ))
+    {
+        WINE_ERR( "Managed refresh requires a matching implicit bootstrap phase\n" );
+        return 1;
+    }
+    if (managed_refresh_preflight()) return 1;
+    if (!stage) return 0;
+
+    setupapi = LoadLibraryExW( L"setupapi.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32 );
+    if (!setupapi || !(refresh = (void *)GetProcAddress( setupapi, stage )))
+    {
+        WINE_ERR( "Managed refresh requires the matching checked SetupAPI stage\n" );
+        if (setupapi) FreeLibrary( setupapi );
+        return 1;
+    }
+
+    if (!(path = get_wine_inf_path()))
+    {
+        FreeLibrary( setupapi );
+        return 1;
+    }
+    inf = SetupOpenInfFileW( path, NULL, INF_STYLE_WIN4, NULL );
+    if (inf == INVALID_HANDLE_VALUE)
+    {
+        WINE_ERR( "Managed refresh could not open %s, error %lu\n", debugstr_w(path), GetLastError() );
+        free( path );
+        FreeLibrary( setupapi );
+        return 1;
+    }
+    free( path );
+
+    hr = refresh( inf );
+    SetupCloseInfFile( inf );
+    FreeLibrary( setupapi );
+    WINE_MESSAGE( "Managed refresh checked %s result %08lx\n", description, hr );
+    return hr == S_OK ? 0 : 1;
+}
+
 int __cdecl main( int argc, char *argv[] )
 {
     /* First, set the current directory to SystemRoot */
@@ -1837,6 +1969,14 @@ int __cdecl main( int argc, char *argv[] )
     UNICODE_STRING nameW = RTL_CONSTANT_STRING( L"\\KernelObjects\\__wineboot_event" );
     HANDLE process = 0;
     BOOL is_wow64;
+
+    if (argc == 2 && !strcmp( argv[1], "--w4am-refresh-preflight" )) return managed_refresh( L"preflight", NULL, NULL );
+    if (argc == 2 && !strcmp( argv[1], "--w4am-refresh-files" ))
+        return managed_refresh( L"files", "__wine_setupapi_refresh_base_files", "BaseInstall file" );
+    if (argc == 2 && !strcmp( argv[1], "--w4am-refresh-prefiles" ))
+        return managed_refresh( L"prefiles", "__wine_setupapi_refresh_preinstall_files", "PreInstall file" );
+    if (argc == 2 && !strcmp( argv[1], "--w4am-refresh-prereg" ))
+        return managed_refresh( L"prereg", "__wine_setupapi_refresh_preinstall_registry", "PreInstall registry" );
 
     end_session = force = init = kill = restart = shutdown = update = FALSE;
     GetWindowsDirectoryW( windowsdir, MAX_PATH );

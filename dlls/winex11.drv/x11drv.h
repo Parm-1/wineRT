@@ -368,12 +368,24 @@ struct x11drv_escape_get_drawable
 struct x11drv_client_surface
 {
     struct client_surface client;
+    struct list composition_entry;
     XWindowChanges changes;
     Colormap colormap;
     Window window;
+    HWND composition_target; /* desired root from the latest client update */
+    HWND composition_toplevel;
+    Window composition_parent;
+    UINT64 presentation_generation; /* invalidates an in-flight first swap */
+    BOOL presentation_started;     /* the first submitted frame has been placed in the window order */
 
     HDC hdc_src;
     HDC hdc_dst;
+};
+
+struct x11drv_composition_present
+{
+    HWND hwnd;
+    UINT64 generation;
 };
 
 extern struct x11drv_client_surface *impl_from_client_surface( struct client_surface *client );
@@ -680,6 +692,10 @@ struct x11drv_win_data
     HWND        hwnd;           /* hwnd that this private data belongs to */
     Window      whole_window;   /* X window for the complete window */
     Window      client_window;  /* X window for the client area */
+    Window      automatic_client_window; /* automatically redirected direct client */
+    struct list composition_surfaces; /* published surfaces, including temporarily parked ones */
+    struct list pending_composition_surfaces; /* mapped lowest, waiting for their first swap */
+    BOOL        client_order_dirty;    /* native membership or HWND order changed */
     struct window_rects rects;  /* window rects in monitor DPI, relative to parent client area */
     struct host_window *parent; /* the host window parent, frame or embedder, NULL if root_window */
     XIC         xic;            /* X input context */
@@ -746,6 +762,13 @@ extern Window create_client_window( HWND hwnd, RECT client_rect, const XVisualIn
 extern void detach_client_window( struct x11drv_win_data *data, Window client_window );
 extern void attach_client_window( struct x11drv_win_data *data, Window client_window );
 extern void destroy_client_window( HWND hwnd, Window client_window );
+extern Window create_composition_window( const RECT *rect, const XVisualInfo *visual, Colormap colormap );
+extern void update_composition_window( struct x11drv_client_surface *surface );
+extern BOOL prepare_composition_present( struct client_surface *client, void *arg );
+extern BOOL finish_composition_present( struct x11drv_client_surface *surface,
+                                        const struct x11drv_composition_present *present, BOOL success );
+extern void update_client_surface_geometry( HWND hwnd, struct x11drv_client_surface *surface );
+extern void detach_composition_window( struct x11drv_client_surface *surface );
 extern void set_window_visual( struct x11drv_win_data *data, const XVisualInfo *vis, BOOL use_alpha );
 extern void change_systray_owner( Display *display, Window systray_window );
 extern BOOL update_clipboard( HWND hwnd );
@@ -779,6 +802,9 @@ typedef int (*x11drv_error_callback)( Display *display, XErrorEvent *event, void
 
 extern void X11DRV_expect_error( Display *display, x11drv_error_callback callback, void *arg );
 extern int X11DRV_check_error(void);
+#ifdef SONAME_LIBGL
+extern BOOL glx_handle_swap_error( Display *display, const XErrorEvent *event );
+#endif
 extern POINT virtual_screen_to_root( INT x, INT y );
 extern POINT root_to_virtual_screen( INT x, INT y );
 extern RECT get_host_primary_monitor_rect(void);

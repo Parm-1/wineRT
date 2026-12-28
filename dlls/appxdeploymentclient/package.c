@@ -200,7 +200,7 @@ static HRESULT WINAPI package_manager_AddPackageAsync( IPackageManager *iface, I
     if (dependencies) return E_NOTIMPL;
     if (!uri) return E_INVALIDARG;
     if (FAILED(hr = package_path_from_uri( uri, &path ))) return hr;
-    hr = deployment_operation_create( path, DEPLOYMENT_ADD, RemovalOptions_None, operation );
+    hr = deployment_operation_create( path, DEPLOYMENT_ADD, options, operation );
     free( path );
     return hr;
 }
@@ -398,7 +398,7 @@ static HRESULT WINAPI package_manager2_RemovePackageWithOptionsAsync( IPackageMa
     *operation = NULL;
     if (options == (RemovalOptions_PreserveApplicationData | RemovalOptions_PreserveRoamableApplicationData))
         return HRESULT_FROM_WIN32( ERROR_NOT_SUPPORTED );
-    if (options != RemovalOptions_PreserveApplicationData)
+    if (options != RemovalOptions_None && options != RemovalOptions_PreserveApplicationData)
     {
         FIXME( "Unsupported removal options %#x.\n", options );
         return E_NOTIMPL;

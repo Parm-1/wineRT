@@ -261,6 +261,9 @@ struct request
     unsigned int websocket_send_buffer_size, websocket_set_send_buffer_size;
     int reply_len;
     enum request_state state;
+    SRWLOCK netconn_lock;
+    LONG closing;
+    BOOL connection_upgraded;
 };
 
 enum socket_state

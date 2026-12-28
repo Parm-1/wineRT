@@ -146,6 +146,25 @@ NTSTATUS WINAPI wow64_NtAcceptConnectPort( UINT *args )
 
 
 /**********************************************************************
+ *           wow64_NtAssociateWaitCompletionPacket
+ */
+NTSTATUS WINAPI wow64_NtAssociateWaitCompletionPacket( UINT *args )
+{
+    HANDLE packet = get_handle( &args );
+    HANDLE completion = get_handle( &args );
+    HANDLE target = get_handle( &args );
+    void *key = ULongToPtr( get_ulong( &args ));
+    void *apc = ULongToPtr( get_ulong( &args ));
+    NTSTATUS status = get_ulong( &args );
+    ULONG_PTR information = get_ulong( &args );
+    BOOLEAN *already_signaled = get_ptr( &args );
+
+    return NtAssociateWaitCompletionPacket( packet, completion, target, key, apc,
+                                            status, information, already_signaled );
+}
+
+
+/**********************************************************************
  *           wow64_NtCancelTimer
  */
 NTSTATUS WINAPI wow64_NtCancelTimer( UINT *args )
@@ -154,6 +173,18 @@ NTSTATUS WINAPI wow64_NtCancelTimer( UINT *args )
     BOOLEAN *state = get_ptr( &args );
 
     return NtCancelTimer( handle, state );
+}
+
+
+/**********************************************************************
+ *           wow64_NtCancelWaitCompletionPacket
+ */
+NTSTATUS WINAPI wow64_NtCancelWaitCompletionPacket( UINT *args )
+{
+    HANDLE packet = get_handle( &args );
+    BOOLEAN remove_signaled = get_ulong( &args );
+
+    return NtCancelWaitCompletionPacket( packet, remove_signaled );
 }
 
 
@@ -464,6 +495,26 @@ NTSTATUS WINAPI wow64_NtCreateTimer( UINT *args )
 
     *handle_ptr = 0;
     status = NtCreateTimer( &handle, access, objattr_32to64( &attr, attr32 ), type );
+    put_handle( handle_ptr, handle );
+    return status;
+}
+
+
+/**********************************************************************
+ *           wow64_NtCreateWaitCompletionPacket
+ */
+NTSTATUS WINAPI wow64_NtCreateWaitCompletionPacket( UINT *args )
+{
+    ULONG *handle_ptr = get_ptr( &args );
+    ACCESS_MASK access = get_ulong( &args );
+    OBJECT_ATTRIBUTES32 *attr32 = get_ptr( &args );
+
+    struct object_attr64 attr;
+    HANDLE handle = 0;
+    NTSTATUS status;
+
+    *handle_ptr = 0;
+    status = NtCreateWaitCompletionPacket( &handle, access, objattr_32to64( &attr, attr32 ));
     put_handle( handle_ptr, handle );
     return status;
 }

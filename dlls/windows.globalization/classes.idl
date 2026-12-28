@@ -28,6 +28,7 @@ import "windowscontracts.idl";
 import "windows.foundation.idl";
 import "windows.system.idl";
 import "windows.globalization.idl";
+import "windows.globalization.fonts.idl";
 import "windows.system.userprofile.idl";
 
 namespace Windows.System.UserProfile {
@@ -41,4 +42,10 @@ namespace Windows.Globalization {
 
 namespace Windows.Globalization.NumberFormatting {
     runtimeclass NumeralSystemTranslator;
+}
+namespace Windows.Globalization.DateTimeFormatting {
+    runtimeclass DateTimeFormatter;
+}
+namespace Windows.Globalization.Fonts {
+    runtimeclass LanguageFontGroup;
 }

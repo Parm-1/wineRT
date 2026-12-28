@@ -74,6 +74,8 @@ static void dump_new_process_request( const struct new_process_request *req )
     fprintf( stderr, ", handles_size=%u", req->handles_size );
     fprintf( stderr, ", jobs_size=%u", req->jobs_size );
     fprintf( stderr, ", desktop_policy=%08x", req->desktop_policy );
+    fprintf( stderr, ", expected_image=%04x", req->expected_image );
+    fprintf( stderr, ", image_file=%04x", req->image_file );
     dump_varargs_object_attributes( ", objattr=", cur_size );
     dump_varargs_uints( ", handles=", min( cur_size, req->handles_size ));
     dump_varargs_uints( ", jobs=", min( cur_size, req->jobs_size ));
@@ -124,6 +126,7 @@ static void dump_get_startup_info_reply( const struct get_startup_info_reply *re
     fprintf( stderr, " info_size=%u", req->info_size );
     fprintf( stderr, ", debugged=%d", req->debugged );
     fprintf( stderr, ", machine=%04x", req->machine );
+    fprintf( stderr, ", bound_image=%d", req->bound_image );
     dump_varargs_startup_info( ", info=", min( cur_size, req->info_size ));
     dump_varargs_unicode_str( ", env=", cur_size );
 }
@@ -883,6 +886,7 @@ static void dump_create_mapping_request( const struct create_mapping_request *re
     fprintf( stderr, ", file_access=%08x", req->file_access );
     dump_uint64( ", size=", &req->size );
     fprintf( stderr, ", file_handle=%04x", req->file_handle );
+    fprintf( stderr, ", startup_image=%d", req->startup_image );
     dump_varargs_object_attributes( ", objattr=", cur_size );
 }
 
@@ -3661,6 +3665,271 @@ static void dump_describe_appx_file_transaction_reply( const struct describe_app
     dump_varargs_appx_recovery( ", data=", cur_size );
 }
 
+static void dump_create_wait_completion_request( const struct create_wait_completion_request *req )
+{
+    fprintf( stderr, " access=%08x", req->access );
+    dump_varargs_object_attributes( ", objattr=", cur_size );
+}
+
+static void dump_create_wait_completion_reply( const struct create_wait_completion_reply *req )
+{
+    fprintf( stderr, " handle=%04x", req->handle );
+}
+
+static void dump_associate_wait_completion_request( const struct associate_wait_completion_request *req )
+{
+    fprintf( stderr, " packet=%04x", req->packet );
+    fprintf( stderr, ", completion=%04x", req->completion );
+    fprintf( stderr, ", target=%04x", req->target );
+    dump_uint64( ", ckey=", &req->ckey );
+    dump_uint64( ", cvalue=", &req->cvalue );
+    dump_uint64( ", information=", &req->information );
+    fprintf( stderr, ", status=%08x", req->status );
+}
+
+static void dump_associate_wait_completion_reply( const struct associate_wait_completion_reply *req )
+{
+    fprintf( stderr, " already_signaled=%d", req->already_signaled );
+}
+
+static void dump_cancel_wait_completion_request( const struct cancel_wait_completion_request *req )
+{
+    fprintf( stderr, " packet=%04x", req->packet );
+    fprintf( stderr, ", remove_signaled=%d", req->remove_signaled );
+}
+
+static void dump_alpc_connect_request( const struct alpc_connect_request *req )
+{
+    fprintf( stderr, " flags=%08x", req->flags );
+    dump_uint64( ", max_msg_len=", &req->max_msg_len );
+    dump_uint64( ", message_context=", &req->message_context );
+    fprintf( stderr, ", name_len=%u", req->name_len );
+    fprintf( stderr, ", message_len=%u", req->message_len );
+    dump_varargs_bytes( ", data=", cur_size );
+}
+
+static void dump_alpc_connect_reply( const struct alpc_connect_reply *req )
+{
+    fprintf( stderr, " handle=%04x", req->handle );
+}
+
+static void dump_alpc_accept_request( const struct alpc_accept_request *req )
+{
+    fprintf( stderr, " connection=%04x", req->connection );
+    fprintf( stderr, ", message_id=%08x", req->message_id );
+    dump_uint64( ", port_context=", &req->port_context );
+    fprintf( stderr, ", accept=%d", req->accept );
+}
+
+static void dump_alpc_accept_reply( const struct alpc_accept_reply *req )
+{
+    fprintf( stderr, " handle=%04x", req->handle );
+}
+
+static void dump_alpc_send_request( const struct alpc_send_request *req )
+{
+    fprintf( stderr, " port=%04x", req->port );
+    fprintf( stderr, ", flags=%08x", req->flags );
+    fprintf( stderr, ", valid_attributes=%08x", req->valid_attributes );
+    dump_uint64( ", message_context=", &req->message_context );
+    fprintf( stderr, ", message_len=%u", req->message_len );
+    dump_varargs_bytes( ", message=", cur_size );
+}
+
+static void dump_alpc_receive_request( const struct alpc_receive_request *req )
+{
+    fprintf( stderr, " port=%04x", req->port );
+}
+
+static void dump_alpc_receive_reply( const struct alpc_receive_reply *req )
+{
+    fprintf( stderr, " wait_handle=%04x", req->wait_handle );
+    fprintf( stderr, ", message_len=%u", req->message_len );
+    dump_uint64( ", port_context=", &req->port_context );
+    dump_uint64( ", message_context=", &req->message_context );
+    fprintf( stderr, ", sequence=%08x", req->sequence );
+    fprintf( stderr, ", callback_id=%08x", req->callback_id );
+    fprintf( stderr, ", valid_attributes=%08x", req->valid_attributes );
+    dump_uint64( ", work_on_behalf=", &req->work_on_behalf );
+    dump_varargs_bytes( ", message=", cur_size );
+}
+
+static void dump_alpc_disconnect_request( const struct alpc_disconnect_request *req )
+{
+    fprintf( stderr, " port=%04x", req->port );
+}
+
+static void dump_alpc_impersonate_request( const struct alpc_impersonate_request *req )
+{
+    fprintf( stderr, " port=%04x", req->port );
+    fprintf( stderr, ", message_id=%08x", req->message_id );
+}
+
+static void dump_execute_appx_install_transaction_request( const struct execute_appx_install_transaction_request *req )
+{
+    fprintf( stderr, " user=%04x", req->user );
+    fprintf( stderr, ", operation=%08x", req->operation );
+    fprintf( stderr, ", target=%04x", req->target );
+    fprintf( stderr, ", stage=%04x", req->stage );
+    fprintf( stderr, ", plan_size=%u", req->plan_size );
+    dump_varargs_appx_recovery( ", data=", cur_size );
+}
+
+static void dump_execute_appx_install_transaction_reply( const struct execute_appx_install_transaction_reply *req )
+{
+    fprintf( stderr, " cookie=%08x", req->cookie );
+    fprintf( stderr, ", publication=%08x", req->publication );
+    fprintf( stderr, ", state=%08x", req->state );
+}
+
+static void dump_move_appx_stage_request( const struct move_appx_stage_request *req )
+{
+    fprintf( stderr, " user=%04x", req->user );
+    dump_uint64( ", file_id=", &req->file_id );
+    dump_uint64( ", nonce_lo=", &req->nonce_lo );
+    dump_uint64( ", nonce_hi=", &req->nonce_hi );
+    fprintf( stderr, ", target=%04x", req->target );
+    fprintf( stderr, ", stage=%04x", req->stage );
+    fprintf( stderr, ", operation=%08x", req->operation );
+    dump_varargs_appx_recovery( ", data=", cur_size );
+}
+
+static void dump_move_appx_stage_reply( const struct move_appx_stage_reply *req )
+{
+    fprintf( stderr, " cookie=%08x", req->cookie );
+    fprintf( stderr, ", movement=%08x", req->movement );
+}
+
+static void dump_execute_appx_remove_transaction_request( const struct execute_appx_remove_transaction_request *req )
+{
+    fprintf( stderr, " user=%04x", req->user );
+    fprintf( stderr, ", operation=%08x", req->operation );
+    fprintf( stderr, ", target=%04x", req->target );
+    fprintf( stderr, ", stage=%04x", req->stage );
+    dump_uint64( ", nonce_lo=", &req->nonce_lo );
+    dump_uint64( ", nonce_hi=", &req->nonce_hi );
+    dump_varargs_appx_recovery( ", data=", cur_size );
+}
+
+static void dump_execute_appx_remove_transaction_reply( const struct execute_appx_remove_transaction_reply *req )
+{
+    fprintf( stderr, " cookie=%08x", req->cookie );
+    fprintf( stderr, ", publication=%08x", req->publication );
+    fprintf( stderr, ", state=%08x", req->state );
+    fprintf( stderr, ", phase=%08x", req->phase );
+    fprintf( stderr, ", movement=%08x", req->movement );
+    fprintf( stderr, ", witnessed=%08x", req->witnessed );
+}
+
+static void dump_query_loose_package_request( const struct query_loose_package_request *req )
+{
+    fprintf( stderr, " user=%04x", req->user );
+    fprintf( stderr, ", match=%08x", req->match );
+    dump_varargs_unicode_str( ", name=", cur_size );
+}
+
+static void dump_query_loose_package_reply( const struct query_loose_package_reply *req )
+{
+    dump_uint64( " generation=", &req->generation );
+    fprintf( stderr, ", name_size=%u", req->name_size );
+    fprintf( stderr, ", record_size=%u", req->record_size );
+    dump_varargs_bytes( ", package=", cur_size );
+}
+
+static void dump_create_loose_package_token_request( const struct create_loose_package_token_request *req )
+{
+    fprintf( stderr, " user=%04x", req->user );
+    fprintf( stderr, ", token=%04x", req->token );
+    fprintf( stderr, ", root=%04x", req->root );
+    fprintf( stderr, ", image=%04x", req->image );
+    dump_uint64( ", generation=", &req->generation );
+    fprintf( stderr, ", name_size=%u", req->name_size );
+    dump_varargs_bytes( ", name=", cur_size );
+}
+
+static void dump_create_loose_package_token_reply( const struct create_loose_package_token_reply *req )
+{
+    fprintf( stderr, " handle=%04x", req->handle );
+}
+
+static void dump_dcomp_shared_resource_create_request( const struct dcomp_shared_resource_create_request *req )
+{
+    fprintf( stderr, " resource_type=%08x", req->resource_type );
+}
+
+static void dump_dcomp_shared_resource_create_reply( const struct dcomp_shared_resource_create_reply *req )
+{
+    fprintf( stderr, " handle=%04x", req->handle );
+}
+
+static void dump_dcomp_shared_resource_attach_request( const struct dcomp_shared_resource_attach_request *req )
+{
+    fprintf( stderr, " handle=%04x", req->handle );
+    fprintf( stderr, ", destroyed=%04x", req->destroyed );
+    fprintf( stderr, ", role=%08x", req->role );
+}
+
+static void dump_dcomp_shared_resource_attach_reply( const struct dcomp_shared_resource_attach_reply *req )
+{
+    dump_uint64( " resource_id=", &req->resource_id );
+    fprintf( stderr, ", retained=%04x", req->retained );
+    fprintf( stderr, ", first_binding=%08x", req->first_binding );
+}
+
+static void dump_window_destroy_state_request( const struct window_destroy_state_request *req )
+{
+    fprintf( stderr, " handle=%08x", req->handle );
+    fprintf( stderr, ", mark=%08x", req->mark );
+}
+
+static void dump_window_destroy_state_reply( const struct window_destroy_state_reply *req )
+{
+    fprintf( stderr, " destroying=%08x", req->destroying );
+}
+
+static void dump_composition_input_sink_create_request( const struct composition_input_sink_create_request *req )
+{
+    dump_varargs_bytes( " records=", cur_size );
+}
+
+static void dump_composition_input_sink_create_reply( const struct composition_input_sink_create_reply *req )
+{
+    fprintf( stderr, " handle=%04x", req->handle );
+}
+
+static void dump_composition_input_sink_query_luid_request( const struct composition_input_sink_query_luid_request *req )
+{
+    fprintf( stderr, " handle=%04x", req->handle );
+}
+
+static void dump_composition_input_sink_query_luid_reply( const struct composition_input_sink_query_luid_reply *req )
+{
+    dump_luid( " luid=", &req->luid );
+}
+
+static void dump_dcomp_input_sink_retain_request( const struct dcomp_input_sink_retain_request *req )
+{
+    fprintf( stderr, " handle=%04x", req->handle );
+}
+
+static void dump_dcomp_input_sink_retain_reply( const struct dcomp_input_sink_retain_reply *req )
+{
+    fprintf( stderr, " retained=%04x", req->retained );
+}
+
+static void dump_dcomp_input_regions_set_request( const struct dcomp_input_regions_set_request *req )
+{
+    fprintf( stderr, " handle=%04x", req->handle );
+    fprintf( stderr, ", hwnd=%08x", req->hwnd );
+    fprintf( stderr, ", topmost=%08x", req->topmost );
+    dump_varargs_bytes( ", regions=", cur_size );
+}
+
+static void dump_dcomp_input_regions_set_reply( const struct dcomp_input_regions_set_reply *req )
+{
+    fprintf( stderr, " retained=%04x", req->retained );
+}
+
 typedef void (*dump_func)( const void *req );
 
 static const dump_func req_dumpers[REQ_NB_REQUESTS] =
@@ -3982,6 +4251,27 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_execute_appx_file_transaction_request,
     (dump_func)dump_rollback_appx_file_transaction_request,
     (dump_func)dump_describe_appx_file_transaction_request,
+    (dump_func)dump_create_wait_completion_request,
+    (dump_func)dump_associate_wait_completion_request,
+    (dump_func)dump_cancel_wait_completion_request,
+    (dump_func)dump_alpc_connect_request,
+    (dump_func)dump_alpc_accept_request,
+    (dump_func)dump_alpc_send_request,
+    (dump_func)dump_alpc_receive_request,
+    (dump_func)dump_alpc_disconnect_request,
+    (dump_func)dump_alpc_impersonate_request,
+    (dump_func)dump_execute_appx_install_transaction_request,
+    (dump_func)dump_move_appx_stage_request,
+    (dump_func)dump_execute_appx_remove_transaction_request,
+    (dump_func)dump_query_loose_package_request,
+    (dump_func)dump_create_loose_package_token_request,
+    (dump_func)dump_dcomp_shared_resource_create_request,
+    (dump_func)dump_dcomp_shared_resource_attach_request,
+    (dump_func)dump_window_destroy_state_request,
+    (dump_func)dump_composition_input_sink_create_request,
+    (dump_func)dump_composition_input_sink_query_luid_request,
+    (dump_func)dump_dcomp_input_sink_retain_request,
+    (dump_func)dump_dcomp_input_regions_set_request,
 };
 
 static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
@@ -4303,6 +4593,27 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_execute_appx_file_transaction_reply,
     (dump_func)dump_rollback_appx_file_transaction_reply,
     (dump_func)dump_describe_appx_file_transaction_reply,
+    (dump_func)dump_create_wait_completion_reply,
+    (dump_func)dump_associate_wait_completion_reply,
+    NULL,
+    (dump_func)dump_alpc_connect_reply,
+    (dump_func)dump_alpc_accept_reply,
+    NULL,
+    (dump_func)dump_alpc_receive_reply,
+    NULL,
+    NULL,
+    (dump_func)dump_execute_appx_install_transaction_reply,
+    (dump_func)dump_move_appx_stage_reply,
+    (dump_func)dump_execute_appx_remove_transaction_reply,
+    (dump_func)dump_query_loose_package_reply,
+    (dump_func)dump_create_loose_package_token_reply,
+    (dump_func)dump_dcomp_shared_resource_create_reply,
+    (dump_func)dump_dcomp_shared_resource_attach_reply,
+    (dump_func)dump_window_destroy_state_reply,
+    (dump_func)dump_composition_input_sink_create_reply,
+    (dump_func)dump_composition_input_sink_query_luid_reply,
+    (dump_func)dump_dcomp_input_sink_retain_reply,
+    (dump_func)dump_dcomp_input_regions_set_reply,
 };
 
 static const char * const req_names[REQ_NB_REQUESTS] =
@@ -4624,6 +4935,27 @@ static const char * const req_names[REQ_NB_REQUESTS] =
     "execute_appx_file_transaction",
     "rollback_appx_file_transaction",
     "describe_appx_file_transaction",
+    "create_wait_completion",
+    "associate_wait_completion",
+    "cancel_wait_completion",
+    "alpc_connect",
+    "alpc_accept",
+    "alpc_send",
+    "alpc_receive",
+    "alpc_disconnect",
+    "alpc_impersonate",
+    "execute_appx_install_transaction",
+    "move_appx_stage",
+    "execute_appx_remove_transaction",
+    "query_loose_package",
+    "create_loose_package_token",
+    "dcomp_shared_resource_create",
+    "dcomp_shared_resource_attach",
+    "window_destroy_state",
+    "composition_input_sink_create",
+    "composition_input_sink_query_luid",
+    "dcomp_input_sink_retain",
+    "dcomp_input_regions_set",
 };
 
 static const struct
@@ -4656,6 +4988,7 @@ static const struct
     { "DEVICE_NOT_READY",            STATUS_DEVICE_NOT_READY },
     { "DIRECTORY_NOT_EMPTY",         STATUS_DIRECTORY_NOT_EMPTY },
     { "DISK_FULL",                   STATUS_DISK_FULL },
+    { "DUPLICATE_NAME",              STATUS_DUPLICATE_NAME },
     { "EA_TOO_LARGE",                STATUS_EA_TOO_LARGE },
     { "ERROR_CLASS_ALREADY_EXISTS",  0xc0010000 | ERROR_CLASS_ALREADY_EXISTS },
     { "ERROR_CLASS_DOES_NOT_EXIST",  0xc0010000 | ERROR_CLASS_DOES_NOT_EXIST },
@@ -4683,6 +5016,7 @@ static const struct
     { "INFO_LENGTH_MISMATCH",        STATUS_INFO_LENGTH_MISMATCH },
     { "INSTANCE_NOT_AVAILABLE",      STATUS_INSTANCE_NOT_AVAILABLE },
     { "INSUFFICIENT_RESOURCES",      STATUS_INSUFFICIENT_RESOURCES },
+    { "INTEGER_OVERFLOW",            STATUS_INTEGER_OVERFLOW },
     { "INVALID_ACL",                 STATUS_INVALID_ACL },
     { "INVALID_ADDRESS",             STATUS_INVALID_ADDRESS },
     { "INVALID_ADDRESS_COMPONENT",   STATUS_INVALID_ADDRESS_COMPONENT },
@@ -4702,9 +5036,11 @@ static const struct
     { "INVALID_LOCK_SEQUENCE",       STATUS_INVALID_LOCK_SEQUENCE },
     { "INVALID_OWNER",               STATUS_INVALID_OWNER },
     { "INVALID_PARAMETER",           STATUS_INVALID_PARAMETER },
+    { "INVALID_PARAMETER_1",         STATUS_INVALID_PARAMETER_1 },
     { "INVALID_PARAMETER_2",         STATUS_INVALID_PARAMETER_2 },
     { "INVALID_PARAMETER_3",         STATUS_INVALID_PARAMETER_3 },
     { "INVALID_PIPE_STATE",          STATUS_INVALID_PIPE_STATE },
+    { "INVALID_PORT_HANDLE",         STATUS_INVALID_PORT_HANDLE },
     { "INVALID_READ_MODE",           STATUS_INVALID_READ_MODE },
     { "INVALID_SECURITY_DESCR",      STATUS_INVALID_SECURITY_DESCR },
     { "INVALID_SID",                 STATUS_INVALID_SID },
@@ -4756,6 +5092,9 @@ static const struct
     { "PIPE_EMPTY",                  STATUS_PIPE_EMPTY },
     { "PIPE_LISTENING",              STATUS_PIPE_LISTENING },
     { "PIPE_NOT_AVAILABLE",          STATUS_PIPE_NOT_AVAILABLE },
+    { "PORT_CONNECTION_REFUSED",     STATUS_PORT_CONNECTION_REFUSED },
+    { "PORT_DISCONNECTED",           STATUS_PORT_DISCONNECTED },
+    { "PORT_MESSAGE_TOO_LONG",       STATUS_PORT_MESSAGE_TOO_LONG },
     { "PORT_NOT_SET",                STATUS_PORT_NOT_SET },
     { "PREDEFINED_HANDLE",           STATUS_PREDEFINED_HANDLE },
     { "PRIVILEGE_NOT_HELD",          STATUS_PRIVILEGE_NOT_HELD },
@@ -4764,7 +5103,9 @@ static const struct
     { "PROCESS_NOT_IN_JOB",          STATUS_PROCESS_NOT_IN_JOB },
     { "QUOTA_EXCEEDED",              STATUS_QUOTA_EXCEEDED },
     { "RANGE_NOT_LOCKED",            STATUS_RANGE_NOT_LOCKED },
+    { "REPARSE_POINT_ENCOUNTERED",   STATUS_REPARSE_POINT_ENCOUNTERED },
     { "REPARSE_POINT_NOT_RESOLVED",  STATUS_REPARSE_POINT_NOT_RESOLVED },
+    { "REPLY_MESSAGE_MISMATCH",      STATUS_REPLY_MESSAGE_MISMATCH },
     { "RETRY",                       STATUS_RETRY },
     { "REVISION_MISMATCH",           STATUS_REVISION_MISMATCH },
     { "SECTION_TOO_BIG",             STATUS_SECTION_TOO_BIG },
@@ -4777,6 +5118,7 @@ static const struct
     { "TIMEOUT",                     STATUS_TIMEOUT },
     { "TOO_MANY_OPENED_FILES",       STATUS_TOO_MANY_OPENED_FILES },
     { "TRANSACTIONAL_CONFLICT",      STATUS_TRANSACTIONAL_CONFLICT },
+    { "TRANSACTION_NOT_ACTIVE",      STATUS_TRANSACTION_NOT_ACTIVE },
     { "UNSUCCESSFUL",                STATUS_UNSUCCESSFUL },
     { "USER_APC",                    STATUS_USER_APC },
     { "USER_MAPPED_FILE",            STATUS_USER_MAPPED_FILE },

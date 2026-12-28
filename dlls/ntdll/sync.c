@@ -39,6 +39,27 @@
 WINE_DEFAULT_DEBUG_CHANNEL(sync);
 WINE_DECLARE_DEBUG_CHANNEL(relay);
 
+#if defined(__x86_64__) && !defined(__arm64ec__)
+typedef NTSTATUS (CALLBACK *wnf_callback)(ULONG64, ULONG, const GUID *, void *, const void *, ULONG);
+
+/******************************************************************
+ *              RtlSubscribeWnfStateChangeNotification (NTDLL.@)
+ */
+NTSTATUS WINAPI RtlSubscribeWnfStateChangeNotification( void **subscription, ULONG64 name, ULONG stamp,
+                                                        wnf_callback callback, void *context, const GUID *type,
+                                                        ULONG group, ULONG flags )
+{
+    static const ULONG64 standby_notification_state = 0x41c6013da3bcb875;
+
+    /* The system standby state denies this subscription to ordinary callers.
+     * Leave the caller's token alone. A general WNF dispatcher is not implemented. */
+    if (name == standby_notification_state && subscription && callback && !stamp && !type && !group && !flags)
+        return STATUS_ACCESS_DENIED;
+
+    return STATUS_NOT_IMPLEMENTED;
+}
+#endif
+
 static const char *debugstr_timeout( const LARGE_INTEGER *timeout )
 {
     if (!timeout) return "(infinite)";

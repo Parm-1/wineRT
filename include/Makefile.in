@@ -1028,6 +1028,7 @@ SOURCES = \
 	windows.applicationmodel.datatransfer.dragdrop.idl \
 	windows.applicationmodel.datatransfer.idl \
 	windows.applicationmodel.idl \
+	windows.applicationmodel.resources.core.idl \
 	windows.data.json.idl \
 	windows.data.xml.dom.idl \
 	windows.devices.bluetooth.advertisement.idl \
@@ -1050,6 +1051,7 @@ SOURCES = \
 	windows.gaming.input.forcefeedback.idl \
 	windows.gaming.input.idl \
 	windows.gaming.ui.idl \
+	windows.globalization.fonts.idl \
 	windows.globalization.idl \
 	windows.graphics.capture.idl \
 	windows.graphics.capture.interop.idl \
@@ -1108,6 +1110,7 @@ SOURCES = \
 	windows.ui.idl \
 	windows.ui.input.idl \
 	windows.ui.notifications.idl \
+	windows.ui.startscreen.idl \
 	windows.ui.text.core.idl \
 	windows.ui.text.idl \
 	windows.ui.viewmanagement.core.idl \
@@ -1122,12 +1125,18 @@ SOURCES = \
 	wine/acl_normalize.h \
 	wine/afd.h \
 	wine/appmodel.h \
+	wine/appmodel_v5.h \
 	wine/appx_file_plan.h \
+	wine/appx_loose.h \
 	wine/appx_recovery.h \
+	wine/appxpackaging.h \
 	wine/asm.h \
 	wine/atsvc.idl \
+	wine/confined_file.h \
 	wine/condrv.h \
+	wine/d3d11_guard.h \
 	wine/dcetypes.idl \
+	wine/dcomp_shared.h \
 	wine/debug.h \
 	wine/dplaysp.h \
 	wine/epm.idl \
@@ -1149,6 +1158,7 @@ SOURCES = \
 	wine/mscvpdb.h \
 	wine/mssign.h \
 	wine/nsi.h \
+	wine/openat2.h \
 	wine/opengl_driver.h \
 	wine/orpc.idl \
 	wine/package_identity.h \
@@ -1156,7 +1166,9 @@ SOURCES = \
 	wine/rbtree.h \
 	wine/schrpc.idl \
 	wine/server.h \
+	wine/startup_image.h \
 	wine/server_protocol.h \
+	wine/shared_texture.h \
 	wine/storage.h \
 	wine/strmbase.h \
 	wine/svcctl.idl \

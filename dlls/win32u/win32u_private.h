@@ -209,6 +209,7 @@ extern void user_lock(void);
 extern void user_unlock(void);
 extern void user_check_not_lock(void);
 extern BOOL get_gpu_uuid_from_luid( const LUID *luid, GUID *uuid );
+extern BOOL get_gpu_source_count_from_luid( const LUID *luid, UINT *count );
 extern BOOL get_gpu_info_from_uuid( const GUID *uuid, LUID *luid, UINT32 *node_mask, char *name );
 extern BOOL use_default_gamma_ramp(void);
 extern BOOL get_float_gamma_ramp( float *ramp, LONG *serial );
@@ -235,6 +236,8 @@ extern HANDLE open_shared_resource_from_name( const WCHAR *name );
 extern HANDLE open_shared_semaphore_from_name( const WCHAR *name );
 
 extern D3DKMT_HANDLE d3dkmt_create_resource( int fd, D3DKMT_HANDLE *global );
+extern NTSTATUS d3dkmt_create_resource_with_data( int fd, const void *data, UINT size, D3DKMT_HANDLE *local );
+extern NTSTATUS d3dkmt_open_resource_with_data( HANDLE shared, void *data, UINT size, D3DKMT_HANDLE *local );
 extern D3DKMT_HANDLE d3dkmt_open_resource( D3DKMT_HANDLE global, HANDLE shared, D3DKMT_HANDLE *mutex_local, D3DKMT_HANDLE *sync_local );
 extern NTSTATUS d3dkmt_destroy_resource( D3DKMT_HANDLE local );
 

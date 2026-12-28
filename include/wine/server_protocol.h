@@ -303,7 +303,7 @@ struct hardware_msg_data
 {
     lparam_t             info;
     data_size_t          size;
-    int                  __pad;
+    int                  composition;
     unsigned int         hw_id;
     unsigned int         flags;
     struct hw_msg_source source;
@@ -1132,6 +1132,8 @@ struct new_process_request
     data_size_t  handles_size;
     data_size_t  jobs_size;
     unsigned int desktop_policy;
+    obj_handle_t expected_image;
+    obj_handle_t image_file;
     /* VARARG(objattr,object_attributes); */
     /* VARARG(handles,uints,handles_size); */
     /* VARARG(jobs,uints,jobs_size); */
@@ -1146,6 +1148,7 @@ struct new_process_reply
     obj_handle_t handle;
     char __pad_20[4];
 };
+
 
 #define DESKTOP_APP_POLICY_ENABLE   0x01
 #define DESKTOP_APP_POLICY_DISABLE  0x02
@@ -1197,9 +1200,10 @@ struct get_startup_info_reply
     data_size_t  info_size;
     int          debugged;
     unsigned short machine;
+    char __pad_18[2];
+    int          bound_image;
     /* VARARG(info,startup_info,info_size); */
     /* VARARG(env,unicode_str); */
-    char __pad_18[6];
 };
 
 
@@ -2260,8 +2264,8 @@ struct create_mapping_request
     unsigned int file_access;
     mem_size_t   size;
     obj_handle_t file_handle;
+    int          startup_image;
     /* VARARG(objattr,object_attributes); */
-    char __pad_36[4];
 };
 struct create_mapping_reply
 {
@@ -6372,6 +6376,7 @@ struct package_registry_transaction_reply
 #define APPX_REGISTRY_PUBLISHED_SYNCED  2
 #define APPX_REGISTRY_HAS_INTENT        0x01
 #define APPX_REGISTRY_NEEDS_SYNC        0x02
+#define APPX_REGISTRY_SERVER_RECOVERY   0x04
 #define APPX_REGISTRY_REPLY_COOKIE      0x58505041
 #define APPX_RECOVERY_MAX_BYTES         (16u * 1024u * 1024u)
 #define APPX_FILE_PLAN_MAX_ENTRIES       4096u
@@ -6447,6 +6452,410 @@ struct describe_appx_file_transaction_reply
     unsigned int        root_access;
     /* VARARG(data,appx_recovery); */
     char __pad_36[4];
+};
+
+
+
+struct create_wait_completion_request
+{
+    struct request_header __header;
+    unsigned int access;
+    /* VARARG(objattr,object_attributes); */
+};
+struct create_wait_completion_reply
+{
+    struct reply_header __header;
+    obj_handle_t handle;
+    char __pad_12[4];
+};
+
+
+
+struct associate_wait_completion_request
+{
+    struct request_header __header;
+    obj_handle_t packet;
+    obj_handle_t completion;
+    obj_handle_t target;
+    apc_param_t  ckey;
+    apc_param_t  cvalue;
+    apc_param_t  information;
+    unsigned int status;
+    char __pad_52[4];
+};
+struct associate_wait_completion_reply
+{
+    struct reply_header __header;
+    int already_signaled;
+    char __pad_12[4];
+};
+
+
+
+struct cancel_wait_completion_request
+{
+    struct request_header __header;
+    obj_handle_t packet;
+    int remove_signaled;
+    char __pad_20[4];
+};
+struct cancel_wait_completion_reply
+{
+    struct reply_header __header;
+};
+
+
+
+struct alpc_connect_request
+{
+    struct request_header __header;
+    unsigned int        flags;
+    mem_size_t          max_msg_len;
+    client_ptr_t        message_context;
+    data_size_t         name_len;
+    data_size_t         message_len;
+    /* VARARG(data,bytes); */
+};
+struct alpc_connect_reply
+{
+    struct reply_header __header;
+    obj_handle_t        handle;
+    char __pad_12[4];
+};
+
+
+
+struct alpc_accept_request
+{
+    struct request_header __header;
+    obj_handle_t        connection;
+    unsigned int        message_id;
+    char __pad_20[4];
+    client_ptr_t        port_context;
+    int                 accept;
+    char __pad_36[4];
+};
+struct alpc_accept_reply
+{
+    struct reply_header __header;
+    obj_handle_t        handle;
+    char __pad_12[4];
+};
+
+
+
+struct alpc_send_request
+{
+    struct request_header __header;
+    obj_handle_t        port;
+    unsigned int        flags;
+    unsigned int        valid_attributes;
+    client_ptr_t        message_context;
+    data_size_t         message_len;
+    /* VARARG(message,bytes); */
+    char __pad_36[4];
+};
+struct alpc_send_reply
+{
+    struct reply_header __header;
+};
+
+
+
+struct alpc_receive_request
+{
+    struct request_header __header;
+    obj_handle_t        port;
+};
+struct alpc_receive_reply
+{
+    struct reply_header __header;
+    obj_handle_t        wait_handle;
+    data_size_t         message_len;
+    client_ptr_t        port_context;
+    client_ptr_t        message_context;
+    unsigned int        sequence;
+    unsigned int        callback_id;
+    unsigned int        valid_attributes;
+    char __pad_44[4];
+    apc_param_t         work_on_behalf;
+    /* VARARG(message,bytes); */
+};
+
+
+
+struct alpc_disconnect_request
+{
+    struct request_header __header;
+    obj_handle_t        port;
+};
+struct alpc_disconnect_reply
+{
+    struct reply_header __header;
+};
+
+
+
+struct alpc_impersonate_request
+{
+    struct request_header __header;
+    obj_handle_t        port;
+    unsigned int        message_id;
+    char __pad_20[4];
+};
+struct alpc_impersonate_reply
+{
+    struct reply_header __header;
+};
+
+/* Private first-install request. Prepare borrows a staged tree plan and
+ * an absent-to-present catalog comparison for exactly one framework.
+ * Close all tree handles before committing or aborting the prepared intent. */
+struct execute_appx_install_transaction_request
+{
+    struct request_header __header;
+    obj_handle_t        user;
+    unsigned int        operation;
+    obj_handle_t        target;
+    obj_handle_t        stage;
+    data_size_t         plan_size;
+    /* VARARG(data,appx_recovery); */
+};
+struct execute_appx_install_transaction_reply
+{
+    struct reply_header __header;
+    unsigned int        cookie;
+    unsigned int        publication;
+    unsigned int        state;
+    char __pad_20[4];
+};
+
+#define APPX_INSTALL_PREPARE 0
+#define APPX_INSTALL_COMMIT  1
+#define APPX_INSTALL_ABORT   2
+
+
+struct move_appx_stage_request
+{
+    struct request_header __header;
+    obj_handle_t        user;
+    file_pos_t          file_id;
+    file_pos_t          nonce_lo;
+    file_pos_t          nonce_hi;
+    obj_handle_t        target;
+    obj_handle_t        stage;
+    unsigned int        operation;
+    /* VARARG(data,appx_recovery); */
+    char __pad_52[4];
+};
+struct move_appx_stage_reply
+{
+    struct reply_header __header;
+    unsigned int        cookie;
+    unsigned int        movement;
+};
+
+#define APPX_STAGE_CLAIM          0
+#define APPX_STAGE_QUARANTINE     1
+#define APPX_STAGE_NO_MOVE        0
+#define APPX_STAGE_MOVED_UNSYNCED 1
+#define APPX_STAGE_MOVED_SYNCED   2
+#define APPX_STAGE_REPLY_COOKIE   0x316d7341u
+
+/* Remove one witnessed framework. The server takes the exact live row
+ * and its install inventory from its checked hive, never from a file plan. */
+struct execute_appx_remove_transaction_request
+{
+    struct request_header __header;
+    obj_handle_t        user;
+    unsigned int        operation;
+    obj_handle_t        target;
+    obj_handle_t        stage;
+    char __pad_28[4];
+    file_pos_t          nonce_lo;
+    file_pos_t          nonce_hi;
+    /* VARARG(data,appx_recovery); */
+};
+struct execute_appx_remove_transaction_reply
+{
+    struct reply_header __header;
+    unsigned int        cookie;
+    unsigned int        publication;
+    unsigned int        state;
+    unsigned int        phase;
+    unsigned int        movement;
+    unsigned int        witnessed;
+};
+
+#define APPX_REMOVE_QUERY       0
+#define APPX_REMOVE_EXECUTE     1
+#define APPX_REMOVE_RECLAIM     2
+#define APPX_REMOVE_NONE        0
+#define APPX_REMOVE_PREPARED    1
+#define APPX_REMOVE_CLEANUP     2
+#define APPX_REMOVE_RECLAIM_PREPARED 3
+#define APPX_REMOVE_REPLY_COOKIE 0x31726d41u
+
+#define APPX_OWNERSHIP_NONE     0
+#define APPX_OWNERSHIP_ACTIVE   1
+#define APPX_OWNERSHIP_RETAINED 2
+
+
+struct query_loose_package_request
+{
+    struct request_header __header;
+    obj_handle_t        user;
+    unsigned int        match;
+    /* VARARG(name,unicode_str); */
+    char __pad_20[4];
+};
+struct query_loose_package_reply
+{
+    struct reply_header __header;
+    file_pos_t          generation;
+    data_size_t         name_size;
+    data_size_t         record_size;
+    /* VARARG(package,bytes); */
+};
+
+
+struct create_loose_package_token_request
+{
+    struct request_header __header;
+    obj_handle_t        user;
+    obj_handle_t        token;
+    obj_handle_t        root;
+    obj_handle_t        image;
+    char __pad_28[4];
+    file_pos_t          generation;
+    data_size_t         name_size;
+    /* VARARG(name,bytes); */
+    char __pad_44[4];
+};
+struct create_loose_package_token_reply
+{
+    struct reply_header __header;
+    obj_handle_t        handle;
+    char __pad_12[4];
+};
+
+#define APPX_LOOSE_MATCH_FULL_NAME 0
+#define APPX_LOOSE_MATCH_FAMILY    1
+#define APPX_LOOSE_MATCH_SNAPSHOT  2
+
+
+
+struct dcomp_shared_resource_create_request
+{
+    struct request_header __header;
+    unsigned int        resource_type;
+};
+struct dcomp_shared_resource_create_reply
+{
+    struct reply_header __header;
+    obj_handle_t        handle;
+    char __pad_12[4];
+};
+
+
+
+struct dcomp_shared_resource_attach_request
+{
+    struct request_header __header;
+    obj_handle_t        handle;
+    obj_handle_t        destroyed;
+    unsigned int        role;
+};
+struct dcomp_shared_resource_attach_reply
+{
+    struct reply_header __header;
+    object_id_t         resource_id;
+    obj_handle_t        retained;
+    unsigned int        first_binding;
+};
+
+
+
+struct window_destroy_state_request
+{
+    struct request_header __header;
+    user_handle_t       handle;
+    unsigned int        mark;
+    char __pad_20[4];
+};
+struct window_destroy_state_reply
+{
+    struct reply_header __header;
+    unsigned int        destroying;
+    char __pad_12[4];
+};
+
+
+
+struct composition_input_sink_create_request
+{
+    struct request_header __header;
+    /* VARARG(records,bytes); */
+    char __pad_12[4];
+};
+struct composition_input_sink_create_reply
+{
+    struct reply_header __header;
+    obj_handle_t        handle;
+    char __pad_12[4];
+};
+
+
+
+struct composition_input_sink_query_luid_request
+{
+    struct request_header __header;
+    obj_handle_t        handle;
+};
+struct composition_input_sink_query_luid_reply
+{
+    struct reply_header __header;
+    struct luid         luid;
+};
+
+
+
+struct dcomp_input_sink_retain_request
+{
+    struct request_header __header;
+    obj_handle_t        handle;
+};
+struct dcomp_input_sink_retain_reply
+{
+    struct reply_header __header;
+    obj_handle_t        retained;
+    char __pad_12[4];
+};
+
+
+struct dcomp_input_region
+{
+    obj_handle_t        sink;
+    struct rectangle   bounds;
+    unsigned int       scale[2];
+    unsigned int       offset[2];
+};
+
+
+
+struct dcomp_input_regions_set_request
+{
+    struct request_header __header;
+    obj_handle_t        handle;
+    user_handle_t       hwnd;
+    unsigned int       topmost;
+    /* VARARG(regions,bytes); */
+};
+struct dcomp_input_regions_set_reply
+{
+    struct reply_header __header;
+    obj_handle_t        retained;
+    char __pad_12[4];
 };
 
 
@@ -6769,6 +7178,27 @@ enum request
     REQ_execute_appx_file_transaction,
     REQ_rollback_appx_file_transaction,
     REQ_describe_appx_file_transaction,
+    REQ_create_wait_completion,
+    REQ_associate_wait_completion,
+    REQ_cancel_wait_completion,
+    REQ_alpc_connect,
+    REQ_alpc_accept,
+    REQ_alpc_send,
+    REQ_alpc_receive,
+    REQ_alpc_disconnect,
+    REQ_alpc_impersonate,
+    REQ_execute_appx_install_transaction,
+    REQ_move_appx_stage,
+    REQ_execute_appx_remove_transaction,
+    REQ_query_loose_package,
+    REQ_create_loose_package_token,
+    REQ_dcomp_shared_resource_create,
+    REQ_dcomp_shared_resource_attach,
+    REQ_window_destroy_state,
+    REQ_composition_input_sink_create,
+    REQ_composition_input_sink_query_luid,
+    REQ_dcomp_input_sink_retain,
+    REQ_dcomp_input_regions_set,
     REQ_NB_REQUESTS
 };
 
@@ -7093,6 +7523,27 @@ union generic_request
     struct execute_appx_file_transaction_request execute_appx_file_transaction_request;
     struct rollback_appx_file_transaction_request rollback_appx_file_transaction_request;
     struct describe_appx_file_transaction_request describe_appx_file_transaction_request;
+    struct create_wait_completion_request create_wait_completion_request;
+    struct associate_wait_completion_request associate_wait_completion_request;
+    struct cancel_wait_completion_request cancel_wait_completion_request;
+    struct alpc_connect_request alpc_connect_request;
+    struct alpc_accept_request alpc_accept_request;
+    struct alpc_send_request alpc_send_request;
+    struct alpc_receive_request alpc_receive_request;
+    struct alpc_disconnect_request alpc_disconnect_request;
+    struct alpc_impersonate_request alpc_impersonate_request;
+    struct execute_appx_install_transaction_request execute_appx_install_transaction_request;
+    struct move_appx_stage_request move_appx_stage_request;
+    struct execute_appx_remove_transaction_request execute_appx_remove_transaction_request;
+    struct query_loose_package_request query_loose_package_request;
+    struct create_loose_package_token_request create_loose_package_token_request;
+    struct dcomp_shared_resource_create_request dcomp_shared_resource_create_request;
+    struct dcomp_shared_resource_attach_request dcomp_shared_resource_attach_request;
+    struct window_destroy_state_request window_destroy_state_request;
+    struct composition_input_sink_create_request composition_input_sink_create_request;
+    struct composition_input_sink_query_luid_request composition_input_sink_query_luid_request;
+    struct dcomp_input_sink_retain_request dcomp_input_sink_retain_request;
+    struct dcomp_input_regions_set_request dcomp_input_regions_set_request;
 };
 union generic_reply
 {
@@ -7415,8 +7866,29 @@ union generic_reply
     struct execute_appx_file_transaction_reply execute_appx_file_transaction_reply;
     struct rollback_appx_file_transaction_reply rollback_appx_file_transaction_reply;
     struct describe_appx_file_transaction_reply describe_appx_file_transaction_reply;
+    struct create_wait_completion_reply create_wait_completion_reply;
+    struct associate_wait_completion_reply associate_wait_completion_reply;
+    struct cancel_wait_completion_reply cancel_wait_completion_reply;
+    struct alpc_connect_reply alpc_connect_reply;
+    struct alpc_accept_reply alpc_accept_reply;
+    struct alpc_send_reply alpc_send_reply;
+    struct alpc_receive_reply alpc_receive_reply;
+    struct alpc_disconnect_reply alpc_disconnect_reply;
+    struct alpc_impersonate_reply alpc_impersonate_reply;
+    struct execute_appx_install_transaction_reply execute_appx_install_transaction_reply;
+    struct move_appx_stage_reply move_appx_stage_reply;
+    struct execute_appx_remove_transaction_reply execute_appx_remove_transaction_reply;
+    struct query_loose_package_reply query_loose_package_reply;
+    struct create_loose_package_token_reply create_loose_package_token_reply;
+    struct dcomp_shared_resource_create_reply dcomp_shared_resource_create_reply;
+    struct dcomp_shared_resource_attach_reply dcomp_shared_resource_attach_reply;
+    struct window_destroy_state_reply window_destroy_state_reply;
+    struct composition_input_sink_create_reply composition_input_sink_create_reply;
+    struct composition_input_sink_query_luid_reply composition_input_sink_query_luid_reply;
+    struct dcomp_input_sink_retain_reply dcomp_input_sink_retain_reply;
+    struct dcomp_input_regions_set_reply dcomp_input_regions_set_reply;
 };
 
-#define SERVER_PROTOCOL_VERSION 989
+#define SERVER_PROTOCOL_VERSION 1001
 
 #endif /* __WINE_WINE_SERVER_PROTOCOL_H */

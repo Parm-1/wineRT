@@ -2793,6 +2793,10 @@ static bool shader_sm4_init(struct vkd3d_shader_sm4_parser *sm4, struct vsir_pro
             version.type = VKD3D_SHADER_TYPE_COMPUTE;
             break;
 
+        case VKD3D_SM4_LIB:
+            version.type = VKD3D_SHADER_TYPE_LIBRARY;
+            break;
+
         default:
             FIXME("Unrecognised shader type %#x.\n", version_token >> 16);
     }
@@ -4589,7 +4593,8 @@ int tpf_compile(struct vsir_program *program, uint64_t config_flags,
     tpf_write_signature(&tpf, &program->output_signature, TAG_OSGN);
     if (shader_type == VKD3D_SHADER_TYPE_HULL || shader_type == VKD3D_SHADER_TYPE_DOMAIN)
         tpf_write_signature(&tpf, &program->patch_constant_signature, TAG_PCSG);
-    tpf_write_section(&tpf, TAG_RDEF, rdef);
+    if (rdef->size)
+        tpf_write_section(&tpf, TAG_RDEF, rdef);
     tpf_write_shdr(&tpf);
     tpf_write_sfi0(&tpf);
     tpf_write_stat(&tpf);

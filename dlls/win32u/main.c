@@ -2572,6 +2572,11 @@ HWND SYSCALL_API NtUserWindowFromPoint( LONG x, LONG y )
     SYSCALL_FUNC( NtUserWindowFromPoint );
 }
 
+NTSTATUS SYSCALL_API NtUserWineSharedTexture( UINT operation, void *params, UINT size )
+{
+    SYSCALL_FUNC( NtUserWineSharedTexture );
+}
+
 #define SYSCALL_STUB(name) NTSTATUS SYSCALL_API name(void) { SYSCALL_FUNC( name ); }
 ALL_SYSCALL_STUBS
 

@@ -524,13 +524,48 @@ HRESULT d2d_bitmap_create(struct d2d_device_context *context, D2D1_SIZE_U size, 
     return *bitmap ? S_OK : E_OUTOFMEMORY;
 }
 
+static HRESULT d2d_get_resource_from_surface(IDXGISurface *surface, ID3D11Resource **resource)
+{
+    IDXGISurface2 *surface2;
+    unsigned int subresource_idx;
+    HRESULT hr;
+
+    if (SUCCEEDED(hr = IDXGISurface_QueryInterface(surface, &IID_ID3D11Resource, (void **)resource)))
+        return hr;
+
+    if (FAILED(hr = IDXGISurface_QueryInterface(surface, &IID_IDXGISurface2, (void **)&surface2)))
+        return hr;
+
+    hr = IDXGISurface2_GetResource(surface2, &IID_ID3D11Resource, (void **)resource, &subresource_idx);
+    IDXGISurface2_Release(surface2);
+    if (FAILED(hr))
+        return hr;
+
+    /* Bitmap operations currently address subresource zero on the retained resource. */
+    if (subresource_idx)
+    {
+        ID3D11Resource_Release(*resource);
+        *resource = NULL;
+        FIXME("Subresource index %u is not supported.\n", subresource_idx);
+        return E_NOTIMPL;
+    }
+
+    return S_OK;
+}
+
 unsigned int d2d_get_bitmap_options_for_surface(IDXGISurface *surface)
 {
     D3D11_TEXTURE2D_DESC desc;
     unsigned int options = 0;
+    ID3D11Resource *resource;
     ID3D11Texture2D *texture;
+    HRESULT hr;
 
-    if (FAILED(IDXGISurface_QueryInterface(surface, &IID_ID3D11Texture2D, (void **)&texture)))
+    if (FAILED(d2d_get_resource_from_surface(surface, &resource)))
+        return 0;
+    hr = ID3D11Resource_QueryInterface(resource, &IID_ID3D11Texture2D, (void **)&texture);
+    ID3D11Resource_Release(resource);
+    if (FAILED(hr))
         return 0;
 
     ID3D11Texture2D_GetDesc(texture, &desc);
@@ -621,10 +656,10 @@ HRESULT d2d_bitmap_create_shared(struct d2d_device_context *context, REFIID iid,
         ID3D11Device *device;
         HRESULT hr;
 
-        if (FAILED(IDXGISurface_QueryInterface(surface, &IID_ID3D11Resource, (void **)&resource)))
+        if (FAILED(hr = d2d_get_resource_from_surface(surface, &resource)))
         {
-            WARN("Failed to get d3d resource from dxgi surface.\n");
-            return E_FAIL;
+            WARN("Failed to get d3d resource from dxgi surface, hr %#lx.\n", hr);
+            return hr;
         }
 
         ID3D11Resource_GetDevice(resource, &device);
@@ -801,3 +836,12 @@ struct d2d_bitmap *unsafe_impl_from_ID2D1Bitmap(ID2D1Bitmap *iface)
     assert(iface->lpVtbl == (ID2D1BitmapVtbl *)&d2d_bitmap_vtbl);
     return CONTAINING_RECORD(iface, struct d2d_bitmap, ID2D1Bitmap1_iface);
 }
+
+#ifdef __x86_64__
+struct d2d_bitmap *d2d_bitmap_from_ID2D1Bitmap1(ID2D1Bitmap1 *iface)
+{
+    if (!iface || iface->lpVtbl != &d2d_bitmap_vtbl)
+        return NULL;
+    return CONTAINING_RECORD(iface, struct d2d_bitmap, ID2D1Bitmap1_iface);
+}
+#endif

@@ -4,6 +4,8 @@
  */
 
 #include "http_private.h"
+#include "http_request_wire.h"
+#include "wine/list.h"
 
 struct http_base_protocol_filter
 {
@@ -25,6 +27,8 @@ struct http_base_protocol_filter
     UINT32 max_connections;
     HttpVersion max_version;
     HttpCookieUsageBehavior cookie_usage;
+    HINTERNET sessions[2];
+    struct list pending;
 };
 
 static inline struct http_base_protocol_filter *impl_from_IHttpBaseProtocolFilter( IHttpBaseProtocolFilter *iface )
@@ -67,6 +71,17 @@ static ULONG WINAPI filter_AddRef( IHttpBaseProtocolFilter *iface )
     return InterlockedIncrement( &impl->ref );
 }
 
+static void filter_close_sessions( struct http_base_protocol_filter *impl )
+{
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE(impl->sessions); ++i)
+    {
+        if (impl->sessions[i]) WinHttpCloseHandle( impl->sessions[i] );
+        impl->sessions[i] = NULL;
+    }
+}
+
 static ULONG WINAPI filter_Release( IHttpBaseProtocolFilter *iface )
 {
     struct http_base_protocol_filter *impl = impl_from_IHttpBaseProtocolFilter( iface );
@@ -75,6 +90,7 @@ static ULONG WINAPI filter_Release( IHttpBaseProtocolFilter *iface )
     if (!ref)
     {
         if (impl->cache) IHttpCacheControl_Release( impl->cache );
+        filter_close_sessions( impl );
         free( impl );
     }
     return ref;
@@ -234,22 +250,122 @@ static HRESULT WINAPI filter4_ClearAuthenticationCache( IHttpBaseProtocolFilter4
     return E_NOTIMPL;
 }
 
+struct filter_job
+{
+    struct list entry;
+    struct http_base_protocol_filter *filter;
+    IAgileReference *request;
+    struct http_wire_options options;
+    HINTERNET session;
+};
+
+static void filter_job_destroy( void *context )
+{
+    struct filter_job *job = context;
+
+    if (job->request) IAgileReference_Release( job->request );
+    filter_Release( &job->filter->IHttpBaseProtocolFilter_iface );
+    free( job );
+}
+
+static HRESULT filter_send_worker( void *context, HANDLE cancel, IHttpResponseMessage **out )
+{
+    struct filter_job *job = context;
+    struct http_base_protocol_filter *impl = job->filter;
+    struct http_request_data captured;
+    struct http_wire_response wire;
+    IHttpRequestMessage *request;
+    HRESULT hr;
+
+    AcquireSRWLockExclusive( &impl->lock );
+    if (!impl->cache)
+    {
+        ReleaseSRWLockExclusive( &impl->lock );
+        return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+    }
+    job->options.cancel = cancel;
+    list_add_tail( &impl->pending, &job->entry );
+    ReleaseSRWLockExclusive( &impl->lock );
+
+    if (SUCCEEDED(hr = IAgileReference_Resolve( job->request, &IID_IHttpRequestMessage, (void **)&request )))
+    {
+        if (SUCCEEDED(hr = http_request_capture( request, cancel, job->options.timeout, job->options.body_limit, &captured )))
+        {
+            if (SUCCEEDED(hr = http_wire_send( job->session, &captured.wire, &job->options, &wire )))
+            {
+                hr = http_response_create( &wire, job->request, out );
+                http_wire_response_clear( &wire );
+            }
+            http_request_data_clear( &captured );
+        }
+        IHttpRequestMessage_Release( request );
+    }
+
+    AcquireSRWLockExclusive( &impl->lock );
+    list_remove( &job->entry );
+    if (!impl->cache && list_empty( &impl->pending )) filter_close_sessions( impl );
+    ReleaseSRWLockExclusive( &impl->lock );
+    return hr;
+}
+
 static HRESULT WINAPI http_filter_SendRequestAsync( IHttpFilter *iface, IHttpRequestMessage *request,
         __FIAsyncOperationWithProgress_2_Windows__CWeb__CHttp__CHttpResponseMessage_HttpProgress **operation )
 {
+    struct http_base_protocol_filter *impl = impl_from_IHttpFilter( iface );
+    struct filter_job *job;
+    HINTERNET *session;
+    HRESULT hr;
+
     if (!operation) return E_POINTER;
     *operation = NULL;
-    return E_NOTIMPL;
+    if (!request) return E_INVALIDARG;
+    if (!(job = calloc( 1, sizeof(*job) ))) return E_OUTOFMEMORY;
+    job->options.timeout = 30000;
+    job->options.body_limit = 64 * 1024 * 1024;
+    job->filter = impl;
+    filter_AddRef( &impl->IHttpBaseProtocolFilter_iface );
+    hr = RoGetAgileReference( AGILEREFERENCE_DEFAULT, &IID_IHttpRequestMessage, (IUnknown *)request, &job->request );
+    if (SUCCEEDED(hr))
+    {
+        AcquireSRWLockExclusive( &impl->lock );
+        if (!impl->cache) hr = RO_E_CLOSED;
+        else
+        {
+            session = &impl->sessions[!!impl->use_proxy];
+            if (!*session) *session = WinHttpOpen( L"", impl->use_proxy ? WINHTTP_ACCESS_TYPE_DEFAULT_PROXY :
+                    WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, WINHTTP_FLAG_ASYNC );
+            if (!*session) hr = HRESULT_FROM_WIN32(GetLastError());
+            else
+            {
+                job->session = *session;
+                job->options.redirect = impl->allow_auto_redirect;
+                job->options.decompression = impl->automatic_decompression;
+                job->options.cookies = impl->cookie_usage != HttpCookieUsageBehavior_NoCookies;
+                job->options.version = impl->max_version == HttpVersion_Http10 ? L"HTTP/1.0" : NULL;
+            }
+        }
+        ReleaseSRWLockExclusive( &impl->lock );
+    }
+    if (FAILED(hr))
+    {
+        filter_job_destroy( job );
+        return hr;
+    }
+    return http_async_response( filter_send_worker, job, filter_job_destroy, operation );
 }
 
 static HRESULT WINAPI filter_closable_Close( IClosable *iface )
 {
     struct http_base_protocol_filter *impl = impl_from_IClosable( iface );
     IHttpCacheControl *cache;
+    struct filter_job *job;
 
     AcquireSRWLockExclusive( &impl->lock );
     cache = impl->cache;
     impl->cache = NULL;
+    LIST_FOR_EACH_ENTRY( job, &impl->pending, struct filter_job, entry )
+        SetEvent( job->options.cancel );
+    if (list_empty( &impl->pending )) filter_close_sessions( impl );
     ReleaseSRWLockExclusive( &impl->lock );
     if (cache) IHttpCacheControl_Release( cache );
     return S_OK;
@@ -377,6 +493,7 @@ HRESULT http_base_protocol_filter_create( IHttpBaseProtocolFilter **out )
     impl->IClosable_iface.lpVtbl = &filter_closable_vtbl;
     impl->ref = 1;
     InitializeSRWLock( &impl->lock );
+    list_init( &impl->pending );
     impl->allow_auto_redirect = TRUE;
     impl->allow_ui = TRUE;
     impl->automatic_decompression = TRUE;
@@ -387,77 +504,3 @@ HRESULT http_base_protocol_filter_create( IHttpBaseProtocolFilter **out )
     *out = &impl->IHttpBaseProtocolFilter_iface;
     return S_OK;
 }
-
-static LONG factory_ref = 1;
-
-static HRESULT WINAPI factory_QueryInterface( IActivationFactory *iface, REFIID iid, void **out )
-{
-    if (!out) return E_POINTER;
-    *out = NULL;
-
-    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
-        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IActivationFactory ))
-    {
-        *out = iface;
-        IActivationFactory_AddRef( iface );
-        return S_OK;
-    }
-
-    return E_NOINTERFACE;
-}
-
-static ULONG WINAPI factory_AddRef( IActivationFactory *iface )
-{
-    return InterlockedIncrement( &factory_ref );
-}
-
-static ULONG WINAPI factory_Release( IActivationFactory *iface )
-{
-    return InterlockedDecrement( &factory_ref );
-}
-
-static HRESULT WINAPI factory_GetIids( IActivationFactory *iface, ULONG *count, IID **iids )
-{
-    if (!count || !iids) return E_POINTER;
-    *count = 0;
-    *iids = NULL;
-    return S_OK;
-}
-
-static HRESULT WINAPI factory_GetRuntimeClassName( IActivationFactory *iface, HSTRING *name )
-{
-    return WindowsCreateString( RuntimeClass_Windows_Web_Http_Filters_HttpBaseProtocolFilter,
-                                ARRAY_SIZE(RuntimeClass_Windows_Web_Http_Filters_HttpBaseProtocolFilter) - 1, name );
-}
-
-static HRESULT WINAPI factory_GetTrustLevel( IActivationFactory *iface, TrustLevel *trust_level )
-{
-    if (!trust_level) return E_POINTER;
-    *trust_level = BaseTrust;
-    return S_OK;
-}
-
-static HRESULT WINAPI factory_ActivateInstance( IActivationFactory *iface, IInspectable **out )
-{
-    IHttpBaseProtocolFilter *filter;
-    HRESULT hr;
-
-    if (!out) return E_POINTER;
-    *out = NULL;
-    if (SUCCEEDED(hr = http_base_protocol_filter_create( &filter ))) *out = (IInspectable *)filter;
-    return hr;
-}
-
-static const IActivationFactoryVtbl factory_vtbl =
-{
-    factory_QueryInterface,
-    factory_AddRef,
-    factory_Release,
-    factory_GetIids,
-    factory_GetRuntimeClassName,
-    factory_GetTrustLevel,
-    factory_ActivateInstance,
-};
-
-static IActivationFactory factory = { &factory_vtbl };
-IActivationFactory *http_base_protocol_filter_factory = &factory;

@@ -27,6 +27,7 @@
 #include "object.h"
 
 struct fd;
+struct dir;
 struct mapping;
 struct async_queue;
 struct completion;
@@ -135,6 +136,7 @@ extern int remove_fd_xattr( int unix_fd, const char *name );
 extern client_ptr_t get_fd_map_address( struct fd *fd );
 extern void set_fd_map_address( struct fd *fd, client_ptr_t addr, mem_size_t size );
 extern int is_same_file_fd( struct fd *fd1, struct fd *fd2 );
+extern int has_file_identity( struct fd *fd );
 extern int is_fd_removable( struct fd *fd );
 extern int check_fd_events( struct fd *fd, int events );
 extern void set_fd_events( struct fd *fd, int events );
@@ -225,8 +227,58 @@ struct package_file_identity
     unsigned char fsid[8], handle[PACKAGE_FILE_HANDLE_MAX];
 };
 
+extern bool get_package_file_tree_identity( struct package_file_tree *tree, struct package_file_identity *drive,
+                                            struct package_file_identity *root );
+extern bool verify_package_executable_member( const struct package_file_tree *tree, obj_handle_t handle,
+                                              const WCHAR *path, size_t length, struct package_file_identity *identity );
+extern bool match_package_file_record_identity( const void *record, data_size_t size,
+                                                const struct package_file_identity *drive,
+                                                const struct package_file_identity *root );
+
+#define APPX_INSTALL_LEAF_MAX 127
+
+struct package_install_location
+{
+    struct package_file_identity drive, final_parent, stage_parent;
+};
+
+extern bool package_inode_is_idle( dev_t dev, ino_t ino );
+enum package_inode_busy
+{
+    PACKAGE_INODE_IDLE, PACKAGE_INODE_PASSIVE_READ, PACKAGE_INODE_BUSY,
+};
+extern enum package_inode_busy package_inode_busy( dev_t dev, ino_t ino );
+extern bool prepare_package_install( obj_handle_t final_parent, obj_handle_t stage_parent,
+                                     const char *leaf, const void *plan, data_size_t plan_size,
+                                     struct package_install_location *location, data_size_t limit,
+                                     unsigned char **record, data_size_t *record_size );
+extern bool move_package_install( const char *leaf, const struct package_install_location *location,
+                                  const void *record, data_size_t record_size, bool rollback, bool *moved );
+extern unsigned int move_package_stage( obj_handle_t final_parent, obj_handle_t stage_parent, const char *leaf,
+                                        file_pos_t file_id, const unsigned char *nonce, bool claim );
+extern unsigned char *make_package_install_inventory( const void *record, data_size_t size, data_size_t *out_size );
+
+enum package_retirement_mode
+{
+    PACKAGE_RETIRE_ADMIT, PACKAGE_RETIRE_ROLLBACK, PACKAGE_RETIRE_CLEANUP,
+};
+struct package_retirement;
+extern struct package_retirement *open_package_retirement( const struct package_install_location *location,
+                                                           const char *leaf, const unsigned char *nonce,
+                                                           const void *inventory, data_size_t size,
+                                                           enum package_retirement_mode mode,
+                                                           obj_handle_t target, obj_handle_t stage );
+extern void close_package_retirement( struct package_retirement *retirement );
+extern bool package_retirement_is_idle( const struct package_retirement *retirement );
+extern bool move_package_retirement( struct package_retirement *retirement, bool rollback, unsigned int *movement );
+extern bool delete_package_retirement( struct package_retirement *retirement );
+
 /* Check the canonical shape accepted for a persisted V3 drive anchor. */
 extern bool valid_package_file_drive_anchor( const struct package_file_identity *anchor );
+extern bool verify_loose_package_image( struct dir *directory, const WCHAR *root_path, size_t root_length,
+                                        const struct package_file_identity *drive, const struct package_file_identity *root,
+                                        struct file *image, const WCHAR *path, size_t length,
+                                        const struct package_file_identity *member );
 
 struct package_localstate_identity
 {
@@ -329,6 +381,7 @@ extern struct file *get_view_file( const struct memory_view *view, unsigned int 
 extern const struct pe_image_info *get_view_image_info( const struct memory_view *view, client_ptr_t *base );
 extern int get_view_nt_name( const struct memory_view *view, struct unicode_str *name );
 extern void free_mapped_views( struct process *process );
+extern int has_startup_image_view( struct process *process );
 extern size_t get_page_size(void);
 extern struct mapping *create_fd_mapping( struct object *root, struct unicode_str name, struct fd *fd,
                                           unsigned int attr, const struct security_descriptor *sd );

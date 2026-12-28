@@ -105,6 +105,8 @@
 #include "winioctl.h"
 #include "ddk/ntifs.h"
 #include "ddk/wdm.h"
+#include "wine/confined_file.h"
+#include "wine/openat2.h"
 
 #if defined(HAVE_SYS_EPOLL_H) && defined(HAVE_EPOLL_CREATE)
 # include <sys/epoll.h>
@@ -1194,6 +1196,49 @@ static int inode_has_pending_close( struct inode *inode, const char *path )
     return 0;
 }
 
+/* Observe the same access, sharing and disposition that the open and
+ * close paths use. Only passive readers with a delete-sharing conflict
+ * qualify to retain a tree without altering its names or ACLs. */
+static enum package_inode_busy classify_package_inode( const struct inode *inode )
+{
+    const struct fd *fd;
+    bool denies_delete = false;
+
+    if (!list_empty( &inode->locks ) || !list_empty( &inode->closed )) return PACKAGE_INODE_BUSY;
+    if (list_empty( &inode->open )) return PACKAGE_INODE_IDLE;
+    LIST_FOR_EACH_ENTRY( fd, &inode->open, const struct fd, inode_entry )
+    {
+        if (fd->unix_fd < 0 || !(fd->access & FILE_READ_DATA) || (fd->access & ~FILE_GENERIC_READ) ||
+            (fd->options & FILE_DELETE_ON_CLOSE) || fd->closed->disp_flags)
+            return PACKAGE_INODE_BUSY;
+        if (!(fd->sharing & FILE_SHARE_DELETE)) denies_delete = true;
+    }
+    return denies_delete ? PACKAGE_INODE_PASSIVE_READ : PACKAGE_INODE_BUSY;
+}
+
+/* A directory move must not strand a cached Wine name or pending unlink. */
+enum package_inode_busy package_inode_busy( dev_t dev, ino_t ino )
+{
+    struct device *device;
+    struct inode *inode;
+    enum package_inode_busy busy = PACKAGE_INODE_IDLE;
+
+    if (!(device = get_device( dev, -1 ))) return busy;
+    LIST_FOR_EACH_ENTRY( inode, &device->inode_hash[ino % INODE_HASH_SIZE], struct inode, entry )
+    {
+        if (inode->ino != ino) continue;
+        busy = classify_package_inode( inode );
+        break;
+    }
+    release_object( device );
+    return busy;
+}
+
+bool package_inode_is_idle( dev_t dev, ino_t ino )
+{
+    return package_inode_busy( dev, ino ) == PACKAGE_INODE_IDLE;
+}
+
 /* add fd to the inode list of file descriptors to close */
 static void inode_add_closed_fd( struct inode *inode, struct closed_fd *fd )
 {
@@ -1611,8 +1656,8 @@ static inline bool is_replace_file_disposition( unsigned int disposition )
 
 /* check if the desired access is possible without violating */
 /* the sharing mode of other opens of the same file */
-static unsigned int check_sharing( struct fd *fd, unsigned int access, unsigned int sharing,
-                                   unsigned int disposition, unsigned int options )
+static unsigned int get_sharing_status( struct inode *inode, const struct fd *exclude, unsigned int access,
+                                        unsigned int sharing, unsigned int disposition, unsigned int options )
 {
     /* only a few access bits are meaningful wrt sharing */
     const unsigned int read_access = FILE_READ_DATA | FILE_EXECUTE;
@@ -1623,12 +1668,9 @@ static unsigned int check_sharing( struct fd *fd, unsigned int access, unsigned 
     unsigned int existing_access = 0;
     struct fd *fd_ptr;
 
-    fd->access = access;
-    fd->sharing = sharing;
-
-    LIST_FOR_EACH_ENTRY( fd_ptr, &fd->inode->open, struct fd, inode_entry )
+    LIST_FOR_EACH_ENTRY( fd_ptr, &inode->open, struct fd, inode_entry )
     {
-        if (fd_ptr == fd) continue;
+        if (fd_ptr == exclude) continue;
         /* if access mode is 0, sharing mode is ignored */
         if (fd_ptr->access & all_access) existing_sharing &= fd_ptr->sharing;
         existing_access |= fd_ptr->access;
@@ -1652,6 +1694,14 @@ static unsigned int check_sharing( struct fd *fd, unsigned int access, unsigned 
         ((existing_access & DELETE) && !(sharing & FILE_SHARE_DELETE)))
         return STATUS_SHARING_VIOLATION;
     return 0;
+}
+
+static unsigned int check_sharing( struct fd *fd, unsigned int access, unsigned int sharing,
+                                   unsigned int disposition, unsigned int options )
+{
+    fd->access = access;
+    fd->sharing = sharing;
+    return get_sharing_status( fd->inode, fd, access, sharing, disposition, options );
 }
 
 /* set the events that select waits for on this fd */
@@ -2116,6 +2166,179 @@ static int get_file_backing_mode( unsigned int access )
     return O_RDONLY;
 }
 
+#ifdef O_PATH
+static int check_confined_reparse( int fd )
+{
+    if (get_fd_xattr( fd, XATTR_REPARSE, NULL, 0 ) >= 0)
+        set_error( STATUS_REPARSE_POINT_ENCOUNTERED );
+    else if (errno == ENODATA || errno == ENOTSUP) return 1;
+    else file_set_error();
+    return 0;
+}
+
+static int open_confined_path_fd( int root, const char *name )
+{
+    int fd;
+
+    if ((fd = open_confined_path( root, name, O_PATH | O_CLOEXEC )) == -1)
+    {
+        if (errno == ENOSYS) set_error( STATUS_NOT_SUPPORTED );
+        else if (errno == ELOOP || errno == EXDEV) set_error( STATUS_REPARSE_POINT_ENCOUNTERED );
+        else file_set_error();
+    }
+    return fd;
+}
+
+/* Resolve the name under root on the authoritative open. Inspect an O_PATH
+ * handle first so a non-regular leaf cannot be opened for data I/O. */
+static int open_confined_read( int root, const char *name, unsigned int options )
+{
+    struct stat checked, opened;
+    char proc_path[sizeof("/proc/self/fd/") + 3 * sizeof(int)];
+    int path_fd, fd = -1;
+
+    if ((path_fd = open_confined_path_fd( root, name )) == -1) return -1;
+    if (fstat( path_fd, &checked ) == -1)
+        file_set_error();
+    else if ((options & FILE_DIRECTORY_FILE) && !S_ISDIR(checked.st_mode))
+        set_error( STATUS_NOT_A_DIRECTORY );
+    else if ((options & FILE_NON_DIRECTORY_FILE) && !S_ISREG(checked.st_mode))
+        set_error( S_ISDIR(checked.st_mode) ? STATUS_FILE_IS_A_DIRECTORY : STATUS_OBJECT_TYPE_MISMATCH );
+    else
+    {
+        snprintf( proc_path, sizeof(proc_path), "/proc/self/fd/%d", path_fd );
+        if ((fd = open( proc_path, O_RDONLY | O_NONBLOCK | O_CLOEXEC )) == -1) file_set_error();
+        else
+        {
+            if (fstat( fd, &opened ) == -1) file_set_error();
+            else if (opened.st_dev != checked.st_dev || opened.st_ino != checked.st_ino)
+                set_error( STATUS_FILE_LOCK_CONFLICT );
+            else check_confined_reparse( fd );
+            if (get_error())
+            {
+                close( fd );
+                fd = -1;
+            }
+        }
+    }
+    close( path_fd );
+    return fd;
+}
+
+static int match_confined_entry( int root, const char *name, int expected )
+{
+    struct stat found, known;
+    int fd, match = 0;
+
+    if ((fd = open_confined_path_fd( root, name )) == -1) return 0;
+    if (fstat( fd, &found ) == -1 || fstat( expected, &known ) == -1) file_set_error();
+    else if (found.st_dev != known.st_dev || found.st_ino != known.st_ino)
+        set_error( STATUS_FILE_LOCK_CONFLICT );
+    else match = 1;
+    close( fd );
+    return match;
+}
+
+static int check_confined_directory_access( int fd )
+{
+    struct security_descriptor *sd;
+    unsigned int access = FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE, status;
+    struct inode *inode;
+    struct stat st;
+
+    if (!check_file_access( fd, -1, &access, &sd ))
+    {
+        free( sd );
+        return 0;
+    }
+    free( sd );
+    if (fstat( fd, &st ) == -1)
+    {
+        file_set_error();
+        return 0;
+    }
+    if (!(inode = get_inode( st.st_dev, st.st_ino, fd ))) return 0;
+    status = get_sharing_status( inode, NULL, access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                 FILE_OPEN, FILE_DIRECTORY_FILE );
+    release_object( inode );
+    if (status) set_error( status );
+    return !status;
+}
+#endif
+
+static int open_confined_tree( int root, const char *name, unsigned int options, int *parent_fd )
+{
+#ifdef O_PATH
+    int *dirs = NULL, parent = root, fd = -1, result = -1;
+    char *path, *component, *slash;
+    const char *part;
+    unsigned int count = 0, depth = 0, i;
+
+    for (part = name; (part = strchr( part, '/' )); ++part)
+    {
+        if (++count >= WINE_CONFINED_PATH_MAX_COMPONENTS)
+        {
+            set_error( STATUS_NAME_TOO_LONG );
+            return -1;
+        }
+    }
+    if (!(path = strdup( name )))
+    {
+        set_error( STATUS_NO_MEMORY );
+        return -1;
+    }
+    if (count && !(dirs = mem_alloc( count * sizeof(*dirs) ))) goto done;
+    if (!check_confined_reparse( root )) goto done;
+
+    /* Check each actual rooted directory, then verify the adjacency of the
+     * held descriptors. The final file must also match the checked parent. */
+    for (component = path; (slash = strchr( component, '/' )); component = slash + 1)
+    {
+        int dir;
+
+        *slash = 0;
+        if ((dir = open_confined_read( root, path, FILE_DIRECTORY_FILE )) == -1) goto done;
+        dirs[depth++] = dir;
+        if ((parent != root && !match_confined_entry( parent, component, dir )) ||
+            !check_confined_directory_access( dir )) goto done;
+        parent = dir;
+        *slash = '/';
+    }
+    if ((fd = open_confined_read( root, name, options )) == -1) goto done;
+
+    for (i = 0, slash = path; i < depth; ++i)
+    {
+        slash = strchr( slash, '/' );
+        *slash = 0;
+        if (!match_confined_entry( root, path, dirs[i] ) || !check_confined_reparse( dirs[i] )) goto done;
+        *slash++ = '/';
+    }
+    if (!check_confined_reparse( root ) || !check_confined_reparse( fd )) goto done;
+    if (parent != root && (!match_confined_entry( parent, component, fd ) ||
+                           !match_confined_entry( root, name, fd ))) goto done;
+    if (options & FILE_NON_DIRECTORY_FILE)
+    {
+        if ((*parent_fd = fcntl( parent, F_DUPFD_CLOEXEC, 0 )) == -1)
+        {
+            file_set_error();
+            goto done;
+        }
+    }
+    result = fd;
+    fd = -1;
+
+done:
+    if (fd != -1) close( fd );
+    while (depth) close( dirs[--depth] );
+    free( dirs );
+    free( path );
+    return result;
+#else
+    set_error( STATUS_NOT_SUPPORTED );
+    return -1;
+#endif
+}
+
 /* openat() wrapper that returns a struct fd with no fd user set */
 struct fd *open_fd( struct fd *root, const char *name, struct unicode_str nt_name,
                     mode_t *mode, unsigned int access, unsigned int sharing,
@@ -2132,10 +2355,16 @@ struct fd *open_fd( struct fd *root, const char *name, struct unicode_str nt_nam
     int parent_fd = -1, lookup_root = AT_FDCWD, created = 0, dir_created = 0;
     unsigned int operation_access = 0, symlinks = 0, error;
     char *path, *last = NULL, *target = NULL;
+    int confined = !!(options & FILE_OPEN_WINE_CONFINED);
 
     assert( !sd || granted );
     if (sd) *sd = NULL;
     if (granted) memset( granted, 0, sizeof(*granted) );
+    if (confined && (!root || creator || !valid_confined_file_open( access, disposition, options )))
+    {
+        set_error( STATUS_INVALID_PARAMETER );
+        return NULL;
+    }
     if (((options & FILE_DELETE_ON_CLOSE) && !(access & DELETE)) ||
         ((options & FILE_DIRECTORY_FILE) && is_replace_file_disposition( disposition )))
     {
@@ -2169,11 +2398,20 @@ struct fd *open_fd( struct fd *root, const char *name, struct unicode_str nt_nam
 
     if (!(fd = alloc_fd_object())) return NULL;
 
-    fd->options = options;
+    fd->options = options & ~FILE_OPEN_WINE_CONFINED;
     if (!(closed_fd = mem_alloc( sizeof(*closed_fd) )))
     {
         release_object( fd );
         return NULL;
+    }
+
+    if (confined)
+    {
+        int anchor = get_unix_fd( root );
+
+        rw_mode = O_RDONLY;
+        if (anchor == -1 || (fd->unix_fd = open_confined_tree( anchor, name, options, &parent_fd )) == -1) goto error;
+        goto opened;
     }
 
     if (root)
@@ -2306,6 +2544,7 @@ resolve:
         }
     }
 
+opened:
     if (fstat( fd->unix_fd, &st ) == -1)
     {
         file_set_error();
@@ -2343,8 +2582,12 @@ resolve:
 
         if ((path = dup_fd_name( root, name )))
         {
-            fd->unix_name = realpath( path, NULL );
-            free( path );
+            if (confined) fd->unix_name = path;
+            else
+            {
+                fd->unix_name = realpath( path, NULL );
+                free( path );
+            }
         }
 
         closed_fd->unix_fd = fd->unix_fd;
@@ -2365,13 +2608,16 @@ resolve:
             unsigned int required = access | operation_access;
             int parent = parent_fd;
 #ifdef O_PATH
-            int parent_flags = fcntl( parent, F_GETFL );
-            if (parent_flags == -1)
+            if (parent != -1)
             {
-                file_set_error();
-                goto error;
+                int parent_flags = fcntl( parent, F_GETFL );
+                if (parent_flags == -1)
+                {
+                    file_set_error();
+                    goto error;
+                }
+                if (parent_flags & O_PATH) parent = -1;
             }
-            if (parent_flags & O_PATH) parent = -1;
 #endif
             /* Directory parent grants need a separate directory-open contract. */
             if (!S_ISREG(st.st_mode)) parent = -1;
@@ -2573,6 +2819,12 @@ void set_fd_map_address( struct fd *fd, client_ptr_t addr, mem_size_t size )
 int is_same_file_fd( struct fd *fd1, struct fd *fd2 )
 {
     return fd1->inode == fd2->inode;
+}
+
+/* Anonymous descriptors cannot supply a tracked file identity. */
+int has_file_identity( struct fd *fd )
+{
+    return fd->inode != NULL;
 }
 
 /* allow the fd to be cached (can't be reset once set) */

@@ -39,6 +39,65 @@ static const WCHAR *subkey = L"Software\\Microsoft\\Windows\\CurrentVersion\\The
 static const WCHAR *name = L"AppsUseLightTheme";
 static const HKEY root = HKEY_CURRENT_USER;
 
+struct test_handler
+{
+    IInspectable IInspectable_iface;
+    LONG ref;
+};
+
+static inline struct test_handler *impl_from_IInspectable( IInspectable *iface )
+{
+    return CONTAINING_RECORD( iface, struct test_handler, IInspectable_iface );
+}
+
+static HRESULT WINAPI test_handler_QueryInterface( IInspectable *iface, REFIID iid, void **out )
+{
+    if (!IsEqualIID( iid, &IID_IUnknown ) && !IsEqualIID( iid, &IID_IInspectable ))
+    {
+        *out = NULL;
+        return E_NOINTERFACE;
+    }
+
+    *out = iface;
+    IInspectable_AddRef( iface );
+    return S_OK;
+}
+
+static ULONG WINAPI test_handler_AddRef( IInspectable *iface )
+{
+    return InterlockedIncrement( &impl_from_IInspectable( iface )->ref );
+}
+
+static ULONG WINAPI test_handler_Release( IInspectable *iface )
+{
+    return InterlockedDecrement( &impl_from_IInspectable( iface )->ref );
+}
+
+static HRESULT WINAPI test_handler_GetIids( IInspectable *iface, ULONG *iid_count, IID **iids )
+{
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI test_handler_GetRuntimeClassName( IInspectable *iface, HSTRING *class_name )
+{
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI test_handler_GetTrustLevel( IInspectable *iface, TrustLevel *trust_level )
+{
+    return E_NOTIMPL;
+}
+
+static const IInspectableVtbl test_handler_vtbl =
+{
+    test_handler_QueryInterface,
+    test_handler_AddRef,
+    test_handler_Release,
+    test_handler_GetIids,
+    test_handler_GetRuntimeClassName,
+    test_handler_GetTrustLevel,
+};
+
 #define check_interface( obj, iid, exp ) check_interface_( __LINE__, obj, iid, exp )
 static void check_interface_( unsigned int line, void *obj, const IID *iid, BOOL supported )
 {
@@ -325,6 +384,7 @@ static void test_UISettings(void)
     check_interface( inspectable, &IID_IUISettings, TRUE );
     check_interface( inspectable, &IID_IUISettings2, TRUE );
     check_interface( inspectable, &IID_IUISettings3, TRUE );
+    check_interface( inspectable, &IID_IUISettings6, TRUE );
     check_interface( inspectable, &IID_IWeakReferenceSource, TRUE );
     check_interface( inspectable, &IID_IWeakReference, FALSE );
 
@@ -392,6 +452,72 @@ skip_uisettings3:
     IInspectable_Release( inspectable );
     ref = IActivationFactory_Release( factory );
     ok( ref == 1, "got ref %ld.\n", ref );
+}
+
+static void test_UISettings6_events(void)
+{
+    static const WCHAR *uisettings_name = L"Windows.UI.ViewManagement.UISettings";
+    struct test_handler handler = {{&test_handler_vtbl}, 1};
+    EventRegistrationToken animations_token = {0}, duration_token = {0}, invalid_token = {-1};
+    IUISettings6 *uisettings6;
+    IInspectable *inspectable;
+    HSTRING str;
+    HRESULT hr;
+
+    hr = WindowsCreateString( uisettings_name, wcslen( uisettings_name ), &str );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = RoActivateInstance( str, &inspectable );
+    WindowsDeleteString( str );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    if (FAILED(hr)) return;
+
+    hr = IInspectable_QueryInterface( inspectable, &IID_IUISettings6, (void **)&uisettings6 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    if (FAILED(hr))
+    {
+        IInspectable_Release( inspectable );
+        return;
+    }
+
+    hr = IUISettings6_add_AnimationsEnabledChanged( uisettings6, NULL, &invalid_token );
+    ok( hr == E_INVALIDARG, "got hr %#lx.\n", hr );
+    ok( !invalid_token.value, "got token %#I64x.\n", invalid_token.value );
+
+    hr = IUISettings6_add_AnimationsEnabledChanged( uisettings6,
+            (ITypedEventHandler_UISettings_UISettingsAnimationsEnabledChangedEventArgs *)&handler.IInspectable_iface,
+            &animations_token );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( animations_token.value != 0, "got zero registration token.\n" );
+    ok( handler.ref == 2, "got ref %ld.\n", handler.ref );
+
+    hr = IUISettings6_add_MessageDurationChanged( uisettings6,
+            (ITypedEventHandler_UISettings_UISettingsMessageDurationChangedEventArgs *)&handler.IInspectable_iface,
+            &duration_token );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( duration_token.value != 0 && duration_token.value != animations_token.value,
+        "got invalid registration tokens %#I64x and %#I64x.\n", animations_token.value, duration_token.value );
+    ok( handler.ref == 3, "got ref %ld.\n", handler.ref );
+
+    hr = IUISettings6_remove_AnimationsEnabledChanged( uisettings6, animations_token );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( handler.ref == 2, "got ref %ld.\n", handler.ref );
+    hr = IUISettings6_remove_MessageDurationChanged( uisettings6, duration_token );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( handler.ref == 1, "got ref %ld.\n", handler.ref );
+
+    hr = IUISettings6_remove_MessageDurationChanged( uisettings6, duration_token );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( handler.ref == 1, "got ref %ld.\n", handler.ref );
+
+    hr = IUISettings6_add_MessageDurationChanged( uisettings6,
+            (ITypedEventHandler_UISettings_UISettingsMessageDurationChangedEventArgs *)&handler.IInspectable_iface,
+            &duration_token );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( handler.ref == 2, "got ref %ld.\n", handler.ref );
+
+    IUISettings6_Release( uisettings6 );
+    IInspectable_Release( inspectable );
+    ok( handler.ref == 1, "got ref %ld.\n", handler.ref );
 }
 
 static void test_UISettings_weak_ref(void)
@@ -523,6 +649,7 @@ START_TEST(uisettings)
     ok( hr == S_OK, "RoInitialize failed, hr %#lx\n", hr );
 
     test_UISettings();
+    test_UISettings6_events();
     test_UISettings_weak_ref();
     test_AccessibilitySettings();
 

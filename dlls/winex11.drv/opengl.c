@@ -182,6 +182,20 @@ static const char *glxExtensions;
 static int glxVersion[2];
 static int glx_opcode;
 
+#define X_GLXSwapBuffers 11
+
+struct glx_swap_error
+{
+    struct list entry;
+    GLXDrawable drawable;
+    int opcode;
+    unsigned long first_serial, end_serial;
+    BOOL bounded, failed;
+};
+
+static struct list glx_swap_errors = LIST_INIT( glx_swap_errors );
+static pthread_mutex_t glx_swap_error_mutex = PTHREAD_MUTEX_INITIALIZER;
+
 struct glx_pixel_format
 {
     GLXFBConfig fbconfig;
@@ -1439,28 +1453,101 @@ static void x11drv_init_extensions( struct opengl_funcs *funcs, BOOLEAN extensio
     }
 }
 
+BOOL glx_handle_swap_error( Display *display, const XErrorEvent *event )
+{
+    struct glx_swap_error *swap;
+    BOOL handled = FALSE;
+
+    if (display != gdi_display || event->minor_code != X_GLXSwapBuffers || !event->resourceid)
+        return FALSE;
+
+    pthread_mutex_lock( &glx_swap_error_mutex );
+    LIST_FOR_EACH_ENTRY( swap, &glx_swap_errors, struct glx_swap_error, entry )
+    {
+        if (event->request_code != swap->opcode || event->resourceid != swap->drawable) continue;
+        if ((long)(event->serial - swap->first_serial) < 0) continue;
+        if (swap->bounded && event->serial - swap->first_serial >= swap->end_serial - swap->first_serial)
+            continue;
+        handled = swap->failed = TRUE;
+        break;
+    }
+    pthread_mutex_unlock( &glx_swap_error_mutex );
+    return handled;
+}
+
+static BOOL glx_swap_buffers_checked( GLXDrawable drawable )
+{
+    struct glx_swap_error swap = {.drawable = drawable, .opcode = glx_opcode};
+
+    /* XFlush refreshes Xlib's sequence after a vendor uses the XCB socket.
+     * Hold neither lock across the vendor call: it can wait for a worker
+     * using this same Display. The client surface serializes swaps of the
+     * watched drawable. */
+    XLockDisplay( gdi_display );
+    XFlush( gdi_display );
+    swap.first_serial = NextRequest( gdi_display );
+    pthread_mutex_lock( &glx_swap_error_mutex );
+    list_add_tail( &glx_swap_errors, &swap.entry );
+    pthread_mutex_unlock( &glx_swap_error_mutex );
+    XUnlockDisplay( gdi_display );
+
+    pglXSwapBuffers( gdi_display, drawable );
+
+    XLockDisplay( gdi_display );
+    XFlush( gdi_display );
+    pthread_mutex_lock( &glx_swap_error_mutex );
+    swap.end_serial = NextRequest( gdi_display );
+    swap.bounded = TRUE;
+    pthread_mutex_unlock( &glx_swap_error_mutex );
+    XUnlockDisplay( gdi_display );
+
+    /* Drain server errors from the submission interval. A successful check
+     * only excludes an observed error carrying this drawable and request
+     * opcode; some direct rendering paths return no such result. */
+    XSync( gdi_display, False );
+    pthread_mutex_lock( &glx_swap_error_mutex );
+    list_remove( &swap.entry );
+    pthread_mutex_unlock( &glx_swap_error_mutex );
+    return !swap.failed;
+}
+
 static BOOL x11drv_surface_swap( struct opengl_drawable *base )
 {
     struct opengl_context *ctx = NtCurrentTeb()->glReserved2;
     struct gl_drawable *gl = impl_from_opengl_drawable( base );
     INT64 ust, msc, sbc, target_sbc = 0;
-    BOOL offscreen;
+    BOOL composition = base->client->layer != CLIENT_SURFACE_DIRECT, offscreen, ret = TRUE;
+    struct x11drv_composition_present present = {0};
 
     TRACE( "drawable %s\n", debugstr_opengl_drawable( base ) );
 
+    if (composition && !client_surface_prepare_present( base->client, prepare_composition_present, &present ))
+        return FALSE;
+
     if (!(offscreen = InterlockedCompareExchange( &base->client->offscreen, 0, 0 )) ||
-        !ctx || !pglXSwapBuffersMscOML) pglXSwapBuffers( gdi_display, gl->drawable );
+        !ctx || !pglXSwapBuffersMscOML)
+    {
+        if (present.generation) ret = glx_swap_buffers_checked( gl->drawable );
+        else pglXSwapBuffers( gdi_display, gl->drawable );
+    }
     else
     {
         funcs->p_glFlush();
         target_sbc = pglXSwapBuffersMscOML( gdi_display, gl->drawable, 0, 0, 0 );
-        if (pglXWaitForSbcOML) pglXWaitForSbcOML( gdi_display, gl->drawable, target_sbc, &ust, &msc, &sbc );
+        if (composition && target_sbc < 0) ret = FALSE;
+        else if (pglXWaitForSbcOML && !pglXWaitForSbcOML( gdi_display, gl->drawable, target_sbc, &ust, &msc, &sbc ))
+            ret = !composition;
     }
 
     if (offscreen && !pglXWaitForSbcOML) XFlush( gdi_display );
 
-    client_surface_present( base->client );
-    return TRUE;
+    if (composition)
+    {
+        ret = finish_composition_present( impl_from_client_surface( base->client ), &present, ret );
+        client_surface_end_present( base->client );
+    }
+    else client_surface_present( base->client );
+    return ret;
 }
 
 static void x11drv_egl_surface_destroy( struct opengl_drawable *base )
@@ -1487,10 +1574,21 @@ static void x11drv_egl_surface_flush( struct opengl_drawable *base, UINT flags )
 static BOOL x11drv_egl_surface_swap( struct opengl_drawable *base )
 {
     struct gl_drawable *gl = impl_from_opengl_drawable( base );
+    BOOL composition = base->client->layer != CLIENT_SURFACE_DIRECT, ret;
+    struct x11drv_composition_present present = {0};
 
     TRACE( "%s\n", debugstr_opengl_drawable( base ) );
 
-    funcs->p_eglSwapBuffers( egl->display, gl->base.surface );
+    if (composition && !client_surface_prepare_present( base->client, prepare_composition_present, &present ))
+        return FALSE;
+
+    ret = funcs->p_eglSwapBuffers( egl->display, gl->base.surface );
+    if (composition)
+    {
+        ret = finish_composition_present( impl_from_client_surface( base->client ), &present, ret );
+        client_surface_end_present( base->client );
+        return ret;
+    }
 
     if (InterlockedCompareExchange( &base->client->offscreen, 0, 0 ))
         XFlush( gdi_display );

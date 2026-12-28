@@ -355,6 +355,8 @@ extern HRESULT create_system_fontfallback(IDWriteFactory7 *factory, IDWriteFontF
 extern void release_system_fontfallback(IDWriteFontFallback1 *fallback);
 extern void release_system_fallback_data(void);
 extern HRESULT create_fontfallback_builder(IDWriteFactory7 *factory, IDWriteFontFallbackBuilder **builder);
+void font_axis_values_to_style(const DWRITE_FONT_AXIS_VALUE *axis_values, UINT32 num_values,
+        DWRITE_FONT_WEIGHT *weight, DWRITE_FONT_STRETCH *stretch, DWRITE_FONT_STYLE *style);
 extern HRESULT create_matching_font(IDWriteFontCollection *collection, const WCHAR *family, DWRITE_FONT_WEIGHT weight,
         DWRITE_FONT_STYLE style, DWRITE_FONT_STRETCH stretch, REFIID riid, void **obj);
 extern HRESULT create_fontfacereference(IDWriteFactory7 *factory, IDWriteFontFile *file, UINT32 face_index,

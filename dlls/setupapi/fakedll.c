@@ -483,6 +483,104 @@ done:
     return NULL;
 }
 
+/* The managed stage has exclusive access to the staged prefix. A sibling
+ * rename leaves the existing file intact if writing or publishing fails. */
+static HRESULT publish_refresh_file( const WCHAR *name, const void *data, DWORD size, BOOL replace )
+{
+    WCHAR temp[MAX_PATH];
+    DWORD written, error;
+    HANDLE file;
+
+    if (swprintf( temp, ARRAY_SIZE(temp), L"%s.w4am-refresh", name ) < 0)
+        return HRESULT_FROM_WIN32( ERROR_FILENAME_EXCED_RANGE );
+    file = CreateFileW( temp, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL );
+    if (file == INVALID_HANDLE_VALUE) return HRESULT_FROM_WIN32( GetLastError() );
+
+    if (!WriteFile( file, data, size, &written, NULL )) error = GetLastError();
+    else if (written != size) error = ERROR_WRITE_FAULT;
+    else if (!FlushFileBuffers( file )) error = GetLastError();
+    else error = ERROR_SUCCESS;
+    CloseHandle( file );
+
+    if (!error)
+    {
+        SetLastError( ERROR_SUCCESS );
+        if (MoveFileExW( temp, name, replace ? MOVEFILE_REPLACE_EXISTING : 0 )) return S_OK;
+        if (!(error = GetLastError())) error = ERROR_GEN_FAILURE;
+    }
+    if (!DeleteFileW( temp ))
+        WARN( "Could not remove temporary refresh file %s, error %lu\n", debugstr_w(temp), GetLastError() );
+    return HRESULT_FROM_WIN32( error );
+}
+
+static HRESULT check_refresh_file( HANDLE file, const void *data, DWORD size )
+{
+    BY_HANDLE_FILE_INFORMATION info;
+    BYTE buffer[4096];
+    DWORD offset = 0, count, read;
+    LARGE_INTEGER zero = {0};
+
+    if (!GetFileInformationByHandle( file, &info )) return HRESULT_FROM_WIN32( GetLastError() );
+    if (GetFileType( file ) != FILE_TYPE_DISK || info.nNumberOfLinks != 1 ||
+        (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)))
+        return HRESULT_FROM_WIN32( ERROR_ACCESS_DENIED );
+
+    if (!info.nFileSizeHigh && info.nFileSizeLow == size)
+    {
+        while (offset < size)
+        {
+            count = min( size - offset, sizeof(buffer) );
+            if (!ReadFile( file, buffer, count, &read, NULL ))
+                return HRESULT_FROM_WIN32( GetLastError() );
+            if (read != count) return HRESULT_FROM_WIN32( ERROR_HANDLE_EOF );
+            if (memcmp( buffer, (const char *)data + offset, count )) break;
+            offset += count;
+        }
+        if (offset == size) return S_OK;
+        if (!SetFilePointerEx( file, zero, NULL, FILE_BEGIN )) return HRESULT_FROM_WIN32( GetLastError() );
+    }
+    return is_fake_dll( file ) ? S_FALSE : HRESULT_FROM_WIN32( ERROR_ACCESS_DENIED );
+}
+
+HRESULT refresh_fake_dll( const WCHAR *name, const WCHAR *source )
+{
+    const IMAGE_DOS_HEADER *dos;
+    const IMAGE_NT_HEADERS *nt;
+    const void *data;
+    SIZE_T size;
+    ULONG offset;
+    HANDLE file;
+    DWORD error;
+    HRESULT hr;
+
+    if (!(data = load_fake_dll( source, &size ))) return HRESULT_FROM_WIN32( ERROR_FILE_NOT_FOUND );
+    if (size < sizeof(*dos) + sizeof(builtin_signature) || size > MAXDWORD)
+        return HRESULT_FROM_WIN32( ERROR_BAD_EXE_FORMAT );
+    dos = data;
+    offset = dos->e_lfanew;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || memcmp( dos + 1, builtin_signature, sizeof(builtin_signature) ) ||
+        offset < sizeof(*dos) + sizeof(builtin_signature) || offset > size || size - offset < sizeof(*nt))
+        return HRESULT_FROM_WIN32( ERROR_BAD_EXE_FORMAT );
+    nt = (const IMAGE_NT_HEADERS *)((const char *)data + offset);
+    if (nt->Signature != IMAGE_NT_SIGNATURE || nt->FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64 ||
+        nt->FileHeader.SizeOfOptionalHeader < sizeof(nt->OptionalHeader) ||
+        nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR_MAGIC)
+        return HRESULT_FROM_WIN32( ERROR_BAD_EXE_FORMAT );
+
+    file = CreateFileW( name, GENERIC_READ, 0, NULL, OPEN_EXISTING,
+                        FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, NULL );
+    if (file == INVALID_HANDLE_VALUE)
+    {
+        error = GetLastError();
+        if (error != ERROR_FILE_NOT_FOUND) return HRESULT_FROM_WIN32( error );
+        return publish_refresh_file( name, data, size, FALSE );
+    }
+    hr = check_refresh_file( file, data, size );
+    CloseHandle( file );
+    if (hr != S_FALSE) return hr;
+    return publish_refresh_file( name, data, size, TRUE );
+}
+
 /* create the fake dll destination file */
 static HANDLE create_dest_file( const WCHAR *name, BOOL delete )
 {

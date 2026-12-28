@@ -14630,6 +14630,45 @@ static void test_toolwindow_width_clamping_size(void)
     DestroyWindow( normal );
 }
 
+static void test_GetWindowBand(void)
+{
+    BOOL (WINAPI *get_window_band)(HWND, DWORD *);
+    const DWORD sentinel = 0xdeadbeef;
+    DWORD band, error;
+    HWND hwnd;
+    BOOL ret;
+
+    get_window_band = (void *)GetProcAddress( GetModuleHandleA( "user32.dll" ), "GetWindowBand" );
+    if (!get_window_band)
+    {
+        win_skip( "GetWindowBand is unavailable.\n" );
+        return;
+    }
+
+    hwnd = CreateWindowA( "static", "", WS_OVERLAPPEDWINDOW, 0, 0, 100, 100,
+                         NULL, NULL, NULL, NULL );
+    ok( !!hwnd, "Failed to create a window, error %lu.\n", GetLastError() );
+    if (!hwnd) return;
+
+    band = sentinel;
+    SetLastError( sentinel );
+    ret = get_window_band( hwnd, &band );
+    error = GetLastError();
+    ok( ret && band == 1, "Got %d, band %#lx.\n", ret, band );
+    ok( error == sentinel, "Got error %lu.\n", error );
+
+    ret = get_window_band( hwnd, NULL );
+    error = GetLastError();
+    ok( !ret && error == ERROR_INVALID_PARAMETER, "Got %d, error %lu.\n", ret, error );
+
+    band = sentinel;
+    ret = get_window_band( NULL, &band );
+    error = GetLastError();
+    ok( !ret && band == sentinel && error == ERROR_INVALID_WINDOW_HANDLE,
+        "Got %d, band %#lx, error %lu.\n", ret, band, error );
+    DestroyWindow( hwnd );
+}
+
 START_TEST(win)
 {
     char **argv;
@@ -14700,6 +14739,7 @@ START_TEST(win)
         return;
     }
 
+    test_GetWindowBand();
     if (!RegisterWindowClasses()) assert(0);
 
     hwndMain = CreateWindowExA(/*WS_EX_TOOLWINDOW*/ 0, "MainWindowClass", "Main window",

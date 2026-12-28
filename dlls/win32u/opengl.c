@@ -28,6 +28,7 @@
 #include <assert.h>
 #include <pthread.h>
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <unistd.h>
 
 #include "ntstatus.h"
@@ -36,6 +37,7 @@
 #include "ntuser_private.h"
 
 #include "wine/opengl_driver.h"
+#include "wine/shared_texture.h"
 
 #include "dibdrv/dibdrv.h"
 
@@ -3549,6 +3551,415 @@ static const char *win32u_wglQueryCurrentRendererStringWINE( GLenum attribute )
         return NULL;
     }
     return query_renderer_string( LIST_ENTRY( ptr, struct egl_platform, entry ), attribute );
+}
+
+struct shared_texture_data
+{
+    UINT magic, version;
+    struct wine_shared_texture_desc desc;
+    GUID device_uuid, driver_uuid;
+    UINT planes;
+    INT fourcc, stride, offset;
+    ULONGLONG modifier;
+};
+
+C_ASSERT( sizeof(struct wine_shared_texture) == 48 );
+C_ASSERT( sizeof(struct shared_texture_data) == 88 );
+
+#define SHARED_TEXTURE_DMABUF_VERSION 1
+/* Same-process sharing through an EGLImage, used when the EGL implementation cannot export
+ * dma-bufs (e.g. llvmpipe without DRI3 under WSLg). The handle is only importable by the
+ * process that created it. */
+#define SHARED_TEXTURE_LOCAL_VERSION  2
+
+#define DRM_FORMAT_ABGR8888_FOURCC 0x34324241
+#define DRM_FORMAT_R8_FOURCC       0x20203852
+
+struct local_shared_image
+{
+    struct list entry;
+    ULONGLONG key;
+    D3DKMT_HANDLE resource;
+    EGLImageKHR image;
+};
+
+static struct list local_shared_images = LIST_INIT( local_shared_images );
+static pthread_mutex_t local_shared_images_lock = PTHREAD_MUTEX_INITIALIZER;
+static ULONGLONG local_shared_image_next_key;
+
+static BOOL shared_texture_format_supported( UINT format )
+{
+    /* DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_A8_UNORM */
+    return format == 87 || format == 28 || format == 65;
+}
+
+static BOOL shared_texture_gl_format_matches( UINT format, GLint internal )
+{
+    if (format == 65) return internal == GL_R8 || internal == GL_ALPHA8;
+    return internal == GL_RGBA8;
+}
+
+static BOOL shared_texture_import_format_matches( UINT format, GLint internal )
+{
+    static const GLenum sizes[] = {GL_TEXTURE_RED_SIZE, GL_TEXTURE_GREEN_SIZE,
+                                  GL_TEXTURE_BLUE_SIZE, GL_TEXTURE_ALPHA_SIZE};
+    static const GLenum types[] = {GL_TEXTURE_RED_TYPE, GL_TEXTURE_GREEN_TYPE,
+                                  GL_TEXTURE_BLUE_TYPE, GL_TEXTURE_ALPHA_TYPE};
+    const struct opengl_funcs *funcs = &display_funcs;
+    GLint bits, type;
+    unsigned int i;
+
+    if (shared_texture_gl_format_matches( format, internal )) return TRUE;
+    if ((format != 28 && format != 87) || internal != GL_RGBA) return FALSE;
+
+    /* EGL imports may report an unsized format; require the actual UNORM8 storage. */
+    for (i = 0; i < ARRAY_SIZE(sizes); ++i)
+    {
+        funcs->p_glGetTexLevelParameteriv( GL_TEXTURE_2D, 0, sizes[i], &bits );
+        funcs->p_glGetTexLevelParameteriv( GL_TEXTURE_2D, 0, types[i], &type );
+        if (bits != 8 || type != GL_UNSIGNED_NORMALIZED) return FALSE;
+    }
+    return TRUE;
+}
+
+static BOOL shared_texture_desc_valid( const struct wine_shared_texture_desc *desc )
+{
+    /* Ordinary single-level 8-bit color or alpha textures. */
+    return desc->width && desc->width <= 16384 && desc->height && desc->height <= 16384
+            && shared_texture_format_supported( desc->format ) && !(desc->bind_flags & ~0x28) && desc->bind_flags
+            && (desc->misc_flags == 0x800 || desc->misc_flags == 0x802);
+}
+
+static BOOL shared_texture_data_valid( const struct shared_texture_data *data )
+{
+    if (data->magic != 0x57475458 || !shared_texture_desc_valid( &data->desc )) return FALSE;
+    if (data->version == SHARED_TEXTURE_LOCAL_VERSION)
+        return !data->planes && !data->fourcc && data->modifier;
+    if (data->version != SHARED_TEXTURE_DMABUF_VERSION || data->planes != 1 || data->offset < 0 || data->stride <= 0
+            || data->modifier == ~(ULONGLONG)0) return FALSE;
+    if (data->fourcc == DRM_FORMAT_ABGR8888_FOURCC) return data->stride >= data->desc.width * 4;
+    if (data->fourcc == DRM_FORMAT_R8_FOURCC) return data->stride >= data->desc.width;
+    return FALSE;
+}
+
+static void release_local_shared_images( D3DKMT_HANDLE resource )
+{
+    struct local_shared_image *entry, *next;
+
+    pthread_mutex_lock( &local_shared_images_lock );
+    LIST_FOR_EACH_ENTRY_SAFE( entry, next, &local_shared_images, struct local_shared_image, entry )
+    {
+        if (entry->resource != resource) continue;
+        list_remove( &entry->entry );
+        display_funcs.p_eglDestroyImageKHR( display_egl.display, entry->image );
+        free( entry );
+    }
+    pthread_mutex_unlock( &local_shared_images_lock );
+}
+
+static EGLImageKHR find_local_shared_image( ULONGLONG key )
+{
+    struct local_shared_image *entry;
+    EGLImageKHR image = EGL_NO_IMAGE_KHR;
+
+    LIST_FOR_EACH_ENTRY( entry, &local_shared_images, struct local_shared_image, entry )
+    {
+        if (entry->key != key) continue;
+        image = entry->image;
+        break;
+    }
+    return image;
+}
+
+static NTSTATUS export_local_shared_image( EGLImageKHR image, struct shared_texture_data *data,
+                                           D3DKMT_HANDLE *resource )
+{
+    struct local_shared_image *entry;
+    NTSTATUS status;
+    int fd;
+
+    if (!(entry = calloc( 1, sizeof(*entry) ))) return STATUS_NO_MEMORY;
+    /* The d3dkmt object needs a backing fd; the pixels travel through the EGLImage instead. */
+    if ((fd = open( "/dev/null", O_RDONLY | O_CLOEXEC )) < 0)
+    {
+        free( entry );
+        return STATUS_UNSUCCESSFUL;
+    }
+
+    pthread_mutex_lock( &local_shared_images_lock );
+    entry->key = ++local_shared_image_next_key;
+    pthread_mutex_unlock( &local_shared_images_lock );
+
+    data->version = SHARED_TEXTURE_LOCAL_VERSION;
+    data->device_uuid.Data1 = getpid();
+    data->modifier = entry->key;
+    status = d3dkmt_create_resource_with_data( fd, data, sizeof(*data), resource );
+    close( fd );
+    if (status)
+    {
+        free( entry );
+        return status;
+    }
+
+    entry->resource = *resource;
+    entry->image = image;
+    pthread_mutex_lock( &local_shared_images_lock );
+    list_add_tail( &local_shared_images, &entry->entry );
+    pthread_mutex_unlock( &local_shared_images_lock );
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS open_shared_texture( HANDLE handle, struct shared_texture_data *data, D3DKMT_HANDLE *local )
+{
+    NTSTATUS status;
+
+    if ((status = d3dkmt_open_resource_with_data( handle, data, sizeof(*data), local ))) return status;
+    if (shared_texture_data_valid( data )) return STATUS_SUCCESS;
+    d3dkmt_destroy_resource( *local );
+    *local = 0;
+    return STATUS_INVALID_PARAMETER;
+}
+
+static NTSTATUS export_shared_texture( struct wine_shared_texture *params, EGLContext context, BOOL local )
+{
+    static const GUID empty_uuid;
+    const EGLint attrs[] = {EGL_GL_TEXTURE_LEVEL_KHR, 0, EGL_IMAGE_PRESERVED_KHR, EGL_TRUE, EGL_NONE};
+    const struct opengl_context *gl_context = NtCurrentTeb()->glContext;
+    const struct opengl_funcs *funcs = &display_funcs;
+    struct shared_texture_data data = {0};
+    EGLuint64KHR modifiers[4] = {0};
+    EGLint strides[4], offsets[4], planes;
+    EGLImageKHR image = EGL_NO_IMAGE_KHR;
+    GLint width = 0, height = 0, format = 0, binding;
+    GLenum error;
+    int fds[4] = {-1, -1, -1, -1}, i;
+    NTSTATUS status = STATUS_UNSUCCESSFUL;
+
+    params->resource = 0;
+    if (!shared_texture_desc_valid( &params->desc ))
+    {
+        WARN( "Unsupported shared texture desc: %ux%u format %u bind %#x misc %#x.\n", params->desc.width,
+              params->desc.height, params->desc.format, params->desc.bind_flags, params->desc.misc_flags );
+        return STATUS_NOT_SUPPORTED;
+    }
+    if (!params->texture || !funcs->p_glIsTexture( params->texture )) return STATUS_INVALID_PARAMETER;
+    if (!local && IsEqualGUID( &display_egl.device_uuid, &empty_uuid ))
+    {
+        WARN( "EGL device UUID unavailable; cannot export shared texture.\n" );
+        return STATUS_NOT_SUPPORTED;
+    }
+
+    set_gl_error( funcs->p_glGetError() );
+    if (funcs->p_glGetTextureLevelParameteriv && (gl_context->extensions[GL_ARB_direct_state_access]
+            || gl_context->attrs.major > 4 || (gl_context->attrs.major == 4 && gl_context->attrs.minor >= 5)))
+    {
+        funcs->p_glGetTextureLevelParameteriv( params->texture, 0, GL_TEXTURE_WIDTH, &width );
+        funcs->p_glGetTextureLevelParameteriv( params->texture, 0, GL_TEXTURE_HEIGHT, &height );
+        funcs->p_glGetTextureLevelParameteriv( params->texture, 0, GL_TEXTURE_INTERNAL_FORMAT, &format );
+    }
+    else
+    {
+        funcs->p_glGetIntegerv( GL_TEXTURE_BINDING_2D, &binding );
+        if (funcs->p_glGetError()) return STATUS_UNSUCCESSFUL;
+        if (binding != params->texture)
+        {
+            funcs->p_glBindTexture( GL_TEXTURE_2D, params->texture );
+            if (funcs->p_glGetError()) return STATUS_INVALID_PARAMETER;
+        }
+        funcs->p_glGetTexLevelParameteriv( GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &width );
+        funcs->p_glGetTexLevelParameteriv( GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &height );
+        funcs->p_glGetTexLevelParameteriv( GL_TEXTURE_2D, 0, GL_TEXTURE_INTERNAL_FORMAT, &format );
+        if (binding != params->texture) funcs->p_glBindTexture( GL_TEXTURE_2D, binding );
+    }
+    if ((error = funcs->p_glGetError()))
+    {
+        WARN( "Failed to query texture %u, GL error %#x.\n", params->texture, error );
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (width != params->desc.width || height != params->desc.height
+            || !shared_texture_gl_format_matches( params->desc.format, format ))
+    {
+        WARN( "Texture %u mismatch: %dx%d internal %#x, desc %ux%u format %u.\n", params->texture, width,
+              height, format, params->desc.width, params->desc.height, params->desc.format );
+        return STATUS_INVALID_PARAMETER;
+    }
+    funcs->p_glFinish();
+    if (funcs->p_glGetError()) return STATUS_UNSUCCESSFUL;
+
+    image = funcs->p_eglCreateImageKHR( display_egl.display, context, EGL_GL_TEXTURE_2D_KHR,
+                                      (EGLClientBuffer)(UINT_PTR)params->texture, attrs );
+    if (image == EGL_NO_IMAGE_KHR) goto done;
+    if (local)
+    {
+        data.magic = 0x57475458;
+        data.desc = params->desc;
+        status = export_local_shared_image( image, &data, &params->resource );
+        TRACE( "Shared GL texture %u in-process as resource %#x, %ux%u format %u, status %#x.\n",
+               params->texture, params->resource, data.desc.width, data.desc.height, data.desc.format, status );
+        if (!status) image = EGL_NO_IMAGE_KHR; /* Owned by the local image table now. */
+        goto done;
+    }
+    if (!funcs->p_eglExportDMABUFImageQueryMESA( display_egl.display, image, &data.fourcc, &planes, modifiers )
+            || planes != 1) {status = STATUS_NOT_SUPPORTED; goto done;}
+    if (!funcs->p_eglExportDMABUFImageMESA( display_egl.display, image, fds, strides, offsets )) goto done;
+    data.magic = 0x57475458;
+    data.version = SHARED_TEXTURE_DMABUF_VERSION;
+    data.desc = params->desc;
+    data.device_uuid = display_egl.device_uuid;
+    data.driver_uuid = display_egl.driver_uuid;
+    data.planes = planes;
+    data.stride = strides[0];
+    data.offset = offsets[0];
+    data.modifier = modifiers[0];
+    if (!shared_texture_data_valid( &data )) {status = STATUS_NOT_SUPPORTED; goto done;}
+    if (fds[0] < 0 || fcntl( fds[0], F_SETFD, FD_CLOEXEC )) goto done;
+    status = d3dkmt_create_resource_with_data( fds[0], &data, sizeof(data), &params->resource );
+    TRACE( "Shared GL texture %u as resource %#x, %ux%u, fourcc %#x stride %d modifier %s, status %#x.\n",
+            params->texture, params->resource, data.desc.width, data.desc.height, data.fourcc,
+            data.stride, wine_dbgstr_longlong(data.modifier), status );
+done:
+    for (i = 0; i < ARRAY_SIZE(fds); ++i) if (fds[i] >= 0) close( fds[i] );
+    if (image != EGL_NO_IMAGE_KHR) funcs->p_eglDestroyImageKHR( display_egl.display, image );
+    return status;
+}
+
+static NTSTATUS import_shared_texture( struct wine_shared_texture *params )
+{
+    const struct opengl_funcs *funcs = &display_funcs;
+    struct shared_texture_data data;
+    EGLImageKHR image;
+    D3DKMT_HANDLE local;
+    NTSTATUS status;
+    GLint binding, width, height, format;
+    BOOL format_matches;
+    int fd;
+    EGLint attrs[17];
+
+    if (!params->texture || !funcs->p_glIsTexture( params->texture )) return STATUS_INVALID_PARAMETER;
+    if ((status = open_shared_texture( (HANDLE)(UINT_PTR)params->handle, &data, &local ))) return status;
+    if (data.version == SHARED_TEXTURE_LOCAL_VERSION)
+    {
+        d3dkmt_destroy_resource( local );
+        if (data.device_uuid.Data1 != (DWORD)getpid()) return STATUS_NOT_SUPPORTED;
+        pthread_mutex_lock( &local_shared_images_lock );
+        if ((image = find_local_shared_image( data.modifier )) == EGL_NO_IMAGE_KHR)
+        {
+            pthread_mutex_unlock( &local_shared_images_lock );
+            return STATUS_INVALID_PARAMETER;
+        }
+
+        set_gl_error( funcs->p_glGetError() );
+        funcs->p_glGetIntegerv( GL_TEXTURE_BINDING_2D, &binding );
+        funcs->p_glBindTexture( GL_TEXTURE_2D, params->texture );
+        funcs->p_glEGLImageTargetTexture2DOES( GL_TEXTURE_2D, (GLeglImageOES)image );
+        funcs->p_glGetTexLevelParameteriv( GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &width );
+        funcs->p_glGetTexLevelParameteriv( GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &height );
+        funcs->p_glGetTexLevelParameteriv( GL_TEXTURE_2D, 0, GL_TEXTURE_INTERNAL_FORMAT, &format );
+        format_matches = shared_texture_import_format_matches( data.desc.format, format );
+        funcs->p_glBindTexture( GL_TEXTURE_2D, binding );
+        pthread_mutex_unlock( &local_shared_images_lock );
+        status = funcs->p_glGetError() || width != data.desc.width || height != data.desc.height
+                || !format_matches ? STATUS_UNSUCCESSFUL : STATUS_SUCCESS;
+        if (!status) params->desc = data.desc;
+        TRACE( "Imported in-process shared handle %p to GL texture %u, status %#x.\n",
+               (HANDLE)(UINT_PTR)params->handle, params->texture, status );
+        return status;
+    }
+    if (!IsEqualGUID( &data.device_uuid, &display_egl.device_uuid )
+            || !IsEqualGUID( &data.driver_uuid, &display_egl.driver_uuid ))
+    {
+        d3dkmt_destroy_resource( local );
+        return STATUS_NOT_SUPPORTED;
+    }
+    fd = d3dkmt_object_get_fd( local );
+    d3dkmt_destroy_resource( local );
+    if (fd < 0) return STATUS_UNSUCCESSFUL;
+    attrs[0] = EGL_WIDTH; attrs[1] = data.desc.width;
+    attrs[2] = EGL_HEIGHT; attrs[3] = data.desc.height;
+    attrs[4] = EGL_LINUX_DRM_FOURCC_EXT; attrs[5] = data.fourcc;
+    attrs[6] = EGL_DMA_BUF_PLANE0_FD_EXT; attrs[7] = fd;
+    attrs[8] = EGL_DMA_BUF_PLANE0_OFFSET_EXT; attrs[9] = data.offset;
+    attrs[10] = EGL_DMA_BUF_PLANE0_PITCH_EXT; attrs[11] = data.stride;
+    attrs[12] = EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT; attrs[13] = data.modifier;
+    attrs[14] = EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT; attrs[15] = data.modifier >> 32;
+    attrs[16] = EGL_NONE;
+    image = funcs->p_eglCreateImageKHR( display_egl.display, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, NULL, attrs );
+    close( fd );
+    if (image == EGL_NO_IMAGE_KHR) return STATUS_UNSUCCESSFUL;
+
+    set_gl_error( funcs->p_glGetError() );
+    funcs->p_glGetIntegerv( GL_TEXTURE_BINDING_2D, &binding );
+    funcs->p_glBindTexture( GL_TEXTURE_2D, params->texture );
+    funcs->p_glEGLImageTargetTexture2DOES( GL_TEXTURE_2D, (GLeglImageOES)image );
+    funcs->p_glGetTexLevelParameteriv( GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &width );
+    funcs->p_glGetTexLevelParameteriv( GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &height );
+    funcs->p_glGetTexLevelParameteriv( GL_TEXTURE_2D, 0, GL_TEXTURE_INTERNAL_FORMAT, &format );
+    format_matches = shared_texture_import_format_matches( data.desc.format, format );
+    funcs->p_glBindTexture( GL_TEXTURE_2D, binding );
+    status = funcs->p_glGetError() || width != data.desc.width || height != data.desc.height
+            || !format_matches ? STATUS_UNSUCCESSFUL : STATUS_SUCCESS;
+    funcs->p_eglDestroyImageKHR( display_egl.display, image );
+    if (!status) params->desc = data.desc;
+    TRACE( "Imported shared handle %p to GL texture %u, status %#x.\n",
+            (HANDLE)(UINT_PTR)params->handle, params->texture, status );
+    return status;
+}
+
+NTSTATUS WINAPI NtUserWineSharedTexture( UINT operation, void *buffer, UINT size )
+{
+    const struct opengl_funcs *funcs = &display_funcs;
+    const struct opengl_context *client = NtCurrentTeb()->glContext;
+    struct wine_shared_texture *params = buffer;
+    struct shared_texture_data data;
+    D3DKMT_HANDLE local;
+    EGLContext context;
+    NTSTATUS status;
+    BOOL local_only;
+
+    if (!params || size != sizeof(*params) || params->version != WINE_SHARED_TEXTURE_VERSION
+            || params->reserved) return STATUS_INVALID_PARAMETER;
+    if (operation == WINE_SHARED_TEXTURE_RELEASE)
+    {
+        release_local_shared_images( params->resource );
+        status = d3dkmt_destroy_resource( params->resource );
+        if (!status) params->resource = 0;
+        return status;
+    }
+    if (operation == WINE_SHARED_TEXTURE_QUERY)
+    {
+        if ((status = open_shared_texture( (HANDLE)(UINT_PTR)params->handle, &data, &local ))) return status;
+        params->desc = data.desc;
+        d3dkmt_destroy_resource( local );
+        return STATUS_SUCCESS;
+    }
+    if (operation != WINE_SHARED_TEXTURE_EXPORT && operation != WINE_SHARED_TEXTURE_IMPORT)
+        return STATUS_INVALID_PARAMETER;
+    if (!client || !funcs->p_eglGetCurrentContext || !funcs->p_eglGetCurrentDisplay
+            || !funcs->p_eglCreateImageKHR || !funcs->p_eglDestroyImageKHR
+            || !funcs->p_glEGLImageTargetTexture2DOES)
+    {
+        WARN( "No usable EGL context/entry points for shared texture operation %u.\n", operation );
+        return STATUS_NOT_SUPPORTED;
+    }
+    /* Texture names belong to the client context, not an internal drawable context. */
+    make_client_context_current();
+    context = funcs->p_eglGetCurrentContext();
+    if (context != client->host_context || funcs->p_eglGetCurrentDisplay() != display_egl.display)
+    {
+        WARN( "Active EGL context %p does not match client %p for shared texture operation %u.\n",
+              context, client->host_context, operation );
+        return STATUS_UNSUCCESSFUL;
+    }
+    local_only = !funcs->p_eglExportDMABUFImageQueryMESA || !funcs->p_eglExportDMABUFImageMESA
+            || !display_egl.extensions[EGL_MESA_image_dma_buf_export]
+            || !display_egl.extensions[EGL_EXT_image_dma_buf_import_modifiers];
+    if (local_only && !display_egl.extensions[EGL_KHR_gl_texture_2D_image])
+    {
+        WARN( "Neither EGL dma-buf sharing nor EGL_KHR_gl_texture_2D_image is available.\n" );
+        return STATUS_NOT_SUPPORTED;
+    }
+    if (operation == WINE_SHARED_TEXTURE_EXPORT) return export_shared_texture( params, context, local_only );
+    return import_shared_texture( params );
 }
 
 static void import_memory( GLuint memory, GLuint64 size, GLenum type, void *handle )

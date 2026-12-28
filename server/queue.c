@@ -1770,6 +1770,7 @@ static user_handle_t find_hardware_message_window( struct desktop *desktop, stru
 
     *thread = NULL;
     *msg_code = msg->msg;
+    ((struct hardware_msg_data *)msg->data)->composition = 0;
     switch (get_hardware_msg_bit( msg->msg ))
     {
     case QS_POINTER:
@@ -1788,8 +1789,18 @@ static user_handle_t find_hardware_message_window( struct desktop *desktop, stru
     case QS_MOUSEBUTTON:
         if (!input || !(win = input_shm->capture))
         {
+            int matched;
+            user_handle_t redirected;
+
             if (is_window_visible( msg->win ) && !is_window_transparent( msg->win )) win = msg->win;
             else win = shallow_window_from_point( desktop, msg->x, msg->y );
+            redirected = dcomp_input_window_from_point( win, msg->x, msg->y, &matched );
+            if (matched)
+            {
+                ((struct hardware_msg_data *)msg->data)->composition = 1;
+                win = redirected;
+                break;
+            }
             *thread = window_thread_from_point( win, msg->x, msg->y );
         }
         break;
