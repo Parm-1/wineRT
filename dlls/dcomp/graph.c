@@ -1481,6 +1481,7 @@ static ULONG WINAPI target_Release(IDCompositionTarget *iface)
 {
     struct dcomp_target *target = target_from_iface(iface);
     struct target_backend *retire = NULL;
+    struct dcomp_batch *idle = NULL;
     struct garbage garbage;
     ULONG refs;
     HRESULT hr;
@@ -1496,7 +1497,15 @@ static ULONG WINAPI target_Release(IDCompositionTarget *iface)
         target->pending = target->committed = NULL;
         list_remove(&target->entry);
         list_init(&target->entry);
-        if (!target->pins) list_add_tail(&garbage.targets, &target->entry);
+        if (!target->pins)
+        {
+            list_add_tail(&garbage.targets, &target->entry);
+            /* The last target keeps the compositor alive until garbage_destroy().
+             * Release idle frames here so they don't outlive the caller's final
+             * graphics device reference. Never wait for an active frame. */
+            if (list_empty(&targets))
+                idle = dcomp_compositor_take_idle(target->device->system->compositor);
+        }
         collect_visuals(&garbage);
     }
     ReleaseSRWLockExclusive(&dcomp_graph_lock);
@@ -1505,6 +1514,7 @@ static ULONG WINAPI target_Release(IDCompositionTarget *iface)
         if (FAILED(hr = IWineDXGICompositionTarget5_retire(retire->target))) WARN("Target retirement failed, hr %#lx.\n", hr);
         backend_release(retire);
     }
+    dcomp_compositor_discard(idle);
     garbage_destroy(&garbage);
     return refs;
 }

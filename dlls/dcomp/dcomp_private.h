@@ -113,6 +113,9 @@ HRESULT dcomp_compositor_set_completion_event(struct dcomp_batch *batch, HANDLE 
 HRESULT dcomp_compositor_publish(struct dcomp_compositor *compositor, struct dcomp_batch *batch,
         UINT64 *serial, struct dcomp_batch **displaced);
 void dcomp_compositor_discard(struct dcomp_batch *batch);
+/* Once all targets are gone, the graph may reclaim a processed batch from
+ * the sleeping consumer. Discard it outside the graph lock. */
+struct dcomp_batch *dcomp_compositor_take_idle(struct dcomp_compositor *compositor);
 HRESULT dcomp_compositor_wait(struct dcomp_compositor *compositor, UINT64 serial);
 HRESULT dcomp_compositor_get_error(struct dcomp_compositor *compositor);
 /* The owner must stop concurrent API calls before destruction. This drains

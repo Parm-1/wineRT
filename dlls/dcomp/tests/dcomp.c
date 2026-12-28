@@ -394,6 +394,73 @@ failed:
     return NULL;
 }
 
+static void test_target_release(IDCompositionDevice *device, ID3D11Device *d3d_device,
+        IDXGIDevice *dxgi_device)
+{
+    IDCompositionVisual *visuals[2] = {0};
+    IDCompositionTarget *targets[2] = {0};
+    IDCompositionSurface *surface = NULL;
+    IDXGISurface *update;
+    HWND windows[2] = {0};
+    unsigned int i;
+    HRESULT hr;
+
+    hr = IDCompositionDevice_CreateSurface(device, 16, 16, DXGI_FORMAT_B8G8R8A8_UNORM,
+            DXGI_ALPHA_MODE_PREMULTIPLIED, &surface);
+    ok(hr == S_OK, "CreateSurface returned %#lx.\n", hr);
+    if (FAILED(hr)) return;
+    if (!(update = begin_surface_draw(surface, d3d_device, dxgi_device, NULL))) goto done;
+    IDXGISurface_Release(update);
+    hr = IDCompositionSurface_EndDraw(surface);
+    ok(hr == S_OK, "EndDraw returned %#lx.\n", hr);
+    if (FAILED(hr)) goto done;
+
+    for (i = 0; i < ARRAY_SIZE(targets); ++i)
+    {
+        windows[i] = CreateWindowA("static", "", WS_POPUP | WS_VISIBLE, 32 * i, 0, 16, 16,
+                NULL, NULL, NULL, NULL);
+        ok(!!windows[i], "Failed to create window, error %lu.\n", GetLastError());
+        if (!windows[i] || !(visuals[i] = create_visual(device))) goto done;
+        hr = IDCompositionVisual_SetContent(visuals[i], (IUnknown *)surface);
+        ok(hr == S_OK, "SetContent returned %#lx.\n", hr);
+        hr = IDCompositionDevice_CreateTargetForHwnd(device, windows[i], FALSE, &targets[i]);
+        ok(hr == S_OK, "CreateTargetForHwnd returned %#lx.\n", hr);
+        if (FAILED(hr)) goto done;
+        hr = IDCompositionTarget_SetRoot(targets[i], visuals[i]);
+        ok(hr == S_OK, "SetRoot returned %#lx.\n", hr);
+    }
+    commit(device);
+
+    /* Removing one target must leave the other usable. Release the last
+     * target before waiting for its outstanding commit. */
+    IDCompositionTarget_Release(targets[0]);
+    targets[0] = NULL;
+    hr = IDCompositionVisual_SetOffsetX(visuals[1], 1.0f);
+    ok(hr == S_OK, "SetOffsetX returned %#lx.\n", hr);
+    hr = IDCompositionDevice_Commit(device);
+    ok(hr == S_OK, "Commit returned %#lx.\n", hr);
+    IDCompositionTarget_Release(targets[1]);
+    targets[1] = NULL;
+    hr = IDCompositionDevice_WaitForCommitCompletion(device);
+    ok(hr == S_OK, "WaitForCommitCompletion returned %#lx.\n", hr);
+
+    hr = IDCompositionDevice_CreateTargetForHwnd(device, windows[0], FALSE, &targets[0]);
+    ok(hr == S_OK, "Recreating the target returned %#lx.\n", hr);
+    if (FAILED(hr)) goto done;
+    hr = IDCompositionTarget_SetRoot(targets[0], visuals[0]);
+    ok(hr == S_OK, "Rebinding the root returned %#lx.\n", hr);
+    commit(device);
+
+done:
+    for (i = 0; i < ARRAY_SIZE(targets); ++i)
+    {
+        if (targets[i]) IDCompositionTarget_Release(targets[i]);
+        if (visuals[i]) IDCompositionVisual_Release(visuals[i]);
+        if (windows[i]) DestroyWindow(windows[i]);
+    }
+    IDCompositionSurface_Release(surface);
+}
+
 static void test_surfaces(IDCompositionDevice *device, IDCompositionDevice *other,
         ID3D11Device *d3d_device, IDXGIDevice *dxgi_device)
 {
@@ -1036,6 +1103,7 @@ START_TEST(dcomp)
     test_visuals(device, other);
     test_objects(device, other);
     test_surfaces(device, other, d3d_device, dxgi_device);
+    test_target_release(device, d3d_device, dxgi_device);
     test_device2(dxgi_device);
 #ifdef __x86_64__
     test_device_internal2(dxgi_device);
