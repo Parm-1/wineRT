@@ -14,18 +14,6 @@ typedef IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress response_op
 typedef IAsyncOperationWithProgressCompletedHandler_HttpResponseMessage_HttpProgress response_completed;
 typedef IAsyncOperationProgressHandler_HttpResponseMessage_HttpProgress response_progress;
 
-static HRESULT copy_iids( const IID *const *src, ULONG size, ULONG *count, IID **out )
-{
-    ULONG i;
-
-    if (!count || !out) return E_POINTER;
-    *count = 0;
-    if (!(*out = CoTaskMemAlloc( size * sizeof(**out) ))) return E_OUTOFMEMORY;
-    for (i = 0; i < size; ++i) (*out)[i] = *src[i];
-    *count = size;
-    return S_OK;
-}
-
 static HRESULT make_reference( IUnknown *object, const IID *iid, IAgileReference **out )
 {
     *out = NULL;
@@ -104,7 +92,7 @@ static ULONG WINAPI result_Release( IHttpRequestResult *iface )
 static HRESULT WINAPI result_GetIids( IHttpRequestResult *iface, ULONG *count, IID **out )
 {
     static const IID *const iids[] = {&IID_IHttpRequestResult, &IID_IClosable, &IID_IStringable};
-    return copy_iids( iids, ARRAY_SIZE(iids), count, out );
+    return http_copy_iids( iids, ARRAY_SIZE(iids), count, out );
 }
 
 static HRESULT WINAPI result_GetRuntimeClassName( IHttpRequestResult *iface, HSTRING *out )
@@ -314,7 +302,7 @@ static HRESULT WINAPI try_GetIids( try_op *iface, ULONG *count, IID **out )
 {
     static const IID *const iids[] = {&IID_IAsyncOperationWithProgress_HttpRequestResult_HttpProgress,
             &IID_IAsyncInfo};
-    return copy_iids( iids, ARRAY_SIZE(iids), count, out );
+    return http_copy_iids( iids, ARRAY_SIZE(iids), count, out );
 }
 
 static HRESULT WINAPI try_GetRuntimeClassName( try_op *iface, HSTRING *out )

@@ -34,6 +34,7 @@ namespace Windows.Web.Http
 {
     runtimeclass HttpBufferContent;
     runtimeclass HttpClient;
+    runtimeclass HttpCookie;
     runtimeclass HttpMethod;
     runtimeclass HttpRequestMessage;
 }

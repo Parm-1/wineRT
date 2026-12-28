@@ -173,6 +173,8 @@ namespace Windows.Web.Http {
 
     interface IHttpContent;
     interface IHttpBufferContentFactory;
+    interface IHttpCookie;
+    interface IHttpCookieFactory;
     interface IHttpCookieManager;
     interface IHttpMethod;
     interface IHttpMethodFactory;
@@ -182,6 +184,7 @@ namespace Windows.Web.Http {
     interface IHttpTransportInformation;
 
     runtimeclass HttpClient;
+    runtimeclass HttpCookie;
     runtimeclass HttpGetBufferResult;
     runtimeclass HttpGetInputStreamResult;
     runtimeclass HttpGetStringResult;
@@ -646,6 +649,37 @@ namespace Windows.Web.Http {
 
     [
         contract(Windows.Foundation.UniversalApiContract, 1.0),
+        exclusiveto(Windows.Web.Http.HttpCookie),
+        uuid(1f5488e2-cc2d-4779-86a7-88f10687d249)
+    ]
+    interface IHttpCookie : IInspectable
+    {
+        [propget] HRESULT Name([out, retval] HSTRING *value);
+        [propget] HRESULT Domain([out, retval] HSTRING *value);
+        [propget] HRESULT Path([out, retval] HSTRING *value);
+        [propget] HRESULT Expires([out, retval] Windows.Foundation.IReference<Windows.Foundation.DateTime> **value);
+        [propput] HRESULT Expires([in] Windows.Foundation.IReference<Windows.Foundation.DateTime> *value);
+        [propget] HRESULT HttpOnly([out, retval] boolean *value);
+        [propput] HRESULT HttpOnly([in] boolean value);
+        [propget] HRESULT Secure([out, retval] boolean *value);
+        [propput] HRESULT Secure([in] boolean value);
+        [propget] HRESULT Value([out, retval] HSTRING *value);
+        [propput] HRESULT Value([in] HSTRING value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        exclusiveto(Windows.Web.Http.HttpCookie),
+        uuid(6a0585a9-931c-4cd1-a96d-c21701785c5f)
+    ]
+    interface IHttpCookieFactory : IInspectable
+    {
+        HRESULT Create([in] HSTRING name, [in] HSTRING domain, [in] HSTRING path,
+                       [out, retval] Windows.Web.Http.HttpCookie **value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
         exclusiveto(Windows.Web.Http.HttpMethod),
         uuid(728d4022-700d-4fe0-afa5-40299c58dbfd)
     ]
@@ -861,6 +895,18 @@ namespace Windows.Web.Http {
         [default] interface Windows.Web.Http.IHttpRequestMessage;
         [contract(Windows.Foundation.UniversalApiContract, 15.0)] interface Windows.Web.Http.IHttpRequestMessage2;
         [contract(Windows.Foundation.UniversalApiContract, 1.0)] interface Windows.Foundation.IClosable;
+        [contract(Windows.Foundation.UniversalApiContract, 1.0)] interface Windows.Foundation.IStringable;
+    }
+
+    [
+        activatable(Windows.Web.Http.IHttpCookieFactory, Windows.Foundation.UniversalApiContract, 1.0),
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        marshaling_behavior(agile),
+        threading(both)
+    ]
+    runtimeclass HttpCookie
+    {
+        [default] interface Windows.Web.Http.IHttpCookie;
         [contract(Windows.Foundation.UniversalApiContract, 1.0)] interface Windows.Foundation.IStringable;
     }
 

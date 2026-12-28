@@ -17,6 +17,7 @@
 
 extern IActivationFactory *http_buffer_content_factory;
 extern IActivationFactory *http_client_factory;
+extern IActivationFactory *http_cookie_factory;
 extern IActivationFactory *http_method_factory;
 extern IActivationFactory *http_request_message_factory;
 
@@ -68,5 +69,24 @@ HRESULT http_async_string( HSTRING string, IAsyncOperationWithProgress_HSTRING_U
 HRESULT http_async_size( UINT64 size, IAsyncOperationWithProgress_UINT64_UINT64 **out );
 struct http_wire_response;
 HRESULT http_response_create( struct http_wire_response *wire, IAgileReference *request, IHttpResponseMessage **out );
+
+static inline const WCHAR *http_skip_token( const WCHAR *p, const WCHAR *end )
+{
+    while (p < end && ((*p >= '0' && *p <= '9') || (*p >= 'A' && *p <= 'Z') ||
+            (*p >= 'a' && *p <= 'z') || (*p && wcschr( L"!#$%&'*+-.^_`|~", *p )))) ++p;
+    return p;
+}
+
+static inline HRESULT http_copy_iids( const IID *const *src, ULONG size, ULONG *count, IID **out )
+{
+    ULONG i;
+
+    if (!count || !out) return E_POINTER;
+    *count = 0;
+    if (!(*out = CoTaskMemAlloc( size * sizeof(**out) ))) return E_OUTOFMEMORY;
+    for (i = 0; i < size; ++i) (*out)[i] = *src[i];
+    *count = size;
+    return S_OK;
+}
 
 #endif

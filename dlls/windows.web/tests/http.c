@@ -81,6 +81,182 @@ done:
     winetest_pop_context();
 }
 
+static HSTRING make_string( const WCHAR *str )
+{
+    HSTRING value = NULL;
+    HRESULT hr;
+
+    if (!str) return NULL;
+    hr = WindowsCreateString( str, wcslen(str), &value );
+    ok( hr == S_OK, "WindowsCreateString returned %#lx.\n", hr );
+    return value;
+}
+
+static void check_cookie_string( IHttpCookie *cookie, const WCHAR *expected )
+{
+    IStringable *stringable;
+    HSTRING text = NULL;
+    HRESULT hr;
+
+    hr = IHttpCookie_QueryInterface( cookie, &IID_IStringable, (void **)&stringable );
+    ok( hr == S_OK, "QueryInterface returned %#lx.\n", hr );
+    if (FAILED(hr)) return;
+    hr = IStringable_ToString( stringable, &text );
+    ok( hr == S_OK, "ToString returned %#lx.\n", hr );
+    ok( WindowsGetStringLen( text ) == wcslen(expected) &&
+        !wcscmp( WindowsGetStringRawBuffer( text, NULL ), expected ),
+        "Got %s, expected %s.\n", wine_dbgstr_w(WindowsGetStringRawBuffer( text, NULL )), wine_dbgstr_w(expected) );
+    WindowsDeleteString( text );
+    IStringable_Release( stringable );
+}
+
+static void test_cookie_expiration( IHttpCookie *cookie )
+{
+    DateTime date = {132537600001234567LL};
+    IReference_DateTime *expires, *actual = NULL;
+    IPropertyValueStatics *factory;
+    IInspectable *property;
+    HSTRING name;
+    HRESULT hr;
+
+    name = make_string( RuntimeClass_Windows_Foundation_PropertyValue );
+    hr = RoGetActivationFactory( name, &IID_IPropertyValueStatics, (void **)&factory );
+    WindowsDeleteString( name );
+    ok( hr == S_OK, "RoGetActivationFactory returned %#lx.\n", hr );
+    if (FAILED(hr)) return;
+    hr = IPropertyValueStatics_CreateDateTime( factory, date, &property );
+    IPropertyValueStatics_Release( factory );
+    ok( hr == S_OK, "CreateDateTime returned %#lx.\n", hr );
+    if (FAILED(hr)) return;
+    hr = IInspectable_QueryInterface( property, &IID_IReference_DateTime, (void **)&expires );
+    IInspectable_Release( property );
+    ok( hr == S_OK, "QueryInterface returned %#lx.\n", hr );
+    if (FAILED(hr)) return;
+
+    hr = IHttpCookie_put_Expires( cookie, expires );
+    ok( hr == S_OK, "put_Expires returned %#lx.\n", hr );
+    hr = IHttpCookie_get_Expires( cookie, &actual );
+    ok( hr == S_OK && actual == expires, "get_Expires returned %#lx, %p, expected %p.\n", hr, actual, expires );
+    if (actual) IReference_DateTime_Release( actual );
+    IReference_DateTime_Release( expires );
+    check_cookie_string( cookie, L"Test=sample; Path=/path; Domain=Example.invalid; Secure; HttpOnly; "
+                                 L"Expires=Wed, 30 Dec 2020 00:00:00 GMT" );
+    hr = IHttpCookie_put_Expires( cookie, NULL );
+    ok( hr == S_OK, "put_Expires returned %#lx.\n", hr );
+    check_cookie_string( cookie, L"Test=sample; Path=/path; Domain=Example.invalid; Secure; HttpOnly" );
+}
+
+static void test_cookie_properties( IHttpCookie *cookie )
+{
+    IReference_DateTime *expires = NULL;
+    boolean flag = TRUE;
+    HSTRING value;
+    HRESULT hr;
+
+    hr = IHttpCookie_get_Name( cookie, &value );
+    ok( hr == S_OK && !wcscmp( WindowsGetStringRawBuffer( value, NULL ), L"Test" ),
+        "Unexpected Name, hr %#lx.\n", hr );
+    if (SUCCEEDED(hr)) WindowsDeleteString( value );
+    hr = IHttpCookie_get_Domain( cookie, &value );
+    ok( hr == S_OK && !wcscmp( WindowsGetStringRawBuffer( value, NULL ), L"Example.invalid" ),
+        "Unexpected Domain, hr %#lx.\n", hr );
+    if (SUCCEEDED(hr)) WindowsDeleteString( value );
+    hr = IHttpCookie_get_Path( cookie, &value );
+    ok( hr == S_OK && !wcscmp( WindowsGetStringRawBuffer( value, NULL ), L"/path" ),
+        "Unexpected Path, hr %#lx.\n", hr );
+    if (SUCCEEDED(hr)) WindowsDeleteString( value );
+    hr = IHttpCookie_get_Expires( cookie, &expires );
+    ok( hr == S_OK && !expires, "get_Expires returned %#lx, %p.\n", hr, expires );
+    if (expires) IReference_DateTime_Release( expires );
+    hr = IHttpCookie_get_HttpOnly( cookie, &flag );
+    ok( hr == S_OK && !flag, "get_HttpOnly returned %#lx, %u.\n", hr, flag );
+    flag = TRUE;
+    hr = IHttpCookie_get_Secure( cookie, &flag );
+    ok( hr == S_OK && !flag, "get_Secure returned %#lx, %u.\n", hr, flag );
+    value = make_string( L"sample" );
+    hr = IHttpCookie_put_Value( cookie, value );
+    WindowsDeleteString( value );
+    ok( hr == S_OK, "put_Value returned %#lx.\n", hr );
+    hr = IHttpCookie_put_HttpOnly( cookie, TRUE );
+    ok( hr == S_OK, "put_HttpOnly returned %#lx.\n", hr );
+    check_cookie_string( cookie, L"Test=sample; Path=/path; Domain=Example.invalid; HttpOnly" );
+    hr = IHttpCookie_put_Secure( cookie, TRUE );
+    ok( hr == S_OK, "put_Secure returned %#lx.\n", hr );
+    hr = IHttpCookie_get_HttpOnly( cookie, &flag );
+    ok( hr == S_OK && flag, "get_HttpOnly returned %#lx, %u.\n", hr, flag );
+    flag = FALSE;
+    hr = IHttpCookie_get_Secure( cookie, &flag );
+    ok( hr == S_OK && flag, "get_Secure returned %#lx, %u.\n", hr, flag );
+    hr = IHttpCookie_get_Value( cookie, &value );
+    ok( hr == S_OK && !wcscmp( WindowsGetStringRawBuffer( value, NULL ), L"sample" ),
+        "Unexpected Value, hr %#lx.\n", hr );
+    if (SUCCEEDED(hr)) WindowsDeleteString( value );
+    test_cookie_expiration( cookie );
+    hr = IHttpCookie_put_Value( cookie, NULL );
+    ok( hr == S_OK, "put_Value returned %#lx.\n", hr );
+    hr = IHttpCookie_get_Value( cookie, &value );
+    ok( hr == S_OK && !value, "get_Value returned %#lx, %p.\n", hr, value );
+    if (SUCCEEDED(hr)) WindowsDeleteString( value );
+}
+
+static void test_cookie(void)
+{
+    static const struct
+    {
+        const WCHAR *name, *domain, *path, *text;
+    } cases[] =
+    {
+        { L"Test", L"Example.invalid", L"/path", L"Test=; Path=/path; Domain=Example.invalid" },
+        { L"x", L".example.invalid", L"/", L"x=; Path=/; Domain=.example.invalid" },
+        { L"x", L"example.invalid", NULL, L"x=; Domain=example.invalid" },
+        { L"x", L"example.invalid", L"/a b", L"x=; Path=/a b; Domain=example.invalid" },
+        { NULL, L"example.invalid", L"/" },
+        { L"bad name", L"example.invalid", L"/" },
+        { L"bad;name", L"example.invalid", L"/" },
+        { L"x=y", L"example.invalid", L"/" },
+        { L"x", NULL, L"/" },
+        { L"x", L"example.invalid", L"relative" },
+        { L"x", L"example.invalid", L"/a;b" },
+    };
+    IHttpCookieFactory *factory;
+    HSTRING name, domain, path;
+    IHttpCookie *cookie;
+    unsigned int i;
+    HRESULT hr;
+
+    name = make_string( RuntimeClass_Windows_Web_Http_HttpCookie );
+    hr = RoGetActivationFactory( name, &IID_IHttpCookieFactory, (void **)&factory );
+    WindowsDeleteString( name );
+    ok( hr == S_OK, "HttpCookie factory returned %#lx.\n", hr );
+    if (FAILED(hr)) return;
+
+    for (i = 0; i < ARRAY_SIZE(cases); i++)
+    {
+        winetest_push_context( "cookie %u", i );
+        name = make_string( cases[i].name );
+        domain = make_string( cases[i].domain );
+        path = make_string( cases[i].path );
+        cookie = NULL;
+        hr = IHttpCookieFactory_Create( factory, name, domain, path, &cookie );
+        WindowsDeleteString( name );
+        WindowsDeleteString( domain );
+        WindowsDeleteString( path );
+        if (cases[i].text)
+        {
+            ok( hr == S_OK && cookie, "Create returned %#lx, %p.\n", hr, cookie );
+            if (cookie)
+            {
+                check_cookie_string( cookie, cases[i].text );
+                if (!i) test_cookie_properties( cookie );
+            }
+        }
+        else ok( hr == E_INVALIDARG && !cookie, "Create returned %#lx, %p.\n", hr, cookie );
+        if (cookie) IHttpCookie_Release( cookie );
+        winetest_pop_context();
+    }
+    IHttpCookieFactory_Release( factory );
+}
+
 static HRESULT activate( const WCHAR *name, REFIID iid, void **out )
 {
     IInspectable *instance;
@@ -407,6 +583,7 @@ START_TEST(http)
     if (FAILED(hr)) return;
     test_activation( RuntimeClass_Windows_Web_Http_Filters_HttpBaseProtocolFilter, &IID_IHttpBaseProtocolFilter );
     test_activation( RuntimeClass_Windows_Web_Http_Headers_HttpContentHeaderCollection, &IID_IHttpContentHeaderCollection );
+    test_cookie();
     test_response( HttpCompletionOption_ResponseHeadersRead, FALSE, test_buffer_body );
     test_response( HttpCompletionOption_ResponseHeadersRead, FALSE, test_input_stream );
     test_response( HttpCompletionOption_ResponseContentRead, TRUE, test_short_body );

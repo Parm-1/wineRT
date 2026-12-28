@@ -9,6 +9,7 @@ SOURCES = \
 	http_base_protocol_filter.c \
 	http_cache_control.c \
 	http_client.c \
+	http_cookie.c \
 	http_header_value.c \
 	http_headers.c \
 	http_input_stream.c \
