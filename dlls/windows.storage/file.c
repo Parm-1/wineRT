@@ -33,7 +33,7 @@ struct storage_file
     UINT32 relative_offset;
 };
 
-static HRESULT open_file( HSTRING path, DWORD access, DWORD sharing, DWORD flags, HANDLE *out )
+static HRESULT open_file( HSTRING path, DWORD access, DWORD sharing, DWORD disposition, DWORD flags, HANDLE *out )
 {
     BY_HANDLE_FILE_INFORMATION info;
     HANDLE file;
@@ -41,7 +41,7 @@ static HRESULT open_file( HSTRING path, DWORD access, DWORD sharing, DWORD flags
     HRESULT hr;
 
     file = CreateFileW( WindowsGetStringRawBuffer( path, NULL ), access,
-                        sharing, NULL, OPEN_EXISTING, flags, NULL );
+                        sharing, NULL, disposition, flags, NULL );
     if (file == INVALID_HANDLE_VALUE)
     {
         error = GetLastError();
@@ -52,6 +52,8 @@ static HRESULT open_file( HSTRING path, DWORD access, DWORD sharing, DWORD flags
     if (GetFileType( file ) != FILE_TYPE_DISK) hr = E_INVALIDARG;
     else if (!GetFileInformationByHandle( file, &info )) hr = HRESULT_FROM_WIN32( GetLastError() );
     else if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) hr = E_INVALIDARG;
+    else if ((flags & FILE_FLAG_OPEN_REPARSE_POINT) && (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
+        hr = E_ACCESSDENIED;
     else
     {
         *out = file;
@@ -392,7 +394,7 @@ static HRESULT open_sequential_callback( IUnknown *invoker, IUnknown *param, PRO
         hr = storage_file_open_package_path( impl->package_root, path, GENERIC_READ, &file );
     }
     else hr = open_file( impl->path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                         FILE_FLAG_SEQUENTIAL_SCAN, &file );
+                         OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, &file );
     if (FAILED(hr)) return hr;
     if (FAILED(hr = file_input_stream_create( file, &stream )))
     {
@@ -453,15 +455,26 @@ static HRESULT create_storage_file( HSTRING path, HANDLE root, UINT32 relative_o
     return S_OK;
 }
 
-HRESULT storage_file_create( HSTRING path, IStorageFile **out )
+HRESULT storage_file_create_with_disposition( HSTRING path, DWORD disposition, IStorageFile **out )
 {
+    DWORD flags = disposition == OPEN_EXISTING ? FILE_FLAG_BACKUP_SEMANTICS : FILE_FLAG_OPEN_REPARSE_POINT;
+    DWORD access = FILE_READ_ATTRIBUTES;
     HANDLE file;
     HRESULT hr;
 
-    if (FAILED(hr = open_file( path, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                               FILE_FLAG_BACKUP_SEMANTICS, &file ))) return hr;
+    /* Validate the handle before truncating a replacement. */
+    if (disposition == CREATE_ALWAYS) access |= GENERIC_WRITE;
+    if (FAILED(hr = open_file( path, access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               disposition == CREATE_ALWAYS ? OPEN_ALWAYS : disposition, flags, &file ))) return hr;
+    if (disposition == CREATE_ALWAYS && !SetEndOfFile( file )) hr = HRESULT_FROM_WIN32( GetLastError() );
+    else hr = create_storage_file( path, NULL, 0, out );
     CloseHandle( file );
-    return create_storage_file( path, NULL, 0, out );
+    return hr;
+}
+
+HRESULT storage_file_create( HSTRING path, IStorageFile **out )
+{
+    return storage_file_create_with_disposition( path, OPEN_EXISTING, out );
 }
 
 HRESULT storage_file_open_for_write( IStorageFile *file, HANDLE *out )
@@ -471,7 +484,7 @@ HRESULT storage_file_open_for_write( IStorageFile *file, HANDLE *out )
     if (file->lpVtbl != &storage_file_vtbl) return E_NOTIMPL;
     impl = impl_from_IStorageFile( file );
     if (impl->package_root) return E_ACCESSDENIED;
-    return open_file( impl->path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, FILE_ATTRIBUTE_NORMAL, out );
+    return open_file( impl->path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, out );
 }
 
 /* The StorageFile takes ownership of root only on success. */

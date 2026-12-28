@@ -201,6 +201,93 @@ static void check_folder_item( IStorageFolder *folder, const WCHAR *path, const 
     IStorageItem_Release( item );
 }
 
+static void check_create( IStorageFolder *folder, const WCHAR *name, int option, const WCHAR *expected )
+{
+    IAsyncOperation_StorageFile *operation = NULL;
+    AsyncStatus status = Started;
+    IStorageFile *file = NULL;
+    IStorageItem *item;
+    IAsyncInfo *info;
+    HSTRING str, path = NULL;
+    HRESULT hr, error = E_UNEXPECTED;
+    DWORD start;
+
+    hr = WindowsCreateString( name, wcslen( name ), &str );
+    ok( hr == S_OK, "WindowsCreateString returned %#lx.\n", hr );
+    if (option == -1) hr = IStorageFolder_CreateFileAsyncOverloadDefaultOptions( folder, str, &operation );
+    else hr = IStorageFolder_CreateFileAsync( folder, str, option, &operation );
+    WindowsDeleteString( str );
+    ok( hr == S_OK && !!operation, "CreateFileAsync(%s, %d) returned %#lx, %p.\n",
+        debugstr_w(name), option, hr, operation );
+    if (!operation) return;
+
+    hr = IAsyncOperation_StorageFile_QueryInterface( operation, &IID_IAsyncInfo, (void **)&info );
+    ok( hr == S_OK, "QueryInterface returned %#lx.\n", hr );
+    if (FAILED(hr)) goto done;
+
+    start = GetTickCount();
+    while (SUCCEEDED(hr = IAsyncInfo_get_Status( info, &status )) && status == Started && GetTickCount() - start < 5000)
+        Sleep( 1 );
+    ok( hr == S_OK && status == (expected ? Completed : Error), "%s status %d, hr %#lx.\n", debugstr_w(name), status, hr );
+    hr = IAsyncInfo_get_ErrorCode( info, &error );
+    ok( hr == S_OK && (expected ? !error : FAILED(error)), "ErrorCode returned %#lx, error %#lx.\n", hr, error );
+    IAsyncInfo_Release( info );
+    hr = IAsyncOperation_StorageFile_GetResults( operation, &file );
+    ok( hr == error && !!file == !!expected, "GetResults returned %#lx, file %p.\n", hr, file );
+    if (!file) goto done;
+    hr = IStorageFile_QueryInterface( file, &IID_IStorageItem, (void **)&item );
+    ok( hr == S_OK, "QueryInterface returned %#lx.\n", hr );
+    if (SUCCEEDED(hr))
+    {
+        hr = IStorageItem_get_Path( item, &path );
+        ok( hr == S_OK && expected && !wcscmp( WindowsGetStringRawBuffer( path, NULL ), expected ),
+            "Path returned %#lx, expected %s, got %s.\n", hr, debugstr_w(expected), debugstr_w(WindowsGetStringRawBuffer(path, NULL)) );
+        WindowsDeleteString( path );
+        IStorageItem_Release( item );
+    }
+    IStorageFile_Release( file );
+done:
+    IAsyncOperation_StorageFile_Release( operation );
+}
+
+static void test_create_file( IStorageFolder *folder, const WCHAR *root )
+{
+    WCHAR path[MAX_PATH], second[MAX_PATH], third[MAX_PATH];
+    WIN32_FILE_ATTRIBUTE_DATA attrs;
+    HANDLE file;
+    DWORD written;
+
+    swprintf( path, ARRAY_SIZE(path), L"%ls\\sub\\a.b.txt", root );
+    swprintf( second, ARRAY_SIZE(second), L"%ls\\sub\\a.b (2).txt", root );
+    swprintf( third, ARRAY_SIZE(third), L"%ls\\sub\\a.b (3).txt", root );
+    check_create( folder, L"sub\\a.b.txt", -1, path );
+    file = CreateFileW( path, GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL );
+    ok( file != INVALID_HANDLE_VALUE, "Open failed, error %lu.\n", GetLastError() );
+    if (file != INVALID_HANDLE_VALUE)
+    {
+        ok( WriteFile( file, "seed", 4, &written, NULL ) && written == 4, "Failed to seed file.\n" );
+        CloseHandle( file );
+    }
+    check_create( folder, L"sub\\a.b.txt", -1, NULL );
+    check_create( folder, L"sub\\a.b.txt", CreationCollisionOption_FailIfExists, NULL );
+    check_create( folder, L"sub\\a.b.txt", CreationCollisionOption_GenerateUniqueName, second );
+    check_create( folder, L"sub\\a.b.txt", CreationCollisionOption_GenerateUniqueName, third );
+    check_create( folder, L"sub\\a.b.txt", CreationCollisionOption_OpenIfExists, path );
+    ok( GetFileAttributesExW( path, GetFileExInfoStandard, &attrs ) && attrs.nFileSizeLow == 4,
+        "OpenIfExists changed the original file.\n" );
+    check_create( folder, L"sub\\a.b.txt", CreationCollisionOption_ReplaceExisting, path );
+    ok( GetFileAttributesExW( path, GetFileExInfoStandard, &attrs ) && !attrs.nFileSizeLow,
+        "ReplaceExisting did not truncate the file.\n" );
+    check_create( folder, L"sub\\bad.txt", 4, NULL );
+    check_create( folder, L"sub\\..\\bad.txt", CreationCollisionOption_OpenIfExists, NULL );
+    check_create( folder, L"sub\\NUL", CreationCollisionOption_ReplaceExisting, NULL );
+    ok( DeleteFileW( path ), "DeleteFile failed, error %lu.\n", GetLastError() );
+    ok( DeleteFileW( second ), "DeleteFile failed, error %lu.\n", GetLastError() );
+    ok( DeleteFileW( third ), "DeleteFile failed, error %lu.\n", GetLastError() );
+    *wcsrchr( path, '\\' ) = 0;
+    ok( RemoveDirectoryW( path ), "RemoveDirectory failed, error %lu.\n", GetLastError() );
+}
+
 static void test_storage_folder( IStorageFolderStatics *statics )
 {
     static const WCHAR * const invalid_names[] = { L"\\child", L"child/nested", L"child\\..", L"C:\\child" };
@@ -254,6 +341,7 @@ static void test_storage_folder( IStorageFolderStatics *statics )
     WindowsDeleteString( str );
     ok( hr == S_OK && !!operation, "Absolute folder lookup returned %#lx, %p.\n", hr, operation );
     if (SUCCEEDED(hr) && operation) parent = await_folder( operation, 0 );
+    if (parent) test_create_file( parent, path );
 
     hr = WindowsCreateString( file, wcslen( file ), &str );
     ok( hr == S_OK, "WindowsCreateString returned %#lx.\n", hr );

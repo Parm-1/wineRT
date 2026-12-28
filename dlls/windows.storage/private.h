@@ -69,6 +69,7 @@ HRESULT storage_utf16_to_hstring( const BYTE *data, UINT32 count, UnicodeEncodin
 HRESULT storage_check_thread_token(void);
 BOOL storage_is_absolute_path( const WCHAR *path, UINT32 len );
 HRESULT storage_file_create( HSTRING path, IStorageFile **out );
+HRESULT storage_file_create_with_disposition( HSTRING path, DWORD disposition, IStorageFile **out );
 HRESULT storage_file_open_for_write( IStorageFile *file, HANDLE *out );
 HRESULT async_write_action_create( IUnknown *param, async_operation_callback callback, IAsyncAction **out );
 HRESULT storage_file_create_from_package( HANDLE root, HSTRING path, UINT32 relative_offset, IStorageFile **out );

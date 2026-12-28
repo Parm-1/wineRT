@@ -20,6 +20,7 @@
 #include <stdint.h>
 
 #include "private.h"
+#include "winternl.h"
 #include "wine/storage.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(storage);
@@ -45,6 +46,9 @@ struct folder_lookup_params
     LONG ref;
     HSTRING path;
     HRESULT path_status;
+    DWORD disposition;
+    UINT32 offset;
+    BOOL unique;
 };
 
 static void folder_lookup_params_destroy( struct folder_lookup_params *impl )
@@ -227,22 +231,6 @@ static HRESULT WINAPI storage_folder_GetTrustLevel( IStorageFolder *iface, Trust
     return S_OK;
 }
 
-static HRESULT WINAPI storage_folder_CreateFileAsyncOverloadDefaultOptions( IStorageFolder *iface, HSTRING name,
-        IAsyncOperation_StorageFile **out )
-{
-    FIXME( "iface %p, name %s, out %p stub!\n", iface, debugstr_hstring( name ), out );
-    if (out) *out = NULL;
-    return E_NOTIMPL;
-}
-
-static HRESULT WINAPI storage_folder_CreateFileAsync( IStorageFolder *iface, HSTRING name,
-        CreationCollisionOption option, IAsyncOperation_StorageFile **out )
-{
-    FIXME( "iface %p, name %s, option %u, out %p stub!\n", iface, debugstr_hstring( name ), option, out );
-    if (out) *out = NULL;
-    return E_NOTIMPL;
-}
-
 static HRESULT WINAPI storage_folder_CreateFolderAsyncOverloadDefaultOptions( IStorageFolder *iface, HSTRING name,
         IAsyncOperation_StorageFolder **out )
 {
@@ -259,22 +247,93 @@ static HRESULT WINAPI storage_folder_CreateFolderAsync( IStorageFolder *iface, H
     return E_NOTIMPL;
 }
 
+static HRESULT create_parent_directories( const WCHAR *path, UINT32 offset )
+{
+    WCHAR *copy, *component, *end;
+    HRESULT hr = S_OK;
+    DWORD attrs, error;
+
+    if (RtlIsDosDeviceName_U( path )) return E_INVALIDARG;
+    if (!wcschr( path + offset, '\\' )) return S_OK;
+    if (!(copy = wcsdup( path ))) return E_OUTOFMEMORY;
+
+    /* Never create the StorageFolder itself if it has been removed. */
+    for (component = copy + offset; (end = wcschr( component, '\\' )); component = end + 1)
+    {
+        *end = 0;
+        if (RtlIsDosDeviceName_U( copy )) hr = E_INVALIDARG;
+        else if (!CreateDirectoryW( copy, NULL ))
+        {
+            error = GetLastError();
+            if (error != ERROR_ALREADY_EXISTS) hr = HRESULT_FROM_WIN32( error );
+            else if ((attrs = GetFileAttributesW( copy )) == INVALID_FILE_ATTRIBUTES)
+                hr = HRESULT_FROM_WIN32( GetLastError() );
+            else if (!(attrs & FILE_ATTRIBUTE_DIRECTORY)) hr = HRESULT_FROM_WIN32( ERROR_DIRECTORY );
+            else if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) hr = E_ACCESSDENIED;
+        }
+        if (FAILED(hr)) break;
+        *end = '\\';
+    }
+    free( copy );
+    return hr;
+}
+
+static HRESULT numbered_path( HSTRING path, UINT32 number, HSTRING *out )
+{
+    const WCHAR *str, *name, *ext;
+    UINT32 len, prefix, suffix_len;
+    WCHAR suffix[14], *buffer;
+    HSTRING_BUFFER handle;
+    HRESULT hr;
+
+    str = WindowsGetStringRawBuffer( path, &len );
+    name = wcsrchr( str, '\\' ) + 1;
+    ext = wcsrchr( name, '.' );
+    prefix = ext && ext != name ? ext - str : len;
+    suffix_len = swprintf( suffix, ARRAY_SIZE(suffix), L" (%u)", number );
+    if (len >= MAXDWORD - suffix_len ||
+        (UINT64)len + suffix_len + 1 > (SIZE_MAX - sizeof(HSTRING_HEADER) - sizeof(LONG)) / sizeof(WCHAR))
+        return E_OUTOFMEMORY;
+
+    if (FAILED(hr = WindowsPreallocateStringBuffer( len + suffix_len, &buffer, &handle ))) return hr;
+    memcpy( buffer, str, prefix * sizeof(WCHAR) );
+    memcpy( buffer + prefix, suffix, suffix_len * sizeof(WCHAR) );
+    memcpy( buffer + prefix + suffix_len, str + prefix, (len - prefix) * sizeof(WCHAR) );
+    if (FAILED(hr = WindowsPromoteStringBuffer( handle, out ))) WindowsDeleteStringBuffer( handle );
+    return hr;
+}
+
 static HRESULT file_lookup_callback( IUnknown *invoker, IUnknown *param, PROPVARIANT *result, BOOL called_async )
 {
     struct folder_lookup_params *params = folder_lookup_params_from_IUnknown( param );
     IStorageFile *file;
+    HSTRING path;
+    UINT32 i;
     HRESULT hr;
 
     if (!called_async) return STATUS_PENDING;
     if (FAILED(params->path_status)) return params->path_status;
-    if (FAILED(hr = storage_file_create( params->path, &file ))) return hr;
+    if (params->disposition != OPEN_EXISTING &&
+        FAILED(hr = create_parent_directories( WindowsGetStringRawBuffer( params->path, NULL ), params->offset )))
+        return hr;
 
+    /* Claim each name with CREATE_NEW instead of testing for existence first. */
+    hr = storage_file_create_with_disposition( params->path, params->disposition, &file );
+    for (i = 2; params->unique && i; ++i)
+    {
+        if (hr != HRESULT_FROM_WIN32( ERROR_FILE_EXISTS ) && hr != HRESULT_FROM_WIN32( ERROR_ALREADY_EXISTS )) break;
+        if (FAILED(hr = numbered_path( params->path, i, &path ))) return hr;
+        hr = storage_file_create_with_disposition( path, CREATE_NEW, &file );
+        WindowsDeleteString( path );
+    }
+    if (FAILED(hr)) return hr;
     result->vt = VT_UNKNOWN;
     result->punkVal = (IUnknown *)file;
     return S_OK;
 }
 
-static HRESULT WINAPI storage_folder_GetFileAsync( IStorageFolder *iface, HSTRING name, IAsyncOperation_StorageFile **out )
+static HRESULT file_lookup_start( IStorageFolder *iface, HSTRING name, DWORD disposition, BOOL unique,
+                                  IAsyncOperation_StorageFile **out )
 {
     struct storage_folder *impl = impl_from_IStorageFolder( iface );
     struct folder_lookup_params *params;
@@ -282,23 +341,52 @@ static HRESULT WINAPI storage_folder_GetFileAsync( IStorageFolder *iface, HSTRIN
     HRESULT hr;
     UINT32 len;
 
-    TRACE( "iface %p, name %s, out %p.\n", iface, debugstr_hstring( name ), out );
-
     if (!out) return E_POINTER;
     *out = NULL;
     if (FAILED(hr = storage_check_thread_token())) return hr;
     if (!(params = folder_lookup_params_alloc())) return E_OUTOFMEMORY;
 
+    params->disposition = disposition;
+    params->unique = unique;
     path = WindowsGetStringRawBuffer( name, &len );
-    if (wcslen( path ) != len || wcschr( path, '/' ) || !is_relative_path( path ))
+    if (!disposition || wcslen( path ) != len || wcschr( path, '/' ) || !is_relative_path( path ))
         params->path_status = E_INVALIDARG;
-    else
-        hr = join_path( impl->path, path, len, &params->path );
+    else if (SUCCEEDED(hr = join_path( impl->path, path, len, &params->path )))
+        params->offset = WindowsGetStringLen( params->path ) - len;
 
     if (SUCCEEDED(hr))
         hr = async_operation_storage_file_create( NULL, &params->IUnknown_iface, file_lookup_callback, out );
     IUnknown_Release( &params->IUnknown_iface );
     return hr;
+}
+
+static HRESULT WINAPI storage_folder_GetFileAsync( IStorageFolder *iface, HSTRING name, IAsyncOperation_StorageFile **out )
+{
+    TRACE( "iface %p, name %s, out %p.\n", iface, debugstr_hstring( name ), out );
+    return file_lookup_start( iface, name, OPEN_EXISTING, FALSE, out );
+}
+
+static HRESULT WINAPI storage_folder_CreateFileAsyncOverloadDefaultOptions( IStorageFolder *iface, HSTRING name,
+        IAsyncOperation_StorageFile **out )
+{
+    return file_lookup_start( iface, name, CREATE_NEW, FALSE, out );
+}
+
+static HRESULT WINAPI storage_folder_CreateFileAsync( IStorageFolder *iface, HSTRING name,
+        CreationCollisionOption option, IAsyncOperation_StorageFile **out )
+{
+    DWORD disposition;
+
+    TRACE( "iface %p, name %s, option %u, out %p.\n", iface, debugstr_hstring( name ), option, out );
+    switch (option)
+    {
+    case CreationCollisionOption_GenerateUniqueName:
+    case CreationCollisionOption_FailIfExists: disposition = CREATE_NEW; break;
+    case CreationCollisionOption_OpenIfExists: disposition = OPEN_ALWAYS; break;
+    case CreationCollisionOption_ReplaceExisting: disposition = CREATE_ALWAYS; break;
+    default: disposition = 0; break;
+    }
+    return file_lookup_start( iface, name, disposition, option == CreationCollisionOption_GenerateUniqueName, out );
 }
 
 static HRESULT WINAPI storage_folder_GetFolderAsync( IStorageFolder *iface, HSTRING name,
