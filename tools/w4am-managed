@@ -582,6 +582,21 @@ def standard_port_link(relative, target):
     return bool(re.fullmatch(rf"/dev/{kind}(?:0|[1-9][0-9]*)", target))
 
 
+def fontconfig_cache_link(entries, relative, target):
+    # Fontconfig creates compatibility aliases for earlier cache versions.
+    # Check the recorded sibling without following a link in either generation.
+    if relative.parent != Path("home/.cache/fontconfig"):
+        return False
+    alias = re.fullmatch(r"([0-9a-f]{32}-le64\.cache-)([0-9]+)", relative.name)
+    if not alias or not target.startswith(alias[1]):
+        return False
+    version = target[len(alias[1]):]
+    if not re.fullmatch(r"[0-9]+", version) or int(version) <= int(alias[2]):
+        return False
+    sibling = entries.get(relative.parent / target)
+    return sibling is not None and stat.S_ISREG(sibling[0].st_mode)
+
+
 def profile_copy_links(entries, predecessor, stage):
     drive = Path("prefix/drive_c")
     c_mapping = Path("prefix/dosdevices/c:")
@@ -595,7 +610,7 @@ def profile_copy_links(entries, predecessor, stage):
     for relative, (_, target, attrs) in entries.items():
         if target is None or relative in (c_mapping, z_mapping):
             continue
-        if not attrs and standard_port_link(relative, target):
+        if not attrs and (standard_port_link(relative, target) or fontconfig_cache_link(entries, relative, target)):
             continue
         destination = Path(target)
         if (len(relative.parts) != 5 or relative.parts[:3] != ("prefix", "drive_c", "users")

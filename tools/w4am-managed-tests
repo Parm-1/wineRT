@@ -315,6 +315,43 @@ class ManagedRouteBoundary(unittest.TestCase):
             self.root, published, third_pair))
         self.assertTrue(first.is_dir() and second.is_dir())
 
+    def test_profile_copy_preserves_fontconfig_cache_aliases(self):
+        predecessor, _, _, _ = self.generation(1)
+        stage = self.root / "stage"
+        stage.mkdir(mode=0o700)
+        cache = Path("home/.cache/fontconfig")
+        (predecessor / cache).mkdir(parents=True)
+        stem = "a" * 32 + "-le64.cache-"
+        (predecessor / cache / (stem + "12")).write_bytes(b"cache")
+        alias = cache / (stem + "9")
+        (predecessor / alias).symlink_to(stem + "12")
+
+        managed["clone_profile"](predecessor, stage)
+        self.assertEqual((stage / alias).readlink(), Path(stem + "12"))
+        (stage / alias).write_bytes(b"updated")
+        self.assertEqual((predecessor / alias).read_bytes(), b"cache")
+
+    def test_profile_copy_rejects_unrelated_cache_links(self):
+        predecessor, _, _, _ = self.generation(1)
+        stage = self.root / "stage"
+        stage.mkdir(mode=0o700)
+        cache = predecessor / "home/.cache/fontconfig"
+        cache.mkdir(parents=True)
+        stem = "a" * 32 + "-le64.cache-"
+        other = "b" * 32 + "-le64.cache-12"
+        (cache / other).touch()
+        (cache / (stem + "12")).touch()
+        (cache / (stem + "11")).symlink_to(stem + "12")
+        (cache / (stem + "10")).mkdir()
+        alias = cache / (stem + "9")
+        for target in (other, stem + "13", stem + "11", stem + "10",
+                       "../fontconfig/" + stem + "12", str(cache / (stem + "12"))):
+            with self.subTest(target=target):
+                alias.symlink_to(target)
+                self.assert_rejected(lambda: managed["clone_profile"](predecessor, stage))
+                alias.unlink()
+                self.assertFalse(any(stage.iterdir()))
+
     def test_profile_copy_rejects_insufficient_space_before_copying(self):
         predecessor, _, _, _ = self.generation(1)
         stage = self.root / "generation-00000000000000000000000000000002"
