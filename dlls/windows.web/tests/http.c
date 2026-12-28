@@ -12,10 +12,13 @@
 #define WIDL_using_Windows_Foundation
 #define WIDL_using_Windows_Foundation_Collections
 #include "windows.foundation.h"
+#define WIDL_using_Windows_Storage_Streams
 #define WIDL_using_Windows_Web_Http
 #define WIDL_using_Windows_Web_Http_Headers
 #define WIDL_using_Windows_Web_Http_Filters
 #include "windows.web.http.h"
+#include "initguid.h"
+#include "robuffer.h"
 #include "wine/test.h"
 
 static void test_activation( const WCHAR *class_name, REFIID iid )
@@ -212,7 +215,87 @@ static void test_buffer_body( IHttpContent *content, SOCKET client )
     operation->lpVtbl->Release( operation );
 }
 
-static void test_headers_read( void )
+static void check_read( IInputStream *stream, IBuffer *buffer, SOCKET client, const char *part,
+                        InputStreamOptions options )
+{
+    IAsyncOperationWithProgress_IBuffer_UINT32 *read;
+    UINT32 size, expected = strlen( part );
+    IBufferByteAccess *access;
+    IBuffer *result = NULL;
+    HRESULT hr;
+    BYTE *data;
+
+    hr = IInputStream_ReadAsync( stream, buffer, 4, options, &read );
+    ok( hr == S_OK, "ReadAsync returned %#lx.\n", hr );
+    if (FAILED(hr)) return;
+    if (expected)
+    {
+        check_status( read, Started );
+        ok( send( client, part, expected, 0 ) == expected, "Failed to send body.\n" );
+        if (options == InputStreamOptions_None) shutdown( client, SD_SEND );
+    }
+    if (!check_status( read, Completed )) goto done;
+    hr = read->lpVtbl->GetResults( read, &result );
+    ok( hr == S_OK && result, "GetResults returned %#lx.\n", hr );
+    if (FAILED(hr) || !result) goto done;
+    hr = IBuffer_get_Length( result, &size );
+    ok( hr == S_OK && size == expected, "Got %#lx, size %u, expected %u.\n", hr, size, expected );
+    if (FAILED(hr) || !expected || size != expected) goto done;
+    hr = IBuffer_QueryInterface( result, &IID_IBufferByteAccess, (void **)&access );
+    ok( hr == S_OK, "IBufferByteAccess returned %#lx.\n", hr );
+    if (FAILED(hr)) goto done;
+    hr = IBufferByteAccess_Buffer( access, &data );
+    ok( hr == S_OK && data && !memcmp( data, part, size ), "Unexpected bytes, hr %#lx.\n", hr );
+    IBufferByteAccess_Release( access );
+
+done:
+    if (result) IBuffer_Release( result );
+    read->lpVtbl->Release( read );
+}
+
+static void test_input_stream( IHttpContent *content, SOCKET client )
+{
+    static const WCHAR name[] = L"Windows.Storage.Streams.Buffer";
+    IAsyncOperationWithProgress_IInputStream_UINT64 *operation;
+    IBufferFactory *factory;
+    IInputStream *stream = NULL;
+    IBuffer *buffer;
+    HSTRING str;
+    HRESULT hr;
+
+    hr = IHttpContent_ReadAsInputStreamAsync( content, &operation );
+    ok( hr == S_OK, "ReadAsInputStreamAsync returned %#lx.\n", hr );
+    if (FAILED(hr)) return;
+    if (check_status( operation, Completed ))
+    {
+        hr = operation->lpVtbl->GetResults( operation, &stream );
+        ok( hr == S_OK && stream, "GetResults returned %#lx.\n", hr );
+    }
+    operation->lpVtbl->Release( operation );
+    if (!stream) return;
+    hr = WindowsCreateString( name, ARRAY_SIZE(name) - 1, &str );
+    ok( hr == S_OK, "WindowsCreateString returned %#lx.\n", hr );
+    if (FAILED(hr)) goto done;
+    hr = RoGetActivationFactory( str, &IID_IBufferFactory, (void **)&factory );
+    WindowsDeleteString( str );
+    ok( hr == S_OK, "Buffer factory returned %#lx.\n", hr );
+    if (FAILED(hr)) goto done;
+    hr = IBufferFactory_Create( factory, 4, &buffer );
+    IBufferFactory_Release( factory );
+    ok( hr == S_OK, "Creating buffer returned %#lx.\n", hr );
+    if (FAILED(hr)) goto done;
+
+    /* A partial read must not wait for the remaining three bytes. */
+    check_read( stream, buffer, client, "a", InputStreamOptions_Partial );
+    check_read( stream, buffer, client, "bcd", InputStreamOptions_None );
+    check_read( stream, buffer, client, "", InputStreamOptions_Partial );
+    IBuffer_Release( buffer );
+
+done:
+    IInputStream_Release( stream );
+}
+
+static void test_headers_read( void (*test)(IHttpContent *, SOCKET) )
 {
     IAsyncOperationWithProgress_HttpRequestResult_HttpProgress *operation = NULL;
     SOCKET listener = INVALID_SOCKET, client = INVALID_SOCKET;
@@ -264,7 +347,7 @@ static void test_headers_read( void )
     if (FAILED(hr) || !response) goto done;
     hr = IHttpResponseMessage_get_Content( response, &content );
     ok( hr == S_OK && content, "Content returned %#lx.\n", hr );
-    if (SUCCEEDED(hr) && content) test_buffer_body( content, client );
+    if (SUCCEEDED(hr) && content) test( content, client );
 
 done:
     if (client != INVALID_SOCKET) closesocket( client );
@@ -286,6 +369,7 @@ START_TEST(http)
     if (FAILED(hr)) return;
     test_activation( RuntimeClass_Windows_Web_Http_Filters_HttpBaseProtocolFilter, &IID_IHttpBaseProtocolFilter );
     test_activation( RuntimeClass_Windows_Web_Http_Headers_HttpContentHeaderCollection, &IID_IHttpContentHeaderCollection );
-    test_headers_read();
+    test_headers_read( test_buffer_body );
+    test_headers_read( test_input_stream );
     RoUninitialize();
 }

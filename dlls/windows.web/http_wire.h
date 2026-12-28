@@ -35,6 +35,8 @@ struct http_wire_response
 void http_wire_body_destroy( struct http_wire_body *body );
 void http_wire_body_cancel( struct http_wire_body *body );
 BOOL http_wire_get_buffer( struct http_wire_body *body, const BYTE **data, UINT32 *size );
+HRESULT http_wire_read( struct http_wire_body *body, HANDLE cancel, UINT32 offset, BYTE *data, UINT32 count,
+                        BOOL partial, UINT32 *read );
 HRESULT http_wire_buffer( struct http_wire_body *body, HANDLE cancel, const BYTE **data, UINT32 *size );
 HRESULT http_wire_send( HINTERNET session, const struct http_wire_request *input,
         const struct http_wire_options *options, struct http_wire_response *response );

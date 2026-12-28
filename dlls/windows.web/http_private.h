@@ -57,6 +57,13 @@ HRESULT http_async_read_size( http_async_work work, void *context, void (*destro
                               IAsyncOperationWithProgress_UINT64_UINT64 **out );
 HRESULT http_async_buffer( __x_ABI_CWindows_CStorage_CStreams_CIBuffer *buffer,
                            IAsyncOperationWithProgress_IBuffer_UINT64 **out );
+HRESULT http_async_input( __x_ABI_CWindows_CStorage_CStreams_CIInputStream *stream,
+                          IAsyncOperationWithProgress_IInputStream_UINT64 **out );
+HRESULT http_async_input_read( http_async_work work, void *context, void (*destroy)(void *),
+                               IAsyncOperationWithProgress_IBuffer_UINT32 **out );
+HRESULT http_input_stream_create( IHttpContent *content, IAsyncOperationWithProgress_IInputStream_UINT64 **out );
+HRESULT http_content_read( IHttpContent *content, HANDLE cancel, UINT32 offset, BYTE *data, UINT32 count,
+                           BOOL partial, UINT32 *read );
 HRESULT http_async_string( HSTRING string, IAsyncOperationWithProgress_HSTRING_UINT64 **out );
 HRESULT http_async_size( UINT64 size, IAsyncOperationWithProgress_UINT64_UINT64 **out );
 struct http_wire_response;

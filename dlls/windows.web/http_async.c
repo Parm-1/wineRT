@@ -19,6 +19,8 @@ struct http_async
     {
         http_response_op response;
         IAsyncOperationWithProgress_IBuffer_UINT64 buffer;
+        IAsyncOperationWithProgress_IBuffer_UINT32 read;
+        IAsyncOperationWithProgress_IInputStream_UINT64 input;
         IAsyncOperationWithProgress_HSTRING_UINT64 string;
         IAsyncOperationWithProgress_UINT64_UINT64 size;
     } iface;
@@ -234,6 +236,8 @@ static HRESULT async_get_result( struct http_async *impl, void *out )
 
 DEFINE_OPERATION( response_op, HttpResponseMessage_HttpProgress, response, IHttpResponseMessage *, &IID_IHttpResponseMessage )
 DEFINE_OPERATION( buffer_op, IBuffer_UINT64, buffer, IBuffer *, &IID_IBuffer )
+DEFINE_OPERATION( read_op, IBuffer_UINT32, read, IBuffer *, &IID_IBuffer )
+DEFINE_OPERATION( input_op, IInputStream_UINT64, input, IInputStream *, &IID_IInputStream )
 DEFINE_OPERATION( string_op, HSTRING_UINT64, string, HSTRING, NULL )
 DEFINE_OPERATION( size_op, UINT64_UINT64, size, UINT64, NULL )
 
@@ -416,8 +420,18 @@ static HRESULT async_start( struct http_async *impl, http_async_work work, void 
 
 DEFINE_WORKER( response, response, http_response_op )
 DEFINE_WORKER( read_buffer, buffer, IAsyncOperationWithProgress_IBuffer_UINT64 )
+DEFINE_WORKER( input_read, read, IAsyncOperationWithProgress_IBuffer_UINT32 )
 DEFINE_WORKER( read_string, string, IAsyncOperationWithProgress_HSTRING_UINT64 )
 DEFINE_WORKER( read_size, size, IAsyncOperationWithProgress_UINT64_UINT64 )
+
+static HRESULT async_set_object( struct http_async *impl, IUnknown *object )
+{
+    HRESULT hr;
+
+    hr = RoGetAgileReference( AGILEREFERENCE_DEFAULT, impl->kind->object, object, &impl->object );
+    if (FAILED(hr)) async_release( impl );
+    return hr;
+}
 
 HRESULT http_async_buffer( IBuffer *buffer, IAsyncOperationWithProgress_IBuffer_UINT64 **out )
 {
@@ -427,13 +441,20 @@ HRESULT http_async_buffer( IBuffer *buffer, IAsyncOperationWithProgress_IBuffer_
     *out = NULL;
     if (!(impl = async_create( &buffer_op_kind ))) return E_OUTOFMEMORY;
     impl->iface.buffer.lpVtbl = &buffer_op_vtbl;
-    if (FAILED(hr = RoGetAgileReference( AGILEREFERENCE_DEFAULT, &IID_IBuffer, (IUnknown *)buffer, &impl->object )))
-    {
-        async_release( impl );
-        return hr;
-    }
-    *out = &impl->iface.buffer;
-    return S_OK;
+    if (SUCCEEDED(hr = async_set_object( impl, (IUnknown *)buffer ))) *out = &impl->iface.buffer;
+    return hr;
+}
+
+HRESULT http_async_input( IInputStream *stream, IAsyncOperationWithProgress_IInputStream_UINT64 **out )
+{
+    struct http_async *impl;
+    HRESULT hr;
+
+    *out = NULL;
+    if (!(impl = async_create( &input_op_kind ))) return E_OUTOFMEMORY;
+    impl->iface.input.lpVtbl = &input_op_vtbl;
+    if (SUCCEEDED(hr = async_set_object( impl, (IUnknown *)stream ))) *out = &impl->iface.input;
+    return hr;
 }
 
 HRESULT http_async_string( HSTRING string, IAsyncOperationWithProgress_HSTRING_UINT64 **out )

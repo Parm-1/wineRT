@@ -219,23 +219,39 @@ done:
     return hr;
 }
 
-HRESULT http_wire_buffer( struct http_wire_body *body, HANDLE cancel, const BYTE **data, UINT32 *size )
+/* A NULL output drains the entire body into the cache. Each input stream
+ * has its own offset, and partial reads need only one available byte. */
+HRESULT http_wire_read( struct http_wire_body *body, HANDLE cancel, UINT32 offset, BYTE *data, UINT32 count,
+                        BOOL partial, UINT32 *read )
 {
     HANDLE handles[] = {cancel, body->cancel, body->available};
+    UINT64 target = (UINT64)offset + (partial && count ? 1 : count);
     DWORD state;
     HRESULT hr;
 
-    if (http_wire_get_buffer( body, data, size )) return S_OK;
     state = WaitForMultipleObjects( ARRAY_SIZE(handles), handles, FALSE, INFINITE );
     if (state == WAIT_FAILED) return HRESULT_FROM_WIN32(GetLastError());
     if (state != WAIT_OBJECT_0 + 2) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
 
-    while (SUCCEEDED(body->result) && !body->complete)
+    while (SUCCEEDED(body->result) && !body->complete && (!data || body->size < target))
         body->result = receive_body( body, cancel );
-    finish_request( body );
-    if (SUCCEEDED(hr = body->result)) http_wire_get_buffer( body, data, size );
+    if (FAILED(hr = body->result) || body->complete) finish_request( body );
+    if (SUCCEEDED(hr) && data)
+    {
+        *read = offset < body->size ? min( count, body->size - offset ) : 0;
+        if (*read) memcpy( data, body->data + offset, *read );
+    }
     SetEvent( body->available );
     return hr;
+}
+
+HRESULT http_wire_buffer( struct http_wire_body *body, HANDLE cancel, const BYTE **data, UINT32 *size )
+{
+    HRESULT hr;
+
+    if (http_wire_get_buffer( body, data, size )) return S_OK;
+    if (FAILED(hr = http_wire_read( body, cancel, 0, NULL, 0, FALSE, NULL ))) return hr;
+    return http_wire_get_buffer( body, data, size ) ? S_OK : E_UNEXPECTED;
 }
 
 HRESULT http_wire_send( HINTERNET session, const struct http_wire_request *input,

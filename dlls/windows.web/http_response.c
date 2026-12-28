@@ -265,12 +265,37 @@ static HRESULT WINAPI content_ReadAsBufferAsync( IHttpContent *iface, IAsyncOper
     return hr;
 }
 
+HRESULT http_content_read( IHttpContent *content, HANDLE cancel, UINT32 offset, BYTE *data, UINT32 count,
+                           BOOL partial, UINT32 *read )
+{
+    struct buffered_content *impl = content_from_iface( content );
+    IBufferByteAccess *access;
+    IBuffer *source;
+    BYTE *bytes;
+    HRESULT hr;
+
+    if (content_closed( impl )) return RO_E_CLOSED;
+    if (impl->body) return http_wire_read( impl->body, cancel, offset, data, count, partial, read );
+    *read = 0;
+    if (offset >= impl->length) return S_OK;
+    if (FAILED(hr = IAgileReference_Resolve( impl->source, &IID_IBuffer, (void **)&source ))) return hr;
+    if (SUCCEEDED(hr = source_bytes( impl, source, &access, &bytes )))
+    {
+        *read = min( impl->length - offset, count );
+        memmove( data, bytes + offset, *read );
+    }
+    if (access) IBufferByteAccess_Release( access );
+    IBuffer_Release( source );
+    return hr;
+}
+
 static HRESULT WINAPI content_ReadAsInputStreamAsync( IHttpContent *iface,
         IAsyncOperationWithProgress_IInputStream_UINT64 **out )
 {
     if (!out) return E_POINTER;
     *out = NULL;
-    return content_closed( content_from_iface( iface ) ) ? RO_E_CLOSED : E_NOTIMPL;
+    if (content_closed( content_from_iface( iface ) )) return RO_E_CLOSED;
+    return http_input_stream_create( iface, out );
 }
 
 static const WCHAR *skip_space( const WCHAR *p )
