@@ -7,4 +7,5 @@ SOURCES = \
 	classes.idl \
 	localstate.c \
 	main.c \
-	settings.c
+	settings.c \
+	weakref.c

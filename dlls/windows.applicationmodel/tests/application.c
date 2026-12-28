@@ -33,6 +33,7 @@
 #include "roapi.h"
 
 #include "inspectable.h"
+#include "weakreference.h"
 #define WIDL_using_Windows_Foundation
 #define WIDL_using_Windows_Foundation_Collections
 #include "windows.foundation.h"
@@ -54,6 +55,29 @@ static void check_interface_( unsigned int line, void *obj, const IID *iid )
     ok_(__FILE__, line)( hr == S_OK, "got hr %#lx.\n", hr );
     if (SUCCEEDED(hr))
         IUnknown_Release( unk );
+}
+
+static void test_data_weak_reference( IApplicationData *data )
+{
+    IWeakReferenceSource *source;
+    IWeakReference *weak;
+    IInspectable *resolved;
+    HRESULT hr;
+
+    hr = IApplicationData_QueryInterface( data, &IID_IWeakReferenceSource, (void **)&source );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    if (FAILED(hr)) return;
+
+    hr = IWeakReferenceSource_GetWeakReference( source, &weak );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    IWeakReferenceSource_Release( source );
+    if (FAILED(hr)) return;
+
+    hr = IWeakReference_Resolve( weak, &IID_IApplicationData, &resolved );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( resolved == (IInspectable *)data, "got %p, expected %p.\n", resolved, data );
+    if (resolved) IInspectable_Release( resolved );
+    IWeakReference_Release( weak );
 }
 
 static void test_local_cache_folder( IApplicationData *data )
@@ -127,7 +151,11 @@ static void test_ApplicationDataStatics(void)
     hr = IApplicationDataStatics_get_Current( application_data_statics, &application_data );
     ok( hr == S_OK, "got hr %#lx.\n", hr );
     ok( application_data != NULL, "got NULL application_data %p.\n", application_data );
-    if (application_data) test_local_cache_folder( application_data );
+    if (application_data)
+    {
+        test_data_weak_reference( application_data );
+        test_local_cache_folder( application_data );
+    }
 
     ref = IApplicationData_Release( application_data );
     ok( ref == 1, "got ref %ld.\n", ref );

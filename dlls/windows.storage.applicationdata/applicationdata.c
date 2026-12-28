@@ -21,6 +21,7 @@
 #include "winreg.h"
 #include "winternl.h"
 #include "localstate.h"
+#include "weakref.h"
 #include "wine/appmodel.h"
 #include "wine/appx_recovery.h"
 #include "wine/storage.h"
@@ -125,7 +126,7 @@ struct application_data
 {
     IApplicationData IApplicationData_iface;
     IApplicationData2 IApplicationData2_iface;
-    LONG ref;
+    struct weak_reference_source weak_source;
 };
 
 static inline struct application_data *impl_from_IApplicationData( IApplicationData *iface )
@@ -148,6 +149,8 @@ static HRESULT WINAPI application_data_QueryInterface( IApplicationData *iface, 
     }
     else if (IsEqualGUID( iid, &IID_IApplicationData2 ))
         *out = &impl->IApplicationData2_iface;
+    else if (IsEqualGUID( iid, &IID_IWeakReferenceSource ))
+        *out = &impl->weak_source.IWeakReferenceSource_iface;
     else
     {
         FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
@@ -161,7 +164,7 @@ static HRESULT WINAPI application_data_QueryInterface( IApplicationData *iface, 
 static ULONG WINAPI application_data_AddRef( IApplicationData *iface )
 {
     struct application_data *impl = impl_from_IApplicationData( iface );
-    ULONG ref = InterlockedIncrement( &impl->ref );
+    ULONG ref = weak_reference_strong_add_ref( &impl->weak_source );
     TRACE( "iface %p increasing refcount to %lu.\n", iface, ref );
     return ref;
 }
@@ -169,7 +172,7 @@ static ULONG WINAPI application_data_AddRef( IApplicationData *iface )
 static ULONG WINAPI application_data_Release( IApplicationData *iface )
 {
     struct application_data *impl = impl_from_IApplicationData( iface );
-    ULONG ref = InterlockedDecrement( &impl->ref );
+    ULONG ref = weak_reference_strong_release( &impl->weak_source );
 
     TRACE( "iface %p decreasing refcount to %lu.\n", iface, ref );
 
@@ -408,6 +411,7 @@ static HRESULT WINAPI application_data_statics_get_Current( IApplicationDataStat
     struct application_data *impl;
     UINT32 length = 0;
     LONG status;
+    HRESULT hr;
 
     TRACE( "iface %p, value %p\n", iface, value );
 
@@ -420,7 +424,11 @@ static HRESULT WINAPI application_data_statics_get_Current( IApplicationDataStat
 
     impl->IApplicationData_iface.lpVtbl = &application_data_vtbl;
     impl->IApplicationData2_iface.lpVtbl = &application_data2_vtbl;
-    impl->ref = 1;
+    if (FAILED(hr = weak_reference_source_init( &impl->weak_source, (IUnknown *)&impl->IApplicationData_iface )))
+    {
+        free( impl );
+        return hr;
+    }
 
     *value = &impl->IApplicationData_iface;
     TRACE( "created IApplicationData %p.\n", *value );
