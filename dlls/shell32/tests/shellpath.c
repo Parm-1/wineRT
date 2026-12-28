@@ -1873,6 +1873,51 @@ static void test_NonExistentPath(void)
     else skip("RegOpenKeyExA(HKEY_CURRENT_USER, %s, ...) failed\n", userShellFolders);
 }
 
+static void test_app_data_redirection(void)
+{
+    static const struct
+    {
+        const KNOWNFOLDERID *id;
+        DWORD flags;
+    } tests[] =
+    {
+        { &FOLDERID_LocalAppData, KF_FLAG_CREATE },
+        { &FOLDERID_RoamingAppData, KF_FLAG_CREATE },
+        { &FOLDERID_LocalAppData, KF_FLAG_DONT_VERIFY },
+        { &FOLDERID_RoamingAppData, KF_FLAG_DONT_VERIFY },
+        { &FOLDERID_LocalAppData, KF_FLAG_DEFAULT_PATH | KF_FLAG_DONT_VERIFY },
+        { &FOLDERID_Documents, KF_FLAG_DONT_VERIFY },
+    };
+    WCHAR *path, *expected;
+    unsigned int i;
+    HRESULT hr;
+
+    if (!pSHGetKnownFolderPath) return;
+
+    /* Without package identity, forcing redirection leaves the path alone. */
+    for (i = 0; i < ARRAY_SIZE(tests); ++i)
+    {
+        winetest_push_context("test %u", i);
+        expected = path = NULL;
+        hr = pSHGetKnownFolderPath(tests[i].id, tests[i].flags, NULL, &expected);
+        ok(hr == S_OK, "Got %#lx.\n", hr);
+        hr = pSHGetKnownFolderPath(tests[i].id, tests[i].flags | KF_FLAG_FORCE_APP_DATA_REDIRECTION, NULL, &path);
+        ok(hr == S_OK || broken(hr == E_INVALIDARG) /* pre-Win10 */, "Got %#lx.\n", hr);
+        if (SUCCEEDED(hr))
+            ok(path && expected && !lstrcmpiW(path, expected), "Got %s, expected %s.\n",
+               wine_dbgstr_w(path), wine_dbgstr_w(expected));
+        CoTaskMemFree(path);
+        CoTaskMemFree(expected);
+        winetest_pop_context();
+    }
+
+    path = (void *)0xdeadbeef;
+    hr = pSHGetKnownFolderPath(&FOLDERID_LocalAppData, KF_FLAG_FORCE_APP_DATA_REDIRECTION |
+                               KF_FLAG_NO_PACKAGE_REDIRECTION, NULL, &path);
+    ok(hr == E_INVALIDARG, "Got %#lx.\n", hr);
+    ok(!path, "Got %p.\n", path);
+}
+
 static void test_SHGetFolderPathEx(void)
 {
     WCHAR buffer[MAX_PATH], *path, *path2;
@@ -3213,6 +3258,7 @@ START_TEST(shellpath)
         testSystemDir();
         test_NonExistentPath();
         test_SHGetFolderPathEx();
+        test_app_data_redirection();
         test_knownFolders();
         test_DoEnvironmentSubst();
         test_PathYetAnotherMakeUniqueName();
