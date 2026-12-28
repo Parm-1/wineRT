@@ -1,0 +1,21 @@
+# wineRT
+
+> Wine 11.22 compatibility work for Windows Runtime (WinRT) and Universal Windows Platform (UWP) apps on Linux. The x86-64 Arch Linux preview targets packaged Windows software, including Apple Music. Application sign-in and playback remain unverified on the clean package.
+
+## Start here
+
+- [README](https://github.com/Parm-1/wineRT/blob/main/README.md) — project scope, status, build and licensing.
+- [API and test index](https://github.com/Parm-1/wineRT/blob/main/documentation/winert-implementation.md) — changes from Wine 11.22 grouped by subsystem, source paths, test fixtures and Git search commands.
+- [Candidate changes](https://github.com/Parm-1/wineRT/blob/main/documentation/winert-implementation.md#candidate-changes) — additional work outside the documented main baseline.
+- [Validation](https://github.com/Parm-1/wineRT/blob/main/documentation/w4am-verified-fixes.md) — scope of package and component checks.
+- [Build instructions](https://github.com/Parm-1/wineRT/blob/main/documentation/w4am-install.md#build-from-source) — clean checkout, SDK, source archive and package.
+- [Repository instructions](https://github.com/Parm-1/wineRT/blob/main/AGENTS.md) — local development workflow.
+
+## Source entry points
+
+- [AppX and MSIX](https://github.com/Parm-1/wineRT/tree/main/dlls/appxdeploymentclient) — manifests, package registration, deployment and LocalState.
+- [WinRT activation](https://github.com/Parm-1/wineRT/blob/main/dlls/combase/roapi.c) — runtime classes, activation factories and errors.
+- [Windows.Storage](https://github.com/Parm-1/wineRT/tree/main/dlls/windows.storage) — files, folders, streams and asynchronous operations.
+- [Windows.Web.Http and Windows.Data.Json](https://github.com/Parm-1/wineRT/tree/main/dlls/windows.web) — HTTP clients, content, headers, filters and JSON.
+- [DirectComposition](https://github.com/Parm-1/wineRT/tree/main/dlls/dcomp) — visual trees, surfaces, commits and Windows.UI.Composition.
+- [Wine server](https://github.com/Parm-1/wineRT/tree/main/server) — process, file, message and composition state.

@@ -1,7 +1,9 @@
 # Wine compatibility source
 
-The private `Parm-1/wine-uwp` repository is the shared home for Wine
-compatibility source. Determine the current branch before writing:
+For `Parm-1/wineRT`, start with the [implementation guide](documentation/winert-implementation.md)
+for the Wine 11.22 delta, API names, source paths, tests and candidate status.
+[llms.txt](llms.txt) indexes the project documentation. Check the current
+branch before writing.
 
 - `main` is the reproducible engineering baseline and clean distribution
   integration surface.
