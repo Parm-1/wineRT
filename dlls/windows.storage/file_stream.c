@@ -206,6 +206,18 @@ HRESULT storage_buffer_create( UINT32 capacity, IBuffer **out )
     return hr;
 }
 
+HRESULT storage_buffer_from_bytes( const BYTE *data, UINT32 length, IBuffer **out )
+{
+    struct file_read_buffer *buffer;
+    HRESULT hr;
+
+    if (FAILED(hr = file_read_buffer_create( length, &buffer ))) return hr;
+    if (length) memcpy( buffer->data, data, length );
+    buffer->length = length;
+    *out = &buffer->IBuffer_iface;
+    return S_OK;
+}
+
 static inline struct file_input_stream *impl_from_IInputStream( IInputStream *iface )
 {
     return CONTAINING_RECORD( iface, struct file_input_stream, IInputStream_iface );

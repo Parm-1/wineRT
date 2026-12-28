@@ -55,6 +55,7 @@ struct read_context
 {
     IUnknown IUnknown_iface;
     IAgileReference *opening;
+    BOOL binary;
     TP_POOL *pool;
     HANDLE canceled;
     LONG ref;
@@ -422,11 +423,10 @@ static HRESULT decode_text( const BYTE *data, UINT32 size, HSTRING *out )
     return storage_utf8_to_hstring( data, size, out );
 }
 
-static HRESULT read_stream( IInputStream *stream, HANDLE cancel_event, BOOL *detached, HSTRING *text )
+static HRESULT read_stream( IInputStream *stream, HANDLE cancel_event, BOOL *detached, BYTE **data, UINT32 *length )
 {
     IAsyncOperationWithProgress_IBuffer_UINT32 *operation;
-    UINT32 length = 0, allocated = 0;
-    BYTE *data = NULL;
+    UINT32 allocated = 0;
     BOOL done = FALSE;
     IBuffer *request, *result;
     HRESULT hr;
@@ -451,16 +451,14 @@ static HRESULT read_stream( IInputStream *stream, HANDLE cancel_event, BOOL *det
             {
                 hr = finish_operation( (IUnknown *)operation, cancel_event, stream, request, detached,
                                        (void **)&result );
-                if (SUCCEEDED(hr)) hr = append_buffer( result, &data, &length, &allocated, &done );
+                if (SUCCEEDED(hr)) hr = append_buffer( result, data, length, &allocated, &done );
                 if (result) IBuffer_Release( result );
             }
         }
         if (operation) IAsyncOperationWithProgress_IBuffer_UINT32_Release( operation );
         if (FAILED(hr)) break;
     }
-    if (SUCCEEDED(hr)) hr = decode_text( data, length, text );
     IBuffer_Release( request );
-    free( data );
     return hr;
 }
 
@@ -485,13 +483,14 @@ static HRESULT box_text( HSTRING text, PROPVARIANT *result )
     return hr;
 }
 
-static HRESULT read_text_callback( IUnknown *invoker, IUnknown *param, PROPVARIANT *result, BOOL called_async )
+static HRESULT read_file_callback( IUnknown *invoker, IUnknown *param, PROPVARIANT *result, BOOL called_async )
 {
     struct read_context *context = impl_from_IUnknown( invoker );
     IAsyncOperation_IInputStream *operation;
     IAgileReference *opening;
     IInputStream *stream = NULL;
-    HSTRING text = NULL;
+    BYTE *data = NULL;
+    UINT32 length = 0;
     BOOL detached = FALSE;
     HRESULT hr;
 
@@ -506,20 +505,38 @@ static HRESULT read_text_callback( IUnknown *invoker, IUnknown *param, PROPVARIA
         hr = finish_operation( (IUnknown *)operation, context->canceled, NULL, NULL, &detached, (void **)&stream );
         IAsyncOperation_IInputStream_Release( operation );
     }
-    if (SUCCEEDED(hr)) hr = read_stream( stream, context->canceled, &detached, &text );
+    if (SUCCEEDED(hr)) hr = read_stream( stream, context->canceled, &detached, &data, &length );
     if (stream)
     {
         if (!detached) close_input_stream( stream );
         IInputStream_Release( stream );
     }
-    if (SUCCEEDED(hr)) hr = box_text( text, result );
-    WindowsDeleteString( text );
+    if (SUCCEEDED(hr) && context->binary)
+    {
+        IBuffer *buffer;
+
+        if (SUCCEEDED(hr = storage_buffer_from_bytes( data, length, &buffer )))
+        {
+            result->vt = VT_UNKNOWN;
+            result->punkVal = (IUnknown *)buffer;
+        }
+    }
+    else if (SUCCEEDED(hr))
+    {
+        HSTRING text;
+
+        if (SUCCEEDED(hr = decode_text( data, length, &text )))
+        {
+            hr = box_text( text, result );
+            WindowsDeleteString( text );
+        }
+    }
+    free( data );
     CoUninitialize();
     return hr;
 }
 
-static HRESULT WINAPI statics_ReadTextAsync( IFileIOStatics *iface, IStorageFile *file,
-        IAsyncOperation_HSTRING **out )
+static HRESULT start_read( IStorageFile *file, IAsyncOperation_HSTRING **text, IAsyncOperation_IBuffer **buffer )
 {
     struct read_context *context;
     IAsyncOperation_IInputStream *opening = NULL;
@@ -528,9 +545,6 @@ static HRESULT WINAPI statics_ReadTextAsync( IFileIOStatics *iface, IStorageFile
     IAsyncInfo *info;
     HRESULT hr;
 
-    TRACE( "iface %p, file %p, out %p.\n", iface, file, out );
-    if (!out) return E_POINTER;
-    *out = NULL;
     if (!file) return E_INVALIDARG;
 
     if (!(context = calloc( 1, sizeof(*context) ))) return E_OUTOFMEMORY;
@@ -561,8 +575,13 @@ static HRESULT WINAPI statics_ReadTextAsync( IFileIOStatics *iface, IStorageFile
     environment.Version = 1;
     environment.Pool = context->pool;
     environment.u.s.LongFunction = 1;
-    hr = async_operation_hstring_create( &context->IUnknown_iface, read_text_callback, &environment,
-                                         context->canceled, out );
+    context->binary = !!buffer;
+    if (buffer)
+        hr = async_operation_buffer_create( &context->IUnknown_iface, read_file_callback, &environment,
+                                            context->canceled, buffer );
+    else
+        hr = async_operation_hstring_create( &context->IUnknown_iface, read_file_callback, &environment,
+                                             context->canceled, text );
 
 done:
     if (opening)
@@ -577,6 +596,24 @@ done:
     }
     IUnknown_Release( &context->IUnknown_iface );
     return hr;
+}
+
+static HRESULT WINAPI statics_ReadTextAsync( IFileIOStatics *iface, IStorageFile *file,
+        IAsyncOperation_HSTRING **out )
+{
+    TRACE( "iface %p, file %p, out %p.\n", iface, file, out );
+    if (!out) return E_POINTER;
+    *out = NULL;
+    return start_read( file, out, NULL );
+}
+
+static HRESULT WINAPI statics_ReadBufferAsync( IFileIOStatics *iface, IStorageFile *file,
+        IAsyncOperation_IBuffer **out )
+{
+    TRACE( "iface %p, file %p, out %p.\n", iface, file, out );
+    if (!out) return E_POINTER;
+    *out = NULL;
+    return start_read( file, NULL, out );
 }
 
 struct file_io_write_params
@@ -785,7 +822,6 @@ FILE_IO_STUB( WriteLinesWithEncodingAsync, (IFileIOStatics *iface, IStorageFile 
 FILE_IO_STUB( AppendLinesAsync, (IFileIOStatics *iface, IStorageFile *file, IIterable_HSTRING *lines, IAsyncAction **out) )
 FILE_IO_STUB( AppendLinesWithEncodingAsync, (IFileIOStatics *iface, IStorageFile *file, IIterable_HSTRING *lines,
         UnicodeEncoding encoding, IAsyncAction **out) )
-FILE_IO_STUB( ReadBufferAsync, (IFileIOStatics *iface, IStorageFile *file, IAsyncOperation_IBuffer **out) )
 FILE_IO_STUB( WriteBufferAsync, (IFileIOStatics *iface, IStorageFile *file, IBuffer *buffer, IAsyncAction **out) )
 
 struct file_io_factory

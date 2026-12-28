@@ -71,7 +71,42 @@ static IStorageFile *get_file( const WCHAR *path )
     return file;
 }
 
-static void test_write_bytes( IFileIOStatics *statics, IStorageFile *file, const WCHAR *path )
+static void check_read_buffer( IFileIOStatics *statics, IStorageFile *file, const BYTE *expected, UINT32 size )
+{
+    IAsyncOperation_IBuffer *operation = NULL;
+    IBufferByteAccess *access;
+    IBuffer *buffer = NULL;
+    UINT32 length = 0, capacity = 0;
+    BYTE *bytes;
+    HRESULT hr;
+
+    hr = IFileIOStatics_ReadBufferAsync( statics, file, &operation );
+    ok( hr == S_OK && !!operation, "ReadBufferAsync returned %#lx, operation %p.\n", hr, operation );
+    if (FAILED(hr) || !operation) return;
+    hr = await_operation( (IUnknown *)operation );
+    ok( hr == S_OK, "Read failed, hr %#lx.\n", hr );
+    hr = IAsyncOperation_IBuffer_GetResults( operation, &buffer );
+    ok( hr == S_OK && !!buffer, "GetResults returned %#lx, buffer %p.\n", hr, buffer );
+    IAsyncOperation_IBuffer_Release( operation );
+    if (!buffer) return;
+
+    hr = IBuffer_get_Length( buffer, &length );
+    ok( hr == S_OK && length == size, "Length %u, expected %u, hr %#lx.\n", length, size, hr );
+    hr = IBuffer_get_Capacity( buffer, &capacity );
+    ok( hr == S_OK && capacity >= length, "Capacity %u, hr %#lx.\n", capacity, hr );
+    hr = IBuffer_QueryInterface( buffer, &IID_IBufferByteAccess, (void **)&access );
+    ok( hr == S_OK, "QueryInterface returned %#lx.\n", hr );
+    IBuffer_Release( buffer );
+    if (SUCCEEDED(hr))
+    {
+        hr = IBufferByteAccess_Buffer( access, &bytes );
+        ok( hr == S_OK && (!size || (bytes && length == size && capacity >= size && !memcmp( bytes, expected, size ))),
+            "Unexpected buffer contents, hr %#lx.\n", hr );
+        IBufferByteAccess_Release( access );
+    }
+}
+
+static void test_file_io( IFileIOStatics *statics, IStorageFile *file, const WCHAR *path )
 {
     static const BYTE expected[] = {0xff, 0xfe, 0x00, 0x80, 0x41};
     BYTE data[sizeof(expected)];
@@ -99,6 +134,7 @@ static void test_write_bytes( IFileIOStatics *statics, IStorageFile *file, const
             !memcmp( data, expected, sizeof(data) ), "Unexpected file contents.\n" );
         CloseHandle( handle );
     }
+    check_read_buffer( statics, file, expected, sizeof(expected) );
     hr = IFileIOStatics_WriteBytesAsync( statics, file, 0, NULL, &action );
     ok( hr == S_OK, "Empty write returned %#lx.\n", hr );
     if (SUCCEEDED(hr))
@@ -109,6 +145,7 @@ static void test_write_bytes( IFileIOStatics *statics, IStorageFile *file, const
         IAsyncAction_Release( action );
         ok( GetFileAttributesExW( path, GetFileExInfoStandard, &attrs ) && !attrs.nFileSizeLow,
             "Empty write did not truncate the file.\n" );
+        check_read_buffer( statics, file, NULL, 0 );
     }
 }
 
@@ -133,7 +170,7 @@ START_TEST(file_io)
         {
             if ((file = get_file( path )))
             {
-                test_write_bytes( statics, file, path );
+                test_file_io( statics, file, path );
                 IStorageFile_Release( file );
             }
             ok( DeleteFileW( path ), "DeleteFile failed, error %lu.\n", GetLastError() );

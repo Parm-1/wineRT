@@ -61,6 +61,8 @@ HRESULT async_operation_input_stream_create( IUnknown *invoker, IUnknown *param,
 HRESULT async_operation_file_read_create( IUnknown *invoker, IUnknown *param, async_operation_callback callback,
         IAsyncOperationWithProgress_IBuffer_UINT32 **out );
 
+HRESULT async_operation_buffer_create( IUnknown *invoker, async_operation_callback callback,
+        TP_CALLBACK_ENVIRON *environment, HANDLE cancel_event, IAsyncOperation_IBuffer **out );
 HRESULT async_operation_hstring_create( IUnknown *invoker, async_operation_callback callback,
         TP_CALLBACK_ENVIRON *environment, HANDLE cancel_event, IAsyncOperation_HSTRING **out );
 HRESULT storage_utf8_to_hstring( const BYTE *data, UINT32 count, HSTRING *value );
@@ -77,6 +79,7 @@ HRESULT storage_file_open_package_path( HANDLE root, const WCHAR *path, DWORD ac
 HRESULT storage_file_get_from_application_uri( IUriRuntimeClass *uri, IAsyncOperation_StorageFile **out );
 HRESULT file_input_stream_create( HANDLE file, IInputStream **out );
 HRESULT storage_buffer_create( UINT32 capacity, IBuffer **out );
+HRESULT storage_buffer_from_bytes( const BYTE *data, UINT32 length, IBuffer **out );
 
 extern IActivationFactory *storage_folder_activation_factory;
 extern IActivationFactory *storage_file_activation_factory;
