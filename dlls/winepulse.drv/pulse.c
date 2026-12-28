@@ -1682,19 +1682,30 @@ static void pulse_timer_loop(void *args)
     }
 }
 
+static HRESULT pulse_cork(struct pulse_stream *stream, BOOL cork)
+{
+    /* Disconnecting can cancel the operation without invoking pulse_op_cb. */
+    int success = 0;
+    BOOL completed;
+
+    completed = wait_pa_operation_complete(pa_stream_cork(stream->stream, cork, pulse_op_cb, &success));
+    if (!pulse_stream_valid(stream))
+        return AUDCLNT_E_DEVICE_INVALIDATED;
+    return completed && success ? S_OK : E_FAIL;
+}
+
 static NTSTATUS pulse_start(void *args)
 {
     struct start_params *params = args;
     struct pulse_stream *stream = handle_get_stream(params->stream);
     static const WCHAR name[] = {'a','u','d','i','o','_','c','l','i','e','n','t','_','t','i','m','e','r',0};
-    int success;
 
     params->result = S_OK;
     pulse_lock();
     if (!pulse_stream_valid(stream))
     {
         pulse_unlock();
-        params->result = S_OK;
+        params->result = AUDCLNT_E_DEVICE_INVALIDATED;
         return STATUS_SUCCESS;
     }
 
@@ -1715,12 +1726,7 @@ static NTSTATUS pulse_start(void *args)
     pulse_write(stream);
 
     if (pa_stream_is_corked(stream->stream))
-    {
-        if (!wait_pa_operation_complete(pa_stream_cork(stream->stream, 0, pulse_op_cb, &success)))
-            success = 0;
-        if (!success)
-            params->result = E_FAIL;
-    }
+        params->result = pulse_cork(stream, FALSE);
 
     if (SUCCEEDED(params->result))
     {
@@ -1728,7 +1734,8 @@ static NTSTATUS pulse_start(void *args)
         stream->just_started = TRUE;
     }
     pulse_unlock();
-    if (!stream->timer_thread) create_unix_thread( &stream->timer_thread, name, pulse_timer_loop, stream );
+    if (SUCCEEDED(params->result) && !stream->timer_thread)
+        create_unix_thread( &stream->timer_thread, name, pulse_timer_loop, stream );
     return STATUS_SUCCESS;
 }
 
@@ -1736,7 +1743,6 @@ static NTSTATUS pulse_stop(void *args)
 {
     struct stop_params *params = args;
     struct pulse_stream *stream = handle_get_stream(params->stream);
-    int success;
 
     pulse_lock();
     if (!pulse_stream_valid(stream))
@@ -1753,14 +1759,7 @@ static NTSTATUS pulse_stop(void *args)
         return STATUS_SUCCESS;
     }
 
-    params->result = S_OK;
-    if (stream->dataflow == eRender)
-    {
-        if (!wait_pa_operation_complete(pa_stream_cork(stream->stream, 1, pulse_op_cb, &success)))
-            success = 0;
-        if (!success)
-            params->result = E_FAIL;
-    }
+    params->result = stream->dataflow == eRender ? pulse_cork(stream, TRUE) : S_OK;
     if (SUCCEEDED(params->result))
         stream->started = FALSE;
     pulse_unlock();
