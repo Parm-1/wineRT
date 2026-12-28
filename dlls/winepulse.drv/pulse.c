@@ -1600,6 +1600,7 @@ static void pulse_timer_loop(void *args)
     while (!stream->please_quit)
     {
         pa_usec_t now, adv_usec = 0;
+        BOOL valid;
         int err;
 
         NtDelayExecution(FALSE, &delay);
@@ -1670,6 +1671,8 @@ static void pulse_timer_loop(void *args)
             }
         }
 
+        /* Wake the client once to report device loss. A disconnected stream cannot resume. */
+        valid = pulse_stream_valid(stream);
         if (stream->event)
             NtSetEvent(stream->event, NULL);
 
@@ -1679,6 +1682,8 @@ static void pulse_timer_loop(void *args)
                 (unsigned int)(-delay.QuadPart / 10));
 
         pulse_unlock();
+        if (!valid)
+            break;
     }
 }
 
