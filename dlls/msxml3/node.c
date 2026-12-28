@@ -50,14 +50,13 @@
 #include "asptlb.h"
 
 #include "msxml_private.h"
+#include "domnode_identity.h"
 #include "saxreader_extensions.h"
 #include "xpath.h"
 
 #include "wine/debug.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(msxml);
-
-static const IID IID_domnode = {0x4f2f4ba2,0xb822,0x11df,{0x8b,0x8a,0x68,0x50,0xdf,0xd7,0x20,0x85}};
 
 struct string_buffer
 {

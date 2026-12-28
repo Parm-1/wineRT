@@ -12,6 +12,7 @@
 
 #define XML_DEFAULT_DEPTH 256
 
+HRESULT xml_document_create( IInspectable **out );
 HRESULT xml_settings_create( IInspectable **out );
 
 static inline HRESULT xml_class_name( const WCHAR *name, HSTRING *out )

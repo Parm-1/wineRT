@@ -6,4 +6,5 @@ SOURCES = \
 	httpreq.c \
 	saxreader.c \
 	schema.c \
+	xml_document.c \
 	xml_load_settings.c

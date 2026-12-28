@@ -22,6 +22,7 @@
 #include "initguid.h"
 #include "xml_private.h"
 #include "weakreference.h"
+#include "msxml6.h"
 
 struct xml_factory
 {
@@ -98,6 +99,7 @@ static const IActivationFactoryVtbl factory_vtbl =
 
 static struct xml_factory factories[] =
 {
+    { { &factory_vtbl }, 1, RuntimeClass_Windows_Data_Xml_Dom_XmlDocument, xml_document_create },
     { { &factory_vtbl }, 1, RuntimeClass_Windows_Data_Xml_Dom_XmlLoadSettings, xml_settings_create },
 };
 

@@ -1,5 +1,5 @@
 MODULE    = msxml6.dll
-IMPORTS   = combase oleaut32 ole32 advapi32
+IMPORTS   = combase oleaut32 ole32 advapi32 shlwapi
 PARENTSRC = ../appxdeploymentclient
 
 VER_FILEDESCRIPTION_STR = "Wine MSXML 6.0"
@@ -12,4 +12,7 @@ SOURCES = \
 	msxml6_tlb.idl \
 	rsrc.rc \
 	weakref.c \
-	xml_load_settings.c
+	xml_collection.c \
+	xml_document.c \
+	xml_load_settings.c \
+	xml_parser.c
