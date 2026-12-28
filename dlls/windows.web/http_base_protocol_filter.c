@@ -268,7 +268,7 @@ static void filter_job_destroy( void *context )
     free( job );
 }
 
-static HRESULT filter_send_worker( void *context, HANDLE cancel, IHttpResponseMessage **out )
+static HRESULT filter_send_worker( void *context, HANDLE cancel, struct http_async_result *out )
 {
     struct filter_job *job = context;
     struct http_base_protocol_filter *impl = job->filter;
@@ -293,7 +293,7 @@ static HRESULT filter_send_worker( void *context, HANDLE cancel, IHttpResponseMe
         {
             if (SUCCEEDED(hr = http_wire_send( job->session, &captured.wire, &job->options, &wire )))
             {
-                hr = http_response_create( &wire, job->request, out );
+                hr = http_response_create( &wire, job->request, &out->response );
                 http_wire_response_clear( &wire );
             }
             http_request_data_clear( &captured );
@@ -308,10 +308,11 @@ static HRESULT filter_send_worker( void *context, HANDLE cancel, IHttpResponseMe
     return hr;
 }
 
-static HRESULT WINAPI http_filter_SendRequestAsync( IHttpFilter *iface, IHttpRequestMessage *request,
-        __FIAsyncOperationWithProgress_2_Windows__CWeb__CHttp__CHttpResponseMessage_HttpProgress **operation )
+static const IHttpFilterVtbl http_filter_vtbl;
+
+HRESULT http_filter_send( IHttpFilter *iface, IHttpRequestMessage *request, BOOL headers_only, http_response_op **operation )
 {
-    struct http_base_protocol_filter *impl = impl_from_IHttpFilter( iface );
+    struct http_base_protocol_filter *impl;
     struct filter_job *job;
     HINTERNET *session;
     HRESULT hr;
@@ -319,7 +320,11 @@ static HRESULT WINAPI http_filter_SendRequestAsync( IHttpFilter *iface, IHttpReq
     if (!operation) return E_POINTER;
     *operation = NULL;
     if (!request) return E_INVALIDARG;
+    /* A supplied filter owns its own completion policy. */
+    if (iface->lpVtbl != &http_filter_vtbl) return IHttpFilter_SendRequestAsync( iface, request, operation );
+    impl = impl_from_IHttpFilter( iface );
     if (!(job = calloc( 1, sizeof(*job) ))) return E_OUTOFMEMORY;
+    job->options.headers_only = headers_only;
     job->options.timeout = 30000;
     job->options.body_limit = 64 * 1024 * 1024;
     job->filter = impl;
@@ -352,6 +357,12 @@ static HRESULT WINAPI http_filter_SendRequestAsync( IHttpFilter *iface, IHttpReq
         return hr;
     }
     return http_async_response( filter_send_worker, job, filter_job_destroy, operation );
+}
+
+static HRESULT WINAPI http_filter_SendRequestAsync( IHttpFilter *iface, IHttpRequestMessage *request,
+                                                    http_response_op **operation )
+{
+    return http_filter_send( iface, request, FALSE, operation );
 }
 
 static HRESULT WINAPI filter_closable_Close( IClosable *iface )

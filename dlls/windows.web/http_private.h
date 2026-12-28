@@ -30,18 +30,36 @@ HSTRING http_header_value_text( IHttpNameValueHeaderValue *value );
 HRESULT http_media_type_parse( HSTRING text, IHttpMediaTypeHeaderValue **out );
 HRESULT http_response_headers_create( const WCHAR *raw, BOOL decompressed, IHttpResponseHeaderCollection **headers,
                                       IHttpContentHeaderCollection **content );
-HRESULT http_try_send( IHttpFilter *filter, IHttpRequestMessage *request,
+HRESULT http_try_send( IHttpFilter *filter, IHttpRequestMessage *request, BOOL headers_only,
         IAsyncOperationWithProgress_HttpRequestResult_HttpProgress **out );
 
 typedef IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress http_response_op;
-typedef HRESULT (*http_response_work)( void *context, HANDLE cancel, IHttpResponseMessage **out );
-HRESULT http_async_response( http_response_work work, void *context, void (*destroy)(void *),
-                             http_response_op **out );
+HRESULT http_filter_send( IHttpFilter *filter, IHttpRequestMessage *request, BOOL headers_only, http_response_op **out );
+
+struct http_async_result
+{
+    union
+    {
+        IUnknown *object;
+        IHttpResponseMessage *response;
+        __x_ABI_CWindows_CStorage_CStreams_CIBuffer *buffer;
+    };
+    HSTRING string;
+    UINT64 size;
+};
+typedef HRESULT (*http_async_work)( void *context, HANDLE cancel, struct http_async_result *out );
+HRESULT http_async_response( http_async_work work, void *context, void (*destroy)(void *), http_response_op **out );
+HRESULT http_async_read_buffer( http_async_work work, void *context, void (*destroy)(void *),
+                                IAsyncOperationWithProgress_IBuffer_UINT64 **out );
+HRESULT http_async_read_string( http_async_work work, void *context, void (*destroy)(void *),
+                                IAsyncOperationWithProgress_HSTRING_UINT64 **out );
+HRESULT http_async_read_size( http_async_work work, void *context, void (*destroy)(void *),
+                              IAsyncOperationWithProgress_UINT64_UINT64 **out );
 HRESULT http_async_buffer( __x_ABI_CWindows_CStorage_CStreams_CIBuffer *buffer,
                            IAsyncOperationWithProgress_IBuffer_UINT64 **out );
 HRESULT http_async_string( HSTRING string, IAsyncOperationWithProgress_HSTRING_UINT64 **out );
 HRESULT http_async_size( UINT64 size, IAsyncOperationWithProgress_UINT64_UINT64 **out );
 struct http_wire_response;
-HRESULT http_response_create( const struct http_wire_response *wire, IAgileReference *request, IHttpResponseMessage **out );
+HRESULT http_response_create( struct http_wire_response *wire, IAgileReference *request, IHttpResponseMessage **out );
 
 #endif

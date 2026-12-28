@@ -1,9 +1,10 @@
-/* Windows.Web.Http activation tests
+/* Windows.Web.Http activation and response tests
  *
  * SPDX-License-Identifier: LGPL-2.1-or-later
  */
 #define COBJMACROS
 #include <stdarg.h>
+#include "winsock2.h"
 #include "windef.h"
 #include "winbase.h"
 #include "winstring.h"
@@ -11,6 +12,7 @@
 #define WIDL_using_Windows_Foundation
 #define WIDL_using_Windows_Foundation_Collections
 #include "windows.foundation.h"
+#define WIDL_using_Windows_Web_Http
 #define WIDL_using_Windows_Web_Http_Headers
 #define WIDL_using_Windows_Web_Http_Filters
 #include "windows.web.http.h"
@@ -76,6 +78,206 @@ done:
     winetest_pop_context();
 }
 
+static HRESULT activate( const WCHAR *name, REFIID iid, void **out )
+{
+    IInspectable *instance;
+    HSTRING str;
+    HRESULT hr;
+
+    if (FAILED(hr = WindowsCreateString( name, wcslen(name), &str ))) return hr;
+    hr = RoActivateInstance( str, &instance );
+    WindowsDeleteString( str );
+    if (SUCCEEDED(hr))
+    {
+        hr = IInspectable_QueryInterface( instance, iid, out );
+        IInspectable_Release( instance );
+    }
+    return hr;
+}
+
+static HRESULT set_request_uri( IHttpRequestMessage *request, unsigned short port )
+{
+    static const WCHAR name[] = L"Windows.Foundation.Uri";
+    IUriRuntimeClassFactory *factory;
+    IUriRuntimeClass *uri;
+    WCHAR url[80];
+    HSTRING str;
+    HRESULT hr;
+
+    if (FAILED(hr = WindowsCreateString( name, ARRAY_SIZE(name) - 1, &str ))) return hr;
+    hr = RoGetActivationFactory( str, &IID_IUriRuntimeClassFactory, (void **)&factory );
+    WindowsDeleteString( str );
+    if (FAILED(hr)) return hr;
+    swprintf( url, ARRAY_SIZE(url), L"http://127.0.0.1:%u/body", port );
+    if (SUCCEEDED(hr = WindowsCreateString( url, wcslen(url), &str )))
+    {
+        hr = IUriRuntimeClassFactory_CreateUri( factory, str, &uri );
+        WindowsDeleteString( str );
+    }
+    IUriRuntimeClassFactory_Release( factory );
+    if (FAILED(hr)) return hr;
+    hr = IHttpRequestMessage_put_RequestUri( request, uri );
+    IUriRuntimeClass_Release( uri );
+    return hr;
+}
+
+static BOOL check_status( void *operation, AsyncStatus expected )
+{
+    ULONGLONG end = GetTickCount64() + 5000;
+    AsyncStatus status = Started;
+    IAsyncInfo *info;
+    HRESULT hr;
+
+    hr = IUnknown_QueryInterface( (IUnknown *)operation, &IID_IAsyncInfo, (void **)&info );
+    ok( hr == S_OK, "IAsyncInfo returned %#lx.\n", hr );
+    if (FAILED(hr)) return FALSE;
+    for (;;)
+    {
+        hr = IAsyncInfo_get_Status( info, &status );
+        if (FAILED(hr) || status != Started || expected == Started || GetTickCount64() >= end) break;
+        Sleep( 1 );
+    }
+    IAsyncInfo_Release( info );
+    ok( hr == S_OK && status == expected, "Status %d, expected %d, hr %#lx.\n", status, expected, hr );
+    return SUCCEEDED(hr) && status == expected;
+}
+
+/* Keep the body on the server until the client has returned the response. */
+static SOCKET send_headers( SOCKET listener )
+{
+    static const char headers[] = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n";
+    struct timeval timeout = {5, 0};
+    char request[4096];
+    DWORD wait = 5000;
+    int size = 0, len;
+    fd_set readable;
+    SOCKET client;
+
+    FD_ZERO( &readable );
+    FD_SET( listener, &readable );
+    if (select( 0, &readable, NULL, NULL, &timeout ) != 1) return INVALID_SOCKET;
+    if ((client = accept( listener, NULL, NULL )) == INVALID_SOCKET) return INVALID_SOCKET;
+    setsockopt( client, SOL_SOCKET, SO_RCVTIMEO, (const char *)&wait, sizeof(wait) );
+    while (size < sizeof(request) - 1)
+    {
+        len = recv( client, request + size, sizeof(request) - size - 1, 0 );
+        if (len <= 0) break;
+        size += len;
+        request[size] = 0;
+        if (!strstr( request, "\r\n\r\n" )) continue;
+        if (send( client, headers, sizeof(headers) - 1, 0 ) == sizeof(headers) - 1) return client;
+        break;
+    }
+    closesocket( client );
+    return INVALID_SOCKET;
+}
+
+static void test_buffer_body( IHttpContent *content, SOCKET client )
+{
+    IAsyncOperationWithProgress_UINT64_UINT64 *operation;
+    IAsyncOperationWithProgress_HSTRING_UINT64 *text;
+    UINT64 size = 0xdeadbeef;
+    boolean known = TRUE;
+    HSTRING value;
+    HRESULT hr;
+
+    hr = IHttpContent_BufferAllAsync( content, &operation );
+    ok( hr == S_OK, "BufferAllAsync returned %#lx.\n", hr );
+    if (FAILED(hr)) return;
+    check_status( operation, Started );
+    hr = IHttpContent_TryComputeLength( content, &size, &known );
+    ok( hr == S_OK && !known && !size, "Got %#lx, known %u, size %I64u.\n", hr, known, size );
+    ok( send( client, "data", 4, 0 ) == 4, "Failed to send body.\n" );
+    shutdown( client, SD_SEND );
+    if (check_status( operation, Completed ))
+    {
+        hr = operation->lpVtbl->GetResults( operation, &size );
+        ok( hr == S_OK && size == 4, "Got %#lx, size %I64u.\n", hr, size );
+        hr = IHttpContent_TryComputeLength( content, &size, &known );
+        ok( hr == S_OK && known && size == 4, "Got %#lx, known %u, size %I64u.\n", hr, known, size );
+        hr = IHttpContent_ReadAsStringAsync( content, &text );
+        ok( hr == S_OK, "ReadAsStringAsync returned %#lx.\n", hr );
+        if (SUCCEEDED(hr))
+        {
+            if (check_status( text, Completed ))
+            {
+                hr = text->lpVtbl->GetResults( text, &value );
+                ok( hr == S_OK && !wcscmp( WindowsGetStringRawBuffer( value, NULL ), L"data" ),
+                    "Unexpected cached text, hr %#lx.\n", hr );
+                if (SUCCEEDED(hr)) WindowsDeleteString( value );
+            }
+            text->lpVtbl->Release( text );
+        }
+    }
+    operation->lpVtbl->Release( operation );
+}
+
+static void test_headers_read( void )
+{
+    IAsyncOperationWithProgress_HttpRequestResult_HttpProgress *operation = NULL;
+    SOCKET listener = INVALID_SOCKET, client = INVALID_SOCKET;
+    struct sockaddr_in addr = {0};
+    IHttpResponseMessage *response = NULL;
+    IHttpRequestMessage *request = NULL;
+    IHttpRequestResult *result = NULL;
+    IHttpClient2 *http = NULL;
+    IHttpContent *content = NULL;
+    int len = sizeof(addr);
+    WSADATA data;
+    HRESULT hr;
+
+    if (WSAStartup( MAKEWORD(2, 2), &data )) return;
+    listener = socket( AF_INET, SOCK_STREAM, 0 );
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl( INADDR_LOOPBACK );
+    if (listener == INVALID_SOCKET || bind( listener, (struct sockaddr *)&addr, sizeof(addr) ) ||
+        getsockname( listener, (struct sockaddr *)&addr, &len ) || listen( listener, 1 ))
+    {
+        skip( "Could not create loopback server, error %d.\n", WSAGetLastError() );
+        goto done;
+    }
+    hr = activate( RuntimeClass_Windows_Web_Http_HttpClient, &IID_IHttpClient2, (void **)&http );
+    if (hr == E_NOINTERFACE)
+    {
+        win_skip( "IHttpClient2 is unavailable.\n" );
+        goto done;
+    }
+    ok( hr == S_OK, "HttpClient returned %#lx.\n", hr );
+    if (FAILED(hr)) goto done;
+    hr = activate( RuntimeClass_Windows_Web_Http_HttpRequestMessage, &IID_IHttpRequestMessage, (void **)&request );
+    ok( hr == S_OK, "HttpRequestMessage returned %#lx.\n", hr );
+    if (FAILED(hr)) goto done;
+    hr = set_request_uri( request, ntohs(addr.sin_port) );
+    ok( hr == S_OK, "Setting URI returned %#lx.\n", hr );
+    if (FAILED(hr)) goto done;
+    hr = IHttpClient2_TrySendRequestAsync2( http, request, HttpCompletionOption_ResponseHeadersRead, &operation );
+    ok( hr == S_OK, "TrySendRequestAsync2 returned %#lx.\n", hr );
+    if (FAILED(hr)) goto done;
+    client = send_headers( listener );
+    ok( client != INVALID_SOCKET, "Failed to send response headers.\n" );
+    if (client == INVALID_SOCKET || !check_status( operation, Completed )) goto done;
+    hr = operation->lpVtbl->GetResults( operation, &result );
+    ok( hr == S_OK && result, "GetResults returned %#lx.\n", hr );
+    if (FAILED(hr) || !result) goto done;
+    hr = IHttpRequestResult_get_ResponseMessage( result, &response );
+    ok( hr == S_OK && response, "ResponseMessage returned %#lx.\n", hr );
+    if (FAILED(hr) || !response) goto done;
+    hr = IHttpResponseMessage_get_Content( response, &content );
+    ok( hr == S_OK && content, "Content returned %#lx.\n", hr );
+    if (SUCCEEDED(hr) && content) test_buffer_body( content, client );
+
+done:
+    if (client != INVALID_SOCKET) closesocket( client );
+    if (listener != INVALID_SOCKET) closesocket( listener );
+    if (content) IHttpContent_Release( content );
+    if (response) IHttpResponseMessage_Release( response );
+    if (result) IHttpRequestResult_Release( result );
+    if (operation) operation->lpVtbl->Release( operation );
+    if (request) IHttpRequestMessage_Release( request );
+    if (http) IHttpClient2_Release( http );
+    WSACleanup();
+}
+
 START_TEST(http)
 {
     HRESULT hr = RoInitialize( RO_INIT_MULTITHREADED );
@@ -84,5 +286,6 @@ START_TEST(http)
     if (FAILED(hr)) return;
     test_activation( RuntimeClass_Windows_Web_Http_Filters_HttpBaseProtocolFilter, &IID_IHttpBaseProtocolFilter );
     test_activation( RuntimeClass_Windows_Web_Http_Headers_HttpContentHeaderCollection, &IID_IHttpContentHeaderCollection );
+    test_headers_read();
     RoUninitialize();
 }

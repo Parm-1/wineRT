@@ -1,4 +1,4 @@
-/* WinRT asynchronous operations for the buffered HTTP filter.
+/* WinRT asynchronous operations for HTTP requests and content.
  * SPDX-License-Identifier: LGPL-2.1-or-later
  */
 
@@ -33,7 +33,7 @@ struct http_async
     IAgileReference *completed, *progress, *object;
     HSTRING string;
     UINT64 size;
-    http_response_work work;
+    http_async_work work;
     void *context;
     void (*destroy)( void * );
     HANDLE cancel;
@@ -326,25 +326,24 @@ static struct http_async *async_create( const struct operation_kind *kind )
     return impl;
 }
 
-static void CALLBACK response_worker( TP_CALLBACK_INSTANCE *instance, void *context )
+static void CALLBACK async_worker( TP_CALLBACK_INSTANCE *instance, void *context )
 {
     struct http_async *impl = context;
-    IHttpResponseMessage *response = NULL;
+    struct http_async_result value = {0};
     IAgileReference *notify, *result = NULL;
     AsyncStatus status;
     HRESULT init, hr;
 
     if (SUCCEEDED(hr = init = RoInitialize( RO_INIT_MULTITHREADED )))
     {
-        hr = impl->work( impl->context, impl->cancel, &response );
-        if (SUCCEEDED(hr))
+        hr = impl->work( impl->context, impl->cancel, &value );
+        if (SUCCEEDED(hr) && impl->kind->object)
         {
-            if (!response) hr = E_UNEXPECTED;
-            else hr = RoGetAgileReference( AGILEREFERENCE_DEFAULT, &IID_IHttpResponseMessage,
-                                           (IUnknown *)response, &result );
+            if (!value.object) hr = E_UNEXPECTED;
+            else hr = RoGetAgileReference( AGILEREFERENCE_DEFAULT, impl->kind->object, value.object, &result );
         }
     }
-    if (response) IHttpResponseMessage_Release( response );
+    if (value.object) IUnknown_Release( value.object );
     impl->destroy( impl->context );
     impl->destroy = NULL;
 
@@ -358,6 +357,9 @@ static void CALLBACK response_worker( TP_CALLBACK_INSTANCE *instance, void *cont
     if (status == Completed)
     {
         impl->object = result;
+        impl->string = value.string;
+        impl->size = value.size;
+        value.string = NULL;
         result = NULL;
     }
     impl->hr = hr;
@@ -365,23 +367,21 @@ static void CALLBACK response_worker( TP_CALLBACK_INSTANCE *instance, void *cont
     notify = retain( impl->completed );
     ReleaseSRWLockExclusive( &impl->lock );
     release( result );
+    WindowsDeleteString( value.string );
     if (notify) async_notify( impl, notify, status );
     async_release( impl );
     if (SUCCEEDED(init)) RoUninitialize();
 }
 
-HRESULT http_async_response( http_response_work work, void *context, void (*destroy)(void *), http_response_op **out )
+static HRESULT async_start( struct http_async *impl, http_async_work work, void *context, void (*destroy)(void *) )
 {
-    struct http_async *impl;
     HRESULT hr;
 
-    *out = NULL;
-    if (!(impl = async_create( &response_op_kind )))
+    if (!impl)
     {
         destroy( context );
         return E_OUTOFMEMORY;
     }
-    impl->iface.response.lpVtbl = &response_op_vtbl;
     impl->status = Started;
     impl->work = work;
     impl->context = context;
@@ -393,16 +393,31 @@ HRESULT http_async_response( http_response_work work, void *context, void (*dest
         return hr;
     }
     InterlockedIncrement( &impl->ref );
-    if (!TrySubmitThreadpoolCallback( response_worker, impl, NULL ))
+    if (!TrySubmitThreadpoolCallback( async_worker, impl, NULL ))
     {
         hr = HRESULT_FROM_WIN32(GetLastError());
         async_release( impl );
         async_release( impl );
         return hr;
     }
-    *out = &impl->iface.response;
     return S_OK;
 }
+
+#define DEFINE_WORKER(name, member, type) \
+    HRESULT http_async_##name( http_async_work work, void *context, void (*destroy)(void *), type **out ) \
+    { \
+        struct http_async *impl = async_create( &member##_op_kind ); \
+        HRESULT hr; \
+        *out = NULL; \
+        if (impl) impl->iface.member.lpVtbl = &member##_op_vtbl; \
+        if (SUCCEEDED(hr = async_start( impl, work, context, destroy ))) *out = &impl->iface.member; \
+        return hr; \
+    }
+
+DEFINE_WORKER( response, response, http_response_op )
+DEFINE_WORKER( read_buffer, buffer, IAsyncOperationWithProgress_IBuffer_UINT64 )
+DEFINE_WORKER( read_string, string, IAsyncOperationWithProgress_HSTRING_UINT64 )
+DEFINE_WORKER( read_size, size, IAsyncOperationWithProgress_UINT64_UINT64 )
 
 HRESULT http_async_buffer( IBuffer *buffer, IAsyncOperationWithProgress_IBuffer_UINT64 **out )
 {
