@@ -583,6 +583,8 @@ struct file_io_write_params
 {
     IUnknown IUnknown_iface;
     LONG ref;
+    BYTE *bytes;
+    UINT32 count;
     HSTRING contents;
     HANDLE file;
     HRESULT open_status;
@@ -591,11 +593,70 @@ struct file_io_write_params
 static void file_io_write_params_destroy( struct file_io_write_params *params )
 {
     if (params->file) CloseHandle( params->file );
+    free( params->bytes );
     WindowsDeleteString( params->contents );
     free( params );
 }
 
 DEFINE_ASYNC_PARAMS( file_io_write_params )
+
+static HRESULT write_data( HANDLE file, DWORD offset, const BYTE *payload, DWORD size )
+{
+    LARGE_INTEGER pos;
+    DWORD written;
+
+    pos.QuadPart = offset;
+    if (!SetFilePointerEx( file, pos, NULL, FILE_BEGIN )) return HRESULT_FROM_WIN32( GetLastError() );
+    while (size)
+    {
+        if (!WriteFile( file, payload, min( size, 1024 * 1024 ), &written, NULL ))
+            return HRESULT_FROM_WIN32( GetLastError() );
+        if (!written) return HRESULT_FROM_WIN32( ERROR_WRITE_FAULT );
+        payload += written;
+        size -= written;
+    }
+    return SetEndOfFile( file ) ? S_OK : HRESULT_FROM_WIN32( GetLastError() );
+}
+
+static HRESULT file_io_write_bytes_callback( IUnknown *invoker, IUnknown *param, PROPVARIANT *result, BOOL called_async )
+{
+    struct file_io_write_params *params = file_io_write_params_from_IUnknown( param );
+    HRESULT hr;
+
+    if (!called_async) return STATUS_PENDING;
+    if (FAILED(params->open_status)) return params->open_status;
+    hr = write_data( params->file, 0, params->bytes, params->count );
+    CloseHandle( params->file );
+    params->file = NULL;
+    return hr;
+}
+
+static HRESULT WINAPI statics_WriteBytesAsync( IFileIOStatics *iface, IStorageFile *file, UINT32 count, BYTE *bytes,
+                                               IAsyncAction **out )
+{
+    struct file_io_write_params *params;
+    HRESULT hr;
+
+    TRACE( "iface %p, file %p, count %u, bytes %p, out %p.\n", iface, file, count, bytes, out );
+    if (!out) return E_POINTER;
+    *out = NULL;
+    if (!file || (count && !bytes)) return E_INVALIDARG;
+    if (FAILED(hr = storage_check_thread_token())) return hr;
+    if (!(params = file_io_write_params_alloc())) return E_OUTOFMEMORY;
+
+    /* Capture both the caller's bytes and the local file handle before
+     * dispatch. Report file errors through the asynchronous action. */
+    params->open_status = storage_file_open_for_write( file, &params->file );
+    if (SUCCEEDED(params->open_status) && count)
+    {
+        if (!(params->bytes = malloc( count ))) hr = E_OUTOFMEMORY;
+        else memcpy( params->bytes, bytes, count );
+    }
+    params->count = count;
+    if (SUCCEEDED(hr)) hr = async_write_action_create( &params->IUnknown_iface, file_io_write_bytes_callback, out );
+    IUnknown_Release( &params->IUnknown_iface );
+    return hr;
+}
 
 static HRESULT file_io_write_text_callback( IUnknown *invoker, IUnknown *param, PROPVARIANT *result, BOOL called_async )
 {
@@ -603,9 +664,8 @@ static HRESULT file_io_write_text_callback( IUnknown *invoker, IUnknown *param, 
     const WCHAR *text;
     const BYTE *payload;
     UINT32 length, i;
-    DWORD read, written, offset = 0, size = 0;
+    DWORD read, offset = 0, size = 0;
     BOOL utf16le, utf16be;
-    LARGE_INTEGER pos;
     BYTE bom[3], *buffer = NULL;
     HANDLE file;
     HRESULT hr;
@@ -670,28 +730,7 @@ static HRESULT file_io_write_text_callback( IUnknown *invoker, IUnknown *param, 
         }
     }
 
-    pos.QuadPart = offset;
-    if (!SetFilePointerEx( file, pos, NULL, FILE_BEGIN ))
-    {
-        hr = HRESULT_FROM_WIN32( GetLastError() );
-        goto done;
-    }
-    while (size)
-    {
-        if (!WriteFile( file, payload, min( size, 1024 * 1024 ), &written, NULL ))
-        {
-            hr = HRESULT_FROM_WIN32( GetLastError() );
-            goto done;
-        }
-        if (!written)
-        {
-            hr = HRESULT_FROM_WIN32( ERROR_WRITE_FAULT );
-            goto done;
-        }
-        payload += written;
-        size -= written;
-    }
-    hr = SetEndOfFile( file ) ? S_OK : HRESULT_FROM_WIN32( GetLastError() );
+    hr = write_data( file, offset, payload, size );
 
 done:
     free( buffer );
@@ -748,7 +787,6 @@ FILE_IO_STUB( AppendLinesWithEncodingAsync, (IFileIOStatics *iface, IStorageFile
         UnicodeEncoding encoding, IAsyncAction **out) )
 FILE_IO_STUB( ReadBufferAsync, (IFileIOStatics *iface, IStorageFile *file, IAsyncOperation_IBuffer **out) )
 FILE_IO_STUB( WriteBufferAsync, (IFileIOStatics *iface, IStorageFile *file, IBuffer *buffer, IAsyncAction **out) )
-FILE_IO_STUB( WriteBytesAsync, (IFileIOStatics *iface, IStorageFile *file, UINT32 count, BYTE *bytes, IAsyncAction **out) )
 
 struct file_io_factory
 {
