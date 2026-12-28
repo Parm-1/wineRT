@@ -1,15 +1,20 @@
 # wineRT
 
-> Wine 11.22 compatibility work for Windows Runtime (WinRT) and Universal Windows Platform (UWP) apps on Linux. The x86-64 Arch Linux preview targets packaged Windows software, including Apple Music. Application sign-in and playback remain unverified on the clean package.
+> wineRT is an independently maintained fork of Wine for Windows Runtime (WinRT) and Universal Windows Platform (UWP) apps on Linux. It tracks new Wine releases and pins the upstream base for each build. The x86-64 Arch Linux preview targets packaged Windows software, including Apple Music. Application sign-in and playback remain unverified on the clean package.
 
 ## Start here
 
 - [README](https://github.com/Parm-1/wineRT/blob/main/README.md) — project scope, status, build and licensing.
-- [API and test index](https://github.com/Parm-1/wineRT/blob/main/documentation/winert-implementation.md) — changes from Wine 11.22 grouped by subsystem, source paths, test fixtures and Git search commands.
+- [API and test index](https://github.com/Parm-1/wineRT/blob/main/documentation/winert-implementation.md) — changes from upstream Wine grouped by subsystem, source paths, test fixtures and Git search commands.
 - [Candidate changes](https://github.com/Parm-1/wineRT/blob/main/documentation/winert-implementation.md#candidate-changes) — additional work outside the documented main baseline.
 - [Validation](https://github.com/Parm-1/wineRT/blob/main/documentation/w4am-verified-fixes.md) — scope of package and component checks.
 - [Build instructions](https://github.com/Parm-1/wineRT/blob/main/documentation/w4am-install.md#build-from-source) — clean checkout, SDK, source archive and package.
 - [Repository instructions](https://github.com/Parm-1/wineRT/blob/main/AGENTS.md) — local development workflow.
+
+## Upstream tracking
+
+- [VERSION](https://github.com/Parm-1/wineRT/blob/main/VERSION) — upstream Wine version for the default branch. Read VERSION on the checkout being analyzed.
+- [WineHQ](https://gitlab.winehq.org/wine/wine) — upstream Wine development and release tags.
 
 ## Source entry points
 

@@ -1,7 +1,14 @@
 # wineRT implementation guide
 
 Use this guide to find a Windows API, its Wine implementation and related
-regression tests. It compares [upstream Wine 11.22](https://github.com/Parm-1/wineRT/tree/wine-11.22)
+regression tests. wineRT tracks upstream releases. For each update, compare
+the affected APIs with the new Wine version and check whether upstream now
+covers the behavior. Recheck the source paths, build pin, tests and package
+evidence when changing the base.
+
+## Comparison snapshot
+
+This inventory compares [upstream Wine 11.22](https://github.com/Parm-1/wineRT/tree/wine-11.22)
 (`9f8c4ae4d35c`) with the [wineRT main baseline](https://github.com/Parm-1/wineRT/tree/ff3b4bffdcca128f0d953f7e9fc626b3804a250d)
 (`ff3b4bffdcc`). The baseline changes **65 DLL directories** and **64 C test
 files**, plus Wine server code, headers, programs, shader libraries and tools.
@@ -22,7 +29,7 @@ check [DLL resolution](../dlls/ntdll/loader.c) and
 [package identity](../dlls/windows.applicationmodel/package.c). Opening
 an executable directly can miss the package graph chosen at activation.
 
-| Component | Change from Wine 11.22 |
+| Component | Changes in this snapshot |
 | --- | --- |
 | [appxpackaging](../dlls/appxpackaging) | Read standalone packages and bundles, ZIP parts, manifests, block maps, signature footprints and embedded payloads. Validate member identity and authenticated contents against a held archive. |
 | [appxdeploymentclient](../dlls/appxdeploymentclient) and [crypt32](../dlls/crypt32) | Check applicability, dependencies, publisher, signer trust and RFC 3161 timestamps. Stage supported standalone frameworks and record loose registrations, recovery state and LocalState ownership. |
@@ -88,7 +95,7 @@ from [DXGI swapchain](../dlls/dxgi/swapchain.c) through the
 [WineD3D renderer](../dlls/wined3d/composition.c) to the display driver.
 Check input delivery separately.
 
-| Component | Change from Wine 11.22 |
+| Component | Changes in this snapshot |
 | --- | --- |
 | [dcomp](../dlls/dcomp), [dxgi](../dlls/dxgi) and [server](../server/dcomp.c) | Extend DirectComposition and `Windows.UI.Composition` with retained visuals, surfaces, transforms, clips, shared images, commit completion and frame subscriptions. Add queued device completion and adapter-change events. |
 | [d2d1](../dlls/d2d1), [d3d11](../dlls/d3d11), [wined3d](../dlls/wined3d) and [opengl32](../dlls/opengl32) | Extend Direct2D geometry, gradients and composition interop. Share Direct3D 11 textures, preserve guarded regions, clip retained images and render ordered layers in a separate GL context. |
@@ -187,8 +194,9 @@ a runtime class across declarations, implementations and tests.
 ```sh
 ./tools/w4am-fetch-wine-tag
 git rev-parse HEAD
-git diff --name-status --find-renames wine-11.22 HEAD
-git log --oneline wine-11.22..HEAD -- dlls/windows.web dlls/winhttp
+base=$(sed -n 's/^Wine version /wine-/p' VERSION)
+git diff --name-status --find-renames "$base" HEAD
+git log --oneline "$base"..HEAD -- dlls/windows.web dlls/winhttp
 git grep -n 'HttpContentHeaderCollection' -- include dlls/windows.web
 git grep -n 'IContextCallback' -- dlls/combase dlls/ole32
 ```
