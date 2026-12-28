@@ -22,6 +22,8 @@
 #include "windows.foundation.h"
 #define WIDL_using_Windows_System
 #include "windows.system.h"
+#define WIDL_using_Windows_System_Power
+#include "windows.system.power.h"
 
 #include "wine/test.h"
 
@@ -365,6 +367,98 @@ static BOOL run_launcher_child(void)
     return TRUE;
 }
 
+static LONG event_refs = 1;
+
+static HRESULT WINAPI event_QueryInterface(IEventHandler_IInspectable *iface, REFIID iid, void **out)
+{
+    *out = NULL;
+    if (!IsEqualGUID(iid, &IID_IUnknown) && !IsEqualGUID(iid, &IID_IEventHandler_IInspectable)
+            && !IsEqualGUID(iid, &IID_IAgileObject))
+        return E_NOINTERFACE;
+    *out = iface;
+    IEventHandler_IInspectable_AddRef(iface);
+    return S_OK;
+}
+
+static ULONG WINAPI event_AddRef(IEventHandler_IInspectable *iface)
+{
+    return InterlockedIncrement(&event_refs);
+}
+
+static ULONG WINAPI event_Release(IEventHandler_IInspectable *iface)
+{
+    return InterlockedDecrement(&event_refs);
+}
+
+static HRESULT WINAPI event_Invoke(IEventHandler_IInspectable *iface, IInspectable *sender, IInspectable *args)
+{
+    return S_OK;
+}
+
+static IEventHandler_IInspectableVtbl event_vtbl =
+{
+    event_QueryInterface,
+    event_AddRef,
+    event_Release,
+    event_Invoke,
+};
+
+static IEventHandler_IInspectable event_handler = {&event_vtbl};
+
+static void test_power_events(void)
+{
+    static const WCHAR name[] = L"Windows.System.Power.PowerManager";
+    EventRegistrationToken tokens[5] = {{0}};
+    IPowerManagerStatics *power;
+    unsigned int i, j;
+    HSTRING str;
+    HRESULT hr;
+
+    hr = WindowsCreateString(name, ARRAY_SIZE(name) - 1, &str);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    hr = RoGetActivationFactory(str, &IID_IPowerManagerStatics, (void **)&power);
+    WindowsDeleteString(str);
+    if (hr == REGDB_E_CLASSNOTREG)
+    {
+        win_skip("PowerManager not registered.\n");
+        return;
+    }
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    if (FAILED(hr)) return;
+
+    hr = IPowerManagerStatics_add_EnergySaverStatusChanged(power, &event_handler, &tokens[0]);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    hr = IPowerManagerStatics_add_BatteryStatusChanged(power, &event_handler, &tokens[1]);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    hr = IPowerManagerStatics_add_PowerSupplyStatusChanged(power, &event_handler, &tokens[2]);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    hr = IPowerManagerStatics_add_RemainingChargePercentChanged(power, &event_handler, &tokens[3]);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    hr = IPowerManagerStatics_add_RemainingDischargeTimeChanged(power, &event_handler, &tokens[4]);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    for (i = 0; i < ARRAY_SIZE(tokens); ++i)
+    {
+        ok(tokens[i].value != 0, "Missing token %u.\n", i);
+        for (j = 0; j < i; ++j)
+            ok(tokens[i].value != tokens[j].value, "Tokens %u and %u match.\n", i, j);
+    }
+    hr = IPowerManagerStatics_remove_BatteryStatusChanged(power, tokens[0]);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    ok(event_refs == 6, "Wrong event removal left %ld references.\n", event_refs);
+    hr = IPowerManagerStatics_remove_EnergySaverStatusChanged(power, tokens[0]);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    hr = IPowerManagerStatics_remove_BatteryStatusChanged(power, tokens[1]);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    hr = IPowerManagerStatics_remove_PowerSupplyStatusChanged(power, tokens[2]);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    hr = IPowerManagerStatics_remove_RemainingChargePercentChanged(power, tokens[3]);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    hr = IPowerManagerStatics_remove_RemainingDischargeTimeChanged(power, tokens[4]);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    ok(event_refs == 1, "Got %ld references.\n", event_refs);
+    IPowerManagerStatics_Release(power);
+}
+
 START_TEST(system)
 {
     HRESULT hr;
@@ -375,5 +469,6 @@ START_TEST(system)
     test_launcher_factory();
     test_unsupported_methods();
     test_launch_uri();
+    test_power_events();
     RoUninitialize();
 }
