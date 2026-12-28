@@ -705,9 +705,7 @@ static void test_IApiInformationStatics(void)
 
     ret = TRUE;
     hr = IApiInformationStatics_IsReadOnlyPropertyPresent(statics, str, NULL, &ret);
-    todo_wine
     ok(hr == S_OK, "IsReadOnlyPropertyPresent failed, hr %#lx.\n", hr);
-    todo_wine
     ok(ret == FALSE, "IsReadOnlyPropertyPresent returned TRUE.\n");
 
     if (0) /* Crash on Windows */
@@ -718,10 +716,16 @@ static void test_IApiInformationStatics(void)
 
     ret = TRUE;
     hr = IApiInformationStatics_IsReadOnlyPropertyPresent(statics, str, str2, &ret);
-    todo_wine
     ok(hr == S_OK, "IsReadOnlyPropertyPresent failed, hr %#lx.\n", hr);
-    todo_wine
     ok(ret == FALSE, "IsReadOnlyPropertyPresent returned TRUE.\n");
+
+    WindowsDeleteString(str);
+    hr = WindowsCreateString(L"Wine.Does.Not.Exist", wcslen(L"Wine.Does.Not.Exist"), &str);
+    ok(hr == S_OK, "WindowsCreateString failed, hr %#lx.\n", hr);
+    ret = TRUE;
+    hr = IApiInformationStatics_IsReadOnlyPropertyPresent(statics, str, str2, &ret);
+    ok(hr == S_OK, "IsReadOnlyPropertyPresent failed, hr %#lx.\n", hr);
+    ok(ret == FALSE, "IsReadOnlyPropertyPresent returned TRUE for an absent type.\n");
 
     WindowsDeleteString(str2);
     WindowsDeleteString(str);
