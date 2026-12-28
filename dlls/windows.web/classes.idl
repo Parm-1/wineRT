@@ -42,3 +42,8 @@ namespace Windows.Web.Http.Filters
 {
     runtimeclass HttpBaseProtocolFilter;
 }
+
+namespace Windows.Web.Http.Headers
+{
+    runtimeclass HttpContentHeaderCollection;
+}
