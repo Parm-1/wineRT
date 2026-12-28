@@ -483,6 +483,10 @@ static MMDevice *MMDevice_Create(const WCHAR *name, GUID *id, EDataFlow flow, DW
     cur->state = state;
     cur->devguid = *id;
 
+    /* Cached devices are provisionally absent until the driver enumerates this flow. */
+    if (state != DEVICE_STATE_ACTIVE)
+        return cur;
+
     StringFromGUID2(&cur->devguid, guidstr, ARRAY_SIZE(guidstr));
 
     if (flow == eRender)
@@ -494,8 +498,7 @@ static MMDevice *MMDevice_Create(const WCHAR *name, GUID *id, EDataFlow flow, DW
     {
         HKEY keyprop;
         RegSetValueExW(key, L"DeviceState", 0, REG_DWORD, (const BYTE*)&state, sizeof(DWORD));
-        if (state == DEVICE_STATE_ACTIVE
-            && !RegCreateKeyExW(key, L"Properties", 0, NULL, 0, KEY_WRITE|KEY_READ|KEY_WOW64_64KEY, NULL, &keyprop, NULL))
+        if (!RegCreateKeyExW(key, L"Properties", 0, NULL, 0, KEY_WRITE|KEY_READ|KEY_WOW64_64KEY, NULL, &keyprop, NULL))
         {
             PROPVARIANT pv;
             WCHAR *type;
@@ -666,6 +669,29 @@ static HRESULT set_format(MMDevice *dev)
     return S_OK;
 }
 
+static void mark_missing_devices(EDataFlow flow)
+{
+    HKEY root = flow == eRender ? key_render : key_capture;
+    MMDevice *dev;
+
+    LIST_FOR_EACH_ENTRY(dev, &device_list, MMDevice, entry)
+    {
+        WCHAR guidstr[39];
+        HKEY key;
+
+        if (dev->flow != flow || dev->state != DEVICE_STATE_NOTPRESENT)
+            continue;
+
+        /* Another process may have removed the cached key during enumeration. */
+        StringFromGUID2(&dev->devguid, guidstr, ARRAY_SIZE(guidstr));
+        if (!RegOpenKeyExW(root, guidstr, 0, KEY_SET_VALUE | KEY_WOW64_64KEY, &key))
+        {
+            RegSetValueExW(key, L"DeviceState", 0, REG_DWORD, (const BYTE *)&dev->state, sizeof(dev->state));
+            RegCloseKey(key);
+        }
+    }
+}
+
 HRESULT load_driver_devices(EDataFlow flow)
 {
     struct get_endpoint_ids_params params;
@@ -694,6 +720,8 @@ HRESULT load_driver_devices(EDataFlow flow)
         dev = MMDevice_Create(name, &guid, flow, DEVICE_STATE_ACTIVE, params.default_idx == i);
         set_format(dev);
     }
+
+    mark_missing_devices(flow);
 
 end:
     free(params.endpoints);
