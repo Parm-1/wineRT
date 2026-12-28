@@ -2509,6 +2509,22 @@ static DWORD CALLBACK server_thread(LPVOID param)
     {
         if (c == -1) c = accept(s, NULL, NULL);
         server_receive_request(c, buffer, sizeof(buffer));
+        if (strstr(buffer, "GET /length-"))
+        {
+            const char *response;
+
+            if (strstr(buffer, "/length-short"))
+                response = "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nabc";
+            else if (strstr(buffer, "/length-empty"))
+                response = "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\n";
+            else if (strstr(buffer, "/length-zero"))
+                response = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            else if (strstr(buffer, "/length-full"))
+                response = "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc";
+            else
+                response = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nabc";
+            send(c, response, strlen(response), 0);
+        }
         if (strstr(buffer, "GET /compressed-"))
         {
             /* One complete gzip member containing "one", in a single chunk. */
@@ -2777,6 +2793,69 @@ static DWORD CALLBACK server_thread(LPVOID param)
 
     closesocket(s);
     return 0;
+}
+
+static void test_response_length(int port)
+{
+    static const struct
+    {
+        const WCHAR *path;
+        DWORD size;
+        BOOL truncated;
+    } tests[] =
+    {
+        {L"/length-full", 3, FALSE},
+        {L"/length-zero", 0, FALSE},
+        {L"/length-unknown", 3, FALSE},
+        {L"/length-short", 3, TRUE},
+        {L"/length-empty", 0, TRUE},
+    };
+    HINTERNET session, connect, request;
+    unsigned int i, query;
+    char body[3];
+    DWORD count;
+    BOOL ret;
+
+    session = WinHttpOpen(L"winetest", WINHTTP_ACCESS_TYPE_NO_PROXY, NULL, NULL, 0);
+    ok(!!session, "Got error %lu.\n", GetLastError());
+    connect = WinHttpConnect(session, L"127.0.0.1", port, 0);
+    ok(!!connect, "Got error %lu.\n", GetLastError());
+    for (i = 0; i < ARRAY_SIZE(tests); ++i)
+    {
+        for (query = 0; query < 2; ++query)
+        {
+            winetest_push_context("%s, query %u", debugstr_w(tests[i].path), query);
+            request = WinHttpOpenRequest(connect, NULL, tests[i].path, NULL, NULL, NULL, 0);
+            ok(!!request, "Got error %lu.\n", GetLastError());
+            ret = WinHttpSendRequest(request, NULL, 0, NULL, 0, 0, 0);
+            ok(ret, "Got error %lu.\n", GetLastError());
+            ret = WinHttpReceiveResponse(request, NULL);
+            ok(ret, "Got error %lu.\n", GetLastError());
+            if (ret && tests[i].size)
+            {
+                count = 0;
+                ret = WinHttpReadData(request, body, tests[i].size, &count);
+                ok(ret, "Got error %lu.\n", GetLastError());
+                ok(ret && count == tests[i].size && !memcmp(body, "abc", count), "Got %lu bytes.\n", count);
+            }
+            if (ret)
+            {
+                count = 0xdeadbeef;
+                SetLastError(0xdeadbeef);
+                if (query) ret = WinHttpQueryDataAvailable(request, &count);
+                else ret = WinHttpReadData(request, body, 1, &count);
+                if (tests[i].truncated)
+                    ok(!ret && GetLastError() == ERROR_WINHTTP_CONNECTION_ERROR,
+                       "Got ret %d, error %lu.\n", ret, GetLastError());
+                else
+                    ok(ret && !count, "Got ret %d, count %lu.\n", ret, count);
+            }
+            WinHttpCloseHandle(request);
+            winetest_pop_context();
+        }
+    }
+    WinHttpCloseHandle(connect);
+    WinHttpCloseHandle(session);
 }
 
 static void test_chunked_gzip(int port)
@@ -6657,6 +6736,7 @@ START_TEST (winhttp)
     test_basic_request(si.port, L"PUT", L"/test");
     test_chunked_request(si.port);
     test_chunked_gzip(si.port);
+    test_response_length(si.port);
     test_no_headers(si.port);
     test_no_content(si.port);
     test_head_request(si.port);

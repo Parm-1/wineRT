@@ -102,34 +102,29 @@ static void reset_data_stream( struct request *request )
 
 static BOOL netconn_end_of_data( struct data_stream *stream, struct request *request )
 {
-    return request->content_read == request->content_length || !netconn_is_valid( request->netconn );
+    if (request->content_length == ~0ull) return !netconn_is_valid( request->netconn );
+    return request->content_read >= request->content_length;
 }
 
 static DWORD netconn_fill_buffer( struct data_stream *stream, struct request *request, struct read_buffer *buf )
 {
-    DWORD to_read, ret = ERROR_SUCCESS;
+    DWORD to_read, ret;
     int received;
 
-    if (netconn_end_of_data( stream, request )) return ERROR_SUCCESS;
+    /* content_read counts bytes consumed, not bytes still in the buffer. */
+    if (buf->size || netconn_end_of_data( stream, request )) return ERROR_SUCCESS;
+    if (!netconn_is_valid( request->netconn )) return ERROR_WINHTTP_CONNECTION_ERROR;
 
-    if (buf->pos)
+    to_read = min( sizeof(buf->buf), request->content_length - request->content_read );
+    if ((ret = netconn_recv( request->netconn, buf->buf, to_read, 0, &received ))) return ret;
+    if (!received)
     {
-        if (buf->size) memmove( buf->buf, buf->buf + buf->pos, buf->size );
-        buf->pos = 0;
+        if (request->content_length != ~0ull) return ERROR_WINHTTP_CONNECTION_ERROR;
+        request->content_length = request->content_read;
     }
-
-    to_read = sizeof(buf->buf) - buf->size;
-    to_read = min( to_read, request->content_length - request->content_read );
-
-    if (to_read > buf->size && netconn_is_valid( request->netconn ))
-    {
-        if (!(ret = netconn_recv( request->netconn, buf->buf + buf->size, to_read, 0, &received )))
-        {
-            if (!received) request->content_length = request->content_read;
-            buf->size += received;
-        }
-    }
-    return ret;
+    buf->pos = 0;
+    buf->size = received;
+    return ERROR_SUCCESS;
 }
 
 static DWORD netconn_drain_data( struct data_stream *stream, struct request *request )
@@ -2518,8 +2513,8 @@ static DWORD send_request( struct request *request, const WCHAR *headers, DWORD 
         goto end;
     }
 
-    drain_data_stream( request );
-    finished_reading( request );
+    if (drain_data_stream( request )) close_connection( request );
+    else finished_reading( request );
 
     if (session->agent)
         process_header( request, L"User-Agent", session->agent, WINHTTP_ADDREQ_FLAG_ADD_IF_NEW, TRUE );
