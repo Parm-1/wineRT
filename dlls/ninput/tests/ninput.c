@@ -368,8 +368,122 @@ static void test_ProcessBufferedPacketsInteractionContext(void)
     ok(hr == S_OK, "Failed to destroy context, hr %#lx.\n", hr);
 }
 
-static INTERACTION_CONTEXT_OUTPUT callback_outputs[3];
 static unsigned int callback_count;
+
+static void CALLBACK tap_callback(void *data, const INTERACTION_CONTEXT_OUTPUT *output)
+{
+    HINTERACTIONCONTEXT context = data;
+    HRESULT hr;
+
+    ++callback_count;
+    ok(output->interactionId == INTERACTION_ID_TAP, "Got id %u.\n", output->interactionId);
+    ok(output->interactionFlags == (INTERACTION_FLAG_BEGIN | INTERACTION_FLAG_END),
+            "Got flags %#x.\n", output->interactionFlags);
+    ok(output->inputType == PT_MOUSE, "Got type %lu.\n", output->inputType);
+    ok(output->arguments.tap.count == 1, "Got count %u.\n", output->arguments.tap.count);
+    ok(output->x == 100 && output->y == 200, "Got position %f,%f.\n", output->x, output->y);
+    hr = ProcessBufferedPacketsInteractionContext(context);
+    ok(hr == INPUT_E_REENTRANCY, "Got hr %#lx.\n", hr);
+    hr = ResetInteractionContext(context);
+    ok(hr == INPUT_E_REENTRANCY, "Got hr %#lx.\n", hr);
+}
+
+static void send_packet(HINTERACTIONCONTEXT context, const POINTER_INFO *info, INTERACTION_STATE expected)
+{
+    INTERACTION_STATE state;
+    HRESULT hr;
+
+    hr = BufferPointerPacketsInteractionContext(context, 1, info);
+    ok(hr == S_OK, "Buffer failed, hr %#lx.\n", hr);
+    hr = ProcessBufferedPacketsInteractionContext(context);
+    ok(hr == S_OK, "Process failed, hr %#lx.\n", hr);
+    hr = GetStateInteractionContext(context, NULL, &state);
+    ok(hr == S_OK && state == expected, "Got hr %#lx, state %u, expected %u.\n", hr, state, expected);
+}
+
+static void test_buffered_tap(void)
+{
+    INTERACTION_CONTEXT_CONFIGURATION config = {INTERACTION_ID_TAP, INTERACTION_CONFIGURATION_FLAG_TAP};
+    POINTER_INFO press = {0}, update, release, wheel;
+    HINTERACTIONCONTEXT context;
+    LARGE_INTEGER frequency;
+    UINT dpi = GetDpiForSystem();
+    int width = GetSystemMetrics(SM_CXDRAG);
+    HRESULT hr;
+
+    if (!dpi || width < 2 || !QueryPerformanceFrequency(&frequency)) return;
+    hr = CreateInteractionContext(&context);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    if (FAILED(hr)) return;
+    hr = RegisterOutputCallbackInteractionContext(context, tap_callback, context);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    hr = SetInteractionConfigurationInteractionContext(context, 1, &config);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+
+    callback_count = 0;
+    press.pointerId = 1;
+    press.pointerType = PT_MOUSE;
+    press.pointerFlags = POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT;
+    press.ptPixelLocation.x = 100;
+    press.ptPixelLocation.y = 200;
+    press.ptHimetricLocationRaw.x = 100 * 2540 / dpi;
+    press.ptHimetricLocationRaw.y = 200 * 2540 / dpi;
+    press.PerformanceCount = frequency.QuadPart;
+    release = press;
+    release.pointerFlags = POINTER_FLAG_INRANGE;
+    release.PerformanceCount += frequency.QuadPart / 10;
+
+    send_packet(context, &press, INTERACTION_STATE_IDLE);
+    send_packet(context, &release, INTERACTION_STATE_IDLE);
+    ok(!callback_count, "Got %u filtered callbacks.\n", callback_count);
+    hr = SetPropertyInteractionContext(context, INTERACTION_CONTEXT_PROPERTY_FILTER_POINTERS, FALSE);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+
+    /* Motion inside the drag rectangle is tolerated if the mouse returns. */
+    update = press;
+    update.PerformanceCount += frequency.QuadPart / 20;
+    update.ptPixelLocation.x++;
+    update.ptHimetricLocationRaw.x = update.ptPixelLocation.x * 2540 / dpi;
+    send_packet(context, &press, INTERACTION_STATE_IN_INTERACTION);
+    send_packet(context, &update, INTERACTION_STATE_IN_INTERACTION);
+    send_packet(context, &release, INTERACTION_STATE_IDLE);
+    send_packet(context, &release, INTERACTION_STATE_IDLE);
+    ok(callback_count == 1, "Got %u callbacks.\n", callback_count);
+
+    callback_count = 0;
+    update.ptPixelLocation.x = press.ptPixelLocation.x + width;
+    update.ptHimetricLocationRaw.x = update.ptPixelLocation.x * 2540 / dpi;
+    send_packet(context, &press, INTERACTION_STATE_IN_INTERACTION);
+    send_packet(context, &update, INTERACTION_STATE_IN_INTERACTION);
+    send_packet(context, &release, INTERACTION_STATE_IDLE);
+
+    update = press;
+    update.PerformanceCount = release.PerformanceCount;
+    send_packet(context, &press, INTERACTION_STATE_IN_INTERACTION);
+    send_packet(context, &update, INTERACTION_STATE_IN_INTERACTION);
+    send_packet(context, &release, INTERACTION_STATE_IDLE);
+    send_packet(context, &press, INTERACTION_STATE_IN_INTERACTION);
+    release.pointerId++;
+    send_packet(context, &release, INTERACTION_STATE_IDLE);
+    release.pointerId--;
+
+    wheel = press;
+    wheel.pointerFlags = POINTER_FLAG_WHEEL;
+    wheel.InputData = WHEEL_DELTA;
+    send_packet(context, &press, INTERACTION_STATE_IN_INTERACTION);
+    hr = ProcessPointerFramesInteractionContext(context, 1, 1, &wheel);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    send_packet(context, &release, INTERACTION_STATE_IDLE);
+
+    release.PerformanceCount += frequency.QuadPart;
+    send_packet(context, &press, INTERACTION_STATE_IN_INTERACTION);
+    send_packet(context, &release, INTERACTION_STATE_IDLE);
+    ok(!callback_count, "Got %u unexpected callbacks.\n", callback_count);
+    hr = DestroyInteractionContext(context);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+}
+
+static INTERACTION_CONTEXT_OUTPUT callback_outputs[3];
 static void *callback_data;
 static HINTERACTIONCONTEXT callback_context;
 static HRESULT (WINAPI *pOrdinal2505)(HINTERACTIONCONTEXT, UINT64, UINT64, UINT64, UINT64,
@@ -598,6 +712,7 @@ START_TEST(ninput)
     test_BufferPointerPacketsInteractionContext();
     test_GetStateInteractionContext();
     test_ProcessBufferedPacketsInteractionContext();
+    test_buffered_tap();
     test_ProcessPointerFramesInteractionContext();
     test_ResetInteractionContext();
     test_ordinal_2502();
