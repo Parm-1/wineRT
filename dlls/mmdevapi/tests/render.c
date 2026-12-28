@@ -1242,7 +1242,7 @@ static void test_references(void)
 
 static void test_event(void)
 {
-    HANDLE event;
+    HANDLE event, copy;
     HRESULT hr;
     DWORD r;
     IAudioClient *ac;
@@ -1310,9 +1310,21 @@ static void test_event(void)
     r = WaitForSingleObject(event, 70);
     ok(r == WAIT_OBJECT_0, "Wait(NULL event) gave %lx\n", r);
 
+    /* The client signals the registered object even if the caller closes its handle. */
+    if (DuplicateHandle(GetCurrentProcess(), event, GetCurrentProcess(), &copy, 0, FALSE, DUPLICATE_SAME_ACCESS))
+    {
+        CloseHandle(event);
+        event = copy;
+    }
+    else
+        ok(0, "DuplicateHandle failed: %lu\n", GetLastError());
+
     /* test releasing a playing stream */
     hr = IAudioClient_Start(ac);
     ok(hr == S_OK, "Start failed: %08lx\n", hr);
+    ok(ResetEvent(event), "ResetEvent failed: %lu\n", GetLastError());
+    r = WaitForSingleObject(event, 250);
+    ok(r == WAIT_OBJECT_0, "Wait on duplicate after restart gave %lx\n", r);
     IAudioClient_Release(ac);
 
     CloseHandle(event);
