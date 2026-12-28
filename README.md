@@ -1,14 +1,15 @@
 # wineRT · Windows Runtime compatibility for Linux
 
-**wineRT is an independent fork of [Wine](https://www.winehq.org/) for
-running and testing packaged Windows apps on Linux.** It builds on the
-work of the [Wine project authors](AUTHORS) and extends Wine 11.22 with
+**wineRT is an independently maintained fork of [Wine](https://www.winehq.org/)
+for running and testing packaged Windows apps on Linux.** It extends Wine's
 Windows Runtime (WinRT), Universal Windows Platform (UWP) and AppX/MSIX
 support. Apple Music for Windows is the first compatibility target.
 
-This is an unofficial downstream project. WineHQ does not maintain wineRT.
+wineRT tracks new upstream Wine releases. It builds on the work of the
+[Wine project authors](AUTHORS). This is an unofficial downstream project
+maintained separately from WineHQ.
 
-[What changed since Wine 11.22](documentation/winert-implementation.md) ·
+[Changes from upstream Wine](documentation/winert-implementation.md) ·
 [Build from source](#build-on-arch-linux) ·
 [Validation](documentation/w4am-verified-fixes.md) ·
 [Source index for agents](llms.txt)
@@ -26,7 +27,7 @@ a package identity to find its settings, a WinRT factory to create an HTTP
 request, and a compositor to display the result. wineRT connects those paths
 across Wine's DLLs, drivers and server.
 
-| Area | Changes relative to upstream Wine 11.22 |
+| Area | Changes relative to upstream Wine |
 | --- | --- |
 | [AppX and MSIX](documentation/winert-implementation.md#packages-and-activation) | Read archives and manifests, check signed payloads, register loose layouts, resolve framework dependencies and activate an app with its package identity. |
 | [WinRT and COM](documentation/winert-implementation.md#winrt-and-com) | Add activation and metadata queries, property values, restricted errors, dispatch queues, thread pool timers and cross-apartment marshaling fixes. |
@@ -83,10 +84,23 @@ reproduce it on current upstream Wine with a fresh prefix and include a
 minimal test. Keep general Wine fixes separate from application setup so
 they can be proposed through [WineHQ GitLab](https://gitlab.winehq.org/wine/wine/-/merge_requests).
 
-This repository retains the history of
-[Wine 11.22](https://github.com/wine-mirror/wine/commit/9f8c4ae4d35c7ff4153267aba9618c026f5f5583)
-from [WineHQ](https://gitlab.winehq.org/wine/wine).
-Run `git diff --stat wine-11.22 HEAD` to compare your checkout with upstream.
+## How wineRT follows Wine releases
+
+The repository contains the full Wine source and Git history. You can build
+wineRT directly from a checkout. As [WineHQ](https://gitlab.winehq.org/wine/wine)
+publishes releases, we review what upstream has implemented, retire redundant
+changes and test the remaining fixes against the new base.
+
+Each build pins a specific upstream release for reproducibility. [VERSION](VERSION)
+identifies the base in this checkout. The [implementation guide](documentation/winert-implementation.md)
+records the exact revisions behind its comparison. To see your checkout's
+changes after fetching the pinned tag, run
+
+```sh
+base=$(sed -n 's/^Wine version /wine-/p' VERSION)
+git diff --stat "$base" HEAD
+```
+
 The [original Wine README](documentation/README-wine.md) covers upstream
 build and usage instructions.
 

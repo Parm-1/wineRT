@@ -1,7 +1,7 @@
 # Wine compatibility source
 
 For `Parm-1/wineRT`, start with the [implementation guide](documentation/winert-implementation.md)
-for the Wine 11.22 delta, API names, source paths, tests and candidate status.
+for changes from upstream Wine, API names, source paths, tests and candidate status.
 [llms.txt](llms.txt) indexes the project documentation. Check the current
 branch before writing.
 
