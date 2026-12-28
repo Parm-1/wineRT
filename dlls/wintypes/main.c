@@ -396,13 +396,28 @@ static HRESULT STDMETHODCALLTYPE api_information_statics_IsReadOnlyPropertyPrese
         IApiInformationStatics *iface, HSTRING type_name, HSTRING property_name,
         BOOLEAN *value)
 {
-    FIXME("iface %p, type_name %s, property_name %s, value %p stub!\n", iface,
+    BOOLEAN present;
+    HRESULT hr;
+
+    TRACE("iface %p, type_name %s, property_name %s, value %p.\n", iface,
             debugstr_hstring(type_name), debugstr_hstring(property_name), value);
 
-    if (!type_name)
-        return E_INVALIDARG;
+    if (!type_name || !value) return E_INVALIDARG;
 
-    return E_NOTIMPL;
+    /* An empty property name or an absent type cannot name a property. */
+    if (property_name)
+    {
+        hr = api_information_statics_IsTypePresent(iface, type_name, &present);
+        if (FAILED(hr)) return hr;
+        if (present)
+        {
+            FIXME("Property metadata for %s is not implemented.\n", debugstr_hstring(type_name));
+            return E_NOTIMPL;
+        }
+    }
+
+    *value = FALSE;
+    return S_OK;
 }
 
 static HRESULT STDMETHODCALLTYPE api_information_statics_IsWriteablePropertyPresent(
