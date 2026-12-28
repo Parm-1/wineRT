@@ -255,7 +255,7 @@ static void test_launch_uri(void)
     IAsyncOperation_boolean *operation = NULL;
     ILauncherStatics *launcher = NULL;
     IUriRuntimeClass *uri = NULL;
-    HKEY class_key = NULL, command_key = NULL;
+    HKEY classes = NULL, class_key = NULL, command_key = NULL;
     DWORD disposition, wait, module_length;
     HANDLE event = NULL;
     HRESULT hr;
@@ -266,8 +266,8 @@ static void test_launch_uri(void)
     if (FAILED(hr)) return;
 
     swprintf(scheme, ARRAY_SIZE(scheme), L"wine-launcher-test-%lu", GetCurrentProcessId());
-    swprintf(uri_string, ARRAY_SIZE(uri_string), L"%ls://dispatch", scheme);
-    swprintf(key_path, ARRAY_SIZE(key_path), L"Software\\Classes\\%ls", scheme);
+    swprintf(uri_string, ARRAY_SIZE(uri_string), L"%ls://dispatch/", scheme);
+    swprintf(key_path, ARRAY_SIZE(key_path), L"Software\\%ls", scheme);
     swprintf(event_name, ARRAY_SIZE(event_name), L"wine_launcher_test_%lu", GetCurrentProcessId());
     event = CreateEventW(NULL, TRUE, FALSE, event_name);
     ok(!!event, "CreateEventW failed, error %lu.\n", GetLastError());
@@ -281,14 +281,21 @@ static void test_launch_uri(void)
     if (!event || !module_length || module_length >= ARRAY_SIZE(module)) goto cleanup;
     swprintf(command, ARRAY_SIZE(command), L"\"%ls\" system launcher-child \"%%1\"", module);
 
-    ret = RegCreateKeyExW(HKEY_CURRENT_USER, key_path, 0, NULL, 0, KEY_WRITE, NULL,
-            &class_key, &disposition);
+    /* Give ShellExecute a process-local classes root, without depending on
+     * the system's merged view of per-user protocol registrations. */
+    ret = RegCreateKeyExW(HKEY_CURRENT_USER, key_path, 0, NULL, REG_OPTION_VOLATILE,
+            KEY_READ | KEY_WRITE, NULL, &classes, &disposition);
+    ok(!ret && disposition == REG_CREATED_NEW_KEY, "Failed to create private classes root, error %ld.\n", ret);
+    if (ret || disposition != REG_CREATED_NEW_KEY) goto cleanup;
+
+    ret = RegCreateKeyExW(classes, scheme, 0, NULL, REG_OPTION_VOLATILE, KEY_WRITE, NULL,
+            &class_key, NULL);
     ok(ret == ERROR_SUCCESS, "RegCreateKeyExW failed, error %ld.\n", ret);
     if (ret == ERROR_SUCCESS)
     {
         ret = RegSetValueExW(class_key, L"URL Protocol", 0, REG_SZ, (BYTE *)L"", sizeof(WCHAR));
         ok(ret == ERROR_SUCCESS, "RegSetValueExW failed, error %ld.\n", ret);
-        ret = RegCreateKeyExW(class_key, L"shell\\open\\command", 0, NULL, 0, KEY_WRITE,
+        ret = RegCreateKeyExW(class_key, L"shell\\open\\command", 0, NULL, REG_OPTION_VOLATILE, KEY_WRITE,
                 NULL, &command_key, &disposition);
         ok(ret == ERROR_SUCCESS, "RegCreateKeyExW failed, error %ld.\n", ret);
         if (ret == ERROR_SUCCESS)
@@ -301,6 +308,11 @@ static void test_launch_uri(void)
     if (command_key) RegCloseKey(command_key);
     if (class_key) RegCloseKey(class_key);
 
+    if (ret) goto cleanup;
+    ret = RegOverridePredefKey(HKEY_CLASSES_ROOT, classes);
+    ok(!ret, "RegOverridePredefKey failed, error %ld.\n", ret);
+    if (ret) goto cleanup;
+
     hr = create_uri(uri_string, &uri);
     ok(hr == S_OK, "create_uri failed, hr %#lx.\n", hr);
     if (SUCCEEDED(hr)) hr = ILauncherStatics_LaunchUriAsync(launcher, uri, &operation);
@@ -312,13 +324,21 @@ static void test_launch_uri(void)
         IAsyncOperation_boolean_Release(operation);
     }
     if (uri) IUriRuntimeClass_Release(uri);
+    ret = RegOverridePredefKey(HKEY_CLASSES_ROOT, NULL);
+    ok(!ret, "Restoring classes root failed, error %ld.\n", ret);
     wait = event ? WaitForSingleObject(event, 5000) : WAIT_FAILED;
     ok(wait == WAIT_OBJECT_0, "Protocol handler wait returned %lu.\n", wait);
 
 cleanup:
-    ret = RegDeleteTreeW(HKEY_CURRENT_USER, key_path);
-    ok(ret == ERROR_SUCCESS || ret == ERROR_FILE_NOT_FOUND,
-            "RegDeleteTreeW failed, error %ld.\n", ret);
+    if (classes)
+    {
+        RegCloseKey(classes);
+        if (disposition == REG_CREATED_NEW_KEY)
+        {
+            ret = RegDeleteTreeW(HKEY_CURRENT_USER, key_path);
+            ok(!ret, "RegDeleteTreeW failed, error %ld.\n", ret);
+        }
+    }
     SetEnvironmentVariableW(L"WINETEST_LAUNCHER_EVENT", NULL);
     SetEnvironmentVariableW(L"WINETEST_LAUNCHER_URI", NULL);
     if (event) CloseHandle(event);
