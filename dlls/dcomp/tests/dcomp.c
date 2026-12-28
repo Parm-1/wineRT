@@ -763,11 +763,12 @@ done:
 static BOOL (WINAPI *get_pointer_info)(UINT32, POINTER_INFO *);
 static BOOL (WINAPI *get_pointer_transform)(UINT32, UINT32, INPUT_TRANSFORM *);
 static HWND sink_window;
-static unsigned int sink_edges, ordinary_edges, pointer_edges;
+static unsigned int sink_edges, ordinary_edges, pointer_edges, activation_requests;
 static POINT origin;
 
 static LRESULT CALLBACK input_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
+    if (hwnd == sink_window && msg == WM_MOUSEACTIVATE) activation_requests++;
     if (msg == WM_POINTERDOWN || msg == WM_POINTERUP)
     {
         UINT32 id = GET_POINTERID_WPARAM(wp);
@@ -900,7 +901,8 @@ static void test_input_transform(IDCompositionDevice *device)
             NULL, NULL, cls.hInstance, NULL);
     child = CreateWindowA(cls.lpszClassName, "", WS_CHILD | WS_VISIBLE, 12, 17, 150, 120,
             parent, NULL, cls.hInstance, NULL);
-    sink_window = CreateWindowA(cls.lpszClassName, "", 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, cls.hInstance, NULL);
+    sink_window = CreateWindowExA(WS_EX_NOACTIVATE, cls.lpszClassName, "", WS_POPUP, 0, 0, 0, 0,
+            HWND_MESSAGE, NULL, cls.hInstance, NULL);
     ok(parent && child && sink_window, "Failed to create windows, error %lu.\n", GetLastError());
     if (!parent || !child || !sink_window) goto done;
     descriptor.size = sizeof(descriptor);
@@ -933,8 +935,12 @@ static void test_input_transform(IDCompositionDevice *device)
     ok(hr == S_OK, "SetRoot returned %#lx.\n", hr);
     commit(device);
     SetForegroundWindow(parent);
+    SetFocus(parent);
     ClientToScreen(child, &origin);
     click_target(child, child, TRUE);
+    ok(!activation_requests, "Got %u activation requests for the sink.\n", activation_requests);
+    ok(GetForegroundWindow() == parent, "Foreground window changed to %p.\n", GetForegroundWindow());
+    ok(GetFocus() == parent, "Focus changed to %p.\n", GetFocus());
     if (!enable_mouse_in_pointer || !enable_mouse_in_pointer(TRUE))
     {
         ok(0, "Failed to enable mouse-in-pointer.\n");

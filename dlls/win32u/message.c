@@ -2836,9 +2836,8 @@ static BOOL process_mouse_message( MSG *msg, UINT hw_id, ULONG_PTR extra_info, H
          */
         send_parent_notify( msg->hwnd, msg->message, 0, msg->pt );
 
-        /* Activate the window if needed */
-
-        if (msg->hwnd != info.hwndActive)
+        /* Redirected input belongs to the visual. Keep activation on its visible window. */
+        if (!transform && msg->hwnd != info.hwndActive)
         {
             HWND hwndTop = NtUserGetAncestor( msg->hwnd, GA_ROOT );
 
