@@ -335,6 +335,63 @@ static void test_AnimationsEnabled( IUISettings *uisettings )
     ok( enabled == client_area_animation, "Expected %d, got %d.\n", client_area_animation, enabled );
 }
 
+static void test_AdvancedEffectsEnabled( IInspectable *instance )
+{
+    WCHAR path[64];
+    DWORD disposition;
+    IUISettings4 *settings;
+    HKEY key, personalize;
+    boolean enabled;
+    DWORD value;
+    HRESULT hr;
+    LSTATUS ret;
+
+    hr = IInspectable_QueryInterface( instance, &IID_IUISettings4, (void **)&settings );
+    if (hr == E_NOINTERFACE) return;
+    ok( hr == S_OK, "Got hr %#lx.\n", hr );
+    if (FAILED(hr)) return;
+
+    /* Exercise the registry-backed Wine preference without changing the desktop theme. */
+    if (strcmp( winetest_platform, "wine" )) goto done;
+    swprintf( path, ARRAY_SIZE(path), L"Software\\Wine\\Test\\UISettings-%lu", GetCurrentProcessId() );
+    ret = RegCreateKeyExW( root, path, 0, NULL, REG_OPTION_VOLATILE, KEY_ALL_ACCESS, NULL, &key, &disposition );
+    ok( !ret, "RegCreateKeyExW failed, error %ld.\n", ret );
+    if (ret) goto done;
+    if (disposition != REG_CREATED_NEW_KEY)
+    {
+        RegCloseKey( key );
+        skip( "Temporary registry key already exists.\n" );
+        goto done;
+    }
+    ret = RegOverridePredefKey( root, key );
+    ok( !ret, "RegOverridePredefKey failed, error %ld.\n", ret );
+    if (!ret)
+    {
+        enabled = FALSE;
+        hr = IUISettings4_get_AdvancedEffectsEnabled( settings, &enabled );
+        ok( hr == S_OK && enabled, "Got hr %#lx, enabled %u.\n", hr, enabled );
+        ret = RegCreateKeyExW( key, subkey, 0, NULL, REG_OPTION_VOLATILE, KEY_SET_VALUE, NULL, &personalize, NULL );
+        ok( !ret, "RegCreateKeyExW failed, error %ld.\n", ret );
+        if (!ret)
+        {
+            for (value = 0; value < 2; ++value)
+            {
+                ret = RegSetValueExW( personalize, L"EnableTransparency", 0, REG_DWORD, (BYTE *)&value, sizeof(value) );
+                ok( !ret, "RegSetValueExW failed, error %ld.\n", ret );
+                hr = IUISettings4_get_AdvancedEffectsEnabled( settings, &enabled );
+                ok( hr == S_OK && enabled == value, "Got hr %#lx, enabled %u for %lu.\n", hr, enabled, value );
+            }
+            RegCloseKey( personalize );
+        }
+        ret = RegOverridePredefKey( root, NULL );
+        ok( !ret, "RegOverridePredefKey failed, error %ld.\n", ret );
+    }
+    RegCloseKey( key );
+    RegDeleteTreeW( root, path );
+done:
+    IUISettings4_Release( settings );
+}
+
 static void test_UISettings(void)
 {
     static const WCHAR *uisettings_name = L"Windows.UI.ViewManagement.UISettings";
@@ -400,6 +457,7 @@ static void test_UISettings(void)
 
     IUISettings2_Release( uisettings2 );
 
+    test_AdvancedEffectsEnabled( inspectable );
     test_AnimationsEnabled( uisettings );
     test_AccentColor( uisettings3 );
 

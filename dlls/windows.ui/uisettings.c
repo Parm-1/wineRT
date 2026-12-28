@@ -393,18 +393,14 @@ static const struct IUISettings2Vtbl uisettings2_vtbl =
 
 DEFINE_IINSPECTABLE( uisettings3, IUISettings3, struct uisettings, IUISettings_iface );
 
-static DWORD get_app_theme(void)
+static boolean personalization_enabled( const WCHAR *name )
 {
-    static const WCHAR *subkey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize";
-    static const WCHAR *name = L"AppsUseLightTheme";
-    static const HKEY root = HKEY_CURRENT_USER;
-    DWORD ret = 0, len = sizeof(ret), type;
-    HKEY hkey;
+    static const WCHAR subkey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize";
+    DWORD value, size = sizeof(value);
 
-    if (RegOpenKeyExW( root, subkey, 0, KEY_QUERY_VALUE, &hkey )) return 1;
-    if (RegQueryValueExW( hkey, name, NULL, &type, (BYTE *)&ret, &len ) || type != REG_DWORD) ret = 1;
-    RegCloseKey( hkey );
-    return ret;
+    if (RegGetValueW( HKEY_CURRENT_USER, subkey, name, RRF_RT_REG_DWORD, NULL, &value, &size ) ||
+        size != sizeof(value)) return TRUE;
+    return !!value;
 }
 
 static DWORD initialize_accent_palette( HKEY hkey, DWORD offset )
@@ -458,11 +454,11 @@ static HRESULT WINAPI uisettings3_GetColorValue( IUISettings3 *iface, UIColorTyp
     switch (type)
     {
     case UIColorType_Foreground:
-        theme = get_app_theme();
+        theme = personalization_enabled( L"AppsUseLightTheme" );
         set_color_value( 255, theme ? 0 : 255, theme ? 0 : 255, theme ? 0 : 255, value );
         break;
     case UIColorType_Background:
-        theme = get_app_theme();
+        theme = personalization_enabled( L"AppsUseLightTheme" );
         set_color_value( 255, theme ? 255 : 0, theme ? 255 : 0, theme ? 255 : 0, value );
         break;
     case UIColorType_Accent:
@@ -527,8 +523,10 @@ DEFINE_IINSPECTABLE( uisettings4, IUISettings4, struct uisettings, IUISettings_i
 
 static HRESULT WINAPI uisettings4_get_AdvancedEffectsEnabled( IUISettings4 *iface, boolean *value )
 {
-    FIXME( "iface %p, value %p stub!.\n", iface, value );
-    *value = TRUE;
+    TRACE( "iface %p, value %p.\n", iface, value );
+
+    if (!value) return E_POINTER;
+    *value = personalization_enabled( L"EnableTransparency" );
     return S_OK;
 }
 
