@@ -4562,10 +4562,68 @@ static HRESULT STDMETHODCALLTYPE d2d_path_geometry_CombineWithGeometry(ID2D1Path
     return S_OK;
 }
 
+/* A region with one span per band and a positive overlap at every
+ * boundary has a single exterior contour. A corner contact is not a join. */
+static bool d2d_figure_continues_band(const struct d2d_figure *figure, const struct d2d_figure *previous)
+{
+    const D2D1_POINT_2F *v = figure->vertices;
+    unsigned int i;
+
+    for (i = 0; i < 4; ++i)
+        if (figure->vertex_types[i] != D2D_VERTEX_TYPE_LINE || !isfinite(v[i].x) || !isfinite(v[i].y))
+            return false;
+
+    if (v[0].x >= v[2].x || v[0].y >= v[2].y || v[0].y != v[1].y || v[2].y != v[3].y)
+        return false;
+
+    return !previous || (previous->vertices[2].y == v[0].y
+            && previous->vertices[2].x > v[0].x && previous->vertices[0].x < v[2].x);
+}
+
+static void d2d_outline_line(ID2D1SimplifiedGeometrySink *sink, const D2D1_MATRIX_3X2_F *transform, D2D1_POINT_2F p)
+{
+    if (transform)
+        d2d_point_transform(&p, transform, p.x, p.y);
+    ID2D1SimplifiedGeometrySink_AddLines(sink, &p, 1);
+}
+
+static void d2d_outline_bands(const struct d2d_figure *figures, size_t count,
+        const D2D1_MATRIX_3X2_F *transform, ID2D1SimplifiedGeometrySink *sink)
+{
+    D2D1_POINT_2F p = figures[0].vertices[0];
+    size_t i;
+
+    if (transform)
+        d2d_point_transform(&p, transform, p.x, p.y);
+    ID2D1SimplifiedGeometrySink_BeginFigure(sink, p, D2D1_FIGURE_BEGIN_FILLED);
+    d2d_outline_line(sink, transform, figures[0].vertices[1]);
+
+    /* Follow the right edge down, then the left edge back up. Only
+     * changes in x introduce corners along either edge. */
+    for (i = 1; i < count; ++i)
+    {
+        if (figures[i - 1].vertices[2].x == figures[i].vertices[1].x)
+            continue;
+        d2d_outline_line(sink, transform, figures[i - 1].vertices[2]);
+        d2d_outline_line(sink, transform, figures[i].vertices[1]);
+    }
+    d2d_outline_line(sink, transform, figures[count - 1].vertices[2]);
+    d2d_outline_line(sink, transform, figures[count - 1].vertices[3]);
+    for (i = count - 1; i; --i)
+    {
+        if (figures[i].vertices[0].x == figures[i - 1].vertices[3].x)
+            continue;
+        d2d_outline_line(sink, transform, figures[i].vertices[0]);
+        d2d_outline_line(sink, transform, figures[i - 1].vertices[3]);
+    }
+    ID2D1SimplifiedGeometrySink_EndFigure(sink, D2D1_FIGURE_END_CLOSED);
+}
+
 static HRESULT STDMETHODCALLTYPE d2d_path_geometry_Outline(ID2D1PathGeometry1 *iface,
         const D2D1_MATRIX_3X2_F *transform, float tolerance, ID2D1SimplifiedGeometrySink *sink)
 {
     struct d2d_geometry *geometry = impl_from_ID2D1PathGeometry1(iface);
+    bool bands = geometry->u.path.figure_count > 1;
     size_t i, j;
 
     TRACE("iface %p, transform %p, tolerance %.8e, sink %p.\n", iface, transform, tolerance, sink);
@@ -4573,9 +4631,7 @@ static HRESULT STDMETHODCALLTYPE d2d_path_geometry_Outline(ID2D1PathGeometry1 *i
     if (!sink || !isfinite(tolerance) || tolerance <= 0.0f)
         return E_INVALIDARG;
 
-    /* The private compositor geometry path produces a normalized GDI region as
-     * closed, filled rectangles. Its contours already have no transverse
-     * intersections, so streaming them is an exact outline for this subset. */
+    /* Validate all figures before writing to the sink. */
     for (i = 0; i < geometry->u.path.figure_count; ++i)
     {
         const struct d2d_figure *figure = &geometry->u.path.figures[i];
@@ -4592,10 +4648,18 @@ static HRESULT STDMETHODCALLTYPE d2d_path_geometry_Outline(ID2D1PathGeometry1 *i
             if ((a->x == b->x) == (a->y == b->y))
                 return E_NOTIMPL;
         }
+        if (bands && !d2d_figure_continues_band(figure, i ? figure - 1 : NULL))
+            bands = false;
     }
 
     ID2D1SimplifiedGeometrySink_SetFillMode(sink, D2D1_FILL_MODE_WINDING);
     ID2D1SimplifiedGeometrySink_SetSegmentFlags(sink, D2D1_PATH_SEGMENT_NONE);
+    if (bands)
+    {
+        d2d_outline_bands(geometry->u.path.figures, geometry->u.path.figure_count, transform, sink);
+        return S_OK;
+    }
+
     for (i = 0; i < geometry->u.path.figure_count; ++i)
         d2d_figure_simplify(&geometry->u.path.figures[i],
                 D2D1_GEOMETRY_SIMPLIFICATION_OPTION_CUBICS_AND_LINES, transform, tolerance, sink);
