@@ -31,9 +31,12 @@ struct storage_file
     HSTRING path;
     HANDLE package_root;
     UINT32 relative_offset;
+    SRWLOCK lock;
+    BY_HANDLE_FILE_INFORMATION metadata;
 };
 
-static HRESULT open_file( HSTRING path, DWORD access, DWORD sharing, DWORD disposition, DWORD flags, HANDLE *out )
+static HRESULT open_file( HSTRING path, DWORD access, DWORD sharing, DWORD disposition, DWORD flags,
+                          HANDLE *out, BY_HANDLE_FILE_INFORMATION *metadata )
 {
     BY_HANDLE_FILE_INFORMATION info;
     HANDLE file;
@@ -56,6 +59,7 @@ static HRESULT open_file( HSTRING path, DWORD access, DWORD sharing, DWORD dispo
         hr = E_ACCESSDENIED;
     else
     {
+        if (metadata) *metadata = info;
         *out = file;
         return S_OK;
     }
@@ -291,12 +295,182 @@ static HRESULT WINAPI storage_file_item_DeleteAsync( IStorageItem *iface,
     return E_NOTIMPL;
 }
 
+struct basic_properties
+{
+    IBasicProperties IBasicProperties_iface;
+    LONG ref;
+    UINT64 size;
+    DateTime modified;
+    DateTime item_date;
+};
+
+static inline struct basic_properties *impl_from_IBasicProperties( IBasicProperties *iface )
+{
+    return CONTAINING_RECORD( iface, struct basic_properties, IBasicProperties_iface );
+}
+
+static HRESULT WINAPI properties_QueryInterface( IBasicProperties *iface, REFIID iid, void **out )
+{
+    if (!out) return E_POINTER;
+    *out = NULL;
+    if (!IsEqualIID( iid, &IID_IUnknown ) && !IsEqualIID( iid, &IID_IInspectable ) &&
+        !IsEqualIID( iid, &IID_IAgileObject ) && !IsEqualIID( iid, &IID_IBasicProperties )) return E_NOINTERFACE;
+
+    *out = iface;
+    IBasicProperties_AddRef( iface );
+    return S_OK;
+}
+
+static ULONG WINAPI properties_AddRef( IBasicProperties *iface )
+{
+    return InterlockedIncrement( &impl_from_IBasicProperties( iface )->ref );
+}
+
+static ULONG WINAPI properties_Release( IBasicProperties *iface )
+{
+    struct basic_properties *impl = impl_from_IBasicProperties( iface );
+    ULONG ref = InterlockedDecrement( &impl->ref );
+
+    if (!ref) free( impl );
+    return ref;
+}
+
+static HRESULT WINAPI properties_GetIids( IBasicProperties *iface, ULONG *count, IID **iids )
+{
+    if (!count || !iids) return E_POINTER;
+    *count = 0;
+    if (!(*iids = CoTaskMemAlloc( sizeof(**iids) ))) return E_OUTOFMEMORY;
+    **iids = IID_IBasicProperties;
+    *count = 1;
+    return S_OK;
+}
+
+static HRESULT WINAPI properties_GetRuntimeClassName( IBasicProperties *iface, HSTRING *out )
+{
+    if (!out) return E_POINTER;
+    return WindowsCreateString( RuntimeClass_Windows_Storage_FileProperties_BasicProperties,
+                                ARRAY_SIZE(RuntimeClass_Windows_Storage_FileProperties_BasicProperties) - 1, out );
+}
+
+static HRESULT WINAPI properties_GetTrustLevel( IBasicProperties *iface, TrustLevel *out )
+{
+    if (!out) return E_POINTER;
+    *out = BaseTrust;
+    return S_OK;
+}
+
+static HRESULT WINAPI properties_get_Size( IBasicProperties *iface, UINT64 *out )
+{
+    if (!out) return E_POINTER;
+    *out = impl_from_IBasicProperties( iface )->size;
+    return S_OK;
+}
+
+static HRESULT WINAPI properties_get_DateModified( IBasicProperties *iface, DateTime *out )
+{
+    if (!out) return E_POINTER;
+    *out = impl_from_IBasicProperties( iface )->modified;
+    return S_OK;
+}
+
+static HRESULT WINAPI properties_get_ItemDate( IBasicProperties *iface, DateTime *out )
+{
+    if (!out) return E_POINTER;
+    *out = impl_from_IBasicProperties( iface )->item_date;
+    return S_OK;
+}
+
+static const IBasicPropertiesVtbl properties_vtbl =
+{
+    properties_QueryInterface,
+    properties_AddRef,
+    properties_Release,
+    properties_GetIids,
+    properties_GetRuntimeClassName,
+    properties_GetTrustLevel,
+    properties_get_Size,
+    properties_get_DateModified,
+    properties_get_ItemDate,
+};
+
+static HRESULT open_package_file( HANDLE root, const WCHAR *relative, BY_HANDLE_FILE_INFORMATION *info )
+{
+    HANDLE handle;
+    HRESULT hr;
+
+    if (FAILED(hr = storage_file_open_package_path( root, relative, FILE_READ_ATTRIBUTES, &handle ))) return hr;
+    if (!GetFileInformationByHandle( handle, info )) hr = HRESULT_FROM_WIN32( GetLastError() );
+    CloseHandle( handle );
+    return hr;
+}
+
+static HRESULT read_metadata( struct storage_file *file, BY_HANDLE_FILE_INFORMATION *info )
+{
+    const DWORD share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    HANDLE handle;
+    HRESULT hr;
+
+    if (file->package_root)
+    {
+        const WCHAR *relative = WindowsGetStringRawBuffer( file->path, NULL ) + file->relative_offset;
+        return open_package_file( file->package_root, relative, info );
+    }
+    hr = open_file( file->path, FILE_READ_ATTRIBUTES, share, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, &handle, info );
+    if (SUCCEEDED(hr)) CloseHandle( handle );
+    return hr;
+}
+
+static DateTime filetime_to_datetime( FILETIME time )
+{
+    return (DateTime){((UINT64)time.dwHighDateTime << 32) | time.dwLowDateTime};
+}
+
+static HRESULT get_properties_callback( IUnknown *invoker, IUnknown *param, PROPVARIANT *result, BOOL called_async )
+{
+    struct storage_file *file = impl_from_IStorageFile( (IStorageFile *)invoker );
+    struct basic_properties *props;
+    BY_HANDLE_FILE_INFORMATION info;
+    HRESULT hr;
+
+    if (!called_async) return STATUS_PENDING;
+
+    /* Keep the last successful snapshot if the file has since disappeared.
+     * Access errors and directories replacing the file are still errors. */
+    AcquireSRWLockExclusive( &file->lock );
+    hr = read_metadata( file, &info );
+    if (SUCCEEDED(hr)) file->metadata = info;
+    else if (hr == HRESULT_FROM_WIN32( ERROR_FILE_NOT_FOUND ))
+    {
+        info = file->metadata;
+        hr = S_OK;
+    }
+    ReleaseSRWLockExclusive( &file->lock );
+    if (FAILED(hr)) return hr;
+
+    if (!(props = malloc( sizeof(*props) ))) return E_OUTOFMEMORY;
+    props->IBasicProperties_iface.lpVtbl = &properties_vtbl;
+    props->ref = 1;
+    props->size = ((UINT64)info.nFileSizeHigh << 32) | info.nFileSizeLow;
+    props->modified = filetime_to_datetime( info.ftLastWriteTime );
+    props->item_date = filetime_to_datetime( info.ftCreationTime );
+    if (!props->item_date.UniversalTime) props->item_date = props->modified;
+    result->vt = VT_UNKNOWN;
+    result->punkVal = (IUnknown *)&props->IBasicProperties_iface;
+    return S_OK;
+}
+
 static HRESULT WINAPI storage_file_item_GetBasicPropertiesAsync( IStorageItem *iface,
         IAsyncOperation_BasicProperties **out )
 {
-    FIXME( "iface %p, out %p stub!\n", iface, out );
-    if (out) *out = NULL;
-    return E_NOTIMPL;
+    struct storage_file *impl = impl_from_IStorageItem( iface );
+    HRESULT hr;
+
+    TRACE( "iface %p, out %p.\n", iface, out );
+    if (!out) return E_POINTER;
+    *out = NULL;
+    if (FAILED(hr = storage_check_thread_token())) return hr;
+    return async_operation_basic_properties_create( (IUnknown *)&impl->IStorageFile_iface, NULL,
+                                                    get_properties_callback, out );
 }
 
 static HRESULT WINAPI storage_file_item_get_Name( IStorageItem *iface, HSTRING *out )
@@ -394,7 +568,7 @@ static HRESULT open_sequential_callback( IUnknown *invoker, IUnknown *param, PRO
         hr = storage_file_open_package_path( impl->package_root, path, GENERIC_READ, &file );
     }
     else hr = open_file( impl->path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                         OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, &file );
+                         OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, &file, NULL );
     if (FAILED(hr)) return hr;
     if (FAILED(hr = file_input_stream_create( file, &stream )))
     {
@@ -432,7 +606,8 @@ static const IInputStreamReferenceVtbl storage_file_sequential_vtbl =
     storage_file_sequential_OpenSequentialReadAsync,
 };
 
-static HRESULT create_storage_file( HSTRING path, HANDLE root, UINT32 relative_offset, IStorageFile **out )
+static HRESULT create_storage_file( HSTRING path, HANDLE root, UINT32 relative_offset,
+                                    const BY_HANDLE_FILE_INFORMATION *metadata, IStorageFile **out )
 {
     struct storage_file *impl;
     HRESULT hr;
@@ -450,6 +625,7 @@ static HRESULT create_storage_file( HSTRING path, HANDLE root, UINT32 relative_o
     impl->IRandomAccessStreamReference_iface.lpVtbl = &storage_file_random_access_vtbl;
     impl->package_root = root;
     impl->relative_offset = relative_offset;
+    impl->metadata = *metadata;
     impl->ref = 1;
     *out = &impl->IStorageFile_iface;
     return S_OK;
@@ -457,6 +633,7 @@ static HRESULT create_storage_file( HSTRING path, HANDLE root, UINT32 relative_o
 
 HRESULT storage_file_create_with_disposition( HSTRING path, DWORD disposition, IStorageFile **out )
 {
+    BY_HANDLE_FILE_INFORMATION info;
     DWORD flags = disposition == OPEN_EXISTING ? FILE_FLAG_BACKUP_SEMANTICS : FILE_FLAG_OPEN_REPARSE_POINT;
     DWORD access = FILE_READ_ATTRIBUTES;
     HANDLE file;
@@ -465,9 +642,10 @@ HRESULT storage_file_create_with_disposition( HSTRING path, DWORD disposition, I
     /* Validate the handle before truncating a replacement. */
     if (disposition == CREATE_ALWAYS) access |= GENERIC_WRITE;
     if (FAILED(hr = open_file( path, access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                               disposition == CREATE_ALWAYS ? OPEN_ALWAYS : disposition, flags, &file ))) return hr;
-    if (disposition == CREATE_ALWAYS && !SetEndOfFile( file )) hr = HRESULT_FROM_WIN32( GetLastError() );
-    else hr = create_storage_file( path, NULL, 0, out );
+                               disposition == CREATE_ALWAYS ? OPEN_ALWAYS : disposition, flags, &file, &info ))) return hr;
+    if (disposition == CREATE_ALWAYS && (!SetEndOfFile( file ) || !GetFileInformationByHandle( file, &info )))
+        hr = HRESULT_FROM_WIN32( GetLastError() );
+    else hr = create_storage_file( path, NULL, 0, &info, out );
     CloseHandle( file );
     return hr;
 }
@@ -484,19 +662,18 @@ HRESULT storage_file_open_for_write( IStorageFile *file, HANDLE *out )
     if (file->lpVtbl != &storage_file_vtbl) return E_NOTIMPL;
     impl = impl_from_IStorageFile( file );
     if (impl->package_root) return E_ACCESSDENIED;
-    return open_file( impl->path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, out );
+    return open_file( impl->path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, out, NULL );
 }
 
 /* The StorageFile takes ownership of root only on success. */
 HRESULT storage_file_create_from_package( HANDLE root, HSTRING path, UINT32 relative_offset, IStorageFile **out )
 {
     const WCHAR *relative = WindowsGetStringRawBuffer( path, NULL ) + relative_offset;
-    HANDLE file;
+    BY_HANDLE_FILE_INFORMATION info;
     HRESULT hr;
 
-    if (FAILED(hr = storage_file_open_package_path( root, relative, FILE_READ_ATTRIBUTES, &file ))) return hr;
-    CloseHandle( file );
-    return create_storage_file( path, root, relative_offset, out );
+    if (FAILED(hr = open_package_file( root, relative, &info ))) return hr;
+    return create_storage_file( path, root, relative_offset, &info, out );
 }
 
 struct storage_file_factory

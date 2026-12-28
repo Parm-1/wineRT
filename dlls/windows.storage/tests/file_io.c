@@ -19,6 +19,7 @@
 #define WIDL_using_Windows_Foundation
 #define WIDL_using_Windows_Storage
 #define WIDL_using_Windows_Storage_Streams
+#define WIDL_using_Windows_Storage_FileProperties
 #include "windows.storage.h"
 #include "robuffer.h"
 
@@ -69,6 +70,63 @@ static IStorageFile *get_file( const WCHAR *path )
     ok( hr == S_OK && !!file, "GetResults returned %#lx, file %p.\n", hr, file );
     IAsyncOperation_StorageFile_Release( operation );
     return file;
+}
+
+static IBasicProperties *get_properties( IStorageFile *file )
+{
+    IAsyncOperation_BasicProperties *operation;
+    IBasicProperties *properties = NULL;
+    IStorageItem *item;
+    HRESULT hr;
+
+    hr = IStorageFile_QueryInterface( file, &IID_IStorageItem, (void **)&item );
+    ok( hr == S_OK, "QueryInterface returned %#lx.\n", hr );
+    if (FAILED(hr)) return NULL;
+    hr = IStorageItem_GetBasicPropertiesAsync( item, &operation );
+    ok( hr == S_OK, "GetBasicPropertiesAsync returned %#lx.\n", hr );
+    IStorageItem_Release( item );
+    if (FAILED(hr)) return NULL;
+    hr = await_operation( (IUnknown *)operation );
+    ok( hr == S_OK, "Reading properties failed, hr %#lx.\n", hr );
+    hr = IAsyncOperation_BasicProperties_GetResults( operation, &properties );
+    ok( hr == S_OK && !!properties, "GetResults returned %#lx, properties %p.\n", hr, properties );
+    IAsyncOperation_BasicProperties_Release( operation );
+    return properties;
+}
+
+static void test_properties( IStorageFile *file, const WCHAR *path )
+{
+    IBasicProperties *before, *after;
+    WIN32_FILE_ATTRIBUTE_DATA info;
+    UINT64 size = 0;
+    DateTime modified;
+    DWORD count;
+    HANDLE handle;
+    HRESULT hr;
+
+    if (!(before = get_properties( file ))) return;
+    handle = CreateFileW( path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL );
+    ok( handle != INVALID_HANDLE_VALUE, "Open failed, error %lu.\n", GetLastError() );
+    if (handle != INVALID_HANDLE_VALUE)
+    {
+        ok( WriteFile( handle, "abc", 3, &count, NULL ) && count == 3, "Write failed, error %lu.\n", GetLastError() );
+        CloseHandle( handle );
+    }
+    if ((after = get_properties( file )))
+    {
+        hr = IBasicProperties_get_Size( after, &size );
+        ok( hr == S_OK && size == 3, "Size %s, hr %#lx.\n", wine_dbgstr_longlong(size), hr );
+        if (GetFileAttributesExW( path, GetFileExInfoStandard, &info ))
+        {
+            UINT64 ticks = ((UINT64)info.ftLastWriteTime.dwHighDateTime << 32) | info.ftLastWriteTime.dwLowDateTime;
+            hr = IBasicProperties_get_DateModified( after, &modified );
+            ok( hr == S_OK && modified.UniversalTime == ticks, "Unexpected DateModified, hr %#lx.\n", hr );
+        }
+        IBasicProperties_Release( after );
+    }
+    hr = IBasicProperties_get_Size( before, &size );
+    ok( hr == S_OK && size == 0, "Snapshot size %s, hr %#lx.\n", wine_dbgstr_longlong(size), hr );
+    IBasicProperties_Release( before );
 }
 
 static void check_read_buffer( IFileIOStatics *statics, IStorageFile *file, const BYTE *expected, UINT32 size )
@@ -170,6 +228,7 @@ START_TEST(file_io)
         {
             if ((file = get_file( path )))
             {
+                test_properties( file, path );
                 test_file_io( statics, file, path );
                 IStorageFile_Release( file );
             }

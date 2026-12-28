@@ -1146,6 +1146,10 @@ HRESULT async_operation_buffer_create( IUnknown *invoker, async_operation_callba
     return async_operation_buffer_start( invoker, NULL, callback, environment, cancel_event, out );
 }
 
+DEFINE_OBJECT_ASYNC( async_operation_basic_properties, IAsyncOperation_BasicProperties,
+        IAsyncOperationCompletedHandler_BasicProperties, IBasicProperties,
+        L"Windows.Foundation.IAsyncOperation`1<Windows.Storage.FileProperties.BasicProperties>", )
+
 DEFINE_OBJECT_ASYNC( async_operation_storage_folder, IAsyncOperation_StorageFolder,
         IAsyncOperationCompletedHandler_StorageFolder, IStorageFolder,
         L"Windows.Foundation.IAsyncOperation`1<Windows.Storage.StorageFolder>", )

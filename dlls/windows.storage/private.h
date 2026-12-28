@@ -36,6 +36,7 @@
 #include "windows.foundation.h"
 #define WIDL_using_Windows_Storage
 #define WIDL_using_Windows_Storage_Streams
+#define WIDL_using_Windows_Storage_FileProperties
 #include "windows.storage.h"
 #include "windows.storage.streams.h"
 #include "robuffer.h"
@@ -47,6 +48,8 @@ HRESULT async_operation_buffer_uint32_create( IUnknown *invoker, IUnknown *param
 HRESULT async_operation_uint32_uint32_create( IUnknown *invoker, IUnknown *param, async_operation_callback callback,
         IAsyncOperationWithProgress_UINT32_UINT32 **out );
 
+HRESULT async_operation_basic_properties_create( IUnknown *invoker, IUnknown *param, async_operation_callback callback,
+        IAsyncOperation_BasicProperties **out );
 HRESULT async_operation_storage_folder_create( IUnknown *invoker, IUnknown *param, async_operation_callback callback,
         IAsyncOperation_StorageFolder **out );
 HRESULT async_operation_storage_file_create( IUnknown *invoker, IUnknown *param, async_operation_callback callback,
