@@ -15,6 +15,7 @@
  * License along with this library; if not, write to the Free Software
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
  */
+#define WINDOWS_FOUNDATION_UNIVERSALAPICONTRACT_VERSION 0xf0000
 #define COBJMACROS
 #include "initguid.h"
 #include <stdarg.h>
@@ -52,6 +53,80 @@ static void check_interface_( unsigned int line, void *obj, const IID *iid, BOOL
         IUnknown_Release( unk );
 }
 
+static LONG event_refs = 1;
+
+static HRESULT WINAPI event_QueryInterface(IEventHandler_IInspectable *iface, REFIID iid, void **out)
+{
+    *out = NULL;
+    if (!IsEqualGUID(iid, &IID_IUnknown) && !IsEqualGUID(iid, &IID_IEventHandler_IInspectable)
+            && !IsEqualGUID(iid, &IID_IAgileObject))
+        return E_NOINTERFACE;
+    *out = iface;
+    IEventHandler_IInspectable_AddRef(iface);
+    return S_OK;
+}
+
+static ULONG WINAPI event_AddRef(IEventHandler_IInspectable *iface)
+{
+    return InterlockedIncrement(&event_refs);
+}
+
+static ULONG WINAPI event_Release(IEventHandler_IInspectable *iface)
+{
+    return InterlockedDecrement(&event_refs);
+}
+
+static HRESULT WINAPI event_Invoke(IEventHandler_IInspectable *iface, IInspectable *sender, IInspectable *args)
+{
+    return S_OK;
+}
+
+static IEventHandler_IInspectableVtbl event_vtbl =
+{
+    event_QueryInterface,
+    event_AddRef,
+    event_Release,
+    event_Invoke,
+};
+
+static IEventHandler_IInspectable event_handler = {&event_vtbl};
+
+static void test_caption_events(IActivationFactory *factory)
+{
+    IClosedCaptionPropertiesStatics2 *captions;
+    EventRegistrationToken first = {0}, second = {0};
+    IUnknown *identity;
+    HRESULT hr;
+
+    hr = IActivationFactory_QueryInterface(factory, &IID_IClosedCaptionPropertiesStatics2, (void **)&captions);
+    if (hr == E_NOINTERFACE && strcmp(winetest_platform, "wine"))
+    {
+        win_skip("ClosedCaptionProperties version 2 is unavailable.\n");
+        return;
+    }
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    if (FAILED(hr)) return;
+    hr = IClosedCaptionPropertiesStatics2_QueryInterface(captions, &IID_IUnknown, (void **)&identity);
+    ok(hr == S_OK && identity == (IUnknown *)factory, "Got hr %#lx, identity %p.\n", hr, identity);
+    if (SUCCEEDED(hr)) IUnknown_Release(identity);
+
+    hr = IClosedCaptionPropertiesStatics2_add_PropertiesChanged(captions, &event_handler, &first);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    hr = IClosedCaptionPropertiesStatics2_add_PropertiesChanged(captions, &event_handler, &second);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    ok(first.value && second.value && first.value != second.value, "Expected distinct nonzero tokens.\n");
+    ok(event_refs == 3, "Got %ld references.\n", event_refs);
+    hr = IClosedCaptionPropertiesStatics2_remove_PropertiesChanged(captions, first);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    hr = IClosedCaptionPropertiesStatics2_remove_PropertiesChanged(captions, first);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    ok(event_refs == 2, "Got %ld references.\n", event_refs);
+    hr = IClosedCaptionPropertiesStatics2_remove_PropertiesChanged(captions, second);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    ok(event_refs == 1, "Got %ld references.\n", event_refs);
+    IClosedCaptionPropertiesStatics2_Release(captions);
+}
+
 static void test_CaptionStatics(void)
 {
     static const WCHAR *caption_properties_name = L"Windows.Media.ClosedCaptioning.ClosedCaptionProperties";
@@ -84,6 +159,7 @@ static void test_CaptionStatics(void)
     check_interface( factory, &IID_IInspectable, TRUE );
     check_interface( factory, &IID_IAgileObject, FALSE );
 
+    test_caption_events(factory);
     hr = IActivationFactory_QueryInterface( factory, &IID_IClosedCaptionPropertiesStatics, (void **)&caption_statics );
     ok( hr == S_OK, "got hr %#lx.\n", hr );
 
