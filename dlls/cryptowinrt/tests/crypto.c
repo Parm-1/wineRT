@@ -206,6 +206,68 @@ static IAsyncOperationCompletedHandler_booleanVtbl bool_async_handler_vtbl =
 
 static struct bool_async_handler default_bool_async_handler = {{&bool_async_handler_vtbl}};
 
+static void test_base64_decode( ICryptographicBufferStatics *statics )
+{
+    static const struct
+    {
+        const WCHAR *text;
+        const char *bytes;
+        UINT32 length;
+        BOOL valid;
+    }
+    cases[] =
+    {
+        {L"", NULL, 0, TRUE},
+        {L"AQ==", "\x01", 1, TRUE},
+        {L"+/8=", "\xfb\xff", 2, TRUE},
+        {L"AAH/", "\x00\x01\xff", 3, TRUE},
+        {L"AAH/\r\nAQ==", "\x00\x01\xff\x01", 4, TRUE},
+        {L"AA?/", NULL, 0, FALSE},
+        {L"AQ=", NULL, 0, FALSE},
+    };
+    IBufferByteAccess *access;
+    UINT32 i, length, capacity;
+    IBuffer *buffer;
+    HSTRING str;
+    BYTE *bytes;
+    HRESULT hr;
+
+    for (i = 0; i < ARRAY_SIZE(cases); ++i)
+    {
+        hr = WindowsCreateString( cases[i].text, wcslen( cases[i].text ), &str );
+        ok( hr == S_OK, "case %u: got hr %#lx.\n", i, hr );
+        buffer = (IBuffer *)0xdeadbeef;
+        hr = ICryptographicBufferStatics_DecodeFromBase64String( statics, str, &buffer );
+        WindowsDeleteString( str );
+        if (!cases[i].valid)
+        {
+            ok( FAILED(hr) && !buffer, "case %u: got hr %#lx, buffer %p.\n", i, hr, buffer );
+            if (SUCCEEDED(hr) && buffer) IBuffer_Release( buffer );
+            continue;
+        }
+
+        ok( hr == S_OK && buffer, "case %u: got hr %#lx, buffer %p.\n", i, hr, buffer );
+        if (FAILED(hr) || !buffer) continue;
+        hr = IBuffer_get_Length( buffer, &length );
+        ok( hr == S_OK && length == cases[i].length, "case %u: got hr %#lx, length %u.\n", i, hr, length );
+        hr = IBuffer_get_Capacity( buffer, &capacity );
+        ok( hr == S_OK && capacity >= cases[i].length, "case %u: got hr %#lx, capacity %u.\n", i, hr, capacity );
+        if (cases[i].length)
+        {
+            hr = IBuffer_QueryInterface( buffer, &IID_IBufferByteAccess, (void **)&access );
+            ok( hr == S_OK, "case %u: got hr %#lx.\n", i, hr );
+            if (SUCCEEDED(hr))
+            {
+                hr = IBufferByteAccess_Buffer( access, &bytes );
+                ok( hr == S_OK && bytes && length == cases[i].length && !memcmp( bytes, cases[i].bytes, length ),
+                    "case %u: wrong decoded bytes, hr %#lx.\n", i, hr );
+                IBufferByteAccess_Release( access );
+            }
+        }
+        IBuffer_Release( buffer );
+    }
+}
+
 static void test_CryptobufferStatics(void)
 {
     static const WCHAR *cryptobuffer_statics_name = L"Windows.Security.Cryptography.CryptographicBuffer";
@@ -288,6 +350,8 @@ static void test_CryptobufferStatics(void)
 
     IBufferFactory_Release( buffer_factory );
     IActivationFactory_Release( factory2 );
+
+    test_base64_decode( cryptobuffer_statics );
 
     ref = ICryptographicBufferStatics_Release( cryptobuffer_statics );
     ok( ref == 2, "got ref %ld.\n", ref );

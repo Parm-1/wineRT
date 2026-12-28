@@ -292,9 +292,29 @@ static HRESULT STDMETHODCALLTYPE cryptobuffer_statics_EncodeToHexString(
 static HRESULT STDMETHODCALLTYPE cryptobuffer_statics_DecodeFromBase64String(
         ICryptographicBufferStatics *iface, HSTRING value, IBuffer **buffer)
 {
-    FIXME("iface %p, value %p, buffer %p stub!\n", iface, value, buffer);
+    IBufferByteAccess *access;
+    DWORD size = 0;
+    UINT32 length;
+    IBuffer *out;
+    const WCHAR *string;
+    BYTE *data;
+    HRESULT hr;
 
-    return E_NOTIMPL;
+    TRACE("iface %p, value %p, buffer %p.\n", iface, value, buffer);
+
+    if (!buffer) return E_POINTER;
+    *buffer = NULL;
+    string = WindowsGetStringRawBuffer(value, &length);
+    if (length && !CryptStringToBinaryW(string, length, CRYPT_STRING_BASE64, NULL, &size, NULL, NULL))
+        return HRESULT_FROM_WIN32(GetLastError());
+
+    if (FAILED(hr = create_output_buffer(size, &out, &data, &access))) return hr;
+    if (size && !CryptStringToBinaryW(string, length, CRYPT_STRING_BASE64, data, &size, NULL, NULL))
+        hr = HRESULT_FROM_WIN32(GetLastError());
+    IBufferByteAccess_Release(access);
+    if (FAILED(hr)) IBuffer_Release(out);
+    else *buffer = out;
+    return hr;
 }
 
 static HRESULT STDMETHODCALLTYPE cryptobuffer_statics_EncodeToBase64String(
