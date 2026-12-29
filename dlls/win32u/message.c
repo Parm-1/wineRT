@@ -2615,6 +2615,8 @@ static BOOL process_mouse_message( MSG *msg, UINT hw_id, ULONG_PTR extra_info, H
     MOUSEHOOKSTRUCTEX hook;
     BOOL eat_msg;
     WPARAM wparam;
+    UINT pointer_wheel = 0;
+    WORD wheel_flags = 0;
 
     /* find the window to dispatch this mouse message to */
 
@@ -2698,20 +2700,26 @@ static BOOL process_mouse_message( MSG *msg, UINT hw_id, ULONG_PTR extra_info, H
             break;
         }
 
-        if (message)
+        /* A wheel event for a mouse-in-pointer window is itself a queued pointer
+         * message. Composition sinks receive a separate pointer notification. */
+        if (message == WM_POINTERWHEEL || message == WM_POINTERHWHEEL)
+        {
+            pointer_wheel = message;
+            wheel_flags = flags;
+        }
+        else if (message)
         {
             MSG pointer_msg =
             {
                 .message = message,
                 .lParam = MAKELONG( msg->pt.x, msg->pt.y ),
-                .wParam = MAKELONG( 1, message == WM_POINTERWHEEL || message == WM_POINTERHWHEEL ?
-                                   HIWORD( msg->wParam ) : flags ),
+                .wParam = MAKELONG( 1, flags ),
                 .hwnd = msg->hwnd,
                 .time = msg->time,
                 .pt = msg->pt,
             };
 
-            update_pointer_from_msg( PT_MOUSE, &pointer_msg, flags, transform );
+            update_pointer_from_msg( PT_MOUSE, &pointer_msg, flags, 0, transform );
             send_message( msg->hwnd, message, pointer_msg.wParam, pointer_msg.lParam );
         }
     }
@@ -2730,7 +2738,8 @@ static BOOL process_mouse_message( MSG *msg, UINT hw_id, ULONG_PTR extra_info, H
     message = msg->message;
     wparam = msg->wParam;
     /* Note: windows has no concept of a non-client wheel message */
-    if (message != WM_MOUSEWHEEL && message != WM_MOUSEHWHEEL)
+    if (pointer_wheel && !transform) message = pointer_wheel;
+    else if (message != WM_MOUSEWHEEL && message != WM_MOUSEHWHEEL)
     {
         if (hittest != HTCLIENT)
         {
@@ -2816,6 +2825,21 @@ static BOOL process_mouse_message( MSG *msg, UINT hw_id, ULONG_PTR extra_info, H
     }
 
     if (remove) accept_hardware_message( hw_id );
+
+    if (pointer_wheel)
+    {
+        MSG pointer_msg = *msg;
+
+        pointer_msg.message = pointer_wheel;
+        pointer_msg.wParam = MAKEWPARAM( 1, HIWORD(wparam) );
+        if (remove) update_pointer_from_msg( PT_MOUSE, &pointer_msg, wheel_flags, LOWORD(wparam), transform );
+        if (!transform)
+        {
+            *msg = pointer_msg;
+            return TRUE;
+        }
+        if (remove) send_message( msg->hwnd, pointer_wheel, pointer_msg.wParam, pointer_msg.lParam );
+    }
 
     if (!remove || info.hwndCapture)
     {
@@ -3634,6 +3658,7 @@ BOOL WINAPI NtUserGetMessage( MSG *msg, HWND hwnd, UINT first, UINT last )
         if ((first <= WM_KEYLAST) && (last >= WM_KEYFIRST)) mask |= QS_KEY;
         if ( ((first <= WM_MOUSELAST) && (last >= WM_MOUSEFIRST)) ||
              ((first <= WM_NCMOUSELAST) && (last >= WM_NCMOUSEFIRST)) ) mask |= QS_MOUSE;
+        if (first <= WM_POINTERHWHEEL && last >= WM_POINTERWHEEL) mask |= QS_MOUSEBUTTON;
         if ((first <= WM_TIMER) && (last >= WM_TIMER)) mask |= QS_TIMER;
         if ((first <= WM_SYSTIMER) && (last >= WM_SYSTIMER)) mask |= QS_TIMER;
         if ((first <= WM_PAINT) && (last >= WM_PAINT)) mask |= QS_PAINT;

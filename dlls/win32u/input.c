@@ -421,6 +421,7 @@ struct pointer
     struct list entry;
     POINTER_INPUT_TYPE type;
     POINTER_INFO info;
+    WORD mouse_keys;
     INPUT_TRANSFORM transform;
 };
 
@@ -3068,7 +3069,7 @@ static POINTER_BUTTON_CHANGE_TYPE compare_button( const POINTER_INFO *old, const
     return change;
 }
 
-void update_pointer_from_msg( POINTER_INPUT_TYPE type, const MSG *msg, WORD flags,
+void update_pointer_from_msg( POINTER_INPUT_TYPE type, const MSG *msg, WORD flags, WORD mouse_keys,
                               const struct dcomp_input_transform *transform )
 {
     POINTER_INFO info = pointer_info_from_msg( msg, flags );
@@ -3098,6 +3099,20 @@ void update_pointer_from_msg( POINTER_INPUT_TYPE type, const MSG *msg, WORD flag
     pointer->info = info;
     pointer->info.pointerType = pointer->type;
     pointer->info.ButtonChangeType = buttons;
+    pointer->mouse_keys = mouse_keys;
+}
+
+LRESULT handle_pointer_wheel( HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam )
+{
+    struct pointer *pointer = find_pointer( GET_POINTERID_WPARAM(wparam) );
+    BOOL horizontal = message == WM_POINTERHWHEEL;
+
+    if (!pointer || pointer->type != PT_MOUSE || pointer->info.hwndTarget != hwnd) return 0;
+    if (pointer->info.pointerFlags & POINTER_FLAG_HASTRANSFORM) return 0;
+    if (!(pointer->info.pointerFlags & (horizontal ? POINTER_FLAG_HWHEEL : POINTER_FLAG_WHEEL))) return 0;
+
+    return send_message( hwnd, horizontal ? WM_MOUSEHWHEEL : WM_MOUSEWHEEL,
+                         MAKEWPARAM( pointer->mouse_keys, HIWORD(wparam) ), lparam );
 }
 
 static POINTER_INPUT_TYPE pointer_type_from_hw( const struct hw_msg_source *source )
@@ -3119,7 +3134,7 @@ static POINTER_INPUT_TYPE pointer_type_from_hw( const struct hw_msg_source *sour
  */
 BOOL process_pointer_message( MSG *msg, UINT hw_id, const struct hardware_msg_data *msg_data )
 {
-    update_pointer_from_msg( pointer_type_from_hw( &msg_data->source ), msg, HIWORD( msg->wParam ), NULL );
+    update_pointer_from_msg( pointer_type_from_hw( &msg_data->source ), msg, HIWORD( msg->wParam ), 0, NULL );
     msg->pt = point_phys_to_win_dpi( msg->hwnd, msg->pt );
     return TRUE;
 }

@@ -779,11 +779,13 @@ static inline int filter_contains_hw_range( unsigned int first, unsigned int las
      *   WM_NCMOUSEFIRST .. WM_NCMOUSELAST
      *   WM_INPUT_DEVICE_CHANGE .. WM_KEYLAST
      *   WM_MOUSEFIRST .. WM_MOUSELAST
+     *   WM_POINTERWHEEL .. WM_POINTERHWHEEL
      */
     if (last < WM_NCMOUSEFIRST) return 0;
     if (first > WM_NCMOUSELAST && last < WM_INPUT_DEVICE_CHANGE) return 0;
     if (first > WM_KEYLAST && last < WM_MOUSEFIRST) return 0;
-    if (first > WM_MOUSELAST) return 0;
+    if (first > WM_MOUSELAST && last < WM_POINTERWHEEL) return 0;
+    if (first > WM_POINTERHWHEEL) return 0;
     return 1;
 }
 
@@ -2681,7 +2683,9 @@ static int check_hw_message_filter( user_handle_t win, unsigned int msg_code,
     case QS_MOUSEBUTTON:
         /* we need to check all possible values that the message can have in the end */
         if (check_msg_filter( msg_code, first, last )) return 1;
-        if (msg_code == WM_MOUSEWHEEL) return 0;  /* no other possible value for this one */
+        /* Mouse-in-pointer promotion is decided after hit testing in the client. */
+        if (msg_code == WM_MOUSEWHEEL) return check_msg_filter( WM_POINTERWHEEL, first, last );
+        if (msg_code == WM_MOUSEHWHEEL) return check_msg_filter( WM_POINTERHWHEEL, first, last );
 
         /* all other messages can become non-client messages */
         if (check_msg_filter( msg_code + (WM_NCMOUSEFIRST - WM_MOUSEFIRST), first, last )) return 1;

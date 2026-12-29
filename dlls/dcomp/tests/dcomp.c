@@ -906,11 +906,18 @@ static BOOL (WINAPI *get_pointer_info)(UINT32, POINTER_INFO *);
 static BOOL (WINAPI *get_pointer_transform)(UINT32, UINT32, INPUT_TRANSFORM *);
 static HWND sink_window;
 static unsigned int sink_edges, ordinary_edges, pointer_edges, activation_requests;
+static unsigned int pointer_wheels, mouse_wheels;
 static POINT origin;
 
 static LRESULT CALLBACK input_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     if (hwnd == sink_window && msg == WM_MOUSEACTIVATE) activation_requests++;
+    if (hwnd == sink_window && msg == WM_POINTERWHEEL)
+    {
+        ok(!mouse_wheels, "Got pointer wheel after mouse wheel.\n");
+        pointer_wheels++;
+    }
+    if (hwnd == sink_window && msg == WM_MOUSEWHEEL) mouse_wheels++;
     if (msg == WM_POINTERDOWN || msg == WM_POINTERUP)
     {
         UINT32 id = GET_POINTERID_WPARAM(wp);
@@ -988,6 +995,42 @@ static void click_target(HWND hwnd, HWND hit, BOOL redirected)
     ok(sink_edges == (redirected ? 3 : 0) && ordinary_edges == (redirected ? 0 : 3)
             && pointer_edges == ordinary_edges, "Redirected %d, sink %#x, mouse %#x, pointer %#x.\n",
             redirected, sink_edges, ordinary_edges, pointer_edges);
+}
+
+static void test_sink_wheel(HWND hwnd)
+{
+    POINT point = {40, 32};
+    INPUT input = {0};
+    DWORD start;
+    BOOL ret;
+    MSG msg;
+
+    ClientToScreen(hwnd, &point);
+    if (WindowFromPoint(point) != hwnd)
+    {
+        skip("Test window is obscured.\n");
+        return;
+    }
+    SetCursorPos(point.x, point.y);
+    while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) DispatchMessageA(&msg);
+
+    input.type = INPUT_MOUSE;
+    input.mi.dwFlags = MOUSEEVENTF_WHEEL;
+    input.mi.mouseData = -WHEEL_DELTA;
+    pointer_wheels = mouse_wheels = 0;
+    ok(SendInput(1, &input, sizeof(input)) == 1, "SendInput failed, error %lu.\n", GetLastError());
+    start = GetTickCount();
+    do
+    {
+        ret = PeekMessageA(&msg, NULL, WM_MOUSEWHEEL, WM_MOUSEWHEEL, PM_NOREMOVE);
+        if (ret) break;
+        MsgWaitForMultipleObjects(0, NULL, FALSE, 20, QS_ALLINPUT);
+    } while (GetTickCount() - start < 2000);
+    ok(ret, "Missing wheel message.\n");
+    ok(!pointer_wheels && !mouse_wheels, "Unexpected wheel delivery while peeking.\n");
+    while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) DispatchMessageA(&msg);
+    ok(pointer_wheels == 1 && mouse_wheels == 1, "Got %u pointer and %u mouse wheel messages.\n",
+            pointer_wheels, mouse_wheels);
 }
 
 /* Exercise the private x64 composition sink ABI with a message-only recipient.
@@ -1080,6 +1123,7 @@ static void test_input_transform(IDCompositionDevice *device)
     SetFocus(parent);
     ClientToScreen(child, &origin);
     click_target(child, child, TRUE);
+    test_sink_wheel(child);
     ok(!activation_requests, "Got %u activation requests for the sink.\n", activation_requests);
     ok(GetForegroundWindow() == parent, "Foreground window changed to %p.\n", GetForegroundWindow());
     ok(GetFocus() == parent, "Focus changed to %p.\n", GetFocus());
@@ -1093,6 +1137,7 @@ static void test_input_transform(IDCompositionDevice *device)
     click_target(child, child, FALSE);
     ok(ReleaseCapture(), "ReleaseCapture failed, error %lu.\n", GetLastError());
     click_target(child, child, TRUE);
+    test_sink_wheel(child);
 
     /* Keep the hit window and pointer position fixed while moving the visual
      * away from the pointer and back across it. */

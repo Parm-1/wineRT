@@ -2587,6 +2587,10 @@ LRESULT default_window_proc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam, 
         if (LOWORD(wparam) != WA_INACTIVE && !is_iconic( hwnd )) NtUserSetFocus( hwnd );
         break;
 
+    case WM_POINTERWHEEL:
+    case WM_POINTERHWHEEL:
+        return handle_pointer_wheel( hwnd, msg, wparam, lparam );
+
     case WM_MOUSEWHEEL:
     case WM_MOUSEHWHEEL:
         if (get_window_long( hwnd, GWL_STYLE ) & WS_CHILD)

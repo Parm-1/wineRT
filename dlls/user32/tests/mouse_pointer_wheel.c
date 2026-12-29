@@ -32,6 +32,10 @@ static WPARAM received_wparam;
 static POINTER_INFO received_info;
 static BOOL received_info_valid;
 static DWORD received_error;
+static BOOL default_wheel;
+static UINT mouse_count;
+static WPARAM mouse_wparam;
+static LPARAM mouse_lparam;
 
 static LRESULT CALLBACK window_proc( HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam )
 {
@@ -42,6 +46,14 @@ static LRESULT CALLBACK window_proc( HWND hwnd, UINT message, WPARAM wparam, LPA
         memset( &received_info, 0xcc, sizeof(received_info) );
         received_info_valid = pGetPointerInfo( GET_POINTERID_WPARAM(wparam), &received_info );
         received_error = GetLastError();
+        if (!default_wheel) return 0;
+    }
+    if ((expected_message == WM_POINTERWHEEL && message == WM_MOUSEWHEEL)
+            || (expected_message == WM_POINTERHWHEEL && message == WM_MOUSEHWHEEL))
+    {
+        mouse_count++;
+        mouse_wparam = wparam;
+        mouse_lparam = lparam;
         return 0;
     }
     return DefWindowProcW( hwnd, message, wparam, lparam );
@@ -141,6 +153,84 @@ static void test_pointer_wheel( HWND hwnd )
     while (PeekMessageW( &msg, NULL, 0, 0, PM_REMOVE )) DispatchMessageW( &msg );
 }
 
+static void test_wheel_queue( HWND hwnd )
+{
+    static const struct
+    {
+        DWORD flags;
+        UINT message;
+        int delta;
+        BOOL use_default;
+    } tests[] =
+    {
+        { MOUSEEVENTF_WHEEL, WM_POINTERWHEEL, -4 * WHEEL_DELTA, FALSE },
+        { MOUSEEVENTF_WHEEL, WM_POINTERWHEEL, 4 * WHEEL_DELTA, TRUE },
+        { MOUSEEVENTF_HWHEEL, WM_POINTERHWHEEL, 4 * WHEEL_DELTA, FALSE },
+        { MOUSEEVENTF_HWHEEL, WM_POINTERHWHEEL, -4 * WHEEL_DELTA, TRUE },
+    };
+    INPUT input = {0};
+    unsigned int i, j;
+    DWORD start;
+    HWND other;
+    BOOL ret;
+    MSG msg;
+
+    other = CreateWindowW( L"static", NULL, WS_POPUP, 0, 0, 10, 10, NULL, NULL, NULL, NULL );
+    ok( !!other, "CreateWindow failed, error %lu.\n", GetLastError() );
+    if (!other) return;
+
+    input.type = INPUT_MOUSE;
+    for (i = 0; i < ARRAY_SIZE(tests); ++i)
+    {
+        winetest_push_context( "case %u", i );
+        while (PeekMessageW( &msg, NULL, 0, 0, PM_REMOVE )) DispatchMessageW( &msg );
+        expected_message = tests[i].message;
+        default_wheel = tests[i].use_default;
+        received = mouse_count = 0;
+        input.mi.dwFlags = tests[i].flags;
+        input.mi.mouseData = tests[i].delta;
+        ret = SendInput( 1, &input, sizeof(input) );
+        ok( ret, "SendInput failed, error %lu.\n", GetLastError() );
+
+        /* Inspecting a queued wheel message must not call the window procedure. */
+        start = GetTickCount();
+        do
+        {
+            ret = PeekMessageW( &msg, hwnd, expected_message, expected_message, PM_NOREMOVE );
+            if (ret) break;
+            MsgWaitForMultipleObjects( 0, NULL, FALSE, 20, QS_ALLINPUT );
+        } while (GetTickCount() - start < 500);
+        ok( ret, "No queued pointer message.\n" );
+        for (j = 0; j < 2; ++j)
+        {
+            ret = PeekMessageW( &msg, other, 0, 0, PM_NOREMOVE );
+            ok( !ret, "Got message %#x for unrelated window.\n", msg.message );
+            ret = PeekMessageW( &msg, hwnd, expected_message, expected_message, PM_NOREMOVE );
+            ok( ret, "Pointer message no longer available.\n" );
+        }
+        ok( !received && !mouse_count, "Unexpected callbacks %u, %u.\n", received, mouse_count );
+        ret = PeekMessageW( &msg, hwnd, expected_message, expected_message, PM_REMOVE );
+        ok( ret, "Failed to remove pointer message.\n" );
+        if (ret)
+        {
+            ok( msg.message == expected_message, "Got message %#x.\n", msg.message );
+            ok( !received, "Got %u pointer callbacks before dispatch.\n", received );
+            DispatchMessageW( &msg );
+        }
+        while (PeekMessageW( &msg, NULL, 0, 0, PM_REMOVE )) DispatchMessageW( &msg );
+        ok( received == 1, "Got %u pointer messages.\n", received );
+        ok( mouse_count == tests[i].use_default, "Got %u mouse messages.\n", mouse_count );
+        if (mouse_count)
+        {
+            ok( (short)HIWORD(mouse_wparam) == tests[i].delta, "Got delta %d.\n", (short)HIWORD(mouse_wparam) );
+            ok( mouse_lparam == MAKELPARAM(240, 240), "Got coordinates %#Ix.\n", mouse_lparam );
+        }
+        expected_message = 0;
+        winetest_pop_context();
+    }
+    DestroyWindow( other );
+}
+
 START_TEST(mouse_pointer_wheel)
 {
     static const WCHAR class_name[] = L"pointer_wheel_test";
@@ -181,7 +271,11 @@ START_TEST(mouse_pointer_wheel)
         ok( ret, "SetCursorPos failed, error %lu.\n", GetLastError() );
         while (PeekMessageW( &msg, NULL, 0, 0, PM_REMOVE )) DispatchMessageW( &msg );
         if (GetForegroundWindow() != hwnd) win_skip( "Cannot make the test window foreground.\n" );
-        else test_pointer_wheel( hwnd );
+        else
+        {
+            test_pointer_wheel( hwnd );
+            test_wheel_queue( hwnd );
+        }
         DestroyWindow( hwnd );
     }
     expected_message = 0;
