@@ -1,0 +1,23 @@
+HKLM
+{
+    NoRemove Software
+    {
+        NoRemove Microsoft
+        {
+            NoRemove WindowsRuntime
+            {
+                NoRemove ActivatableClassId
+                {
+                    ForceRemove Windows.UI.Internal.Input.ActivationConfigurationInputObject
+                    {
+                        val DllPath = s '%MODULE%'
+                    }
+                    ForceRemove Windows.UI.Internal.Input.InputSite
+                    {
+                        val DllPath = s '%MODULE%'
+                    }
+                }
+            }
+        }
+    }
+}

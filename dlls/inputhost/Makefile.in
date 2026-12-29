@@ -1,0 +1,6 @@
+MODULE  = inputhost.dll
+IMPORTS = combase
+
+SOURCES = \
+	inputhost.rc \
+	main.c
