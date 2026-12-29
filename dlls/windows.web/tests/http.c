@@ -731,29 +731,39 @@ static void test_stream_cancel( IHttpContent *body, SOCKET client )
     IHttpContent_Release( content );
 }
 
+static IBuffer *create_buffer( UINT32 capacity )
+{
+    IBufferFactory *factory;
+    IBuffer *buffer = NULL;
+    HSTRING name;
+    HRESULT hr;
+
+    hr = WindowsCreateString( RuntimeClass_Windows_Storage_Streams_Buffer,
+                              ARRAY_SIZE(RuntimeClass_Windows_Storage_Streams_Buffer) - 1, &name );
+    ok( hr == S_OK, "WindowsCreateString returned %#lx.\n", hr );
+    if (FAILED(hr)) return NULL;
+    hr = RoGetActivationFactory( name, &IID_IBufferFactory, (void **)&factory );
+    WindowsDeleteString( name );
+    ok( hr == S_OK, "Buffer factory returned %#lx.\n", hr );
+    if (FAILED(hr)) return NULL;
+    hr = IBufferFactory_Create( factory, capacity, &buffer );
+    IBufferFactory_Release( factory );
+    ok( hr == S_OK && buffer, "Creating buffer returned %#lx, %p.\n", hr, buffer );
+    return buffer;
+}
+
 /* Put a non-uniform sequence across several read boundaries. */
 static void write_pattern( IRandomAccessStream *memory, UINT32 count )
 {
     IAsyncOperationWithProgress_UINT32_UINT32 *op;
     IBufferByteAccess *access;
-    IBufferFactory *factory;
     IOutputStream *output;
     UINT32 i, written;
     IBuffer *buffer;
-    HSTRING name;
     BYTE *bytes;
     HRESULT hr;
 
-    WindowsCreateString( RuntimeClass_Windows_Storage_Streams_Buffer,
-                         ARRAY_SIZE(RuntimeClass_Windows_Storage_Streams_Buffer) - 1, &name );
-    hr = RoGetActivationFactory( name, &IID_IBufferFactory, (void **)&factory );
-    WindowsDeleteString( name );
-    ok( hr == S_OK, "Buffer factory returned %#lx.\n", hr );
-    if (FAILED(hr)) return;
-    hr = IBufferFactory_Create( factory, count, &buffer );
-    IBufferFactory_Release( factory );
-    ok( hr == S_OK, "Creating buffer returned %#lx.\n", hr );
-    if (FAILED(hr)) return;
+    if (!(buffer = create_buffer( count ))) return;
     hr = IBuffer_QueryInterface( buffer, &IID_IBufferByteAccess, (void **)&access );
     ok( hr == S_OK, "IBufferByteAccess returned %#lx.\n", hr );
     if (FAILED(hr)) goto done;
@@ -783,13 +793,16 @@ done:
     IBuffer_Release( buffer );
 }
 
-static void check_pattern( IBuffer *buffer, UINT32 length )
+static void check_pattern( IBuffer *buffer, UINT32 expected )
 {
     IBufferByteAccess *access;
-    UINT32 i;
+    UINT32 i, length = 0;
     BYTE *bytes;
     HRESULT hr;
 
+    hr = IBuffer_get_Length( buffer, &length );
+    ok( hr == S_OK && length == expected, "Read %u bytes, expected %u, hr %#lx.\n", length, expected, hr );
+    if (FAILED(hr) || length != expected) return;
     hr = IBuffer_QueryInterface( buffer, &IID_IBufferByteAccess, (void **)&access );
     ok( hr == S_OK, "IBufferByteAccess returned %#lx.\n", hr );
     if (FAILED(hr)) return;
@@ -804,6 +817,33 @@ static void check_pattern( IBuffer *buffer, UINT32 length )
     IBufferByteAccess_Release( access );
 }
 
+/* Request one byte past the end to check both the contents and the short final read. */
+static void check_stream_pattern( IInputStream *stream, UINT32 expected )
+{
+    IAsyncOperationWithProgress_IBuffer_UINT32 *read;
+    IBuffer *buffer, *result = NULL;
+    HRESULT hr;
+
+    if (!(buffer = create_buffer( expected + 1 ))) return;
+    hr = IInputStream_ReadAsync( stream, buffer, expected + 1, InputStreamOptions_None, &read );
+    ok( hr == S_OK, "ReadAsync returned %#lx.\n", hr );
+    if (SUCCEEDED(hr))
+    {
+        if (check_status( read, Completed ))
+        {
+            hr = read->lpVtbl->GetResults( read, &result );
+            ok( hr == S_OK && result, "GetResults returned %#lx, %p.\n", hr, result );
+            if (result)
+            {
+                check_pattern( result, expected );
+                IBuffer_Release( result );
+            }
+        }
+        read->lpVtbl->Release( read );
+    }
+    IBuffer_Release( buffer );
+}
+
 static void test_stream_content(void)
 {
     IAsyncOperationWithProgress_IBuffer_UINT64 *read;
@@ -814,7 +854,6 @@ static void test_stream_content(void)
     IHttpContent *content = (void *)0xdeadbeef;
     IClosable *closable;
     IBuffer *buffer;
-    UINT32 length;
     boolean known;
     UINT64 size;
     HRESULT hr;
@@ -855,13 +894,12 @@ static void test_stream_content(void)
         if (FAILED(hr)) break;
         if (check_status( read, Completed ))
         {
+            buffer = NULL;
             hr = read->lpVtbl->GetResults( read, &buffer );
-            ok( hr == S_OK, "GetResults returned %#lx.\n", hr );
-            if (SUCCEEDED(hr))
+            ok( hr == S_OK && buffer, "GetResults returned %#lx, %p.\n", hr, buffer );
+            if (hr == S_OK && buffer)
             {
-                hr = IBuffer_get_Length( buffer, &length );
-                ok( hr == S_OK && length == 65537, "Got buffer length %u, hr %#lx.\n", length, hr );
-                if (hr == S_OK && length == 65537) check_pattern( buffer, length );
+                check_pattern( buffer, 65537 );
                 IBuffer_Release( buffer );
             }
         }
@@ -873,7 +911,13 @@ static void test_stream_content(void)
     ok( hr == S_OK && known && size == 65537, "Length returned %#lx, %u, %I64u.\n", hr, known, size );
     other = read_input( content );
     ok( other && other != input, "Expected a view of the buffered content.\n" );
-    if (other) IInputStream_Release( other );
+    if (other)
+    {
+        winetest_push_context( "buffered input" );
+        check_stream_pattern( other, 65537 );
+        winetest_pop_context();
+        IInputStream_Release( other );
+    }
 
     hr = activate( RuntimeClass_Windows_Storage_Streams_InMemoryRandomAccessStream,
                    &IID_IRandomAccessStream, (void **)&dest );
@@ -898,6 +942,17 @@ static void test_stream_content(void)
             IOutputStream_Release( output );
             hr = IRandomAccessStream_get_Size( dest, &size );
             ok( hr == S_OK && size == 65537, "Destination size %I64u, hr %#lx.\n", size, hr );
+            hr = IRandomAccessStream_Seek( dest, 0 );
+            ok( hr == S_OK, "Seek returned %#lx.\n", hr );
+            hr = IRandomAccessStream_QueryInterface( dest, &IID_IInputStream, (void **)&other );
+            ok( hr == S_OK, "IInputStream returned %#lx.\n", hr );
+            if (SUCCEEDED(hr))
+            {
+                winetest_push_context( "output stream" );
+                check_stream_pattern( other, 65537 );
+                winetest_pop_context();
+                IInputStream_Release( other );
+            }
         }
         IRandomAccessStream_Release( dest );
     }
@@ -920,25 +975,11 @@ done:
 
 static void test_input_stream( IHttpContent *content, SOCKET client )
 {
-    static const WCHAR name[] = L"Windows.Storage.Streams.Buffer";
-    IBufferFactory *factory;
     IInputStream *stream = read_input( content );
     IBuffer *buffer;
-    HSTRING str;
-    HRESULT hr;
 
     if (!stream) return;
-    hr = WindowsCreateString( name, ARRAY_SIZE(name) - 1, &str );
-    ok( hr == S_OK, "WindowsCreateString returned %#lx.\n", hr );
-    if (FAILED(hr)) goto done;
-    hr = RoGetActivationFactory( str, &IID_IBufferFactory, (void **)&factory );
-    WindowsDeleteString( str );
-    ok( hr == S_OK, "Buffer factory returned %#lx.\n", hr );
-    if (FAILED(hr)) goto done;
-    hr = IBufferFactory_Create( factory, 4, &buffer );
-    IBufferFactory_Release( factory );
-    ok( hr == S_OK, "Creating buffer returned %#lx.\n", hr );
-    if (FAILED(hr)) goto done;
+    if (!(buffer = create_buffer( 4 ))) goto done;
 
     /* A partial read must not wait for the remaining three bytes. */
     check_read( stream, buffer, client, "a", InputStreamOptions_Partial );
