@@ -605,7 +605,7 @@ struct dwritefactory
 
     struct
     {
-        FILETIME timestamp;
+        FILETIME machine_time, user_time;
         struct dwrite_fontset_entry **entries;
         unsigned int count;
     } system_set;
@@ -649,6 +649,7 @@ static void factory_cleanup_fontset(struct dwritefactory *factory)
 
     for (i = 0; i < factory->system_set.count; ++i)
         release_fontset_entry(factory->system_set.entries[i]);
+    free(factory->system_set.entries);
     memset(&factory->system_set, 0, sizeof(factory->system_set));
 }
 
@@ -1548,117 +1549,104 @@ static HRESULT WINAPI dwritefactory3_CreateFontFaceReference(IDWriteFactory7 *if
     return hr;
 }
 
-static HKEY open_fonts_key(void)
+struct font_paths
 {
-    HKEY hkey = NULL;
+    WCHAR **paths;
+    size_t count, capacity;
+};
 
-    RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\Windows NT\\CurrentVersion\\Fonts",
-            0, GENERIC_READ | KEY_QUERY_VALUE, &hkey);
+struct font_key
+{
+    HKEY key;
+    FILETIME mtime;
+    DWORD max_name, max_data;
+};
 
-    return hkey;
+static void open_fonts_key(HKEY root, struct font_key *fonts)
+{
+    HKEY key;
+
+    memset(fonts, 0, sizeof(*fonts));
+    if (RegOpenKeyExW(root, L"Software\\Microsoft\\Windows NT\\CurrentVersion\\Fonts", 0, KEY_QUERY_VALUE, &key))
+        return;
+
+    if (RegQueryInfoKeyW(key, NULL, NULL, NULL, NULL, NULL, NULL, NULL, &fonts->max_name,
+            &fonts->max_data, NULL, &fonts->mtime))
+    {
+        RegCloseKey(key);
+        return;
+    }
+    fonts->key = key;
 }
 
-static HRESULT create_system_path_list(WCHAR ***ret, unsigned int *ret_count)
+static HRESULT append_font_paths(struct font_paths *list, const struct font_key *fonts, bool user)
 {
-    unsigned int index = 0, value_size, max_name_count;
-    WCHAR **paths = NULL, *name, *value = NULL;
-    DWORD name_count, type, data_size;
-    size_t capacity = 0, count = 0;
-    HKEY hkey;
-    LONG r;
+    WCHAR *name, *value, *path, dir[MAX_PATH];
+    DWORD name_len, size, type, index;
+    HRESULT hr = S_OK;
+    LONG ret;
 
-    if (!(hkey = open_fonts_key()))
-        return E_UNEXPECTED;
+    if (!fonts->key) return S_OK;
 
-    value_size = MAX_PATH * sizeof(*value);
-    value = malloc(value_size);
-
-    max_name_count = MAX_PATH;
-    name = malloc(max_name_count * sizeof(*name));
-
-    for (;;)
+    name = malloc(((size_t)fonts->max_name + 1) * sizeof(*name));
+    value = malloc((size_t)fonts->max_data + sizeof(*value));
+    if (!name || !value)
     {
-        if (!value)
-        {
-            value_size = MAX_PATH * sizeof(*value);
-            value = malloc(value_size);
-        }
-
-        do
-        {
-            name_count = max_name_count;
-            data_size = value_size - sizeof(*value);
-
-            r = RegEnumValueW(hkey, index, name, &name_count, NULL, &type, (BYTE *)value, &data_size);
-            if (r == ERROR_MORE_DATA)
-            {
-                if (name_count >= max_name_count)
-                {
-                    max_name_count *= 2;
-                    free(name);
-                    name = malloc(max_name_count * sizeof(*name));
-                }
-
-                if (data_size > value_size - sizeof(*value))
-                {
-                    free(value);
-                    value_size = max(data_size + sizeof(*value), value_size * 2);
-                    value = malloc(value_size);
-                }
-            }
-        } while (r == ERROR_MORE_DATA);
-
-        if (r != ERROR_SUCCESS)
-            break;
-
-        value[data_size / sizeof(*value)] = 0;
-        if (type == REG_SZ && *name != '@')
-        {
-            if (dwrite_array_reserve((void **)&paths, &capacity, count + 1, sizeof(*paths)))
-            {
-                if (!wcschr(value, '\\'))
-                {
-                    WCHAR *ptrW;
-
-                    ptrW = malloc((MAX_PATH + wcslen(value)) * sizeof(WCHAR));
-                    GetWindowsDirectoryW(ptrW, MAX_PATH);
-                    wcscat(ptrW, L"\\fonts\\");
-                    wcscat(ptrW, value);
-
-                    free(value);
-                    value = ptrW;
-                }
-
-                paths[count++] = value;
-                value = NULL;
-            }
-        }
-        index++;
+        hr = E_OUTOFMEMORY;
+        goto done;
     }
 
+    for (index = 0; ; ++index)
+    {
+        name_len = fonts->max_name + 1;
+        size = fonts->max_data;
+        ret = RegEnumValueW(fonts->key, index, name, &name_len, NULL, &type, (BYTE *)value, &size);
+        if (ret == ERROR_NO_MORE_ITEMS) break;
+        if (ret)
+        {
+            hr = HRESULT_FROM_WIN32(ret);
+            break;
+        }
+        if (type != REG_SZ || !size || size % sizeof(*value) || name[0] == '@') continue;
+        value[size / sizeof(*value)] = 0;
+        if (!*value) continue;
+
+        /* Only machine registrations can refer to files by name in the Windows Fonts directory. */
+        if (user && RtlDetermineDosPathNameType_U(value) != RtlPathTypeDriveAbsolute) continue;
+
+        if (!dwrite_array_reserve((void **)&list->paths, &list->capacity, list->count + 1, sizeof(*list->paths)))
+        {
+            hr = E_OUTOFMEMORY;
+            break;
+        }
+
+        if (!user && !wcschr(value, '\\'))
+        {
+            UINT len = GetWindowsDirectoryW(dir, ARRAY_SIZE(dir));
+
+            if (!len || len >= ARRAY_SIZE(dir)) continue;
+            if ((path = malloc((len + wcslen(value) + ARRAY_SIZE(L"\\fonts\\")) * sizeof(*path))))
+            {
+                wcscpy(path, dir);
+                wcscat(path, L"\\fonts\\");
+                wcscat(path, value);
+            }
+        }
+        else
+            path = wcsdup(value);
+
+        if (!path)
+        {
+            hr = E_OUTOFMEMORY;
+            break;
+        }
+        list->paths[list->count++] = path;
+    }
+
+done:
     free(value);
     free(name);
-
-    *ret = paths;
-    *ret_count = count;
-
-    RegCloseKey(hkey);
-
-    return S_OK;
-}
-
-static void get_system_fonts_mtime(FILETIME *mtime)
-{
-    HKEY hkey;
-
-    memset(mtime, 0, sizeof(*mtime));
-
-    if ((hkey = open_fonts_key()))
-    {
-        RegQueryInfoKeyW(hkey, NULL, NULL, NULL, NULL, NULL, NULL,
-                NULL, NULL, NULL, NULL, mtime);
-        RegCloseKey(hkey);
-    }
+    return hr;
 }
 
 static int __cdecl create_system_fontset_compare(const void *left, const void *right)
@@ -1667,60 +1655,71 @@ static int __cdecl create_system_fontset_compare(const void *left, const void *r
     return wcsicmp(_l, _r);
 };
 
-static HRESULT factory_create_system_fontset(struct dwritefactory *factory, const FILETIME *timestamp)
+static HRESULT factory_create_system_fontset(struct dwritefactory *factory, const struct font_key *machine,
+        const struct font_key *user)
 {
+    struct dwrite_fontset_entry **entries;
     IDWriteFontSetBuilder2 *builder;
-    unsigned int i, j, count;
-    WCHAR **paths;
+    struct font_paths list = {0};
+    unsigned int count;
+    size_t i;
     HRESULT hr;
-
-    factory_cleanup_fontset(factory);
-    factory->system_set.timestamp = *timestamp;
 
     if (FAILED(hr = create_fontset_builder(&factory->IDWriteFactory7_iface, TRUE, &builder))) return hr;
 
-    if (SUCCEEDED(hr = create_system_path_list(&paths, &count)))
+    if (FAILED(hr = append_font_paths(&list, machine, false))) goto done;
+    if (FAILED(hr = append_font_paths(&list, user, true))) goto done;
+
+    /* Sort both lists together to skip files registered in both locations. */
+    if (list.count > 1)
+        qsort(list.paths, list.count, sizeof(*list.paths), create_system_fontset_compare);
+    for (i = 0; i < list.count; ++i)
     {
-        /* Sort, skip duplicates. */
-
-        qsort(paths, count, sizeof(*paths), create_system_fontset_compare);
-
-        for (i = 0, j = 0; i < count; ++i)
-        {
-            if (i != j && !wcsicmp(paths[i], paths[j])) continue;
-
-            if (FAILED(hr = IDWriteFontSetBuilder2_AddFontFile(builder, paths[i])) && hr != DWRITE_E_FILEFORMAT)
-                WARN("Failed to add font file, hr %#lx, path %s.\n", hr, debugstr_w(paths[i]));
-
-            j = i;
-        }
-
-        for (i = 0; i < count; ++i)
-            free(paths[i]);
-        free(paths);
+        if (i && !wcsicmp(list.paths[i], list.paths[i - 1])) continue;
+        if (FAILED(hr = IDWriteFontSetBuilder2_AddFontFile(builder, list.paths[i])) && hr != DWRITE_E_FILEFORMAT)
+            WARN("Failed to add font file, hr %#lx, path %s.\n", hr, debugstr_w(list.paths[i]));
     }
 
-    hr = fontset_builder_get_entries(builder, &factory->system_set.entries, &factory->system_set.count);
-    IDWriteFontSetBuilder2_Release(builder);
+    if (SUCCEEDED(hr = fontset_builder_get_entries(builder, &entries, &count)))
+    {
+        factory_cleanup_fontset(factory);
+        factory->system_set.entries = entries;
+        factory->system_set.count = count;
+    }
 
+done:
+    for (i = 0; i < list.count; ++i)
+        free(list.paths[i]);
+    free(list.paths);
+    IDWriteFontSetBuilder2_Release(builder);
     return hr;
 }
 
 HRESULT create_system_fontset(IDWriteFactory7 *factory_iface, REFIID riid, void **obj)
 {
     struct dwritefactory *factory = impl_from_IDWriteFactory7(factory_iface);
+    struct font_key machine, user;
     IDWriteFontSet *fontset;
-    FILETIME timestamp;
     HRESULT hr = S_OK;
 
     *obj = NULL;
 
-    get_system_fonts_mtime(&timestamp);
-
     EnterCriticalSection(&factory->cs);
+    open_fonts_key(HKEY_LOCAL_MACHINE, &machine);
+    open_fonts_key(HKEY_CURRENT_USER, &user);
 
-    if (CompareFileTime(&timestamp, &factory->system_set.timestamp) > 0)
-        hr = factory_create_system_fontset(factory, &timestamp);
+    /* Removing a key resets its timestamp, even when the other key is newer. */
+    if (CompareFileTime(&machine.mtime, &factory->system_set.machine_time)
+            || CompareFileTime(&user.mtime, &factory->system_set.user_time))
+    {
+        if (SUCCEEDED(hr = factory_create_system_fontset(factory, &machine, &user)))
+        {
+            factory->system_set.machine_time = machine.mtime;
+            factory->system_set.user_time = user.mtime;
+        }
+    }
+    if (machine.key) RegCloseKey(machine.key);
+    if (user.key) RegCloseKey(user.key);
 
     if (SUCCEEDED(hr))
     {

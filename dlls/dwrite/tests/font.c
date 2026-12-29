@@ -2451,6 +2451,107 @@ static void test_GetMetrics(void)
     ok(ref == 0, "factory not released, %lu\n", ref);
 }
 
+static void test_user_fonts(void)
+{
+    static const WCHAR fonts_key[] = L"Software\\Microsoft\\Windows NT\\CurrentVersion\\Fonts";
+    IDWriteFontCollection1 *collection;
+    IDWriteFontSet *set, *updated;
+    IDWriteFactory3 *factory;
+    WCHAR path[128], *file;
+    HKEY root, fonts;
+    DWORD disposition;
+    UINT32 count, index;
+    BOOL exists;
+    HRESULT hr;
+    LONG ret;
+
+    /* Redirect Wine's registry-backed font enumeration without installing a font. */
+    if (strcmp(winetest_platform, "wine")) return;
+    if (!(factory = create_factory_iid(&IID_IDWriteFactory3))) return;
+
+    swprintf(path, ARRAY_SIZE(path), L"Software\\Wine\\Test\\DWrite-%lu", GetCurrentProcessId());
+    ret = RegCreateKeyExW(HKEY_CURRENT_USER, path, 0, NULL, REG_OPTION_VOLATILE, KEY_ALL_ACCESS, NULL,
+            &root, &disposition);
+    ok(!ret, "Failed to create test key, error %ld.\n", ret);
+    if (ret) goto done;
+    if (disposition != REG_CREATED_NEW_KEY)
+    {
+        skip("Test registry key already exists.\n");
+        RegCloseKey(root);
+        goto done;
+    }
+    ret = RegOverridePredefKey(HKEY_CURRENT_USER, root);
+    ok(!ret, "Failed to redirect user key, error %ld.\n", ret);
+    if (ret) goto cleanup;
+
+    hr = IDWriteFactory3_GetSystemFontSet(factory, &set);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    if (FAILED(hr)) goto restore;
+    count = IDWriteFontSet_GetFontCount(set);
+    IDWriteFontSet_Release(set);
+
+    ret = RegCreateKeyExW(root, fonts_key, 0, NULL, REG_OPTION_VOLATILE, KEY_SET_VALUE, NULL, &fonts, NULL);
+    ok(!ret, "Failed to create fonts key, error %ld.\n", ret);
+    if (ret) goto restore;
+    file = create_testfontfile(test_fontfile);
+    ret = RegSetValueExW(fonts, L"@Vertical", 0, REG_SZ, (BYTE *)file, (wcslen(file) + 1) * sizeof(*file));
+    ok(!ret, "Failed to register vertical font, error %ld.\n", ret);
+    ret = RegSetValueExW(fonts, L"Binary", 0, REG_BINARY, (BYTE *)file, (wcslen(file) + 1) * sizeof(*file));
+    ok(!ret, "Failed to set binary value, error %ld.\n", ret);
+    hr = IDWriteFactory3_GetSystemFontSet(factory, &set);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    if (SUCCEEDED(hr))
+    {
+        ok(IDWriteFontSet_GetFontCount(set) == count, "Unexpected font count %u.\n", IDWriteFontSet_GetFontCount(set));
+        IDWriteFontSet_Release(set);
+    }
+
+    ret = RegSetValueExW(fonts, L"Test font", 0, REG_SZ, (BYTE *)file, (wcslen(file) + 1) * sizeof(*file));
+    ok(!ret, "Failed to register font, error %ld.\n", ret);
+    ret = RegSetValueExW(fonts, L"Duplicate", 0, REG_SZ, (BYTE *)file, (wcslen(file) + 1) * sizeof(*file));
+    ok(!ret, "Failed to register duplicate, error %ld.\n", ret);
+    RegCloseKey(fonts);
+
+    hr = IDWriteFactory3_GetSystemFontSet(factory, &set);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    if (SUCCEEDED(hr))
+    {
+        ok(IDWriteFontSet_GetFontCount(set) == count + 1, "Expected %u fonts, got %u.\n",
+                count + 1, IDWriteFontSet_GetFontCount(set));
+        hr = IDWriteFactory3_GetSystemFontCollection(factory, FALSE, &collection, FALSE);
+        ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+        if (SUCCEEDED(hr))
+        {
+            hr = IDWriteFontCollection1_FindFamilyName(collection, L"wine_test", &index, &exists);
+            ok(hr == S_OK && exists, "Got hr %#lx, exists %d.\n", hr, exists);
+            IDWriteFontCollection1_Release(collection);
+        }
+
+        ret = RegDeleteKeyW(root, fonts_key);
+        ok(!ret, "Failed to delete fonts key, error %ld.\n", ret);
+        hr = IDWriteFactory3_GetSystemFontSet(factory, &updated);
+        ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+        if (SUCCEEDED(hr))
+        {
+            ok(IDWriteFontSet_GetFontCount(updated) == count, "Expected %u fonts, got %u.\n",
+                    count, IDWriteFontSet_GetFontCount(updated));
+            IDWriteFontSet_Release(updated);
+        }
+        ok(IDWriteFontSet_GetFontCount(set) == count + 1, "Old font set changed.\n");
+        IDWriteFontSet_Release(set);
+    }
+    DELETE_FONTFILE(file);
+restore:
+    ret = RegOverridePredefKey(HKEY_CURRENT_USER, NULL);
+    ok(!ret, "Failed to restore user key, error %ld.\n", ret);
+cleanup:
+    RegCloseKey(root);
+    ret = RegDeleteTreeW(HKEY_CURRENT_USER, path);
+    ok(!ret, "Failed to remove test key, error %ld.\n", ret);
+done:
+    IDWriteFactory3_Release(factory);
+}
+
 static void test_system_fontcollection(void)
 {
     IDWriteFontCollection *collection, *coll2;
@@ -10755,6 +10856,7 @@ START_TEST(font)
     test_GetFamilyNames();
     test_CreateFontFace();
     test_GetMetrics();
+    test_user_fonts();
     test_system_fontcollection();
     test_ConvertFontFaceToLOGFONT();
     test_CustomFontCollection();
