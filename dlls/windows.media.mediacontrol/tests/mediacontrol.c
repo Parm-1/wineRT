@@ -58,6 +58,54 @@ static void check_interface_GetForWindow( void *media_control_interop_statics, H
     if (media_control_statics) ISystemMediaTransportControls_Release( media_control_statics );
 }
 
+static void test_timeline_properties( ISystemMediaTransportControls2 *controls )
+{
+    const WCHAR *name = RuntimeClass_Windows_Media_SystemMediaTransportControlsTimelineProperties;
+    ISystemMediaTransportControlsTimelineProperties *properties;
+    IInspectable *instance;
+    HSTRING_HEADER header;
+    HSTRING class_name;
+    TimeSpan value;
+    HRESULT hr;
+
+    hr = WindowsCreateStringReference( name, wcslen(name), &header, &class_name );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = RoActivateInstance( class_name, &instance );
+    WindowsDeleteString( class_name );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    if (FAILED(hr)) return;
+
+    hr = IInspectable_QueryInterface( instance, &IID_ISystemMediaTransportControlsTimelineProperties,
+            (void **)&properties );
+    IInspectable_Release( instance );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    if (FAILED(hr)) return;
+
+    value.Duration = 5000000000LL;
+    hr = ISystemMediaTransportControlsTimelineProperties_put_EndTime( properties, value );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    value.Duration = 4700000000LL;
+    hr = ISystemMediaTransportControlsTimelineProperties_put_MaxSeekTime( properties, value );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    value.Duration = 1600000000;
+    hr = ISystemMediaTransportControlsTimelineProperties_put_Position( properties, value );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = ISystemMediaTransportControls2_UpdateTimelineProperties( controls, properties );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+
+    value.Duration = 0;
+    hr = ISystemMediaTransportControlsTimelineProperties_get_Position( properties, &value );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( value.Duration == 1600000000, "got position %I64d.\n", value.Duration );
+    hr = ISystemMediaTransportControlsTimelineProperties_get_MaxSeekTime( properties, &value );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( value.Duration == 4700000000LL, "got maximum %I64d.\n", value.Duration );
+    hr = ISystemMediaTransportControlsTimelineProperties_get_EndTime( properties, &value );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( value.Duration == 5000000000LL, "got end time %I64d.\n", value.Duration );
+    ISystemMediaTransportControlsTimelineProperties_Release( properties );
+}
+
 static void test_MediaControlStatics(void)
 {
     static const WCHAR *media_control_statics_name = L"Windows.Media.SystemMediaTransportControls";
@@ -136,7 +184,11 @@ static void test_MediaControlStatics(void)
     hr = ISystemMediaTransportControls_QueryInterface( media_control_statics,
             &IID_ISystemMediaTransportControls2, (void **)&media_control2 );
     ok( hr == S_OK, "got hr %#lx.\n", hr );
-    if (media_control2) ISystemMediaTransportControls2_Release( media_control2 );
+    if (media_control2)
+    {
+        test_timeline_properties( media_control2 );
+        ISystemMediaTransportControls2_Release( media_control2 );
+    }
 
     hr = ISystemMediaTransportControls_put_PlaybackStatus( media_control_statics, -1 );
     ok( hr == E_INVALIDARG, "got hr %#lx.\n", hr );
