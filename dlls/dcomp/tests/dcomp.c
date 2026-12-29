@@ -384,6 +384,26 @@ static IDXGISurface *begin_surface_draw(IDCompositionSurface *surface, ID3D11Dev
     /* Initialize every pixel, including when only API state is being tested. */
     ID3D11DeviceContext_UpdateSubresource(context, (ID3D11Resource *)texture, 0, &box, pixels, 16 * sizeof(*pixels), 0);
     ID3D11DeviceContext_Release(context);
+    if (desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM)
+    {
+        RECT dirty = {offset.x, offset.y, offset.x + 1, offset.y + 1};
+        IDXGISurface1 *surface1;
+        HDC dc = NULL;
+
+        hr = IDXGISurface_QueryInterface(update, &IID_IDXGISurface1, (void **)&surface1);
+        ok(hr == S_OK, "Querying IDXGISurface1 returned %#lx.\n", hr);
+        if (SUCCEEDED(hr))
+        {
+            hr = IDXGISurface1_GetDC(surface1, FALSE, &dc);
+            ok(hr == S_OK && dc, "GetDC returned %#lx, %p.\n", hr, dc);
+            if (SUCCEEDED(hr))
+            {
+                hr = IDXGISurface1_ReleaseDC(surface1, &dirty);
+                ok(hr == S_OK, "ReleaseDC returned %#lx.\n", hr);
+            }
+            IDXGISurface1_Release(surface1);
+        }
+    }
     ID3D11Texture2D_Release(texture);
     return update;
 

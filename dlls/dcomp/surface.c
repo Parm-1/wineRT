@@ -329,7 +329,7 @@ static ULONG WINAPI surface_Release(IDCompositionSurface *iface)
 }
 
 static HRESULT create_texture(struct dcomp_surface *surface, unsigned int width,
-        unsigned int height, ID3D11Texture2D **out)
+        unsigned int height, BOOL draw_target, ID3D11Texture2D **out)
 {
     D3D11_TEXTURE2D_DESC desc = {0};
 
@@ -339,6 +339,10 @@ static HRESULT create_texture(struct dcomp_surface *surface, unsigned int width,
     desc.Format = surface->format;
     desc.Usage = D3D11_USAGE_DEFAULT;
     desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    /* BeginDraw callers can query the returned BGRA texture for IDXGISurface1
+     * and draw through its DC. Internal copies need no GDI backing. */
+    if (draw_target && desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM)
+        desc.MiscFlags = D3D11_RESOURCE_MISC_GDI_COMPATIBLE;
     return ID3D11Device_CreateTexture2D(surface->graphics, &desc, NULL, out);
 }
 
@@ -458,7 +462,7 @@ static struct atlas_region *atlas_reserve(struct dcomp_surface *surface, unsigne
     region->height = page_height;
     list_init(&page->free_regions);
     list_add_head(&page->free_regions, &region->entry);
-    if (FAILED(create_texture(surface, page_width, page_height, &page->texture))
+    if (FAILED(create_texture(surface, page_width, page_height, TRUE, &page->texture))
             || !(reserved = atlas_take_region(region, width, height)))
     {
         atlas_page_destroy(page);
@@ -488,7 +492,7 @@ static HRESULT create_update_texture(struct dcomp_surface *surface, struct surfa
         update->source = (POINT){region->x + ATLAS_GUTTER, region->y + ATLAS_GUTTER};
         return S_OK;
     }
-    return create_texture(surface, width, height, &update->texture);
+    return create_texture(surface, width, height, TRUE, &update->texture);
 }
 
 static HRESULT snapshot_atlas_update(struct dcomp_surface *surface, struct surface_update *update)
@@ -501,7 +505,7 @@ static HRESULT snapshot_atlas_update(struct dcomp_surface *surface, struct surfa
     HRESULT hr;
 
     if (!update->region) return S_OK;
-    if (FAILED(hr = create_texture(surface, width, height, &update->snapshot))) return hr;
+    if (FAILED(hr = create_texture(surface, width, height, FALSE, &update->snapshot))) return hr;
     ID3D11Device_GetImmediateContext(surface->graphics, &context);
     ID3D11DeviceContext_CopySubresourceRegion(context, (ID3D11Resource *)update->snapshot, 0,
             0, 0, 0, (ID3D11Resource *)update->texture, 0, &source);
@@ -836,7 +840,7 @@ static HRESULT prepare_surface(struct dcomp_surface_capture *capture)
     if (!(frame = calloc(1, sizeof(*frame)))) return E_OUTOFMEMORY;
     frame->refs = 1;
     ID3D11Device_GetImmediateContext(surface->graphics, &context);
-    if (FAILED(hr = create_texture(surface, surface->width, surface->height, &frame->texture))) goto done;
+    if (FAILED(hr = create_texture(surface, surface->width, surface->height, FALSE, &frame->texture))) goto done;
     for (i = 0; i < capture->update_count; ++i)
     {
         update = capture->updates[i];
@@ -844,7 +848,7 @@ static HRESULT prepare_surface(struct dcomp_surface_capture *capture)
         width = max(width, update->rect.right - update->rect.left);
         height = max(height, update->rect.bottom - update->rect.top);
     }
-    if (width && FAILED(hr = create_texture(surface, width, height, &scratch))) goto done;
+    if (width && FAILED(hr = create_texture(surface, width, height, FALSE, &scratch))) goto done;
     if (capture->previous)
         ID3D11DeviceContext_CopyResource(context, (ID3D11Resource *)frame->texture, (ID3D11Resource *)capture->previous->texture);
     for (i = 0; i < capture->update_count; ++i)
