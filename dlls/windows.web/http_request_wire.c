@@ -26,8 +26,9 @@ static BOOL field_char( WCHAR ch )
            (ch >= 'a' && ch <= 'z') || (ch && wcschr( L"!#$%&'*+-.^_`|~", ch ));
 }
 
-static HRESULT append_header( struct header_block *block, HSTRING name, HSTRING value )
+static HRESULT append_header( void *context, HSTRING name, HSTRING value )
 {
+    struct header_block *block = context;
     UINT32 name_length, value_length, i, length = 0;
     const WCHAR *n = WindowsGetStringRawBuffer( name, &name_length );
     const WCHAR *v = WindowsGetStringRawBuffer( value, &value_length );
@@ -78,43 +79,6 @@ static HRESULT append_header( struct header_block *block, HSTRING name, HSTRING 
     *text = 0;
     block->length = text - block->text;
     return S_OK;
-}
-
-static HRESULT capture_headers( IUnknown *headers, struct header_block *block )
-{
-    IIterable_IKeyValuePair_HSTRING_HSTRING *iterable;
-    IIterator_IKeyValuePair_HSTRING_HSTRING *iter = NULL;
-    boolean current;
-    HRESULT hr;
-
-    if (!headers) return E_UNEXPECTED;
-    if (FAILED(hr = IUnknown_QueryInterface( headers, &IID_IIterable_IKeyValuePair_HSTRING_HSTRING,
-                                            (void **)&iterable ))) return hr;
-    hr = IIterable_IKeyValuePair_HSTRING_HSTRING_First( iterable, &iter );
-    IIterable_IKeyValuePair_HSTRING_HSTRING_Release( iterable );
-    if (FAILED(hr)) return hr;
-    if (!iter) return E_UNEXPECTED;
-
-    hr = IIterator_IKeyValuePair_HSTRING_HSTRING_get_HasCurrent( iter, &current );
-    while (SUCCEEDED(hr) && current)
-    {
-        IKeyValuePair_HSTRING_HSTRING *pair = NULL;
-        HSTRING name = NULL, value = NULL;
-
-        if (SUCCEEDED(hr = IIterator_IKeyValuePair_HSTRING_HSTRING_get_Current( iter, &pair )))
-        {
-            if (!pair) hr = E_UNEXPECTED;
-            else if (SUCCEEDED(hr = IKeyValuePair_HSTRING_HSTRING_get_Key( pair, &name )) &&
-                     SUCCEEDED(hr = IKeyValuePair_HSTRING_HSTRING_get_Value( pair, &value )))
-                hr = append_header( block, name, value );
-        }
-        WindowsDeleteString( value );
-        WindowsDeleteString( name );
-        if (pair) IKeyValuePair_HSTRING_HSTRING_Release( pair );
-        if (SUCCEEDED(hr)) hr = IIterator_IKeyValuePair_HSTRING_HSTRING_MoveNext( iter, &current );
-    }
-    IIterator_IKeyValuePair_HSTRING_HSTRING_Release( iter );
-    return hr;
 }
 
 struct buffer_completion
@@ -299,10 +263,10 @@ HRESULT http_request_capture( IHttpRequestMessage *request, HANDLE cancel, DWORD
         goto done;
     }
     if (FAILED(hr = IHttpRequestMessage_get_Headers( request, &headers )) ||
-        FAILED(hr = capture_headers( (IUnknown *)headers, &block )) ||
+        FAILED(hr = http_enum_headers( (IUnknown *)headers, append_header, &block )) ||
         FAILED(hr = IHttpRequestMessage_get_Content( request, &content ))) goto done;
     if (content && (FAILED(hr = IHttpContent_get_Headers( content, &content_headers )) ||
-                    FAILED(hr = capture_headers( (IUnknown *)content_headers, &block )) ||
+                    FAILED(hr = http_enum_headers( (IUnknown *)content_headers, append_header, &block )) ||
                     FAILED(hr = capture_body( content, cancel, timeout, body_limit, &out->body,
                                               &out->wire.body_size )))) goto done;
     if (block.got_body_length && block.body_length != out->wire.body_size)

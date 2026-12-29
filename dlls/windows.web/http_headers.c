@@ -1616,6 +1616,52 @@ static HRESULT import_headers( const WCHAR *raw, BOOL decompressed,
     return S_OK;
 }
 
+HRESULT http_response_headers_create_empty( IHttpResponseHeaderCollection **out )
+{
+    struct http_request_headers *impl;
+
+    if (!(impl = headers_create( response_headers ))) return E_OUTOFMEMORY;
+    *out = &impl->IHttpResponseHeaderCollection_iface;
+    return S_OK;
+}
+
+HRESULT http_enum_headers( IUnknown *headers, HRESULT (*callback)(void *, HSTRING, HSTRING), void *context )
+{
+    IIterable_IKeyValuePair_HSTRING_HSTRING *iterable;
+    IIterator_IKeyValuePair_HSTRING_HSTRING *iter = NULL;
+    boolean current;
+    HRESULT hr;
+
+    if (!headers) return E_UNEXPECTED;
+    if (FAILED(hr = IUnknown_QueryInterface( headers, &IID_IIterable_IKeyValuePair_HSTRING_HSTRING,
+                                            (void **)&iterable ))) return hr;
+    hr = IIterable_IKeyValuePair_HSTRING_HSTRING_First( iterable, &iter );
+    IIterable_IKeyValuePair_HSTRING_HSTRING_Release( iterable );
+    if (FAILED(hr)) return hr;
+    if (!iter) return E_UNEXPECTED;
+
+    hr = IIterator_IKeyValuePair_HSTRING_HSTRING_get_HasCurrent( iter, &current );
+    while (SUCCEEDED(hr) && current)
+    {
+        IKeyValuePair_HSTRING_HSTRING *pair = NULL;
+        HSTRING name = NULL, value = NULL;
+
+        if (SUCCEEDED(hr = IIterator_IKeyValuePair_HSTRING_HSTRING_get_Current( iter, &pair )))
+        {
+            if (!pair) hr = E_UNEXPECTED;
+            else if (SUCCEEDED(hr = IKeyValuePair_HSTRING_HSTRING_get_Key( pair, &name )) &&
+                     SUCCEEDED(hr = IKeyValuePair_HSTRING_HSTRING_get_Value( pair, &value )))
+                hr = callback( context, name, value );
+        }
+        WindowsDeleteString( value );
+        WindowsDeleteString( name );
+        if (pair) IKeyValuePair_HSTRING_HSTRING_Release( pair );
+        if (SUCCEEDED(hr)) hr = IIterator_IKeyValuePair_HSTRING_HSTRING_MoveNext( iter, &current );
+    }
+    IIterator_IKeyValuePair_HSTRING_HSTRING_Release( iter );
+    return hr;
+}
+
 HRESULT http_response_headers_create( const WCHAR *raw, BOOL decompressed, IHttpResponseHeaderCollection **headers,
                                       IHttpContentHeaderCollection **body_headers )
 {

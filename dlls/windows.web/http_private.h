@@ -20,6 +20,7 @@ extern IActivationFactory *http_client_factory;
 extern IActivationFactory *http_cookie_factory;
 extern IActivationFactory *http_method_factory;
 extern IActivationFactory *http_request_message_factory;
+extern IActivationFactory *http_response_message_factory;
 
 HRESULT http_base_protocol_filter_create( IHttpBaseProtocolFilter **out );
 HRESULT http_cache_control_create( IHttpCacheControl **out );
@@ -33,6 +34,8 @@ HRESULT http_content_headers_create( IHttpContentHeaderCollection **out );
 HRESULT http_header_value_create( HSTRING text, IHttpNameValueHeaderValue **out );
 HSTRING http_header_value_text( IHttpNameValueHeaderValue *value );
 HRESULT http_media_type_parse( HSTRING text, IHttpMediaTypeHeaderValue **out );
+HRESULT http_response_headers_create_empty( IHttpResponseHeaderCollection **out );
+HRESULT http_enum_headers( IUnknown *headers, HRESULT (*callback)(void *, HSTRING, HSTRING), void *context );
 HRESULT http_response_headers_create( const WCHAR *raw, BOOL decompressed, IHttpResponseHeaderCollection **headers,
                                       IHttpContentHeaderCollection **content );
 HRESULT http_try_send( IHttpFilter *filter, IHttpRequestMessage *request, BOOL headers_only,

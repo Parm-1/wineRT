@@ -833,6 +833,17 @@ namespace Windows.Web.Http {
     }
 
     [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        exclusiveto(Windows.Web.Http.HttpResponseMessage),
+        uuid(52a8af99-f095-43da-b60f-7cfc2bc7ea2f)
+    ]
+    interface IHttpResponseMessageFactory : IInspectable
+    {
+        HRESULT Create([in] Windows.Web.Http.HttpStatusCode statusCode,
+                       [out, retval] Windows.Web.Http.HttpResponseMessage **value);
+    }
+
+    [
         contract(Windows.Foundation.UniversalApiContract, 8.0),
         exclusiveto(Windows.Web.Http.HttpGetBufferResult),
         uuid(53d08e7c-e209-404e-9a49-742d8236fd3a)
@@ -988,8 +999,11 @@ namespace Windows.Web.Http {
     }
 
     [
+        activatable(Windows.Foundation.UniversalApiContract, 1.0),
+        activatable(Windows.Web.Http.IHttpResponseMessageFactory, Windows.Foundation.UniversalApiContract, 1.0),
         contract(Windows.Foundation.UniversalApiContract, 1.0),
-        marshaling_behavior(agile)
+        marshaling_behavior(agile),
+        threading(both)
     ]
     runtimeclass HttpResponseMessage
     {

@@ -19,6 +19,7 @@
 #include "windows.web.http.h"
 #include "initguid.h"
 #include "robuffer.h"
+#include "weakreference.h"
 #include "wine/test.h"
 
 static void test_activation( const WCHAR *class_name, REFIID iid )
@@ -723,6 +724,29 @@ static void test_short_body( IHttpContent *content, SOCKET client )
     operation->lpVtbl->Release( operation );
 }
 
+static void test_response_close( IHttpResponseMessage *response, IHttpContent *content )
+{
+    IHttpContentHeaderCollection *headers;
+    IHttpContent *other;
+    IClosable *closable;
+    HRESULT hr;
+
+    hr = IHttpResponseMessage_QueryInterface( response, &IID_IClosable, (void **)&closable );
+    ok( hr == S_OK, "IClosable returned %#lx.\n", hr );
+    if (FAILED(hr)) return;
+    hr = IClosable_Close( closable );
+    ok( hr == S_OK, "Close returned %#lx.\n", hr );
+    IClosable_Release( closable );
+    hr = IHttpResponseMessage_get_Content( response, &other );
+    ok( hr == S_OK && other == content, "Content after Close returned %#lx, %p.\n", hr, other );
+    if (SUCCEEDED(hr) && other) IHttpContent_Release( other );
+    hr = IHttpContent_get_Headers( content, &headers );
+    ok( hr == S_OK && headers, "Content headers after Close returned %#lx.\n", hr );
+    if (SUCCEEDED(hr) && headers) IHttpContentHeaderCollection_Release( headers );
+    hr = IHttpResponseMessage_put_Content( response, NULL );
+    ok( hr == S_OK, "put_Content after Close returned %#lx.\n", hr );
+}
+
 static void test_response( HttpCompletionOption option, BOOL short_body, void (*test)(IHttpContent *, SOCKET) )
 {
     IAsyncOperationWithProgress_HttpRequestResult_HttpProgress *operation = NULL;
@@ -778,7 +802,11 @@ static void test_response( HttpCompletionOption option, BOOL short_body, void (*
     if (FAILED(hr) || !response) goto done;
     hr = IHttpResponseMessage_get_Content( response, &content );
     ok( hr == S_OK && content, "Content returned %#lx.\n", hr );
-    if (SUCCEEDED(hr) && content) test( content, client );
+    if (SUCCEEDED(hr) && content)
+    {
+        test( content, client );
+        if (!short_body) test_response_close( response, content );
+    }
 
 done:
     if (client != INVALID_SOCKET) closesocket( client );
@@ -792,6 +820,148 @@ done:
     WSACleanup();
 }
 
+static void test_response_message(void)
+{
+    static const WCHAR description[] = L"StatusCode: 200, ReasonPhrase: '', Version: 0, Content: <null>, Headers:\r\n{\r\n}";
+    static const int codes[] = {0, 99, 199, 200, 299, 300, 404, 600, 1000, -1};
+    IHttpResponseMessageFactory *factory;
+    IHttpResponseHeaderCollection *headers = NULL, *other;
+    IHttpResponseMessage *response, *result, *created;
+    HttpResponseMessageSource source;
+    IWeakReferenceSource *weak_source;
+    IWeakReference *weak = NULL;
+    IHttpRequestMessage *request;
+    IInspectable *instance;
+    IHttpContent *content;
+    IStringable *stringable;
+    HttpStatusCode status;
+    HttpVersion version;
+    IClosable *closable;
+    HSTRING name, str;
+    boolean success;
+    unsigned int i;
+    HRESULT hr;
+
+    WindowsCreateString( RuntimeClass_Windows_Web_Http_HttpResponseMessage,
+                         ARRAY_SIZE(RuntimeClass_Windows_Web_Http_HttpResponseMessage) - 1, &name );
+    hr = RoGetActivationFactory( name, &IID_IHttpResponseMessageFactory, (void **)&factory );
+    ok( hr == S_OK, "Response factory returned %#lx.\n", hr );
+    if (FAILED(hr)) goto done;
+    hr = RoActivateInstance( name, &instance );
+    ok( hr == S_OK, "Activation returned %#lx.\n", hr );
+    if (FAILED(hr)) goto release;
+    hr = IInspectable_QueryInterface( instance, &IID_IHttpResponseMessage, (void **)&response );
+    IInspectable_Release( instance );
+    ok( hr == S_OK, "QueryInterface returned %#lx.\n", hr );
+    if (FAILED(hr)) goto release;
+
+    hr = IHttpResponseMessage_get_StatusCode( response, &status );
+    ok( hr == S_OK && status == HttpStatusCode_Ok, "StatusCode returned %#lx, %d.\n", hr, status );
+    hr = IHttpResponseMessage_get_Source( response, &source );
+    ok( hr == S_OK && !source, "Source returned %#lx, %d.\n", hr, source );
+    hr = IHttpResponseMessage_get_Version( response, &version );
+    ok( hr == S_OK && !version, "Version returned %#lx, %d.\n", hr, version );
+    hr = IHttpResponseMessage_get_Content( response, &content );
+    ok( hr == S_OK && !content, "Content returned %#lx, %p.\n", hr, content );
+    hr = IHttpResponseMessage_get_RequestMessage( response, &request );
+    ok( hr == S_OK && !request, "RequestMessage returned %#lx, %p.\n", hr, request );
+    hr = IHttpResponseMessage_get_Headers( response, &headers );
+    ok( hr == S_OK && headers, "Headers returned %#lx, %p.\n", hr, headers );
+    hr = IHttpResponseMessage_QueryInterface( response, &IID_IStringable, (void **)&stringable );
+    ok( hr == S_OK, "IStringable returned %#lx.\n", hr );
+    if (SUCCEEDED(hr))
+    {
+        hr = IStringable_ToString( stringable, &str );
+        ok( hr == S_OK, "ToString returned %#lx.\n", hr );
+        if (SUCCEEDED(hr))
+        {
+            ok( !wcscmp( WindowsGetStringRawBuffer( str, NULL ), description ),
+                "Unexpected response %s.\n", wine_dbgstr_w(WindowsGetStringRawBuffer( str, NULL )) );
+            WindowsDeleteString( str );
+        }
+        IStringable_Release( stringable );
+    }
+
+    for (i = 0; i < ARRAY_SIZE(codes); ++i)
+    {
+        BOOL expected = codes[i] >= 200 && codes[i] < 300;
+        HRESULT error = MAKE_HRESULT( SEVERITY_ERROR, FACILITY_HTTP, codes[i] );
+
+        winetest_push_context( "status %d", codes[i] );
+        hr = IHttpResponseMessageFactory_Create( factory, codes[i], &created );
+        ok( hr == S_OK, "Create returned %#lx.\n", hr );
+        if (SUCCEEDED(hr))
+        {
+            hr = IHttpResponseMessage_get_Headers( created, &other );
+            ok( hr == S_OK && other && other != headers, "Headers returned %#lx, %p.\n", hr, other );
+            if (SUCCEEDED(hr) && other) IHttpResponseHeaderCollection_Release( other );
+            hr = IHttpResponseMessage_get_StatusCode( created, &status );
+            ok( hr == S_OK && (int)status == codes[i], "StatusCode returned %#lx, %d.\n", hr, status );
+            hr = IHttpResponseMessage_get_IsSuccessStatusCode( created, &success );
+            ok( hr == S_OK && success == expected, "IsSuccessStatusCode returned %#lx, %u.\n", hr, success );
+            result = (void *)0xdeadbeef;
+            hr = IHttpResponseMessage_EnsureSuccessStatusCode( created, &result );
+            ok( hr == (expected ? S_OK : error) && result == (expected ? created : NULL),
+                "EnsureSuccessStatusCode returned %#lx, %p.\n", hr, result );
+            if (SUCCEEDED(hr) && result) IHttpResponseMessage_Release( result );
+            IHttpResponseMessage_Release( created );
+        }
+        winetest_pop_context();
+    }
+
+    hr = IHttpResponseMessage_put_ReasonPhrase( response, name );
+    ok( hr == S_OK, "put_ReasonPhrase returned %#lx.\n", hr );
+    hr = IHttpResponseMessage_put_Source( response, 3 );
+    ok( hr == E_INVALIDARG, "put_Source returned %#lx.\n", hr );
+    hr = IHttpResponseMessage_put_Version( response, HttpVersion_None );
+    ok( hr == S_OK, "put_Version returned %#lx.\n", hr );
+    hr = IHttpResponseMessage_put_Version( response, 4 );
+    ok( hr == E_INVALIDARG, "put_Version returned %#lx.\n", hr );
+    hr = IHttpResponseMessage_put_StatusCode( response, 600 );
+    ok( hr == S_OK, "put_StatusCode returned %#lx.\n", hr );
+    hr = IHttpResponseMessage_QueryInterface( response, &IID_IClosable, (void **)&closable );
+    ok( hr == S_OK, "IClosable returned %#lx.\n", hr );
+    if (SUCCEEDED(hr))
+    {
+        hr = IClosable_Close( closable );
+        ok( hr == S_OK, "Close returned %#lx.\n", hr );
+        hr = IClosable_Close( closable );
+        ok( hr == S_OK, "Repeated Close returned %#lx.\n", hr );
+        IClosable_Release( closable );
+        hr = IHttpResponseMessage_get_StatusCode( response, &status );
+        ok( hr == S_OK && status == 600, "StatusCode after Close returned %#lx, %d.\n", hr, status );
+        hr = IHttpResponseMessage_get_ReasonPhrase( response, &str );
+        ok( hr == S_OK && !wcscmp( WindowsGetStringRawBuffer( str, NULL ),
+            RuntimeClass_Windows_Web_Http_HttpResponseMessage ), "ReasonPhrase after Close returned %#lx.\n", hr );
+        if (SUCCEEDED(hr)) WindowsDeleteString( str );
+        hr = IHttpResponseMessage_get_Headers( response, &other );
+        ok( hr == S_OK && other == headers, "Headers after Close returned %#lx, %p.\n", hr, other );
+        if (SUCCEEDED(hr) && other) IHttpResponseHeaderCollection_Release( other );
+    }
+    if (headers) IHttpResponseHeaderCollection_Release( headers );
+    hr = IHttpResponseMessage_QueryInterface( response, &IID_IWeakReferenceSource, (void **)&weak_source );
+    ok( hr == S_OK, "IWeakReferenceSource returned %#lx.\n", hr );
+    if (SUCCEEDED(hr))
+    {
+        hr = IWeakReferenceSource_GetWeakReference( weak_source, &weak );
+        ok( hr == S_OK, "GetWeakReference returned %#lx.\n", hr );
+        IWeakReferenceSource_Release( weak_source );
+    }
+    IHttpResponseMessage_Release( response );
+    if (weak)
+    {
+        hr = IWeakReference_Resolve( weak, &IID_IHttpResponseMessage, &instance );
+        ok( hr == S_OK && !instance, "Resolve returned %#lx, %p.\n", hr, instance );
+        if (SUCCEEDED(hr) && instance) IInspectable_Release( instance );
+        IWeakReference_Release( weak );
+    }
+
+release:
+    IHttpResponseMessageFactory_Release( factory );
+done:
+    WindowsDeleteString( name );
+}
+
 START_TEST(http)
 {
     HRESULT hr = RoInitialize( RO_INIT_MULTITHREADED );
@@ -800,6 +970,8 @@ START_TEST(http)
     if (FAILED(hr)) return;
     test_activation( RuntimeClass_Windows_Web_Http_Filters_HttpBaseProtocolFilter, &IID_IHttpBaseProtocolFilter );
     test_activation( RuntimeClass_Windows_Web_Http_Headers_HttpContentHeaderCollection, &IID_IHttpContentHeaderCollection );
+    test_activation( RuntimeClass_Windows_Web_Http_HttpResponseMessage, &IID_IHttpResponseMessage );
+    test_response_message();
     test_cookie();
     test_cookie_manager();
     test_response( HttpCompletionOption_ResponseHeadersRead, FALSE, test_buffer_body );

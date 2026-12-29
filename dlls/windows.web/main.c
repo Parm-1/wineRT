@@ -172,6 +172,11 @@ HRESULT WINAPI DllGetActivationFactory( HSTRING classid, IActivationFactory **fa
         IActivationFactory_QueryInterface( http_request_message_factory, &IID_IActivationFactory,
                                            (void **)factory );
 
+    if (WindowsGetStringLen( classid ) == ARRAY_SIZE(RuntimeClass_Windows_Web_Http_HttpResponseMessage) - 1 &&
+        !wcscmp( buffer, RuntimeClass_Windows_Web_Http_HttpResponseMessage ))
+        IActivationFactory_QueryInterface( http_response_message_factory, &IID_IActivationFactory,
+                                           (void **)factory );
+
     if (*factory) return S_OK;
     return CLASS_E_CLASSNOTAVAILABLE;
 }

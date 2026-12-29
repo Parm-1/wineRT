@@ -37,6 +37,7 @@ namespace Windows.Web.Http
     runtimeclass HttpCookie;
     runtimeclass HttpMethod;
     runtimeclass HttpRequestMessage;
+    runtimeclass HttpResponseMessage;
 }
 
 namespace Windows.Web.Http.Filters
