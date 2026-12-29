@@ -6,6 +6,7 @@
 
 #define WIDL_using_Windows_Storage_Streams
 #include "http_request_wire.h"
+#include "http_stream.h"
 #include "initguid.h"
 #include "robuffer.h"
 #include <stdlib.h>
@@ -81,106 +82,19 @@ static HRESULT append_header( void *context, HSTRING name, HSTRING value )
     return S_OK;
 }
 
-struct buffer_completion
-{
-    IAsyncOperationWithProgressCompletedHandler_IBuffer_UINT64 IAsyncOperationWithProgressCompletedHandler_IBuffer_UINT64_iface;
-    LONG ref;
-    HANDLE done;
-};
-
-static struct buffer_completion *completion_from_iface( IAsyncOperationWithProgressCompletedHandler_IBuffer_UINT64 *iface )
-{
-    return CONTAINING_RECORD( iface, struct buffer_completion,
-                              IAsyncOperationWithProgressCompletedHandler_IBuffer_UINT64_iface );
-}
-
-static HRESULT WINAPI completion_QueryInterface( IAsyncOperationWithProgressCompletedHandler_IBuffer_UINT64 *iface,
-                                                 REFIID iid, void **out )
-{
-    if (!out) return E_POINTER;
-    *out = NULL;
-    if (!IsEqualGUID( iid, &IID_IUnknown ) && !IsEqualGUID( iid, &IID_IAgileObject ) &&
-        !IsEqualGUID( iid, &IID_IAsyncOperationWithProgressCompletedHandler_IBuffer_UINT64 )) return E_NOINTERFACE;
-    IAsyncOperationWithProgressCompletedHandler_IBuffer_UINT64_AddRef( iface );
-    *out = iface;
-    return S_OK;
-}
-
-static ULONG WINAPI completion_AddRef( IAsyncOperationWithProgressCompletedHandler_IBuffer_UINT64 *iface )
-{
-    return InterlockedIncrement( &completion_from_iface( iface )->ref );
-}
-
-static ULONG WINAPI completion_Release( IAsyncOperationWithProgressCompletedHandler_IBuffer_UINT64 *iface )
-{
-    struct buffer_completion *completion = completion_from_iface( iface );
-    ULONG ref = InterlockedDecrement( &completion->ref );
-
-    if (!ref)
-    {
-        CloseHandle( completion->done );
-        free( completion );
-    }
-    return ref;
-}
-
-static HRESULT WINAPI completion_Invoke( IAsyncOperationWithProgressCompletedHandler_IBuffer_UINT64 *iface,
-                                         IAsyncOperationWithProgress_IBuffer_UINT64 *op, AsyncStatus status )
-{
-    SetEvent( completion_from_iface( iface )->done );
-    return S_OK;
-}
-
-static const IAsyncOperationWithProgressCompletedHandler_IBuffer_UINT64Vtbl completion_vtbl =
-{
-    completion_QueryInterface, completion_AddRef, completion_Release, completion_Invoke,
-};
-
 static HRESULT capture_body( IHttpContent *content, HANDLE cancel, DWORD timeout, DWORD limit,
                              BYTE **out, DWORD *size )
 {
     IAsyncOperationWithProgress_IBuffer_UINT64 *operation = NULL;
-    struct buffer_completion *completion;
     IBufferByteAccess *access = NULL;
-    IAsyncInfo *info = NULL;
     IBuffer *buffer = NULL;
-    HANDLE handles[2];
-    DWORD state;
     UINT32 length;
     BYTE *bytes;
     HRESULT hr;
 
     if (WaitForSingleObject( cancel, 0 ) == WAIT_OBJECT_0) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
-    if (!(completion = calloc( 1, sizeof(*completion) ))) return E_OUTOFMEMORY;
-    if (!(completion->done = CreateEventW( NULL, TRUE, FALSE, NULL )))
-    {
-        free( completion );
-        return HRESULT_FROM_WIN32(GetLastError());
-    }
-    completion->IAsyncOperationWithProgressCompletedHandler_IBuffer_UINT64_iface.lpVtbl = &completion_vtbl;
-    completion->ref = 1;
-    if (FAILED(hr = IHttpContent_ReadAsBufferAsync( content, &operation ))) goto done;
-    if (!operation)
-    {
-        hr = E_UNEXPECTED;
-        goto done;
-    }
-    if (FAILED(hr = IAsyncOperationWithProgress_IBuffer_UINT64_QueryInterface( operation,
-            &IID_IAsyncInfo, (void **)&info ))) goto done;
-    if (FAILED(hr = IAsyncOperationWithProgress_IBuffer_UINT64_put_Completed( operation,
-            &completion->IAsyncOperationWithProgressCompletedHandler_IBuffer_UINT64_iface ))) goto done;
-
-    handles[0] = cancel;
-    handles[1] = completion->done;
-    state = WaitForMultipleObjects( ARRAY_SIZE(handles), handles, FALSE, timeout );
-    if (state != WAIT_OBJECT_0 + 1)
-    {
-        if (state == WAIT_OBJECT_0) hr = HRESULT_FROM_WIN32(ERROR_CANCELLED);
-        else if (state == WAIT_TIMEOUT) hr = HRESULT_FROM_WIN32(ERROR_WINHTTP_TIMEOUT);
-        else hr = HRESULT_FROM_WIN32(GetLastError());
-        IAsyncInfo_Cancel( info );
-        goto done;
-    }
+    if (FAILED(hr = IHttpContent_ReadAsBufferAsync( content, &operation ))) return hr;
+    if (FAILED(hr = http_wait_buffer( operation, cancel, timeout ))) goto done;
     if (FAILED(hr = IAsyncOperationWithProgress_IBuffer_UINT64_GetResults( operation, &buffer ))) goto done;
     if (!buffer)
     {
@@ -215,9 +129,7 @@ static HRESULT capture_body( IHttpContent *content, HANDLE cancel, DWORD timeout
 done:
     if (access) IBufferByteAccess_Release( access );
     if (buffer) IBuffer_Release( buffer );
-    if (info) IAsyncInfo_Release( info );
     if (operation) IAsyncOperationWithProgress_IBuffer_UINT64_Release( operation );
-    completion_Release( &completion->IAsyncOperationWithProgressCompletedHandler_IBuffer_UINT64_iface );
     return hr;
 }
 

@@ -660,25 +660,273 @@ done:
     read->lpVtbl->Release( read );
 }
 
-static void test_input_stream( IHttpContent *content, SOCKET client )
+static HRESULT create_stream_content( IInputStream *input, IHttpContent **out )
 {
-    static const WCHAR name[] = L"Windows.Storage.Streams.Buffer";
+    IHttpStreamContentFactory *factory;
+    HSTRING name;
+    HRESULT hr;
+
+    WindowsCreateString( RuntimeClass_Windows_Web_Http_HttpStreamContent,
+                         ARRAY_SIZE(RuntimeClass_Windows_Web_Http_HttpStreamContent) - 1, &name );
+    hr = RoGetActivationFactory( name, &IID_IHttpStreamContentFactory, (void **)&factory );
+    WindowsDeleteString( name );
+    if (FAILED(hr)) return hr;
+    hr = IHttpStreamContentFactory_CreateFromInputStream( factory, input, out );
+    IHttpStreamContentFactory_Release( factory );
+    return hr;
+}
+
+static IInputStream *read_input( IHttpContent *content )
+{
     IAsyncOperationWithProgress_IInputStream_UINT64 *operation;
-    IBufferFactory *factory;
     IInputStream *stream = NULL;
-    IBuffer *buffer;
-    HSTRING str;
     HRESULT hr;
 
     hr = IHttpContent_ReadAsInputStreamAsync( content, &operation );
     ok( hr == S_OK, "ReadAsInputStreamAsync returned %#lx.\n", hr );
-    if (FAILED(hr)) return;
+    if (FAILED(hr)) return NULL;
     if (check_status( operation, Completed ))
     {
         hr = operation->lpVtbl->GetResults( operation, &stream );
         ok( hr == S_OK && stream, "GetResults returned %#lx.\n", hr );
     }
     operation->lpVtbl->Release( operation );
+    return stream;
+}
+
+static void test_stream_cancel( IHttpContent *body, SOCKET client )
+{
+    IAsyncOperationWithProgress_IBuffer_UINT64 *operation;
+    IInputStream *input = read_input( body );
+    IHttpContent *content;
+    IAsyncInfo *info;
+    boolean known;
+    UINT64 size;
+    HRESULT hr;
+
+    if (!input) return;
+    hr = create_stream_content( input, &content );
+    IInputStream_Release( input );
+    ok( hr == S_OK, "Creating stream content returned %#lx.\n", hr );
+    if (FAILED(hr)) return;
+    hr = IHttpContent_TryComputeLength( content, &size, &known );
+    ok( hr == S_OK && !known, "Length returned %#lx, known %u.\n", hr, known );
+    /* No response body will arrive before cancellation. */
+    hr = IHttpContent_ReadAsBufferAsync( content, &operation );
+    ok( hr == S_OK, "ReadAsBufferAsync returned %#lx.\n", hr );
+    if (SUCCEEDED(hr))
+    {
+        check_status( operation, Started );
+        hr = operation->lpVtbl->QueryInterface( operation, &IID_IAsyncInfo, (void **)&info );
+        ok( hr == S_OK, "IAsyncInfo returned %#lx.\n", hr );
+        if (SUCCEEDED(hr))
+        {
+            hr = IAsyncInfo_Cancel( info );
+            ok( hr == S_OK, "Cancel returned %#lx.\n", hr );
+            IAsyncInfo_Release( info );
+            check_status( operation, Canceled );
+        }
+        operation->lpVtbl->Release( operation );
+    }
+    IHttpContent_Release( content );
+}
+
+/* Put a non-uniform sequence across several read boundaries. */
+static void write_pattern( IRandomAccessStream *memory, UINT32 count )
+{
+    IAsyncOperationWithProgress_UINT32_UINT32 *op;
+    IBufferByteAccess *access;
+    IBufferFactory *factory;
+    IOutputStream *output;
+    UINT32 i, written;
+    IBuffer *buffer;
+    HSTRING name;
+    BYTE *bytes;
+    HRESULT hr;
+
+    WindowsCreateString( RuntimeClass_Windows_Storage_Streams_Buffer,
+                         ARRAY_SIZE(RuntimeClass_Windows_Storage_Streams_Buffer) - 1, &name );
+    hr = RoGetActivationFactory( name, &IID_IBufferFactory, (void **)&factory );
+    WindowsDeleteString( name );
+    ok( hr == S_OK, "Buffer factory returned %#lx.\n", hr );
+    if (FAILED(hr)) return;
+    hr = IBufferFactory_Create( factory, count, &buffer );
+    IBufferFactory_Release( factory );
+    ok( hr == S_OK, "Creating buffer returned %#lx.\n", hr );
+    if (FAILED(hr)) return;
+    hr = IBuffer_QueryInterface( buffer, &IID_IBufferByteAccess, (void **)&access );
+    ok( hr == S_OK, "IBufferByteAccess returned %#lx.\n", hr );
+    if (FAILED(hr)) goto done;
+    hr = IBufferByteAccess_Buffer( access, &bytes );
+    ok( hr == S_OK, "Buffer returned %#lx.\n", hr );
+    if (SUCCEEDED(hr)) for (i = 0; i < count; ++i) bytes[i] = i % 251;
+    IBufferByteAccess_Release( access );
+    if (FAILED(hr)) goto done;
+    hr = IBuffer_put_Length( buffer, count );
+    ok( hr == S_OK, "Setting length returned %#lx.\n", hr );
+    hr = IRandomAccessStream_QueryInterface( memory, &IID_IOutputStream, (void **)&output );
+    ok( hr == S_OK, "IOutputStream returned %#lx.\n", hr );
+    if (FAILED(hr)) goto done;
+    hr = IOutputStream_WriteAsync( output, buffer, &op );
+    IOutputStream_Release( output );
+    ok( hr == S_OK, "WriteAsync returned %#lx.\n", hr );
+    if (SUCCEEDED(hr))
+    {
+        if (check_status( op, Completed ))
+        {
+            hr = op->lpVtbl->GetResults( op, &written );
+            ok( hr == S_OK && written == count, "Wrote %u bytes, hr %#lx.\n", written, hr );
+        }
+        op->lpVtbl->Release( op );
+    }
+done:
+    IBuffer_Release( buffer );
+}
+
+static void check_pattern( IBuffer *buffer, UINT32 length )
+{
+    IBufferByteAccess *access;
+    UINT32 i;
+    BYTE *bytes;
+    HRESULT hr;
+
+    hr = IBuffer_QueryInterface( buffer, &IID_IBufferByteAccess, (void **)&access );
+    ok( hr == S_OK, "IBufferByteAccess returned %#lx.\n", hr );
+    if (FAILED(hr)) return;
+    hr = IBufferByteAccess_Buffer( access, &bytes );
+    ok( hr == S_OK, "Buffer returned %#lx.\n", hr );
+    if (SUCCEEDED(hr))
+    {
+        for (i = 0; i < length; ++i)
+            if (bytes[i] != i % 251) break;
+        ok( i == length, "Unexpected byte at offset %u.\n", i );
+    }
+    IBufferByteAccess_Release( access );
+}
+
+static void test_stream_content(void)
+{
+    IAsyncOperationWithProgress_IBuffer_UINT64 *read;
+    IAsyncOperationWithProgress_UINT64_UINT64 *write;
+    IRandomAccessStream *memory, *dest;
+    IInputStream *input, *other;
+    IOutputStream *output;
+    IHttpContent *content = (void *)0xdeadbeef;
+    IClosable *closable;
+    IBuffer *buffer;
+    UINT32 length;
+    boolean known;
+    UINT64 size;
+    HRESULT hr;
+    int i;
+
+    hr = create_stream_content( NULL, &content );
+    ok( hr == E_POINTER && !content, "NULL input returned %#lx, %p.\n", hr, content );
+    hr = activate( RuntimeClass_Windows_Storage_Streams_InMemoryRandomAccessStream,
+                   &IID_IRandomAccessStream, (void **)&memory );
+    ok( hr == S_OK, "Activating memory stream returned %#lx.\n", hr );
+    if (FAILED(hr)) return;
+    hr = IRandomAccessStream_QueryInterface( memory, &IID_IInputStream, (void **)&input );
+    ok( hr == S_OK, "IInputStream returned %#lx.\n", hr );
+    if (FAILED(hr)) goto done;
+    hr = IRandomAccessStream_put_Size( memory, 17 );
+    ok( hr == S_OK, "put_Size returned %#lx.\n", hr );
+    hr = IRandomAccessStream_Seek( memory, 3 );
+    ok( hr == S_OK, "Seek returned %#lx.\n", hr );
+    hr = create_stream_content( input, &content );
+    ok( hr == S_OK, "Creating stream content returned %#lx.\n", hr );
+    if (FAILED(hr)) goto release;
+
+    hr = IHttpContent_TryComputeLength( content, &size, &known );
+    ok( hr == S_OK && known && size == 17, "Length returned %#lx, %u, %I64u.\n", hr, known, size );
+    other = read_input( content );
+    ok( other == input, "Expected the original input stream.\n" );
+    if (other) IInputStream_Release( other );
+
+    write_pattern( memory, 65537 );
+    hr = IRandomAccessStream_Seek( memory, 3 );
+    ok( hr == S_OK, "Seek returned %#lx.\n", hr );
+    hr = IHttpContent_TryComputeLength( content, &size, &known );
+    ok( hr == S_OK && known && size == 65540, "Length returned %#lx, %u, %I64u.\n", hr, known, size );
+    for (i = 0; i < 2; ++i)
+    {
+        hr = IHttpContent_ReadAsBufferAsync( content, &read );
+        ok( hr == S_OK, "Reading buffer returned %#lx.\n", hr );
+        if (FAILED(hr)) break;
+        if (check_status( read, Completed ))
+        {
+            hr = read->lpVtbl->GetResults( read, &buffer );
+            ok( hr == S_OK, "GetResults returned %#lx.\n", hr );
+            if (SUCCEEDED(hr))
+            {
+                hr = IBuffer_get_Length( buffer, &length );
+                ok( hr == S_OK && length == 65537, "Got buffer length %u, hr %#lx.\n", length, hr );
+                if (hr == S_OK && length == 65537) check_pattern( buffer, length );
+                IBuffer_Release( buffer );
+            }
+        }
+        read->lpVtbl->Release( read );
+    }
+    hr = IRandomAccessStream_get_Size( memory, &size );
+    ok( hr == RO_E_CLOSED, "Source size returned %#lx after buffering.\n", hr );
+    hr = IHttpContent_TryComputeLength( content, &size, &known );
+    ok( hr == S_OK && known && size == 65537, "Length returned %#lx, %u, %I64u.\n", hr, known, size );
+    other = read_input( content );
+    ok( other && other != input, "Expected a view of the buffered content.\n" );
+    if (other) IInputStream_Release( other );
+
+    hr = activate( RuntimeClass_Windows_Storage_Streams_InMemoryRandomAccessStream,
+                   &IID_IRandomAccessStream, (void **)&dest );
+    ok( hr == S_OK, "Activating destination returned %#lx.\n", hr );
+    if (SUCCEEDED(hr))
+    {
+        hr = IRandomAccessStream_QueryInterface( dest, &IID_IOutputStream, (void **)&output );
+        ok( hr == S_OK, "IOutputStream returned %#lx.\n", hr );
+        if (SUCCEEDED(hr))
+        {
+            hr = IHttpContent_WriteToStreamAsync( content, output, &write );
+            ok( hr == S_OK, "WriteToStreamAsync returned %#lx.\n", hr );
+            if (SUCCEEDED(hr))
+            {
+                if (check_status( write, Completed ))
+                {
+                    hr = write->lpVtbl->GetResults( write, &size );
+                    ok( hr == S_OK && size == 65537, "Wrote %I64u bytes, hr %#lx.\n", size, hr );
+                }
+                write->lpVtbl->Release( write );
+            }
+            IOutputStream_Release( output );
+            hr = IRandomAccessStream_get_Size( dest, &size );
+            ok( hr == S_OK && size == 65537, "Destination size %I64u, hr %#lx.\n", size, hr );
+        }
+        IRandomAccessStream_Release( dest );
+    }
+    hr = IHttpContent_QueryInterface( content, &IID_IClosable, (void **)&closable );
+    ok( hr == S_OK, "IClosable returned %#lx.\n", hr );
+    if (SUCCEEDED(hr))
+    {
+        hr = IClosable_Close( closable );
+        ok( hr == S_OK, "Close returned %#lx.\n", hr );
+        IClosable_Release( closable );
+        hr = IHttpContent_TryComputeLength( content, &size, &known );
+        ok( hr == RO_E_CLOSED, "Length after Close returned %#lx.\n", hr );
+    }
+    IHttpContent_Release( content );
+release:
+    IInputStream_Release( input );
+done:
+    IRandomAccessStream_Release( memory );
+}
+
+static void test_input_stream( IHttpContent *content, SOCKET client )
+{
+    static const WCHAR name[] = L"Windows.Storage.Streams.Buffer";
+    IBufferFactory *factory;
+    IInputStream *stream = read_input( content );
+    IBuffer *buffer;
+    HSTRING str;
+    HRESULT hr;
+
     if (!stream) return;
     hr = WindowsCreateString( name, ARRAY_SIZE(name) - 1, &str );
     ok( hr == S_OK, "WindowsCreateString returned %#lx.\n", hr );
@@ -972,10 +1220,12 @@ START_TEST(http)
     test_activation( RuntimeClass_Windows_Web_Http_Headers_HttpContentHeaderCollection, &IID_IHttpContentHeaderCollection );
     test_activation( RuntimeClass_Windows_Web_Http_HttpResponseMessage, &IID_IHttpResponseMessage );
     test_response_message();
+    test_stream_content();
     test_cookie();
     test_cookie_manager();
     test_response( HttpCompletionOption_ResponseHeadersRead, FALSE, test_buffer_body );
     test_response( HttpCompletionOption_ResponseHeadersRead, FALSE, test_input_stream );
+    test_response( HttpCompletionOption_ResponseHeadersRead, FALSE, test_stream_cancel );
     test_response( HttpCompletionOption_ResponseContentRead, TRUE, test_short_body );
     test_response( HttpCompletionOption_ResponseHeadersRead, TRUE, test_short_body );
     RoUninitialize();

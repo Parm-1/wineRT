@@ -20,6 +20,7 @@ SOURCES = \
 	http_request_message.c \
 	http_request_wire.c \
 	http_response.c \
+	http_stream.c \
 	http_try_send.c \
 	http_wire.c \
 	json_array.c \

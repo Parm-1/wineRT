@@ -38,6 +38,7 @@ namespace Windows.Web.Http
     runtimeclass HttpMethod;
     runtimeclass HttpRequestMessage;
     runtimeclass HttpResponseMessage;
+    runtimeclass HttpStreamContent;
 }
 
 namespace Windows.Web.Http.Filters

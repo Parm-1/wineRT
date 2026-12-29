@@ -21,6 +21,7 @@ extern IActivationFactory *http_cookie_factory;
 extern IActivationFactory *http_method_factory;
 extern IActivationFactory *http_request_message_factory;
 extern IActivationFactory *http_response_message_factory;
+extern IActivationFactory *http_stream_content_factory;
 
 HRESULT http_base_protocol_filter_create( IHttpBaseProtocolFilter **out );
 HRESULT http_cache_control_create( IHttpCacheControl **out );

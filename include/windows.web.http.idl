@@ -173,6 +173,7 @@ namespace Windows.Web.Http {
 
     interface IHttpContent;
     interface IHttpBufferContentFactory;
+    interface IHttpStreamContentFactory;
     interface IHttpCookie;
     interface IHttpCookieFactory;
     interface IHttpCookieManager;
@@ -195,6 +196,7 @@ namespace Windows.Web.Http {
     runtimeclass HttpResponseMessage;
     runtimeclass HttpMethod;
     runtimeclass HttpBufferContent;
+    runtimeclass HttpStreamContent;
     runtimeclass HttpTransportInformation;
 }
 
@@ -562,6 +564,17 @@ namespace Windows.Web.Http {
         HRESULT CreateFromBufferWithOffset([in] Windows.Storage.Streams.IBuffer *content,
                                            [in] UINT32 offset, [in] UINT32 count,
                                            [out, retval] Windows.Web.Http.HttpBufferContent **value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        exclusiveto(Windows.Web.Http.HttpStreamContent),
+        uuid(f3e64d9d-f725-407e-942f-0eda189809f4)
+    ]
+    interface IHttpStreamContentFactory : IInspectable
+    {
+        HRESULT CreateFromInputStream([in] Windows.Storage.Streams.IInputStream *content,
+                                      [out, retval] Windows.Web.Http.HttpStreamContent **value);
     }
 
     [
@@ -981,6 +994,19 @@ namespace Windows.Web.Http {
         threading(both)
     ]
     runtimeclass HttpBufferContent
+    {
+        [default] interface Windows.Web.Http.IHttpContent;
+        interface Windows.Foundation.IClosable;
+        interface Windows.Foundation.IStringable;
+    }
+
+    [
+        activatable(Windows.Web.Http.IHttpStreamContentFactory, Windows.Foundation.UniversalApiContract, 1.0),
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        marshaling_behavior(agile),
+        threading(both)
+    ]
+    runtimeclass HttpStreamContent
     {
         [default] interface Windows.Web.Http.IHttpContent;
         interface Windows.Foundation.IClosable;

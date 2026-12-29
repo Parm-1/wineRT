@@ -76,9 +76,10 @@ static HRESULT WINAPI input_GetIids( IInputStream *iface, ULONG *count, IID **ou
 
 static HRESULT WINAPI input_GetRuntimeClassName( IInputStream *iface, HSTRING *out )
 {
+    static const WCHAR name[] = L"Windows.Storage.Streams.IInputStream";
+
     if (!out) return E_POINTER;
-    *out = NULL;
-    return E_NOTIMPL;
+    return WindowsCreateString( name, ARRAY_SIZE(name) - 1, out );
 }
 
 static HRESULT WINAPI input_GetTrustLevel( IInputStream *iface, TrustLevel *out )
