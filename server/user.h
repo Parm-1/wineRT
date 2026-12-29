@@ -86,6 +86,7 @@ struct desktop
     struct key_repeat    key_repeat;       /* key auto-repeat */
     unsigned int         clip_flags;       /* last cursor clip flags */
     user_handle_t        cursor_win;       /* window that contains the cursor */
+    user_handle_t        cursor_sink;      /* composition window receiving the mouse input */
     desktop_shm_t       *shared;           /* desktop session shared memory */
 };
 
@@ -180,6 +181,7 @@ extern struct thread *make_window_foreground( struct desktop *desktop, user_hand
 extern int is_window_visible( user_handle_t window );
 extern int dcomp_window_client_point( user_handle_t handle, int *x, int *y, int origin[2] );
 extern int dcomp_input_sink_window_valid( user_handle_t handle, const struct process *process );
+extern user_handle_t dcomp_cursor_window_from_point( user_handle_t scope, int x, int y );
 extern user_handle_t dcomp_input_window_from_point( user_handle_t scope, user_handle_t hit, int x, int y,
                                              struct hardware_msg_data *data );
 extern int is_window_transparent( user_handle_t window );

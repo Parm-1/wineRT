@@ -263,6 +263,16 @@ user_handle_t dcomp_input_window_from_point( user_handle_t scope, user_handle_t 
     return 0;
 }
 
+/* Cursor changes can arrive without a mouse message, even after a visual
+ * has been detached. Avoid walking the window tree on ordinary desktops. */
+user_handle_t dcomp_cursor_window_from_point( user_handle_t scope, int x, int y )
+{
+    struct hardware_msg_data data;
+
+    if (!scope || list_empty( &dcomp_input_targets )) return 0;
+    return dcomp_input_window_from_point( scope, window_handle_from_point( scope, x, y ), x, y, &data );
+}
+
 struct dcomp_shared_resource;
 
 struct dcomp_shared_endpoint
