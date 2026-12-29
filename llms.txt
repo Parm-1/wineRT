@@ -10,6 +10,9 @@
 - [Validation](https://github.com/Parm-1/wineRT/blob/main/documentation/w4am-verified-fixes.md) — scope of package and component checks.
 - [Build instructions](https://github.com/Parm-1/wineRT/blob/main/documentation/w4am-install.md#build-from-source) — clean checkout, SDK, source archive and package.
 - [Repository instructions](https://github.com/Parm-1/wineRT/blob/main/AGENTS.md) — local development workflow.
+- [Preview changes](https://github.com/Parm-1/wineRT/blob/main/CHANGELOG.md) — unreleased compatibility work and upgrade notes.
+- [Contributing](https://github.com/Parm-1/wineRT/blob/main/CONTRIBUTING.md) — minimal reproductions, test commands and upstream reporting.
+- [Runtime profiles](https://github.com/Parm-1/wineRT/blob/main/documentation/w4am-distribution.md) — contract versions, package identity and deployment limits.
 
 ## Upstream tracking
 
@@ -23,4 +26,6 @@
 - [Windows.Storage](https://github.com/Parm-1/wineRT/tree/main/dlls/windows.storage) — files, folders, streams and asynchronous operations.
 - [Windows.Web.Http and Windows.Data.Json](https://github.com/Parm-1/wineRT/tree/main/dlls/windows.web) — HTTP clients, content, headers, filters and JSON.
 - [DirectComposition](https://github.com/Parm-1/wineRT/tree/main/dlls/dcomp) — visual trees, surfaces, commits and Windows.UI.Composition.
+- [DirectWrite](https://github.com/Parm-1/wineRT/tree/main/dlls/dwrite) — font collections, font fallback, text layout and shaping.
+- [Audio](https://github.com/Parm-1/wineRT/tree/main/dlls/mmdevapi) — WASAPI endpoints, stream lifetime and audio sessions.
 - [Wine server](https://github.com/Parm-1/wineRT/tree/main/server) — process, file, message and composition state.

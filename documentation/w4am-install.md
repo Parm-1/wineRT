@@ -7,10 +7,10 @@ outside the preview package.
 
 ## Build from source
 
-Use a clean, full Git checkout at the exact distribution commit listed
-with the preview. Use the Wine base tag and source bundle listed for that
-release if you are reconstructing the Git checkout. The corresponding
-source tarball does not include Git history.
+Use a full Git clone of [wineRT](https://github.com/Parm-1/wineRT).
+Check out the revision you want to test and record `git rev-parse HEAD`.
+The build uses Git history to check the upstream base. GitHub's automatic
+ZIP files and source tarballs omit this history.
 
 Install Git, tar, gzip, coreutils, rootless Podman and Python 3.12 or
 later. Run the build and packager as your regular user. Verify your
@@ -41,11 +41,10 @@ build metadata with the binary package.
 
 ## Install a preview
 
-Use a fully updated x86-64 Arch Linux system. Obtain the package, its
-checksum, and the corresponding-source information from the authenticated
-record for this release. Use Pacman with your existing signature policy.
-An unsigned private preview can be installed only where that policy
-permits it.
+The following steps apply to a locally built package or an authenticated
+preview supplied separately. This guide does not announce a binary release.
+Use a fully updated x86-64 Arch Linux test system and keep your existing
+Pacman signature policy. If it rejects an unsigned package, stop.
 
 Pacman resolves the declared Linux dependencies using installed packages
 and your configured Arch repositories. If your repositories cannot
@@ -53,7 +52,9 @@ satisfy a dependency or shared-library version, stop and resolve the
 repository mismatch before installing. The Wine package does not contain
 Apple Music or Microsoft frameworks.
 
-Substitute the exact package path and hash from the release record.
+Substitute the package path and expected SHA-256 from your own build
+manifest or an authenticated release record. Verify your local build with
+`(cd /absolute/path/to/new-package-output && sha256sum --strict --check SHA256SUMS)`.
 
 ```sh
 package='./wine-w4am-candidate-VERSION-x86_64.pkg.tar.zst'
@@ -124,7 +125,8 @@ journalctl --user -u wine-w4am-managed.service
 
 Managed profiles are paired with a particular Wine package release.
 An upgrade to a different release can cause the launcher to refuse the
-existing profile. Forward migration is still under development.
+existing profile. Only specific predecessor packages support migration.
+Keep the previous package and a backup before upgrading.
 
 1. Close the application and wait for the launcher to return. Use the
    status and journal commands above to confirm the managed session has

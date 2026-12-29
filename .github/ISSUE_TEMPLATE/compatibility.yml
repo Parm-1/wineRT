@@ -1,0 +1,47 @@
+name: Compatibility problem
+description: Report a reproducible problem with a Windows API or application on wineRT.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Check the [known limitations](https://github.com/Parm-1/wineRT/blob/main/documentation/w4am-verified-fixes.md) first.
+        Keep account details, signed URLs, dumps, prefixes and proprietary files out of this report.
+  - type: input
+    id: build
+    attributes:
+      label: wineRT commit or package version
+      description: Use git rev-parse HEAD for a source build. Include the package SHA-256 if available.
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Linux distribution, architecture and display backend
+      placeholder: Arch Linux, x86-64, Wayland
+    validations:
+      required: true
+  - type: input
+    id: target
+    attributes:
+      label: Application and version, or Windows API
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: Include the launch method and whether this also happens in a fresh prefix.
+    validations:
+      required: true
+  - type: textarea
+    id: behavior
+    attributes:
+      label: Expected and observed behavior
+      description: Include exact error codes and only the relevant redacted log lines.
+    validations:
+      required: true
+  - type: textarea
+    id: comparison
+    attributes:
+      label: Other versions tested
+      description: Mention the last working build and any results from upstream Wine or Windows.
