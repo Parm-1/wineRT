@@ -2929,15 +2929,18 @@ static void add_method_impl( const type_t *class, const type_t *iface, const var
     add_methodimpl_row( class->md.def, body, decl );
 }
 
-static void add_method_contract_attrs( const type_t *class, const type_t *iface, const type_t *method )
+static void add_method_contract_attrs( const type_t *class, const type_t *method )
 {
     UINT parent, attr_type, value_size;
     BYTE value[MAX_NAME + sizeof(UINT) + 5];
-    const attr_t *attr = get_attr( iface->attrs, ATTR_CONTRACT );
+    const attr_t *attr;
+
+    /* The class supplies the contract even for imported or unannotated interfaces. */
+    if (!(attr = get_attr( class->attrs, ATTR_CONTRACT ))) return;
 
     parent = has_customattribute( TABLE_METHODDEF, method->md.def );
     attr_type = customattribute_type( TABLE_MEMBERREF, attr->md_member );
-    value_size = make_contract_value( get_attr(class->attrs, ATTR_CONTRACT), value );
+    value_size = make_contract_value( attr, value );
     add_customattribute_row( parent, attr_type, add_blob(value, value_size) );
 
     if (method->md.class_property)
@@ -3347,7 +3350,7 @@ static void add_member_interfaces( type_t *class )
             add_event( class, iface->type, method );
             add_method( class, iface->type, method );
             add_method_impl( class, iface->type, method );
-            add_method_contract_attrs( class, iface->type, method->declspec.type );
+            add_method_contract_attrs( class, method->declspec.type );
         }
     }
 }
@@ -3373,7 +3376,7 @@ static void add_static_interfaces( type_t *class )
             add_property( class, iface, method );
             add_event( class, iface, method );
             add_method( class, iface, method );
-            add_method_contract_attrs( class, iface, method->declspec.type );
+            add_method_contract_attrs( class, method->declspec.type );
         }
     }
 }
