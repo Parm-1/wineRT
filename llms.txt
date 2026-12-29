@@ -6,7 +6,7 @@
 
 - [README](https://github.com/Parm-1/wineRT/blob/main/README.md) — project scope, status, build and licensing.
 - [API and test index](https://github.com/Parm-1/wineRT/blob/main/documentation/winert-implementation.md) — changes from upstream Wine grouped by subsystem, source paths, test fixtures and Git search commands.
-- [Candidate changes](https://github.com/Parm-1/wineRT/blob/main/documentation/winert-implementation.md#candidate-changes) — additional work outside the documented main baseline.
+- [Candidate changes](https://github.com/Parm-1/wineRT/blob/candidate/http-content-headers/documentation/winert-implementation.md#candidate-changes) — source and tests for HttpStreamContent, HttpResponseMessage, HttpCookieManager, WwwFormUrlDecoder, RoamingState registration, DirectComposition and PulseAudio changes beyond the main baseline.
 - [Validation](https://github.com/Parm-1/wineRT/blob/main/documentation/w4am-verified-fixes.md) — scope of package and component checks.
 - [Build instructions](https://github.com/Parm-1/wineRT/blob/main/documentation/w4am-install.md#build-from-source) — clean checkout, SDK, source archive and package.
 - [Repository instructions](https://github.com/Parm-1/wineRT/blob/main/AGENTS.md) — local development workflow.
