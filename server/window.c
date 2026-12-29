@@ -899,13 +899,15 @@ int is_window_visible( user_handle_t window )
     return is_visible( win );
 }
 
-int dcomp_window_client_point( user_handle_t handle, int *x, int *y )
+int dcomp_window_client_point( user_handle_t handle, int *x, int *y, int origin[2] )
 {
     struct window *win = get_user_object( handle, NTUSER_OBJ_WINDOW );
 
     if (!win || !is_visible( win )) return 0;
     map_point_raw_to_virt( win->desktop, x, y );
     screen_to_client( win, x, y, no_dpi );
+    origin[0] = origin[1] = 0;
+    client_to_screen( win, &origin[0], &origin[1] );
     return *x >= 0 && *y >= 0 && *x < win->client_rect.right - win->client_rect.left
             && *y < win->client_rect.bottom - win->client_rect.top;
 }
@@ -1077,19 +1079,17 @@ user_handle_t shallow_window_from_point( struct desktop *desktop, int x, int y )
     return desktop->top_window->handle;
 }
 
-/* return thread of top-most window containing point (in absolute raw coords) */
-struct thread *window_thread_from_point( user_handle_t scope, int x, int y )
+/* return handle of top-most window containing point (in absolute raw coords) */
+user_handle_t window_handle_from_point( user_handle_t scope, int x, int y )
 {
     struct window *win = get_user_object( scope, NTUSER_OBJ_WINDOW );
 
-    if (!win) return NULL;
+    if (!win) return 0;
 
     map_point_raw_to_virt( win->desktop, &x, &y );
 
     screen_to_client( win, &x, &y, no_dpi );
-    win = child_window_from_point( win, x, y );
-    if (!win->thread) return NULL;
-    return (struct thread *)grab_object( win->thread );
+    return child_window_from_point( win, x, y )->handle;
 }
 
 /* return list of all windows containing point (in absolute coords) */

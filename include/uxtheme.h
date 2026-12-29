@@ -53,6 +53,64 @@ typedef enum TA_PROPERTY_FLAG {
     TAPF_HASPERSPECTIVE  = 0x10
 } TA_PROPERTY_FLAG;
 
+typedef enum TA_TRANSFORM_TYPE {
+    TATT_TRANSLATE_2D,
+    TATT_SCALE_2D,
+    TATT_OPACITY,
+    TATT_CLIP
+} TA_TRANSFORM_TYPE;
+
+typedef enum TA_TRANSFORM_FLAG {
+    TATF_NONE              = 0x00,
+    TATF_TARGETVALUES_USER = 0x01,
+    TATF_HASINITIALVALUES  = 0x02,
+    TATF_HASORIGINVALUES   = 0x04
+} TA_TRANSFORM_FLAG;
+
+typedef enum TA_TIMINGFUNCTION_TYPE {
+    TTFT_UNDEFINED,
+    TTFT_CUBIC_BEZIER
+} TA_TIMINGFUNCTION_TYPE;
+
+#include <pshpack8.h>
+
+typedef struct TA_TRANSFORM {
+    TA_TRANSFORM_TYPE eTransformType;
+    DWORD dwTimingFunctionId;
+    DWORD dwStartTime;
+    DWORD dwDurationTime;
+    TA_TRANSFORM_FLAG eFlags;
+} TA_TRANSFORM, *PTA_TRANSFORM;
+
+typedef struct TA_TRANSFORM_2D {
+    TA_TRANSFORM header;
+    float rX, rY;
+    float rInitialX, rInitialY;
+    float rOriginX, rOriginY;
+} TA_TRANSFORM_2D, *PTA_TRANSFORM_2D;
+
+typedef struct TA_TRANSFORM_OPACITY {
+    TA_TRANSFORM header;
+    float rOpacity, rInitialOpacity;
+} TA_TRANSFORM_OPACITY, *PTA_TRANSFORM_OPACITY;
+
+typedef struct TA_TRANSFORM_CLIP {
+    TA_TRANSFORM header;
+    float rLeft, rTop, rRight, rBottom;
+    float rInitialLeft, rInitialTop, rInitialRight, rInitialBottom;
+} TA_TRANSFORM_CLIP, *PTA_TRANSFORM_CLIP;
+
+typedef struct TA_TIMINGFUNCTION {
+    TA_TIMINGFUNCTION_TYPE eTimingFunctionType;
+} TA_TIMINGFUNCTION, *PTA_TIMINGFUNCTION;
+
+typedef struct TA_CUBIC_BEZIER {
+    TA_TIMINGFUNCTION header;
+    float rX0, rY0, rX1, rY1;
+} TA_CUBIC_BEZIER, *PTA_CUBIC_BEZIER;
+
+#include <poppack.h>
+
 THEMEAPI CloseThemeData(HTHEME hTheme);
 THEMEAPI DrawThemeBackground(HTHEME,HDC,int,int,const RECT*,const RECT*);
 
@@ -134,6 +192,8 @@ THEMEAPI GetCurrentThemeName(LPWSTR,int,LPWSTR,int,LPWSTR,int);
 #define STAP_ALLOW_WEBCONTENT   (1<<2)
 
 THEMEAPI GetThemeAnimationProperty(HTHEME,int,int,TA_PROPERTY,void*,DWORD,DWORD*);
+THEMEAPI GetThemeAnimationTransform(HTHEME,int,int,DWORD,TA_TRANSFORM*,DWORD,DWORD*);
+THEMEAPI GetThemeTimingFunction(HTHEME,int,TA_TIMINGFUNCTION*,DWORD,DWORD*);
 THEMEAPI_(DWORD) GetThemeAppProperties(void);
 THEMEAPI GetThemeBackgroundContentRect(HTHEME,HDC,int,int, const RECT*,RECT*);
 THEMEAPI GetThemeBackgroundExtent(HTHEME,HDC,int,int,const RECT*,RECT*);

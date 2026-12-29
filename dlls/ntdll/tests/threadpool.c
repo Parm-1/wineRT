@@ -769,6 +769,60 @@ static void test_tp_work(void)
     pTpReleasePool(pool);
 }
 
+static void CALLBACK cancel_pending_cb(TP_CALLBACK_INSTANCE *instance, void *userdata, TP_WORK *work)
+{
+    TP_WORK *pending = userdata;
+    int i;
+
+    /* The only worker is executing this callback, so all posts stay pending. */
+    for (i = 0; i < 3; ++i) pTpPostWork(pending);
+    pTpWaitForWork(pending, TRUE);
+}
+
+static void CALLBACK check_capacity_cb(TP_CALLBACK_INSTANCE *instance, void *userdata, TP_WORK *work)
+{
+    NTSTATUS *status = userdata;
+
+    *status = pTpCallbackMayRunLong(instance);
+}
+
+static void test_tp_cancel_capacity(void)
+{
+    TP_CALLBACK_ENVIRON environment = {0};
+    NTSTATUS status, capacity = STATUS_UNSUCCESSFUL;
+    TP_WORK *pending, *cancel;
+    TP_POOL *pool;
+
+    status = pTpAllocPool(&pool, NULL);
+    ok(!status, "TpAllocPool failed with status %lx\n", status);
+    if (status) return;
+    pTpSetPoolMaxThreads(pool, 1);
+    environment.Version = 1;
+    environment.Pool = pool;
+    status = pTpAllocWork(&pending, check_capacity_cb, &capacity, &environment);
+    ok(!status, "TpAllocWork failed with status %lx\n", status);
+    if (status) goto done;
+    status = pTpAllocWork(&cancel, cancel_pending_cb, pending, &environment);
+    ok(!status, "TpAllocWork failed with status %lx\n", status);
+    if (!status)
+    {
+        pTpPostWork(cancel);
+        pTpWaitForWork(cancel, FALSE);
+        ok(capacity == STATUS_UNSUCCESSFUL, "Canceled work ran, status %#lx\n", capacity);
+        pTpReleaseWork(cancel);
+
+        /* Reuse the canceled work item. With two slots and only one callback
+         * running, the pool can accommodate a long-running callback. */
+        pTpSetPoolMaxThreads(pool, 2);
+        pTpPostWork(pending);
+        pTpWaitForWork(pending, FALSE);
+        ok(!capacity, "TpCallbackMayRunLong returned %#lx\n", capacity);
+    }
+    pTpReleaseWork(pending);
+done:
+    pTpReleasePool(pool);
+}
+
 static void test_tp_work_scheduler(void)
 {
     TP_CALLBACK_ENVIRON environment;
@@ -2718,6 +2772,7 @@ START_TEST(threadpool)
 
     test_tp_simple();
     test_tp_work();
+    test_tp_cancel_capacity();
     test_tp_work_scheduler();
     test_tp_group_wait();
     test_tp_group_cancel();

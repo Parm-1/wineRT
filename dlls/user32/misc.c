@@ -525,6 +525,11 @@ BOOL WINAPI GetPointerInfo(UINT32 id, POINTER_INFO *info)
     return NtUserGetPointerInfoList( id, PT_POINTER, 0, 0, sizeof(*info), &count, &count, info );
 }
 
+BOOL WINAPI GetPointerInputTransform( UINT32 id, UINT32 count, INPUT_TRANSFORM *transform )
+{
+    return NtUserGetPointerInputTransform( id, count, transform );
+}
+
 BOOL WINAPI GetPointerInfoHistory( UINT32 id, UINT32 *count, POINTER_INFO *info )
 {
     UINT32 pointers = info ? 1 : 0;

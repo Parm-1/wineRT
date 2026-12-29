@@ -2258,23 +2258,32 @@ unsigned int create_package_localstate( const struct package_file_tree *tree, st
 #if defined(__linux__) && defined(SYS_name_to_handle_at) && defined(AT_EMPTY_PATH) && defined(O_PATH) && \
     defined(HAVE_SYS_VFS_H) && defined(HAVE_FSTATFS) && defined(HAVE_SYS_XATTR_H) && defined(HAVE_STRUCT_STAT_ST_CTIM)
     static const WCHAR packagesW[] = {'\\','P','a','c','k','a','g','e','s'};
-    static const WCHAR leafW[] = {'L','o','c','a','l','S','t','a','t','e'};
+    static const WCHAR localW[] = {'L','o','c','a','l','S','t','a','t','e'};
+    static const WCHAR roamingW[] = {'R','o','a','m','i','n','g','S','t','a','t','e'};
+    static const struct
+    {
+        const char *name;
+        struct unicode_str unicode;
+    } folders[] =
+    {
+        {"LocalState", {localW, sizeof(localW)}},
+        {"RoamingState", {roamingW, sizeof(roamingW)}},
+    };
     static const struct security_descriptor sd;
-    struct package_file_preparation dirs[4] = {0};
+    struct package_file_preparation dirs[3 + ARRAY_SIZE(folders)] = {0};
     struct package_file_image prefix_drive = {0};
     struct package_drive_binding drive;
-    struct file_open_access granted = {0};
-    struct fd *fds[4] = {0};
+    struct fd *fds[ARRAY_SIZE(dirs)] = {0};
     WCHAR path[MAX_PATH];
     size_t length = profile.len / sizeof(WCHAR);
     unsigned int i, status;
     bool attempted = false;
     int disk;
 
-    if (length + ARRAY_SIZE(packagesW) + 2 + family.len / sizeof(WCHAR) + ARRAY_SIZE(leafW) > ARRAY_SIZE(path))
+    if (length + ARRAY_SIZE(packagesW) + 2 + family.len / sizeof(WCHAR) + ARRAY_SIZE(roamingW) > ARRAY_SIZE(path))
         goto unsupported;
     memcpy( path, profile.str, profile.len );
-    for (i = 0; i < ARRAY_SIZE(fds) - 1; ++i)
+    for (i = 0; i < 3; ++i)
     {
         struct package_file_preparation *dir = &dirs[i];
 
@@ -2318,30 +2327,36 @@ unsigned int create_package_localstate( const struct package_file_tree *tree, st
     if (!localstate_outside_install( dirs[2].unix_fd, &tree->entries[0].file.before.stat ) ||
         !localstate_parent_empty( dirs[2].unix_fd )) goto failed;
 
+    /* Create both siblings after the empty-family check. Only LocalState
+     * contributes a leaf identity to the provenance record. */
     attempted = true;
-    dirs[3].object = create_file( fds[2], "LocalState", sizeof("LocalState") - 1,
-                                  (struct unicode_str){leafW, sizeof(leafW)}, FILE_READ_ATTRIBUTES | FILE_TRAVERSE,
-                                  FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_CREATE,
-                                  FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT, 0, &sd, &granted );
-    finish_file_creation( &granted, !!dirs[3].object );
-    if (!dirs[3].object || !(fds[3] = get_obj_fd( dirs[3].object )) ||
-        (dirs[3].unix_fd = get_unix_fd( fds[3] )) == -1) goto failed;
-    if (fstat( dirs[3].unix_fd, &dirs[3].before.stat ) == -1)
-    {
-        file_set_error();
-        goto failed;
-    }
     path[length++] = '\\';
-    memcpy( path + length, leafW, sizeof(leafW) );
-    length += ARRAY_SIZE(leafW);
-    if (!granted.created || !S_ISDIR(dirs[3].before.stat.st_mode))
+    for (i = 0; i < ARRAY_SIZE(folders); ++i)
     {
-        set_error( STATUS_FILE_LOCK_CONFLICT );
-        goto failed;
+        struct package_file_preparation *dir = &dirs[3 + i];
+        struct file_open_access granted = {0};
+
+        dir->object = create_file( fds[2], folders[i].name, strlen(folders[i].name), folders[i].unicode,
+                                   FILE_READ_ATTRIBUTES | FILE_TRAVERSE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                   FILE_CREATE, FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT, 0, &sd, &granted );
+        finish_file_creation( &granted, !!dir->object );
+        if (!dir->object || !(fds[3 + i] = get_obj_fd( dir->object )) ||
+            (dir->unix_fd = get_unix_fd( fds[3 + i] )) == -1) goto failed;
+        if (fstat( dir->unix_fd, &dir->before.stat ) == -1)
+        {
+            file_set_error();
+            goto failed;
+        }
+        if (!granted.created || !S_ISDIR(dir->before.stat.st_mode))
+        {
+            set_error( STATUS_FILE_LOCK_CONFLICT );
+            goto failed;
+        }
+        memcpy( path + length, folders[i].unicode.str, folders[i].unicode.len );
+        if (!capture_package_file_identity( dir->unix_fd, &dir->before ) ||
+            !set_package_drive_path( &drive, path, length + folders[i].unicode.len / sizeof(WCHAR) ) ||
+            !verify_package_drive_locator( &drive, dir, &dirs[2], &identity->drive, NULL )) goto failed;
     }
-    if (!capture_package_file_identity( dirs[3].unix_fd, &dirs[3].before ) ||
-        !set_package_drive_path( &drive, path, length ) ||
-        !verify_package_drive_locator( &drive, &dirs[3], &dirs[2], &identity->drive, NULL )) goto failed;
     for (i = ARRAY_SIZE(dirs); i; --i)
         if (!sync_package_directory( dirs[i - 1].unix_fd )) goto failed;
     identity->profile = dirs[0].before.identity;

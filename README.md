@@ -37,9 +37,10 @@ across Wine's DLLs, drivers and server.
 | [Media and audio](documentation/winert-implementation.md#media-and-audio) | Extend system media controls, endpoint handling, PCM resampling and 24-bit PulseAudio rendering. |
 
 The [implementation guide](documentation/winert-implementation.md) covers the
-supporting Wine server, security, runtime and build changes. It separates
-the **main** baseline from [newer candidate work](documentation/winert-implementation.md#candidate-changes)
-on XML, storage, COM callbacks and HTTP. Each section points to source and tests.
+supporting Wine server, security, runtime and build changes. Its
+[index of integrated changes](documentation/winert-implementation.md#integrated-changes)
+links to source and tests for XML, storage, HTTP streaming, WinRT marshaling,
+Direct2D, composition input and audio.
 
 ## Build on Arch Linux
 

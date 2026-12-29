@@ -20,6 +20,7 @@
 #include "private.h"
 
 #include "wine/debug.h"
+#include "wine/winrt_event.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(media);
 
@@ -27,6 +28,7 @@ struct captions_statics
 {
     IActivationFactory IActivationFactory_iface;
     IClosedCaptionPropertiesStatics IClosedCaptionPropertiesStatics_iface;
+    IClosedCaptionPropertiesStatics2 IClosedCaptionPropertiesStatics2_iface;
     LONG ref;
 };
 
@@ -53,6 +55,13 @@ static HRESULT WINAPI factory_QueryInterface( IActivationFactory *iface, REFIID 
     if (IsEqualGUID( iid, &IID_IClosedCaptionPropertiesStatics ))
     {
         *out = &impl->IClosedCaptionPropertiesStatics_iface;
+        IInspectable_AddRef( *out );
+        return S_OK;
+    }
+
+    if (IsEqualGUID( iid, &IID_IClosedCaptionPropertiesStatics2 ))
+    {
+        *out = &impl->IClosedCaptionPropertiesStatics2_iface;
         IInspectable_AddRef( *out );
         return S_OK;
     }
@@ -231,10 +240,41 @@ static const struct IClosedCaptionPropertiesStaticsVtbl captions_statics_vtbl =
     captions_get_RegionOpacity,
 };
 
+DEFINE_IINSPECTABLE( captions2, IClosedCaptionPropertiesStatics2, struct captions_statics, IActivationFactory_iface )
+
+/* Caption values are currently constant; retain subscriptions until removal. */
+static struct winrt_event_source events;
+static struct list changed_handlers = LIST_INIT( changed_handlers );
+
+static HRESULT WINAPI captions2_add_PropertiesChanged( IClosedCaptionPropertiesStatics2 *iface,
+        IEventHandler_IInspectable *handler, EventRegistrationToken *token )
+{
+    return winrt_event_add( &events, &changed_handlers, handler, token );
+}
+
+static HRESULT WINAPI captions2_remove_PropertiesChanged( IClosedCaptionPropertiesStatics2 *iface,
+        EventRegistrationToken token )
+{
+    return winrt_event_remove( &events, &changed_handlers, token );
+}
+
+static const struct IClosedCaptionPropertiesStatics2Vtbl captions_statics2_vtbl =
+{
+    captions2_QueryInterface,
+    captions2_AddRef,
+    captions2_Release,
+    captions2_GetIids,
+    captions2_GetRuntimeClassName,
+    captions2_GetTrustLevel,
+    captions2_add_PropertiesChanged,
+    captions2_remove_PropertiesChanged,
+};
+
 static struct captions_statics captions_statics =
 {
     {&factory_vtbl},
     {&captions_statics_vtbl},
+    {&captions_statics2_vtbl},
     1,
 };
 

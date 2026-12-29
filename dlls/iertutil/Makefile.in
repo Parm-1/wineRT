@@ -1,10 +1,12 @@
 MODULE = iertutil.dll
 IMPORTLIB = iertutil
 IMPORTS = ole32 oleaut32 rpcrt4 shlwapi combase
+PARENTSRC = ../geolocation
 
 SOURCES = \
 	classes.idl \
 	iertutil_classes.idl \
 	main.c \
 	query.c \
-	uri.c
+	uri.c \
+	weakref.c

@@ -653,12 +653,13 @@ HRESULT execute_package_file_plan( HKEY user, const struct wine_package_data *da
     {
         if (sizeof(struct appx_localstate_plan) <= APPX_RECOVERY_MAX_BYTES - buffer.size - catalog_size &&
             (status = query_localstate_provenance( user, &supported ))) goto done;
-        if (!supported && FAILED(hr = package_local_state_create_leaf( local_state, directory ))) goto cleanup;
     }
+    if (local_state && !supported && FAILED(hr = package_local_state_create_folders( local_state, directory )))
+        goto cleanup;
     status = submit_package_file_plan( user, &buffer, catalog, catalog_size, supported ? local_state : NULL, &declined );
     if (declined)
     {
-        if (FAILED(hr = package_local_state_create_leaf( local_state, directory ))) goto cleanup;
+        if (FAILED(hr = package_local_state_create_folders( local_state, directory ))) goto cleanup;
         status = submit_package_file_plan( user, &buffer, catalog, catalog_size, NULL, &declined );
     }
     if (submitted) *submitted = TRUE;
@@ -772,7 +773,7 @@ HRESULT register_loose_package_receipt_locked( HKEY user, const struct wine_pack
     }
     if (FAILED(hr = package_local_state_get_profile( user, &profile )) ||
         FAILED(hr = package_local_state_open( profile, family, directory, &state )) ||
-        (state.leaf_pending && FAILED(hr = package_local_state_create_leaf( &state, directory )))) goto done;
+        FAILED(hr = package_local_state_create_folders( &state, directory ))) goto done;
     status = submit_loose_package_plan( user, APPX_LOOSE_REGISTER, &buffer, files, members.member_count,
                                         data, data->size, &rollback );
     if (status == STATUS_OBJECT_NAME_NOT_FOUND || status == STATUS_DUPLICATE_NAME)

@@ -7,8 +7,10 @@ branch before writing.
 
 - `main` is the reproducible engineering baseline and clean distribution
   integration surface.
-- `lab/wine-11.22-parity` is the isolated frontier source branch. Preserve its
-  uncommitted work and continue experiments in its existing worktree.
+- `candidate/http-content-headers` is the active clean-source integration branch.
+- The lab continues in its existing local `lab/wine-11.22-parity` worktree.
+  Preserve its uncommitted work. The former GitHub branch is archived at
+  `archive/2026-12-29/lab/wine-11.22-parity`.
 
 Keep source development and application distribution separate. This repository
 owns Wine implementation, focused generic fixtures, builds, and source-level

@@ -315,6 +315,13 @@ struct rawinput
     unsigned int         usage;     /* HID device usage */
 };
 
+/* Visual transform and target client origin at mouse hit testing time. */
+struct dcomp_input_transform
+{
+    unsigned int scale[2], offset[2]; /* IEEE 754 binary32 */
+    int          origin[2];
+};
+
 struct hardware_msg_data
 {
     lparam_t             info;      /* extra info */
@@ -323,7 +330,11 @@ struct hardware_msg_data
     unsigned int         hw_id;     /* unique id */
     unsigned int         flags;     /* hook flags */
     struct hw_msg_source source;    /* message source */
-    struct rawinput      rawinput;  /* rawinput message data */
+    union
+    {
+        struct rawinput              rawinput;  /* WM_INPUT, WM_INPUT_DEVICE_CHANGE */
+        struct dcomp_input_transform transform; /* composition-selected mouse input */
+    };
 };
 
 struct callback_msg_data

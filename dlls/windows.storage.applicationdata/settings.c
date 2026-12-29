@@ -67,10 +67,11 @@ struct settings_container
 {
     IApplicationDataContainer IApplicationDataContainer_iface;
     LONG ref;
+    HSTRING name;
     IPropertySet *values;
 };
 
-static HRESULT get_iids( ULONG *count, IID **iids, const IID *const *supported, ULONG size )
+HRESULT settings_get_iids( ULONG *count, IID **iids, const IID *const *supported, ULONG size )
 {
     IID *result;
     ULONG i;
@@ -300,7 +301,7 @@ static HRESULT WINAPI values_GetIids( IPropertySet *iface, ULONG *count, IID **i
         &IID_IIterable_IKeyValuePair_HSTRING_IInspectable,
     };
 
-    return get_iids( count, iids, supported, ARRAY_SIZE(supported) );
+    return settings_get_iids( count, iids, supported, ARRAY_SIZE(supported) );
 }
 
 static HRESULT WINAPI values_GetRuntimeClassName( IPropertySet *iface, HSTRING *value )
@@ -526,6 +527,7 @@ static ULONG WINAPI container_Release( IApplicationDataContainer *iface )
 
     if (!ref)
     {
+        WindowsDeleteString( impl->name );
         IPropertySet_Release( impl->values );
         free( impl );
     }
@@ -536,7 +538,7 @@ static HRESULT WINAPI container_GetIids( IApplicationDataContainer *iface, ULONG
 {
     static const IID *const supported[] = {&IID_IApplicationDataContainer};
 
-    return get_iids( count, iids, supported, ARRAY_SIZE(supported) );
+    return settings_get_iids( count, iids, supported, ARRAY_SIZE(supported) );
 }
 
 static HRESULT WINAPI container_GetRuntimeClassName( IApplicationDataContainer *iface, HSTRING *value )
@@ -557,9 +559,10 @@ static HRESULT WINAPI container_GetTrustLevel( IApplicationDataContainer *iface,
 
 static HRESULT WINAPI container_get_Name( IApplicationDataContainer *iface, HSTRING *value )
 {
+    struct settings_container *impl = impl_from_IApplicationDataContainer( iface );
+
     if (!value) return E_POINTER;
-    *value = NULL;
-    return E_NOTIMPL;
+    return WindowsDuplicateString( impl->name, value );
 }
 
 static HRESULT WINAPI container_get_Locality( IApplicationDataContainer *iface, ApplicationDataLocality *value )
@@ -579,26 +582,198 @@ static HRESULT WINAPI container_get_Values( IApplicationDataContainer *iface, IP
     return S_OK;
 }
 
+static HRESULT create_container( HKEY key, HANDLE mutex, HSTRING name, IApplicationDataContainer **value );
+
+static BOOL key_missing( LONG status )
+{
+    return status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND;
+}
+
+/* Registry subkeys preserve the case-insensitive namespace. Escape both the
+ * separator and the escape character so a name always denotes one child. */
+static HRESULT child_key_name( HSTRING name, WCHAR *key )
+{
+    UINT32 i, length, pos = 0;
+    const WCHAR *text = WindowsGetStringRawBuffer( name, &length );
+
+    if (!length || length > SETTING_NAME_MAX) return E_INVALIDARG;
+    for (i = 0; i < length; ++i)
+    {
+        if (!text[i]) return E_INVALIDARG;
+        if (text[i] == '\\' || text[i] == '%')
+        {
+            key[pos++] = '%';
+            key[pos++] = text[i] == '%' ? 'p' : 'b';
+        }
+        else key[pos++] = text[i];
+    }
+    key[pos] = 0;
+    return S_OK;
+}
+
+#define SETTINGS_ACCESS (KEY_QUERY_VALUE | KEY_SET_VALUE | KEY_CREATE_SUB_KEY | KEY_ENUMERATE_SUB_KEYS)
+
+/* Read the spelling of the first creation, including on a case-insensitive
+ * reopen. Keeping the name in the key leaves the property count unchanged. */
+static HRESULT child_name( HKEY child, HSTRING *name )
+{
+    union
+    {
+        KEY_BASIC_INFORMATION info;
+        BYTE buffer[sizeof(KEY_BASIC_INFORMATION) + SETTING_NAME_MAX * 2 * sizeof(WCHAR)];
+    } data;
+    WCHAR text[SETTING_NAME_MAX];
+    ULONG size, i, length = 0;
+    NTSTATUS status;
+
+    if ((status = NtQueryKey( child, KeyBasicInformation, &data, sizeof(data), &size )))
+        return HRESULT_FROM_WIN32( RtlNtStatusToDosError( status ) );
+
+    size = data.info.NameLength / sizeof(WCHAR);
+    if (!size) return HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
+    for (i = 0; i < size; ++i)
+    {
+        WCHAR ch = data.info.Name[i];
+
+        if (!ch || length == ARRAY_SIZE(text)) return HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
+        if (ch == '%')
+        {
+            if (++i == size) return HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
+            if (data.info.Name[i] == 'p') ch = '%';
+            else if (data.info.Name[i] == 'b') ch = '\\';
+            else return HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
+        }
+        text[length++] = ch;
+    }
+    return WindowsCreateString( text, length, name );
+}
+
+static HRESULT open_child( HANDLE mutex, HKEY parent, const WCHAR *key, BOOL create,
+                           IApplicationDataContainer **result )
+{
+    HANDLE copy;
+    HSTRING name;
+    HKEY child;
+    LONG status;
+    HRESULT hr;
+
+    if (create)
+        status = RegCreateKeyExW( parent, key, 0, NULL, 0, SETTINGS_ACCESS, NULL, &child, NULL );
+    else status = RegOpenKeyExW( parent, key, 0, SETTINGS_ACCESS, &child );
+    if (status) return HRESULT_FROM_WIN32( status );
+
+    if (SUCCEEDED(hr = child_name( child, &name )))
+    {
+        if (!DuplicateHandle( GetCurrentProcess(), mutex, GetCurrentProcess(), &copy, 0, FALSE, DUPLICATE_SAME_ACCESS ))
+            hr = HRESULT_FROM_WIN32( GetLastError() );
+        else
+        {
+            hr = create_container( child, copy, name, result );
+            if (SUCCEEDED(hr)) return hr;
+            CloseHandle( copy );
+        }
+        WindowsDeleteString( name );
+    }
+    RegCloseKey( child );
+    return hr;
+}
+
 static HRESULT WINAPI container_get_Containers( IApplicationDataContainer *iface,
                                                IMapView_HSTRING_ApplicationDataContainer **value )
 {
+    struct settings_container *container = impl_from_IApplicationDataContainer( iface );
+    struct settings_values *values = impl_from_IPropertySet( container->values );
+    IApplicationDataContainer **children = NULL;
+    WCHAR key[SETTING_NAME_MAX * 2 + 1];
+    DWORD count = 0, length, i = 0;
+    HKEY parent;
+    LONG status;
+    HRESULT hr;
+
     if (!value) return E_POINTER;
     *value = NULL;
-    return E_NOTIMPL;
+    if (FAILED(hr = lock_values( values->mutex ))) return hr;
+    status = RegOpenKeyExW( values->key, L"Containers", 0, KEY_READ, &parent );
+    if (!status)
+    {
+        status = RegQueryInfoKeyW( parent, NULL, NULL, NULL, &count, NULL, NULL, NULL, NULL, NULL, NULL, NULL );
+        if (status) hr = HRESULT_FROM_WIN32( status );
+        else if (count && !(children = calloc( count, sizeof(*children) ))) hr = E_OUTOFMEMORY;
+        else for (i = 0; i < count; ++i)
+        {
+            length = ARRAY_SIZE(key);
+            status = RegEnumKeyExW( parent, i, key, &length, NULL, NULL, NULL, NULL );
+            if (status)
+            {
+                hr = HRESULT_FROM_WIN32( status );
+                break;
+            }
+            if (FAILED(hr = open_child( values->mutex, parent, key, FALSE, &children[i] ))) break;
+        }
+        RegCloseKey( parent );
+    }
+    else if (!key_missing( status )) hr = HRESULT_FROM_WIN32( status );
+    ReleaseMutex( values->mutex );
+
+    if (SUCCEEDED(hr)) hr = settings_create_view( children, count, value );
+    while (i)
+    {
+        --i;
+        IApplicationDataContainer_Release( children[i] );
+    }
+    free( children );
+    return hr;
 }
 
 static HRESULT WINAPI container_CreateContainer( IApplicationDataContainer *iface, HSTRING name,
                                                 ApplicationDataCreateDisposition disposition,
                                                 IApplicationDataContainer **value )
 {
+    struct settings_container *container = impl_from_IApplicationDataContainer( iface );
+    struct settings_values *values = impl_from_IPropertySet( container->values );
+    WCHAR key[SETTING_NAME_MAX * 2 + 1];
+    BOOL create = disposition == ApplicationDataCreateDisposition_Always;
+    HKEY parent;
+    LONG status;
+    HRESULT hr;
+
     if (!value) return E_POINTER;
     *value = NULL;
-    return E_NOTIMPL;
+    if (!create && disposition != ApplicationDataCreateDisposition_Existing) return E_INVALIDARG;
+    if (FAILED(hr = child_key_name( name, key ))) return hr;
+    if (FAILED(hr = lock_values( values->mutex ))) return hr;
+    if (create)
+        status = RegCreateKeyExW( values->key, L"Containers", 0, NULL, 0, KEY_CREATE_SUB_KEY, NULL, &parent, NULL );
+    else status = RegOpenKeyExW( values->key, L"Containers", 0, KEY_READ, &parent );
+    if (!status)
+    {
+        hr = open_child( values->mutex, parent, key, create, value );
+        RegCloseKey( parent );
+    }
+    else hr = HRESULT_FROM_WIN32( status );
+    ReleaseMutex( values->mutex );
+    return hr;
 }
 
 static HRESULT WINAPI container_DeleteContainer( IApplicationDataContainer *iface, HSTRING name )
 {
-    return E_NOTIMPL;
+    struct settings_container *container = impl_from_IApplicationDataContainer( iface );
+    struct settings_values *values = impl_from_IPropertySet( container->values );
+    WCHAR key[SETTING_NAME_MAX * 2 + 1];
+    HKEY parent;
+    LONG status;
+    HRESULT hr;
+
+    if (FAILED(hr = child_key_name( name, key ))) return hr;
+    if (FAILED(hr = lock_values( values->mutex ))) return hr;
+    status = RegOpenKeyExW( values->key, L"Containers", 0, KEY_WRITE | KEY_ENUMERATE_SUB_KEYS, &parent );
+    if (!status)
+    {
+        status = RegDeleteTreeW( parent, key );
+        RegCloseKey( parent );
+    }
+    ReleaseMutex( values->mutex );
+    return key_missing( status ) ? S_OK : HRESULT_FROM_WIN32( status );
 }
 
 static const IApplicationDataContainerVtbl container_vtbl =
@@ -678,15 +853,10 @@ static HRESULT migrate_values( HKEY legacy, HKEY staging )
     }
 }
 
-static BOOL key_missing( LONG status )
-{
-    return status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND;
-}
-
 /* The mutex serializes migration with other opens and with v1 mutations. */
 static HRESULT open_values( HKEY user, HKEY root, const WCHAR *legacy_path, HKEY *key )
 {
-    const REGSAM access = KEY_QUERY_VALUE | KEY_SET_VALUE;
+    const REGSAM access = SETTINGS_ACCESS;
     HKEY staging, legacy;
     DWORD disposition;
     LONG status;
@@ -706,7 +876,7 @@ static HRESULT open_values( HKEY user, HKEY root, const WCHAR *legacy_path, HKEY
     }
     else if (!key_missing( status )) return HRESULT_FROM_WIN32( status );
 
-    status = RegCreateKeyExW( root, L"Staging", 0, NULL, 0, KEY_WRITE | KEY_QUERY_VALUE | DELETE,
+    status = RegCreateKeyExW( root, L"Staging", 0, NULL, 0, KEY_WRITE | KEY_QUERY_VALUE | KEY_ENUMERATE_SUB_KEYS | DELETE,
                              NULL, &staging, &disposition );
     if (status) return HRESULT_FROM_WIN32( status );
     if (disposition != REG_CREATED_NEW_KEY)
@@ -783,11 +953,11 @@ static HRESULT open_store( const WCHAR *family, HKEY *key, HANDLE *mutex )
     return hr;
 }
 
-HRESULT application_data_create_local_settings( const WCHAR *family, IApplicationDataContainer **value )
+/* Take ownership of all three resources on success. */
+static HRESULT create_container( HKEY key, HANDLE mutex, HSTRING name, IApplicationDataContainer **value )
 {
     struct settings_container *container;
     struct settings_values *values;
-    HRESULT hr;
 
     if (!(container = malloc( sizeof(*container) ))) return E_OUTOFMEMORY;
     if (!(values = malloc( sizeof(*values) )))
@@ -795,12 +965,9 @@ HRESULT application_data_create_local_settings( const WCHAR *family, IApplicatio
         free( container );
         return E_OUTOFMEMORY;
     }
-    if (FAILED(hr = open_store( family, &values->key, &values->mutex )))
-    {
-        free( values );
-        free( container );
-        return hr;
-    }
+    values->key = key;
+    values->mutex = mutex;
+    container->name = name;
     values->IPropertySet_iface.lpVtbl = &values_vtbl;
     values->IMap_HSTRING_IInspectable_iface.lpVtbl = &map_vtbl;
     values->IObservableMap_HSTRING_IInspectable_iface.lpVtbl = &observable_vtbl;
@@ -812,4 +979,19 @@ HRESULT application_data_create_local_settings( const WCHAR *family, IApplicatio
     container->values = &values->IPropertySet_iface;
     *value = &container->IApplicationDataContainer_iface;
     return S_OK;
+}
+
+HRESULT application_data_create_local_settings( const WCHAR *family, IApplicationDataContainer **value )
+{
+    HANDLE mutex;
+    HKEY key;
+    HRESULT hr;
+
+    if (FAILED(hr = open_store( family, &key, &mutex ))) return hr;
+    if (FAILED(hr = create_container( key, mutex, NULL, value )))
+    {
+        RegCloseKey( key );
+        CloseHandle( mutex );
+    }
+    return hr;
 }

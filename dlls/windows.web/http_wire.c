@@ -11,19 +11,26 @@
 #include <wchar.h>
 
 #include "windef.h"
+#include "winnt.h"
 #include "winbase.h"
 #include "winerror.h"
 #include "http_wire.h"
 
-struct http_wire_wait
+struct http_wire_body
 {
-    HANDLE ready, closed;
+    HINTERNET connection, request;
+    HANDLE ready, closed, cancel, available;
+    BOOL callback_bound;
+    DWORD timeout, limit, size, capacity;
+    BYTE *data;
+    LONG complete;
+    HRESULT result;
     DWORD notification, error, length;
 };
 
 static void CALLBACK wire_callback( HINTERNET handle, DWORD_PTR context, DWORD status, void *data, DWORD length )
 {
-    struct http_wire_wait *wait = (struct http_wire_wait *)context;
+    struct http_wire_body *wait = (struct http_wire_body *)context;
 
     if (!wait) return;
     switch (status)
@@ -50,18 +57,47 @@ static void CALLBACK wire_callback( HINTERNET handle, DWORD_PTR context, DWORD s
     SetEvent( wait->ready );
 }
 
-static HRESULT wire_wait( struct http_wire_wait *wait, const struct http_wire_options *options, DWORD notification )
+static HRESULT wire_wait( struct http_wire_body *body, HANDLE cancel, DWORD notification )
 {
-    HANDLE handles[] = {options->cancel, wait->ready};
-    DWORD state = WaitForMultipleObjects( sizeof(handles) / sizeof(handles[0]), handles, FALSE, options->timeout );
+    HANDLE handles[] = {cancel, body->cancel, body->ready};
+    DWORD state = WaitForMultipleObjects( ARRAY_SIZE(handles), handles, FALSE, body->timeout );
 
-    if (state == WAIT_OBJECT_0) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+    if (state == WAIT_OBJECT_0 || state == WAIT_OBJECT_0 + 1) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
     if (state == WAIT_TIMEOUT) return HRESULT_FROM_WIN32(ERROR_WINHTTP_TIMEOUT);
     if (state == WAIT_FAILED) return HRESULT_FROM_WIN32(GetLastError());
-    if (state != WAIT_OBJECT_0 + 1) return E_UNEXPECTED;
-    if (wait->notification == WINHTTP_CALLBACK_STATUS_REQUEST_ERROR)
-        return HRESULT_FROM_WIN32(wait->error);
-    return wait->notification == notification ? S_OK : E_UNEXPECTED;
+    if (state != WAIT_OBJECT_0 + 2) return E_UNEXPECTED;
+    if (body->notification == WINHTTP_CALLBACK_STATUS_REQUEST_ERROR) return HRESULT_FROM_WIN32(body->error);
+    return body->notification == notification ? S_OK : E_UNEXPECTED;
+}
+
+static void finish_request( struct http_wire_body *body )
+{
+    if (body->request)
+    {
+        WinHttpCloseHandle( body->request );
+        /* WinHTTP may still be writing into data after cancellation. */
+        if (body->callback_bound) WaitForSingleObject( body->closed, INFINITE );
+        body->request = NULL;
+    }
+    if (body->connection) WinHttpCloseHandle( body->connection );
+    body->connection = NULL;
+}
+
+void http_wire_body_cancel( struct http_wire_body *body )
+{
+    SetEvent( body->cancel );
+}
+
+void http_wire_body_destroy( struct http_wire_body *body )
+{
+    if (!body) return;
+    finish_request( body );
+    if (body->closed) CloseHandle( body->closed );
+    if (body->ready) CloseHandle( body->ready );
+    if (body->cancel) CloseHandle( body->cancel );
+    if (body->available) CloseHandle( body->available );
+    free( body->data );
+    free( body );
 }
 
 void http_wire_response_clear( struct http_wire_response *response )
@@ -69,7 +105,7 @@ void http_wire_response_clear( struct http_wire_response *response )
     free( response->reason );
     free( response->version );
     free( response->headers );
-    free( response->body );
+    http_wire_body_destroy( response->body );
     memset( response, 0, sizeof(*response) );
 }
 
@@ -140,18 +176,96 @@ static HRESULT split_url( const WCHAR *url, URL_COMPONENTS *parts, WCHAR **host,
 }
 
 #define CHECK_WINHTTP(call) do { if (!(call)) { hr = HRESULT_FROM_WIN32(GetLastError()); goto done; } } while (0)
-#define AWAIT_WINHTTP(notification) do { if (FAILED(hr = wire_wait( &wait, options, notification ))) goto done; } while (0)
+#define AWAIT_WINHTTP(notification) do { if (FAILED(hr = wire_wait( body, cancel, notification ))) goto done; } while (0)
+
+/* One worker may move or extend the cache. A completed cache is immutable,
+ * so length queries never have to wait for a pending network read. */
+BOOL http_wire_get_buffer( struct http_wire_body *body, const BYTE **data, UINT32 *size )
+{
+    if (!ReadAcquire( &body->complete )) return FALSE;
+    *data = body->data;
+    *size = body->size;
+    return TRUE;
+}
+
+static HRESULT receive_body( struct http_wire_body *body, HANDLE cancel )
+{
+    DWORD amount, capacity;
+    BYTE *data;
+    HRESULT hr;
+
+    CHECK_WINHTTP( WinHttpQueryDataAvailable( body->request, NULL ) );
+    AWAIT_WINHTTP( WINHTTP_CALLBACK_STATUS_DATA_AVAILABLE );
+    if (body->length)
+    {
+        if (body->size == body->limit) return HRESULT_FROM_WIN32(ERROR_FILE_TOO_LARGE);
+        amount = min( body->length, min( 16384, body->limit - body->size ) );
+        if (body->size + amount > body->capacity)
+        {
+            capacity = min( body->limit, max( body->size + amount, max( 16384, (UINT64)body->capacity * 2 ) ) );
+            if (!(data = realloc( body->data, capacity ))) return E_OUTOFMEMORY;
+            body->data = data;
+            body->capacity = capacity;
+        }
+        CHECK_WINHTTP( WinHttpReadData( body->request, body->data + body->size, amount, NULL ) );
+        AWAIT_WINHTTP( WINHTTP_CALLBACK_STATUS_READ_COMPLETE );
+        if (body->length > amount) return E_UNEXPECTED;
+        body->size += body->length;
+    }
+    if (!body->length) InterlockedExchange( &body->complete, TRUE );
+    return S_OK;
+
+done:
+    return hr;
+}
+
+/* A NULL output drains the entire body into the cache. Each input stream
+ * has its own offset, and partial reads need only one available byte. */
+HRESULT http_wire_read( struct http_wire_body *body, HANDLE cancel, UINT32 offset, BYTE *data, UINT32 count,
+                        BOOL partial, UINT32 *read )
+{
+    HANDLE handles[] = {cancel, body->cancel, body->available};
+    UINT64 target = (UINT64)offset + (partial && count ? 1 : count);
+    DWORD state;
+    HRESULT hr;
+
+    state = WaitForMultipleObjects( ARRAY_SIZE(handles), handles, FALSE, INFINITE );
+    if (state == WAIT_FAILED) return HRESULT_FROM_WIN32(GetLastError());
+    if (state != WAIT_OBJECT_0 + 2) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+
+    while (SUCCEEDED(body->result) && !body->complete && (!data || body->size < target))
+        body->result = receive_body( body, cancel );
+    if (FAILED(hr = body->result) || body->complete) finish_request( body );
+    if (SUCCEEDED(hr) && data)
+    {
+        *read = offset < body->size ? min( count, body->size - offset ) : 0;
+        if (*read) memcpy( data, body->data + offset, *read );
+    }
+    SetEvent( body->available );
+    return hr;
+}
+
+HRESULT http_wire_buffer( struct http_wire_body *body, HANDLE cancel, const BYTE **data, UINT32 *size )
+{
+    HRESULT hr;
+
+    if (http_wire_get_buffer( body, data, size )) return S_OK;
+    if (FAILED(hr = http_wire_read( body, cancel, 0, NULL, 0, FALSE, NULL ))) return hr;
+    return http_wire_get_buffer( body, data, size ) ? S_OK : E_UNEXPECTED;
+}
 
 HRESULT http_wire_send( HINTERNET session, const struct http_wire_request *input,
         const struct http_wire_options *options, struct http_wire_response *response )
 {
-    struct http_wire_wait wait = {0};
-    HINTERNET connection = NULL, request = NULL;
+    struct http_wire_body *body;
+    HINTERNET request;
+    HANDLE cancel;
     URL_COMPONENTS parts = {0};
     WCHAR *host = NULL, *path = NULL, *encoding = NULL;
-    DWORD disable, size, amount, reserve = 0;
-    DWORD_PTR context = (DWORD_PTR)&wait;
-    BOOL callback_bound = FALSE;
+    DWORD disable, size;
+    UINT32 length;
+    DWORD_PTR context;
+    const BYTE *data;
     HRESULT hr;
 
     if (!response) return E_POINTER;
@@ -161,12 +275,20 @@ HRESULT http_wire_send( HINTERNET session, const struct http_wire_request *input
         !options->body_limit || options->body_limit > MAXDWORD || !options->cancel)
         return E_INVALIDARG;
     if (WaitForSingleObject( options->cancel, 0 ) == WAIT_OBJECT_0) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+    if (!(body = calloc( 1, sizeof(*body) ))) return E_OUTOFMEMORY;
+    response->body = body;
+    body->timeout = options->timeout;
+    body->limit = options->body_limit;
+    context = (DWORD_PTR)body;
+    cancel = options->cancel;
     if (FAILED(hr = split_url( input->url, &parts, &host, &path ))) goto done;
 
-    CHECK_WINHTTP( wait.ready = CreateEventW( NULL, FALSE, FALSE, NULL ) );
-    CHECK_WINHTTP( wait.closed = CreateEventW( NULL, TRUE, FALSE, NULL ) );
-    CHECK_WINHTTP( connection = WinHttpConnect( session, host, parts.nPort, 0 ) );
-    CHECK_WINHTTP( request = WinHttpOpenRequest( connection, input->method, path, options->version, NULL, NULL,
+    CHECK_WINHTTP( body->ready = CreateEventW( NULL, FALSE, FALSE, NULL ) );
+    CHECK_WINHTTP( body->closed = CreateEventW( NULL, TRUE, FALSE, NULL ) );
+    CHECK_WINHTTP( body->cancel = CreateEventW( NULL, TRUE, FALSE, NULL ) );
+    CHECK_WINHTTP( body->available = CreateEventW( NULL, FALSE, TRUE, NULL ) );
+    CHECK_WINHTTP( body->connection = WinHttpConnect( session, host, parts.nPort, 0 ) );
+    CHECK_WINHTTP( request = body->request = WinHttpOpenRequest( body->connection, input->method, path, options->version, NULL, NULL,
             parts.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0 ) );
     CHECK_WINHTTP( WinHttpSetTimeouts( request, options->timeout, options->timeout, options->timeout, options->timeout ) );
     if (WinHttpSetStatusCallback( request, wire_callback,
@@ -176,7 +298,7 @@ HRESULT http_wire_send( HINTERNET session, const struct http_wire_request *input
         goto done;
     }
     CHECK_WINHTTP( WinHttpSetOption( request, WINHTTP_OPTION_CONTEXT_VALUE, &context, sizeof(context) ) );
-    callback_bound = TRUE;
+    body->callback_bound = TRUE;
     disable = (options->cookies ? 0 : WINHTTP_DISABLE_COOKIES) | (options->redirect ? 0 : WINHTTP_DISABLE_REDIRECTS);
     if (disable) CHECK_WINHTTP( WinHttpSetOption( request, WINHTTP_OPTION_DISABLE_FEATURE, &disable, sizeof(disable) ) );
     if (options->decompression)
@@ -204,54 +326,12 @@ HRESULT http_wire_send( HINTERNET session, const struct http_wire_request *input
     if (options->decompression && FAILED(hr = query_string( request, WINHTTP_QUERY_CONTENT_ENCODING, &encoding )))
         goto done;
 
-    for (;;)
-    {
-        CHECK_WINHTTP( WinHttpQueryDataAvailable( request, NULL ) );
-        AWAIT_WINHTTP( WINHTTP_CALLBACK_STATUS_DATA_AVAILABLE );
-        if (!wait.length) break;
-        if (response->body_size >= options->body_limit)
-        {
-            hr = HRESULT_FROM_WIN32(ERROR_FILE_TOO_LARGE);
-            goto done;
-        }
-        amount = min( wait.length, min( 16384, options->body_limit - response->body_size ) );
-        if (response->body_size + amount > reserve)
-        {
-            BYTE *buffer;
-
-            reserve = min( options->body_limit,
-                    max( response->body_size + amount, max( 16384, (UINT64)reserve * 2 ) ) );
-            if (!(buffer = realloc( response->body, reserve )))
-            {
-                hr = E_OUTOFMEMORY;
-                goto done;
-            }
-            response->body = buffer;
-        }
-        CHECK_WINHTTP( WinHttpReadData( request, response->body + response->body_size, amount, NULL ) );
-        AWAIT_WINHTTP( WINHTTP_CALLBACK_STATUS_READ_COMPLETE );
-        if (wait.length > amount)
-        {
-            hr = E_UNEXPECTED;
-            goto done;
-        }
-        if (!wait.length) break;
-        response->body_size += wait.length;
-    }
-    if (response->body_size && encoding && (!wcsicmp( encoding, L"gzip" ) || !wcsicmp( encoding, L"deflate" )))
+    if (!options->headers_only && FAILED(hr = http_wire_buffer( body, cancel, &data, &length ))) goto done;
+    if (encoding && (!wcsicmp( encoding, L"gzip" ) || !wcsicmp( encoding, L"deflate" )))
         response->decompressed = TRUE;
     hr = S_OK;
 
 done:
-    if (request)
-    {
-        WinHttpCloseHandle( request );
-        /* Closing is the last callback; it owns the wait state and read buffer until then. */
-        if (callback_bound) WaitForSingleObject( wait.closed, INFINITE );
-    }
-    if (connection) WinHttpCloseHandle( connection );
-    if (wait.closed) CloseHandle( wait.closed );
-    if (wait.ready) CloseHandle( wait.ready );
     free( path );
     free( host );
     free( encoding );

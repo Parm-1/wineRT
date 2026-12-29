@@ -2509,6 +2509,54 @@ static DWORD CALLBACK server_thread(LPVOID param)
     {
         if (c == -1) c = accept(s, NULL, NULL);
         server_receive_request(c, buffer, sizeof(buffer));
+        if (strstr(buffer, "GET /length-"))
+        {
+            const char *response;
+
+            if (strstr(buffer, "/length-short"))
+                response = "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nabc";
+            else if (strstr(buffer, "/length-empty"))
+                response = "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\n";
+            else if (strstr(buffer, "/length-zero"))
+                response = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            else if (strstr(buffer, "/length-full"))
+                response = "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc";
+            else
+                response = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nabc";
+            send(c, response, strlen(response), 0);
+        }
+        if (strstr(buffer, "GET /compressed-"))
+        {
+            /* One complete gzip member containing "one", in a single chunk. */
+            static const char response[] = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n"
+                    "Content-Encoding: gzip\r\n\r\n17\r\n"
+                    "\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\x03\xcb\xcf"
+                    "\x4b\x05\x00\xf1\x86\x6c\x7a\x03\x00\x00\x00\r\n"
+                    "0\r\n\r\n";
+            int len = sizeof(response) - 1;
+
+            if (strstr(buffer, "/compressed-trailer"))
+            {
+                static const char trailer[] = "0\r\nX-Test: value\r\n";
+                send(c, response, len - 5, 0);
+                send(c, trailer, sizeof(trailer) - 1, 0);
+                Sleep(150);
+                send(c, "\r\n", 2, 0);
+            }
+            else if (strstr(buffer, "/compressed-split"))
+            {
+                send(c, response, len - 5, 0);
+                Sleep(150);
+                send(c, response + len - 5, 5, 0);
+            }
+            else send(c, response, len, 0);
+            continue;
+        }
+        if (strstr(buffer, "GET /after-compressed"))
+        {
+            static const char response[] = "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\ntwo";
+            send(c, response, sizeof(response) - 1, 0);
+        }
         if (strstr(buffer, "GET /basic"))
         {
             send(c, okmsg, sizeof okmsg - 1, 0);
@@ -2745,6 +2793,112 @@ static DWORD CALLBACK server_thread(LPVOID param)
 
     closesocket(s);
     return 0;
+}
+
+static void test_response_length(int port)
+{
+    static const struct
+    {
+        const WCHAR *path;
+        DWORD size;
+    } tests[] =
+    {
+        {L"/length-full", 3},
+        {L"/length-zero", 0},
+        {L"/length-unknown", 3},
+        {L"/length-short", 3},
+        {L"/length-empty", 0},
+    };
+    HINTERNET session, connect, request;
+    unsigned int i, mode;
+    char body[16];
+    DWORD count;
+    BOOL ret;
+
+    session = WinHttpOpen(L"winetest", WINHTTP_ACCESS_TYPE_NO_PROXY, NULL, NULL, 0);
+    ok(!!session, "Got error %lu.\n", GetLastError());
+    connect = WinHttpConnect(session, L"127.0.0.1", port, 0);
+    ok(!!connect, "Got error %lu.\n", GetLastError());
+    for (i = 0; i < ARRAY_SIZE(tests); ++i)
+    {
+        for (mode = 0; mode < 3; ++mode)
+        {
+            /* Read exactly the available bytes, query after an exact read,
+             * or request more than the server sends in one call. */
+            winetest_push_context("%s, mode %u", debugstr_w(tests[i].path), mode);
+            request = WinHttpOpenRequest(connect, NULL, tests[i].path, NULL, NULL, NULL, 0);
+            ok(!!request, "Got error %lu.\n", GetLastError());
+            ret = WinHttpSendRequest(request, NULL, 0, NULL, 0, 0, 0);
+            ok(ret, "Got error %lu.\n", GetLastError());
+            ret = WinHttpReceiveResponse(request, NULL);
+            ok(ret, "Got error %lu.\n", GetLastError());
+            if (ret && (tests[i].size || mode == 2))
+            {
+                count = 0;
+                ret = WinHttpReadData(request, body, mode == 2 ? sizeof(body) : tests[i].size, &count);
+                ok(ret, "Got error %lu.\n", GetLastError());
+                ok(ret && count == tests[i].size && !memcmp(body, "abc", count), "Got %lu bytes.\n", count);
+            }
+            if (ret)
+            {
+                count = 0xdeadbeef;
+                SetLastError(0xdeadbeef);
+                if (mode == 1) ret = WinHttpQueryDataAvailable(request, &count);
+                else ret = WinHttpReadData(request, body, 1, &count);
+                ok(ret && !count, "Got ret %d, count %lu, error %lu.\n", ret, count, GetLastError());
+            }
+            WinHttpCloseHandle(request);
+            winetest_pop_context();
+        }
+    }
+    WinHttpCloseHandle(connect);
+    WinHttpCloseHandle(session);
+}
+
+static void test_chunked_gzip(int port)
+{
+    static const WCHAR *paths[] = {L"/compressed-together", L"/compressed-split", L"/compressed-trailer"};
+    DWORD flags = WINHTTP_DECOMPRESSION_FLAG_GZIP, count, total;
+    HINTERNET session, connect, request;
+    unsigned int i, j;
+    char body[16];
+    BOOL ret;
+
+    session = WinHttpOpen(L"winetest", WINHTTP_ACCESS_TYPE_NO_PROXY, NULL, NULL, 0);
+    ok(!!session, "Got error %lu.\n", GetLastError());
+    connect = WinHttpConnect(session, L"127.0.0.1", port, 0);
+    ok(!!connect, "Got error %lu.\n", GetLastError());
+    for (i = 0; i < ARRAY_SIZE(paths); ++i)
+    {
+        for (j = 0; j < 2; ++j)
+        {
+            winetest_push_context("case %u, request %u", i, j);
+            request = WinHttpOpenRequest(connect, NULL, j ? L"/after-compressed" : paths[i], NULL, NULL, NULL, 0);
+            ok(!!request, "Got error %lu.\n", GetLastError());
+            ret = WinHttpSetOption(request, WINHTTP_OPTION_DECOMPRESSION, &flags, sizeof(flags));
+            ok(ret, "Got error %lu.\n", GetLastError());
+            ret = WinHttpSendRequest(request, NULL, 0, NULL, 0, 0, 0);
+            ok(ret, "Got error %lu.\n", GetLastError());
+            ret = WinHttpReceiveResponse(request, NULL);
+            ok(ret, "Got error %lu.\n", GetLastError());
+            if (ret)
+            {
+                total = 0;
+                do
+                {
+                    ret = WinHttpReadData(request, body + total, sizeof(body) - total, &count);
+                    ok(ret, "Got error %lu.\n", GetLastError());
+                    if (!ret) break;
+                    total += count;
+                } while (count && total < sizeof(body));
+                ok(total == 3 && !memcmp(body, j ? "two" : "one", 3), "Got %s.\n", debugstr_an(body, total));
+            }
+            WinHttpCloseHandle(request);
+            winetest_pop_context();
+        }
+    }
+    WinHttpCloseHandle(connect);
+    WinHttpCloseHandle(session);
 }
 
 static void test_basic_request(int port, const WCHAR *verb, const WCHAR *path)
@@ -6578,6 +6732,8 @@ START_TEST (winhttp)
     test_basic_request(si.port, NULL, L"/basic");
     test_basic_request(si.port, L"PUT", L"/test");
     test_chunked_request(si.port);
+    test_chunked_gzip(si.port);
+    test_response_length(si.port);
     test_no_headers(si.port);
     test_no_content(si.port);
     test_head_request(si.port);

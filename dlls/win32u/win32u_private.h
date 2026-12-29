@@ -117,7 +117,8 @@ extern BOOL clip_fullscreen_window( HWND hwnd, BOOL reset );
 extern USHORT map_scan_to_kbd_vkey( USHORT scan, HKL layout, UINT *mapped );
 extern void destroy_thread_pointers(void);
 extern BOOL process_pointer_message( MSG *msg, UINT hw_id, const struct hardware_msg_data *msg_data );
-extern void update_pointer_from_msg( POINTER_INPUT_TYPE type, const MSG *msg, WORD flags );
+extern void update_pointer_from_msg( POINTER_INPUT_TYPE type, const MSG *msg, WORD flags,
+                                     const struct dcomp_input_transform *transform );
 extern NTSTATUS send_hardware_input( HWND hwnd, UINT flags, const INPUT *input, LPARAM lparam );
 
 /* menu.c */

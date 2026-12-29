@@ -2718,8 +2718,15 @@ static BOOL apply_window_pos( HWND hwnd, HWND insert_after, UINT swp_flags, stru
         }
 
         owner_hint = NtUserGetWindowRelative(hwnd, GW_OWNER);
-        /* fallback to any window that is right below our top left corner */
-        if (!owner_hint) owner_hint = NtUserWindowFromPoint(new_rects->window.left - 1, new_rects->window.top - 1);
+        if (!owner_hint)
+        {
+            POINT pt = {new_rects->window.left - 1, new_rects->window.top - 1};
+            int hittest;
+
+            /* The driver only needs a stacking hint. Avoid reentering an
+             * application window procedure with WM_NCHITTEST during creation. */
+            owner_hint = window_from_point( 0, pt, &hittest, FALSE );
+        }
         if (owner_hint) owner_hint = NtUserGetAncestor(owner_hint, GA_ROOT);
 
         user_driver->pWindowPosChanged( hwnd, insert_after, owner_hint, swp_flags, &monitor_rects,
@@ -5163,6 +5170,33 @@ UINT WINAPI NtUserArrangeIconicWindows( HWND parent )
     return count;
 }
 
+/* A display change may replace a cropped surface without resizing the
+ * window. Only the part covered by the old surface can be preserved. */
+static BOOL get_surface_overlap( HWND hwnd, const struct window_surface *surface,
+                                 const struct window_rects *rects, RECT *valid )
+{
+    const struct window_surface *old;
+    BOOL exposed = FALSE;
+    RECT overlap;
+    WND *win;
+
+    if (!surface || surface == &dummy_surface || surface->alpha_mask) return FALSE;
+    if (!(win = get_win_ptr( hwnd )) || win == WND_DESKTOP || win == WND_OTHER_PROCESS) return FALSE;
+    old = win->surface;
+    if (old && old != surface && old != &dummy_surface && !old->alpha_mask &&
+        EqualRect( &win->rects.visible, &rects->visible ))
+    {
+        intersect_rect( &overlap, &old->rect, &surface->rect );
+        if ((exposed = !EqualRect( &overlap, &surface->rect )))
+        {
+            OffsetRect( &overlap, rects->visible.left, rects->visible.top );
+            intersect_rect( valid, &overlap, &rects->client );
+        }
+    }
+    release_win_ptr( win );
+    return exposed;
+}
+
 /*******************************************************************
  *           update_window_state
  *
@@ -5170,8 +5204,8 @@ UINT WINAPI NtUserArrangeIconicWindows( HWND parent )
  */
 void update_window_state( HWND hwnd )
 {
-    static const UINT swp_flags = SWP_NOSIZE | SWP_NOMOVE | SWP_NOCLIENTSIZE | SWP_NOCLIENTMOVE |
-                                  SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW;
+    UINT swp_flags = SWP_NOSIZE | SWP_NOMOVE | SWP_NOCLIENTSIZE | SWP_NOCLIENTMOVE |
+                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW;
     UINT context;
     RECT valid_rects[2], surface_rect;
     struct window_surface *surface;
@@ -5185,9 +5219,11 @@ void update_window_state( HWND hwnd )
 
     context = set_thread_dpi_awareness_context( get_window_dpi_awareness_context( hwnd ));
     get_window_rects( hwnd, COORDS_PARENT, &new_rects, get_thread_dpi() );
-    valid_rects[0] = valid_rects[1] = new_rects.client;
-
     surface = get_window_surface( hwnd, swp_flags, FALSE, &new_rects, &surface_rect );
+
+    if (get_surface_overlap( hwnd, surface, &new_rects, &valid_rects[0] )) swp_flags &= ~SWP_NOREDRAW;
+    else valid_rects[0] = new_rects.client;
+    valid_rects[1] = valid_rects[0];
     apply_window_pos( hwnd, 0, swp_flags, surface, &new_rects, valid_rects );
     if (surface) window_surface_release( surface );
 

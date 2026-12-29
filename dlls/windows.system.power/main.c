@@ -26,6 +26,7 @@
 #include "windows.system.power.h"
 
 #include "wine/debug.h"
+#include "wine/winrt_event.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(power);
 
@@ -227,20 +228,27 @@ static HRESULT WINAPI statics_get_RemainingDischargeTime(IPowerManagerStatics *i
     return S_OK;
 }
 
-static HRESULT WINAPI statics_add_event(IPowerManagerStatics *iface,
-        IEventHandler_IInspectable *handler, EventRegistrationToken *token)
-{
-    FIXME("iface %p, handler %p, token %p stub.\n", iface, handler, token);
-    if (!token) return E_POINTER;
-    token->value = 0;
-    return E_NOTIMPL;
-}
+/* Store subscriptions independently of the status getters. Host power
+ * notification delivery is not implemented yet. */
+static struct winrt_event_source events;
 
-static HRESULT WINAPI statics_remove_event(IPowerManagerStatics *iface, EventRegistrationToken token)
-{
-    FIXME("iface %p, token %s stub.\n", iface, wine_dbgstr_longlong(token.value));
-    return E_NOTIMPL;
-}
+#define DEFINE_POWER_EVENT(name) \
+    static struct list name##_handlers = LIST_INIT(name##_handlers); \
+    static HRESULT WINAPI statics_add_##name(IPowerManagerStatics *iface, \
+            IEventHandler_IInspectable *handler, EventRegistrationToken *token) \
+    { \
+        return winrt_event_add(&events, &name##_handlers, handler, token); \
+    } \
+    static HRESULT WINAPI statics_remove_##name(IPowerManagerStatics *iface, EventRegistrationToken token) \
+    { \
+        return winrt_event_remove(&events, &name##_handlers, token); \
+    }
+
+DEFINE_POWER_EVENT(EnergySaverStatusChanged)
+DEFINE_POWER_EVENT(BatteryStatusChanged)
+DEFINE_POWER_EVENT(PowerSupplyStatusChanged)
+DEFINE_POWER_EVENT(RemainingChargePercentChanged)
+DEFINE_POWER_EVENT(RemainingDischargeTimeChanged)
 
 static const struct IPowerManagerStaticsVtbl statics_vtbl =
 {
@@ -251,20 +259,20 @@ static const struct IPowerManagerStaticsVtbl statics_vtbl =
     statics_GetRuntimeClassName,
     statics_GetTrustLevel,
     statics_get_EnergySaverStatus,
-    statics_add_event,
-    statics_remove_event,
+    statics_add_EnergySaverStatusChanged,
+    statics_remove_EnergySaverStatusChanged,
     statics_get_BatteryStatus,
-    statics_add_event,
-    statics_remove_event,
+    statics_add_BatteryStatusChanged,
+    statics_remove_BatteryStatusChanged,
     statics_get_PowerSupplyStatus,
-    statics_add_event,
-    statics_remove_event,
+    statics_add_PowerSupplyStatusChanged,
+    statics_remove_PowerSupplyStatusChanged,
     statics_get_RemainingChargePercent,
-    statics_add_event,
-    statics_remove_event,
+    statics_add_RemainingChargePercentChanged,
+    statics_remove_RemainingChargePercentChanged,
     statics_get_RemainingDischargeTime,
-    statics_add_event,
-    statics_remove_event,
+    statics_add_RemainingDischargeTimeChanged,
+    statics_remove_RemainingDischargeTimeChanged,
 };
 
 static struct power_manager_statics power_manager_statics =

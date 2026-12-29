@@ -2808,6 +2808,88 @@ done:
     return ret;
 }
 
+static void d2d_geometry_set_rectangle(struct d2d_geometry *geometry, size_t index, const D2D1_RECT_F *rect)
+{
+    D2D1_POINT_2F *v = &geometry->fill.vertices[4 * index];
+    struct d2d_face *f = &geometry->fill.faces[2 * index];
+    UINT16 base = 4 * index;
+    float l = min(rect->left, rect->right), r = max(rect->left, rect->right);
+    float t = min(rect->top, rect->bottom), b = max(rect->top, rect->bottom);
+
+    d2d_point_set(&v[0], l, t);
+    d2d_point_set(&v[1], l, b);
+    d2d_point_set(&v[2], r, b);
+    d2d_point_set(&v[3], r, t);
+    d2d_face_set(&f[0], base + 1, base + 2, base);
+    d2d_face_set(&f[1], base, base + 2, base + 3);
+}
+
+static bool d2d_figure_is_rectangle(const struct d2d_figure *figure)
+{
+    const D2D1_POINT_2F *v = figure->vertices;
+    unsigned int i;
+
+    if (figure->flags != D2D_FIGURE_FLAG_CLOSED || figure->vertex_count != 4
+            || figure->original_bezier_control_count || figure->bezier_control_count)
+        return false;
+
+    for (i = 0; i < 4; ++i)
+        if (figure->vertex_types[i] != D2D_VERTEX_TYPE_LINE || !isfinite(v[i].x) || !isfinite(v[i].y))
+            return false;
+
+    if (v[0].x == v[2].x || v[0].y == v[2].y)
+        return false;
+
+    return (v[0].x == v[1].x && v[1].y == v[2].y && v[2].x == v[3].x && v[3].y == v[0].y)
+            || (v[0].y == v[1].y && v[1].x == v[2].x && v[2].y == v[3].y && v[3].x == v[0].x);
+}
+
+/* Touching rectangles need the general triangulation too. Splitting a
+ * shared edge on only one side can leave cracks after transformation. */
+static bool d2d_rect_is_separate(const D2D1_RECT_F *a, const D2D1_RECT_F *b)
+{
+    return a->right < b->left || a->left > b->right || a->bottom < b->top || a->top > b->bottom;
+}
+
+static bool d2d_path_geometry_has_disjoint_rectangles(const struct d2d_geometry *geometry)
+{
+    const struct d2d_figure *figures = geometry->u.path.figures;
+    size_t count = geometry->u.path.figure_count, i, j;
+    D2D1_RECT_F bounds;
+
+    /* Each face index must fit in a UINT16. */
+    if (!count || count > 0x10000 / 4)
+        return false;
+    bounds = figures[0].bounds;
+    for (i = 0; i < count; ++i)
+    {
+        if (!d2d_figure_is_rectangle(&figures[i]))
+            return false;
+        /* A new band usually lies entirely outside all preceding bands. */
+        if (!d2d_rect_is_separate(&bounds, &figures[i].bounds))
+        {
+            for (j = 0; j < i; ++j)
+                if (!d2d_rect_is_separate(&figures[j].bounds, &figures[i].bounds))
+                    return false;
+        }
+        d2d_rect_union(&bounds, &figures[i].bounds);
+    }
+    return true;
+}
+
+static HRESULT d2d_geometry_allocate_rectangles(struct d2d_geometry *geometry, size_t count)
+{
+    if (!d2d_array_reserve((void **)&geometry->fill.faces, &geometry->fill.faces_size,
+            2 * count, sizeof(*geometry->fill.faces)))
+        return E_OUTOFMEMORY;
+    if (!(geometry->fill.vertices = malloc(4 * count * sizeof(*geometry->fill.vertices))))
+        return E_OUTOFMEMORY;
+
+    geometry->fill.vertex_count = 4 * count;
+    geometry->fill.face_count = 2 * count;
+    return S_OK;
+}
+
 static HRESULT d2d_path_geometry_triangulate(struct d2d_geometry *geometry)
 {
     struct d2d_cdt_edge_ref left_edge, right_edge;
@@ -3735,6 +3817,17 @@ static HRESULT STDMETHODCALLTYPE d2d_geometry_sink_Close(ID2D1GeometrySink *ifac
 
     geometry->u.path.state = D2D_GEOMETRY_STATE_CLOSED;
 
+    if (d2d_path_geometry_has_disjoint_rectangles(geometry))
+    {
+        size_t i;
+
+        if (FAILED(hr = d2d_geometry_allocate_rectangles(geometry, geometry->u.path.figure_count)))
+            goto done;
+        for (i = 0; i < geometry->u.path.figure_count; ++i)
+            d2d_geometry_set_rectangle(geometry, i, &geometry->u.path.figures[i].bounds);
+        goto done;
+    }
+
     if (!d2d_geometry_intersect_self(geometry))
         goto done;
     if (FAILED(hr = d2d_geometry_resolve_beziers(geometry)))
@@ -4562,10 +4655,68 @@ static HRESULT STDMETHODCALLTYPE d2d_path_geometry_CombineWithGeometry(ID2D1Path
     return S_OK;
 }
 
+/* A region with one span per band and a positive overlap at every
+ * boundary has a single exterior contour. A corner contact is not a join. */
+static bool d2d_figure_continues_band(const struct d2d_figure *figure, const struct d2d_figure *previous)
+{
+    const D2D1_POINT_2F *v = figure->vertices;
+    unsigned int i;
+
+    for (i = 0; i < 4; ++i)
+        if (figure->vertex_types[i] != D2D_VERTEX_TYPE_LINE || !isfinite(v[i].x) || !isfinite(v[i].y))
+            return false;
+
+    if (v[0].x >= v[2].x || v[0].y >= v[2].y || v[0].y != v[1].y || v[2].y != v[3].y)
+        return false;
+
+    return !previous || (previous->vertices[2].y == v[0].y
+            && previous->vertices[2].x > v[0].x && previous->vertices[0].x < v[2].x);
+}
+
+static void d2d_outline_line(ID2D1SimplifiedGeometrySink *sink, const D2D1_MATRIX_3X2_F *transform, D2D1_POINT_2F p)
+{
+    if (transform)
+        d2d_point_transform(&p, transform, p.x, p.y);
+    ID2D1SimplifiedGeometrySink_AddLines(sink, &p, 1);
+}
+
+static void d2d_outline_bands(const struct d2d_figure *figures, size_t count,
+        const D2D1_MATRIX_3X2_F *transform, ID2D1SimplifiedGeometrySink *sink)
+{
+    D2D1_POINT_2F p = figures[0].vertices[0];
+    size_t i;
+
+    if (transform)
+        d2d_point_transform(&p, transform, p.x, p.y);
+    ID2D1SimplifiedGeometrySink_BeginFigure(sink, p, D2D1_FIGURE_BEGIN_FILLED);
+    d2d_outline_line(sink, transform, figures[0].vertices[1]);
+
+    /* Follow the right edge down, then the left edge back up. Only
+     * changes in x introduce corners along either edge. */
+    for (i = 1; i < count; ++i)
+    {
+        if (figures[i - 1].vertices[2].x == figures[i].vertices[1].x)
+            continue;
+        d2d_outline_line(sink, transform, figures[i - 1].vertices[2]);
+        d2d_outline_line(sink, transform, figures[i].vertices[1]);
+    }
+    d2d_outline_line(sink, transform, figures[count - 1].vertices[2]);
+    d2d_outline_line(sink, transform, figures[count - 1].vertices[3]);
+    for (i = count - 1; i; --i)
+    {
+        if (figures[i].vertices[0].x == figures[i - 1].vertices[3].x)
+            continue;
+        d2d_outline_line(sink, transform, figures[i].vertices[0]);
+        d2d_outline_line(sink, transform, figures[i - 1].vertices[3]);
+    }
+    ID2D1SimplifiedGeometrySink_EndFigure(sink, D2D1_FIGURE_END_CLOSED);
+}
+
 static HRESULT STDMETHODCALLTYPE d2d_path_geometry_Outline(ID2D1PathGeometry1 *iface,
         const D2D1_MATRIX_3X2_F *transform, float tolerance, ID2D1SimplifiedGeometrySink *sink)
 {
     struct d2d_geometry *geometry = impl_from_ID2D1PathGeometry1(iface);
+    bool bands = geometry->u.path.figure_count > 1;
     size_t i, j;
 
     TRACE("iface %p, transform %p, tolerance %.8e, sink %p.\n", iface, transform, tolerance, sink);
@@ -4573,9 +4724,7 @@ static HRESULT STDMETHODCALLTYPE d2d_path_geometry_Outline(ID2D1PathGeometry1 *i
     if (!sink || !isfinite(tolerance) || tolerance <= 0.0f)
         return E_INVALIDARG;
 
-    /* The private compositor geometry path produces a normalized GDI region as
-     * closed, filled rectangles. Its contours already have no transverse
-     * intersections, so streaming them is an exact outline for this subset. */
+    /* Validate all figures before writing to the sink. */
     for (i = 0; i < geometry->u.path.figure_count; ++i)
     {
         const struct d2d_figure *figure = &geometry->u.path.figures[i];
@@ -4592,10 +4741,18 @@ static HRESULT STDMETHODCALLTYPE d2d_path_geometry_Outline(ID2D1PathGeometry1 *i
             if ((a->x == b->x) == (a->y == b->y))
                 return E_NOTIMPL;
         }
+        if (bands && !d2d_figure_continues_band(figure, i ? figure - 1 : NULL))
+            bands = false;
     }
 
     ID2D1SimplifiedGeometrySink_SetFillMode(sink, D2D1_FILL_MODE_WINDING);
     ID2D1SimplifiedGeometrySink_SetSegmentFlags(sink, D2D1_PATH_SEGMENT_NONE);
+    if (bands)
+    {
+        d2d_outline_bands(geometry->u.path.figures, geometry->u.path.figure_count, transform, sink);
+        return S_OK;
+    }
+
     for (i = 0; i < geometry->u.path.figure_count; ++i)
         d2d_figure_simplify(&geometry->u.path.figures[i],
                 D2D1_GEOMETRY_SIMPLIFICATION_OPTION_CUBICS_AND_LINES, transform, tolerance, sink);
@@ -5700,9 +5857,7 @@ static const struct d2d_geometry_ops d2d_rectangle_geometry_ops =
 
 HRESULT d2d_rectangle_geometry_init(struct d2d_geometry *geometry, ID2D1Factory *factory, const D2D1_RECT_F *rect)
 {
-    struct d2d_face *f;
     D2D1_POINT_2F *v;
-    float l, r, t, b;
 
     static const D2D1_POINT_2F prev[] =
     {
@@ -5723,28 +5878,10 @@ HRESULT d2d_rectangle_geometry_init(struct d2d_geometry *geometry, ID2D1Factory 
             &d2d_rectangle_geometry_ops);
     geometry->u.rectangle.rect = *rect;
 
-    if (!(geometry->fill.vertices = malloc(4 * sizeof(*geometry->fill.vertices))))
+    if (FAILED(d2d_geometry_allocate_rectangles(geometry, 1)))
         goto fail;
-    if (!d2d_array_reserve((void **)&geometry->fill.faces,
-            &geometry->fill.faces_size, 2, sizeof(*geometry->fill.faces)))
-        goto fail;
-
-    l = min(rect->left, rect->right);
-    r = max(rect->left, rect->right);
-    t = min(rect->top, rect->bottom);
-    b = max(rect->top, rect->bottom);
-
+    d2d_geometry_set_rectangle(geometry, 0, rect);
     v = geometry->fill.vertices;
-    d2d_point_set(&v[0], l, t);
-    d2d_point_set(&v[1], l, b);
-    d2d_point_set(&v[2], r, b);
-    d2d_point_set(&v[3], r, t);
-    geometry->fill.vertex_count = 4;
-
-    f = geometry->fill.faces;
-    d2d_face_set(&f[0], 1, 2, 0);
-    d2d_face_set(&f[1], 0, 2, 3);
-    geometry->fill.face_count = 2;
 
     if (!d2d_geometry_outline_add_line_segment(geometry, &v[0], &v[1]))
         goto fail;

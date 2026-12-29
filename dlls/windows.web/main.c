@@ -163,11 +163,23 @@ HRESULT WINAPI DllGetActivationFactory( HSTRING classid, IActivationFactory **fa
         IActivationFactory_QueryInterface( http_buffer_content_factory, &IID_IActivationFactory, (void **)factory );
     if (!wcscmp( buffer, RuntimeClass_Windows_Web_Http_HttpClient ))
         IActivationFactory_QueryInterface( http_client_factory, &IID_IActivationFactory, (void **)factory );
+    if (!wcscmp( buffer, RuntimeClass_Windows_Web_Http_HttpCookie ))
+        IActivationFactory_QueryInterface( http_cookie_factory, &IID_IActivationFactory, (void **)factory );
     if (!wcscmp( buffer, RuntimeClass_Windows_Web_Http_HttpMethod ))
         IActivationFactory_QueryInterface( http_method_factory, &IID_IActivationFactory,
                                            (void **)factory );
     if (!wcscmp( buffer, RuntimeClass_Windows_Web_Http_HttpRequestMessage ))
         IActivationFactory_QueryInterface( http_request_message_factory, &IID_IActivationFactory,
+                                           (void **)factory );
+
+    if (WindowsGetStringLen( classid ) == ARRAY_SIZE(RuntimeClass_Windows_Web_Http_HttpResponseMessage) - 1 &&
+        !wcscmp( buffer, RuntimeClass_Windows_Web_Http_HttpResponseMessage ))
+        IActivationFactory_QueryInterface( http_response_message_factory, &IID_IActivationFactory,
+                                           (void **)factory );
+
+    if (WindowsGetStringLen( classid ) == ARRAY_SIZE(RuntimeClass_Windows_Web_Http_HttpStreamContent) - 1 &&
+        !wcscmp( buffer, RuntimeClass_Windows_Web_Http_HttpStreamContent ))
+        IActivationFactory_QueryInterface( http_stream_content_factory, &IID_IActivationFactory,
                                            (void **)factory );
 
     if (*factory) return S_OK;

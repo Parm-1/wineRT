@@ -40,12 +40,14 @@ struct dcomp_object
         IDCompositionMatrixTransform matrix;
         IDCompositionTransform group;
         IDCompositionRectangleClip clip;
+        IDCompositionEffectGroup effect_group;
+        IDCompositionMatrixTransform3D matrix3d;
     } iface;
     LONG refs;
     enum dcomp_object_type type;
     struct list entry;
     IDCompositionDevice *device;
-    float pending[12], committed[12];
+    float pending[16], committed[16];
     unsigned int child_count;
     struct dcomp_object **children;
     double resolved[6];
@@ -60,12 +62,14 @@ static const IDCompositionSkewTransformVtbl skew_vtbl;
 static const IDCompositionMatrixTransformVtbl matrix_vtbl;
 static const IDCompositionTransformVtbl group_vtbl;
 static const IDCompositionRectangleClipVtbl clip_vtbl;
+static const IDCompositionEffectGroupVtbl effect_group_vtbl;
+static const IDCompositionMatrixTransform3DVtbl matrix3d_vtbl;
 
 static const GUID *const object_iids[] =
 {
     &IID_IDCompositionTranslateTransform, &IID_IDCompositionScaleTransform, &IID_IDCompositionRotateTransform,
     &IID_IDCompositionSkewTransform, &IID_IDCompositionMatrixTransform, &IID_IDCompositionTransform,
-    &IID_IDCompositionRectangleClip,
+    &IID_IDCompositionRectangleClip, &IID_IDCompositionEffectGroup, &IID_IDCompositionMatrixTransform3D,
 };
 
 ULONG dcomp_object_addref(struct dcomp_object *object)
@@ -81,7 +85,7 @@ ULONG dcomp_object_release(struct dcomp_object *object)
     unsigned int i;
 
     /* A capture must not discover a zero-reference object on the shared list.
-     * Group members predate their immutable group, so this graph is acyclic.
+     * Transform groups are immutable and effects only reference transforms.
      * Drain it iteratively without allocating or releasing devices under lock. */
     AcquireSRWLockExclusive(&dcomp_graph_lock);
     if (!(refs = InterlockedDecrement(&object->refs)))
@@ -123,6 +127,10 @@ static HRESULT object_query(struct dcomp_object *object, REFIID iid, void **out)
     supported = IsEqualGUID(iid, &IID_IUnknown) || IsEqualGUID(iid, object_iids[object->type]);
     if (object->type == DCOMP_OBJECT_CLIP)
         supported |= IsEqualGUID(iid, &IID_IDCompositionClip);
+    else if (object->type == DCOMP_OBJECT_EFFECT_GROUP)
+        supported |= IsEqualGUID(iid, &IID_IDCompositionEffect);
+    else if (object->type == DCOMP_OBJECT_MATRIX3D)
+        supported |= IsEqualGUID(iid, &IID_IDCompositionTransform3D) || IsEqualGUID(iid, &IID_IDCompositionEffect);
     else
         supported |= IsEqualGUID(iid, &IID_IDCompositionTransform)
                 || IsEqualGUID(iid, &IID_IDCompositionTransform3D) || IsEqualGUID(iid, &IID_IDCompositionEffect);
@@ -144,13 +152,20 @@ struct dcomp_object *dcomp_transform_from_iface(IDCompositionTransform *iface)
     if (!iface) return NULL;
     vtbl = iface->lpVtbl;
     if (vtbl != &translate_vtbl && vtbl != &scale_vtbl && vtbl != &rotate_vtbl
-            && vtbl != &skew_vtbl && vtbl != &matrix_vtbl && vtbl != &group_vtbl) return NULL;
+            && vtbl != &skew_vtbl && vtbl != &matrix_vtbl && vtbl != &group_vtbl
+            && vtbl != &matrix3d_vtbl) return NULL;
     return (struct dcomp_object *)iface;
 }
 
 struct dcomp_object *dcomp_clip_from_iface(IDCompositionClip *iface)
 {
     if (!iface || (const void *)iface->lpVtbl != &clip_vtbl) return NULL;
+    return (struct dcomp_object *)iface;
+}
+
+struct dcomp_object *dcomp_effect_from_iface(IDCompositionEffect *iface)
+{
+    if (!iface || (const void *)iface->lpVtbl != &effect_group_vtbl) return NULL;
     return (struct dcomp_object *)iface;
 }
 
@@ -220,6 +235,8 @@ DEFINE_OBJECT_IUNKNOWN(matrix, IDCompositionMatrixTransform)
 DEFINE_OBJECT_IUNKNOWN(group, IDCompositionTransform)
 
 DEFINE_OBJECT_IUNKNOWN(clip, IDCompositionRectangleClip)
+DEFINE_OBJECT_IUNKNOWN(effect_group, IDCompositionEffectGroup)
+DEFINE_OBJECT_IUNKNOWN(matrix3d, IDCompositionMatrixTransform3D)
 DEFINE_OBJECT_PROPERTY(clip, IDCompositionRectangleClip, SetLeft, 0)
 DEFINE_OBJECT_PROPERTY(clip, IDCompositionRectangleClip, SetTop, 1)
 DEFINE_OBJECT_PROPERTY(clip, IDCompositionRectangleClip, SetRight, 2)
@@ -235,6 +252,70 @@ DEFINE_OBJECT_PROPERTY(clip, IDCompositionRectangleClip, SetBottomRightRadiusY, 
 
 #undef DEFINE_OBJECT_PROPERTY
 #undef DEFINE_OBJECT_IUNKNOWN
+
+static HRESULT WINAPI effect_group_SetOpacityAnimation(IDCompositionEffectGroup *iface,
+        IDCompositionAnimation *animation)
+{
+    return animation ? E_NOTIMPL : E_INVALIDARG;
+}
+
+static HRESULT WINAPI effect_group_SetOpacity(IDCompositionEffectGroup *iface, float opacity)
+{
+    return set_value((struct dcomp_object *)iface, 0, opacity);
+}
+
+static HRESULT WINAPI effect_group_SetTransform3D(IDCompositionEffectGroup *iface,
+        IDCompositionTransform3D *transform)
+{
+    struct dcomp_object *group = (struct dcomp_object *)iface, *old;
+    struct dcomp_object *child = dcomp_transform_from_iface((IDCompositionTransform *)transform);
+
+    if (transform && (!child || child->device != group->device)) return E_INVALIDARG;
+    if (child) dcomp_object_addref(child);
+    AcquireSRWLockExclusive(&dcomp_graph_lock);
+    old = group->children[0];
+    group->children[0] = child;
+    group->child_count = !!child;
+    ReleaseSRWLockExclusive(&dcomp_graph_lock);
+    if (old) dcomp_object_release(old);
+    return S_OK;
+}
+
+static HRESULT WINAPI matrix3d_SetMatrix(IDCompositionMatrixTransform3D *iface, const D3DMATRIX *matrix)
+{
+    struct dcomp_object *object = (struct dcomp_object *)iface;
+
+    if (!matrix) return E_INVALIDARG;
+    /* Validate individual setters separately from the opaque matrix copy. */
+    AcquireSRWLockExclusive(&dcomp_graph_lock);
+    memcpy(object->pending, matrix, sizeof(*matrix));
+    ReleaseSRWLockExclusive(&dcomp_graph_lock);
+    return S_OK;
+}
+
+static HRESULT WINAPI matrix3d_SetMatrixElementAnimation(IDCompositionMatrixTransform3D *iface,
+        int row, int column, IDCompositionAnimation *animation)
+{
+    if ((unsigned int)row >= 4 || (unsigned int)column >= 4 || !animation) return E_INVALIDARG;
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI matrix3d_SetMatrixElement(IDCompositionMatrixTransform3D *iface,
+        int row, int column, float value)
+{
+    if ((unsigned int)row >= 4 || (unsigned int)column >= 4) return E_INVALIDARG;
+    return set_value((struct dcomp_object *)iface, 4 * row + column, value);
+}
+
+static const IDCompositionMatrixTransform3DVtbl matrix3d_vtbl =
+{
+    matrix3d_QueryInterface,
+    matrix3d_AddRef,
+    matrix3d_Release,
+    matrix3d_SetMatrix,
+    matrix3d_SetMatrixElementAnimation,
+    matrix3d_SetMatrixElement,
+};
 
 static HRESULT WINAPI matrix_SetMatrix(IDCompositionMatrixTransform *iface, const D2D_MATRIX_3X2_F *matrix)
 {
@@ -365,6 +446,16 @@ static const IDCompositionRectangleClipVtbl clip_vtbl =
     clip_SetBottomRightRadiusY,
 };
 
+static const IDCompositionEffectGroupVtbl effect_group_vtbl =
+{
+    effect_group_QueryInterface,
+    effect_group_AddRef,
+    effect_group_Release,
+    effect_group_SetOpacityAnimation,
+    effect_group_SetOpacity,
+    effect_group_SetTransform3D,
+};
+
 static struct dcomp_object *allocate_object(IDCompositionDevice *device, enum dcomp_object_type type)
 {
     struct dcomp_object *object;
@@ -388,6 +479,19 @@ static struct dcomp_object *allocate_object(IDCompositionDevice *device, enum dc
             object->iface.clip.lpVtbl = &clip_vtbl;
             object->pending[0] = object->pending[1] = -2097152.0f;
             object->pending[2] = object->pending[3] = 2097152.0f;
+            break;
+        case DCOMP_OBJECT_EFFECT_GROUP:
+            if (!(object->children = calloc(1, sizeof(*object->children))))
+            {
+                free(object);
+                return NULL;
+            }
+            object->iface.effect_group.lpVtbl = &effect_group_vtbl;
+            object->pending[0] = 1.0f;
+            break;
+        case DCOMP_OBJECT_MATRIX3D:
+            object->iface.matrix3d.lpVtbl = &matrix3d_vtbl;
+            object->pending[0] = object->pending[5] = object->pending[10] = object->pending[15] = 1.0f;
             break;
     }
     /* Scale factors intentionally start at zero, unlike a matrix transform. */
@@ -425,7 +529,8 @@ HRESULT dcomp_transform_group_create(IDCompositionDevice *device, IDCompositionT
     hr = E_INVALIDARG;
     for (i = 0; i < count; ++i)
     {
-        if (!(child = dcomp_transform_from_iface(members[i])) || child->device != device) goto failed;
+        if (!(child = dcomp_transform_from_iface(members[i])) || child->device != device
+                || child->type == DCOMP_OBJECT_MATRIX3D) goto failed;
         object->children[i] = child;
     }
     AcquireSRWLockExclusive(&dcomp_graph_lock);
@@ -493,7 +598,22 @@ static void resolve_object(struct dcomp_object *object, IDCompositionDevice *dev
                 multiply(m, m, object->children[i]->resolved);
             }
             break;
-        case DCOMP_OBJECT_CLIP: return;
+        case DCOMP_OBJECT_MATRIX3D:
+            /* A planar affine matrix fits the existing scene representation.
+             * Do not silently flatten depth or perspective. */
+            if (v[2] || v[3] || v[6] || v[7] || v[8] || v[9] || v[10] != 1.0f
+                    || v[11] || v[14] || v[15] != 1.0f)
+            {
+                object->resolve_error = E_NOTIMPL;
+                return;
+            }
+            m[0] = v[0]; m[1] = v[1];
+            m[2] = v[4]; m[3] = v[5];
+            m[4] = v[12]; m[5] = v[13];
+            break;
+        case DCOMP_OBJECT_CLIP:
+        case DCOMP_OBJECT_EFFECT_GROUP:
+            return;
     }
     /* Keep invalid arithmetic local to its object. An unattached transform
      * must not make another tree's commit fail. */
@@ -525,8 +645,8 @@ HRESULT dcomp_objects_capture(IDCompositionDevice *device, struct dcomp_object_c
             dcomp_object_addref(object);
             memcpy(capture[i++].values, object->pending, sizeof(object->pending));
         }
-        /* Members must already exist when a group is created. Thus list order
-         * is a topological order, including shared and nested groups. */
+        /* Transform groups only depend on earlier transforms. An effect
+         * binding is not a member of the 2D transform hierarchy. */
         resolve_object(object, device);
     }
     *out = capture;

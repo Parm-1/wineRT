@@ -39,6 +39,7 @@
 #include "wingdi.h"
 #include "winuser.h"
 #include "winioctl.h"
+#include "appmodel.h"
 #define WINE_MOUNTMGR_EXTENSIONS
 #include "ddk/mountmgr.h"
 
@@ -3599,11 +3600,40 @@ HRESULT WINAPI SHGetSpecialFolderLocation(
     return hr;
 }
 
+/* Both package state directories live below the local profile, even for
+ * RoamingAppData. Leave an unpackaged caller's normal folder unchanged. */
+static HRESULT get_package_subdir( int *folder, WCHAR *subdir, UINT size )
+{
+    WCHAR family[PACKAGE_FAMILY_NAME_MAX_LENGTH + 1];
+    UINT32 length = ARRAY_SIZE(family);
+    HANDLE token;
+    LONG status;
+
+    /* GetCurrentPackageFamilyName uses the primary token. */
+    if (OpenThreadToken( GetCurrentThread(), TOKEN_QUERY, TRUE, &token ))
+    {
+        CloseHandle( token );
+        return E_INVALIDARG;
+    }
+    if ((status = GetLastError()) != ERROR_NO_TOKEN) return HRESULT_FROM_WIN32( status );
+
+    status = GetCurrentPackageFamilyName( &length, family );
+    if (status == APPMODEL_ERROR_NO_PACKAGE) return S_OK;
+    if (status) return HRESULT_FROM_WIN32( status );
+    if (wcspbrk( family, L"\\/:" )) return HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
+
+    swprintf( subdir, size, L"Packages\\%s\\%s", family,
+              *folder == CSIDL_APPDATA ? L"RoamingState" : L"LocalState" );
+    *folder = CSIDL_LOCAL_APPDATA;
+    return S_OK;
+}
+
 /*************************************************************************
  * SHGetKnownFolderPath           [SHELL32.@]
  */
 HRESULT WINAPI SHGetKnownFolderPath(REFKNOWNFOLDERID rfid, DWORD flags, HANDLE token, WCHAR **ret_path)
 {
+    WCHAR subdir[PACKAGE_FAMILY_NAME_MAX_LENGTH + ARRAY_SIZE(L"Packages\\\\RoamingState")] = {0};
     WCHAR pathW[MAX_PATH];
     HRESULT    hr;
     int folder = csidl_from_id(rfid), shgfp_flags;
@@ -3617,7 +3647,7 @@ HRESULT WINAPI SHGetKnownFolderPath(REFKNOWNFOLDERID rfid, DWORD flags, HANDLE t
 
     if (flags & ~(KF_FLAG_CREATE|KF_FLAG_SIMPLE_IDLIST|KF_FLAG_DONT_UNEXPAND|
         KF_FLAG_DONT_VERIFY|KF_FLAG_NO_ALIAS|KF_FLAG_INIT|KF_FLAG_DEFAULT_PATH|KF_FLAG_NOT_PARENT_RELATIVE|
-        KF_FLAG_NO_APPCONTAINER_REDIRECTION))
+        KF_FLAG_NO_PACKAGE_REDIRECTION|KF_FLAG_FORCE_APP_DATA_REDIRECTION))
     {
         FIXME("flags 0x%08lx not supported\n", flags);
         return E_INVALIDARG;
@@ -3635,10 +3665,20 @@ HRESULT WINAPI SHGetKnownFolderPath(REFKNOWNFOLDERID rfid, DWORD flags, HANDLE t
         flags &= ~KF_FLAG_NOT_PARENT_RELATIVE;
     }
 
+    if (flags & KF_FLAG_FORCE_APP_DATA_REDIRECTION)
+    {
+        if (flags & KF_FLAG_NO_PACKAGE_REDIRECTION) return E_INVALIDARG;
+        if (folder == CSIDL_LOCAL_APPDATA || folder == CSIDL_APPDATA)
+        {
+            if (token) return E_INVALIDARG;
+            if (FAILED(hr = get_package_subdir( &folder, subdir, ARRAY_SIZE(subdir) ))) return hr;
+        }
+    }
+
     folder |= flags & CSIDL_FLAG_MASK;
     shgfp_flags = flags & KF_FLAG_DEFAULT_PATH ? SHGFP_TYPE_DEFAULT : SHGFP_TYPE_CURRENT;
 
-    hr = SHGetFolderPathAndSubDirW( 0, folder, token, shgfp_flags, NULL, pathW );
+    hr = SHGetFolderPathAndSubDirW( 0, folder, token, shgfp_flags, *subdir ? subdir : NULL, pathW );
     if (FAILED( hr ))
     {
         TRACE("Failed to get folder path, %#lx.\n", hr);

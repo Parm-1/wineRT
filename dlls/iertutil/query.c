@@ -13,6 +13,8 @@
 
 #include "private.h"
 #include "shlwapi.h"
+#include "initguid.h"
+#include "weakref.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(iertutil);
 
@@ -29,7 +31,7 @@ struct decoder
     IWwwFormUrlDecoderRuntimeClass IWwwFormUrlDecoderRuntimeClass_iface;
     IVectorView_IWwwFormUrlDecoderEntry IVectorView_iface;
     IIterable_IWwwFormUrlDecoderEntry IIterable_iface;
-    LONG ref;
+    struct weak_reference_source weak_source;
     UINT32 size;
     IWwwFormUrlDecoderEntry **entries;
 };
@@ -253,6 +255,8 @@ static HRESULT WINAPI decoder_QueryInterface(IWwwFormUrlDecoderRuntimeClass *ifa
             || IsEqualGUID(iid, &IID_IAgileObject)
             || IsEqualGUID(iid, &IID_IWwwFormUrlDecoderRuntimeClass))
         *out = iface;
+    else if (IsEqualGUID(iid, &IID_IWeakReferenceSource))
+        *out = &decoder->weak_source.IWeakReferenceSource_iface;
     else if (IsEqualGUID(iid, &IID_IVectorView_IWwwFormUrlDecoderEntry))
         *out = &decoder->IVectorView_iface;
     else if (IsEqualGUID(iid, &IID_IIterable_IWwwFormUrlDecoderEntry))
@@ -266,13 +270,13 @@ static HRESULT WINAPI decoder_QueryInterface(IWwwFormUrlDecoderRuntimeClass *ifa
 
 static ULONG WINAPI decoder_AddRef(IWwwFormUrlDecoderRuntimeClass *iface)
 {
-    return InterlockedIncrement(&decoder_from_iface(iface)->ref);
+    return weak_reference_strong_add_ref(&decoder_from_iface(iface)->weak_source);
 }
 
 static ULONG WINAPI decoder_Release(IWwwFormUrlDecoderRuntimeClass *iface)
 {
     struct decoder *decoder = decoder_from_iface(iface);
-    ULONG ref = InterlockedDecrement(&decoder->ref);
+    ULONG ref = weak_reference_strong_release(&decoder->weak_source);
     UINT32 i;
 
     if (!ref)
@@ -288,18 +292,10 @@ static ULONG WINAPI decoder_Release(IWwwFormUrlDecoderRuntimeClass *iface)
 static HRESULT WINAPI decoder_GetIids(IWwwFormUrlDecoderRuntimeClass *iface, ULONG *count,
         IID **iids)
 {
-    IID *copy;
+    const IID ids[] = {IID_IWwwFormUrlDecoderRuntimeClass, IID_IWeakReferenceSource,
+            IID_IIterable_IWwwFormUrlDecoderEntry, IID_IVectorView_IWwwFormUrlDecoderEntry};
 
-    if (!count || !iids) return E_POINTER;
-    *count = 0;
-    *iids = NULL;
-    if (!(copy = CoTaskMemAlloc(3 * sizeof(*copy)))) return E_OUTOFMEMORY;
-    copy[0] = IID_IWwwFormUrlDecoderRuntimeClass;
-    copy[1] = IID_IVectorView_IWwwFormUrlDecoderEntry;
-    copy[2] = IID_IIterable_IWwwFormUrlDecoderEntry;
-    *count = 3;
-    *iids = copy;
-    return S_OK;
+    return inspectable_get_iids(ARRAY_SIZE(ids), ids, count, iids);
 }
 
 static HRESULT WINAPI decoder_GetRuntimeClassName(IWwwFormUrlDecoderRuntimeClass *iface,
@@ -331,7 +327,7 @@ static HRESULT WINAPI decoder_GetFirstValueByName(IWwwFormUrlDecoderRuntimeClass
         if (FAILED(hr = WindowsCompareStringOrdinal(entry->name, name, &order))) return hr;
         if (!order) return WindowsDuplicateString(entry->value, value);
     }
-    return E_BOUNDS;
+    return E_INVALIDARG;
 }
 
 static const IWwwFormUrlDecoderRuntimeClassVtbl decoder_vtbl =
@@ -666,43 +662,46 @@ HRESULT www_form_url_decoder_create(HSTRING query, IWwwFormUrlDecoderRuntimeClas
     if (!out) return E_POINTER;
     *out = NULL;
     raw = WindowsGetStringRawBuffer(query, &length);
-    if (length && *raw == '?') ++raw, --length;
-
-    for (segment = raw, end = raw + length; segment < end;)
+    if (length)
     {
-        const WCHAR *next = find_char(segment, end, '&');
-        if (next != segment) ++count;
-        segment = next < end ? next + 1 : end;
+        if (*raw == '?') ++raw, --length;
+        /* Every separator starts a new field, including a trailing empty one. */
+        count = 1;
+        for (i = 0; i < length; ++i)
+        {
+            if (raw[i] != '&') continue;
+            if (count == UINT32_MAX) return E_OUTOFMEMORY;
+            ++count;
+        }
     }
 
     if (!(decoder = calloc(1, sizeof(*decoder)))) return E_OUTOFMEMORY;
     decoder->IWwwFormUrlDecoderRuntimeClass_iface.lpVtbl = &decoder_vtbl;
     decoder->IVectorView_iface.lpVtbl = &vector_vtbl;
     decoder->IIterable_iface.lpVtbl = &iterable_vtbl;
-    decoder->ref = 1;
-    if (count && !(decoder->entries = calloc(count, sizeof(*decoder->entries))))
+    if (FAILED(hr = weak_reference_source_init(&decoder->weak_source,
+            (IUnknown *)&decoder->IWwwFormUrlDecoderRuntimeClass_iface)))
     {
         free(decoder);
+        return hr;
+    }
+    if (count && !(decoder->entries = calloc(count, sizeof(*decoder->entries))))
+    {
+        decoder_Release(&decoder->IWwwFormUrlDecoderRuntimeClass_iface);
         return E_OUTOFMEMORY;
     }
 
-    for (segment = raw, end = raw + length; segment < end;)
+    for (segment = raw, end = raw + length, i = 0; i < count; ++i)
     {
         const WCHAR *next = find_char(segment, end, '&');
         UINT32 name_length, value_length;
 
-        if (next == segment)
-        {
-            segment = next < end ? next + 1 : end;
-            continue;
-        }
         equals = find_char(segment, next, '=');
         name_length = equals - segment;
         value_length = equals < next ? next - equals - 1 : 0;
         hr = entry_create(segment, name_length, equals < next ? equals + 1 : next,
                 value_length, &decoder->entries[i]);
         if (FAILED(hr)) break;
-        ++i;
         segment = next < end ? next + 1 : end;
     }
     decoder->size = i;

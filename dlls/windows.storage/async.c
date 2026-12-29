@@ -1042,7 +1042,7 @@ HRESULT async_write_action_create( IUnknown *param, async_operation_callback cal
     return hr;
 }
 
-#define DEFINE_OBJECT_ASYNC( prefix, operation_type, completed_type, result_type, class_name, progress_methods )  \
+#define DEFINE_OBJECT_ASYNC_IMPL( prefix, operation_type, completed_type, result_type, class_name, ... )          \
 struct prefix                                                                                                     \
 {                                                                                                                 \
     operation_type iface;                                                                                         \
@@ -1107,18 +1107,19 @@ static const operation_type##Vtbl prefix##_vtbl =                               
 {                                                                                                                 \
     prefix##_QueryInterface, prefix##_AddRef, prefix##_Release,                                                   \
     prefix##_GetIids, prefix##_GetRuntimeClassName, prefix##_GetTrustLevel,                                       \
-    progress_methods                                                                                              \
+    __VA_ARGS__                                                                                                   \
     prefix##_put_Completed, prefix##_get_Completed, prefix##_GetResults,                                          \
 };                                                                                                                \
-HRESULT prefix##_create( IUnknown *invoker, IUnknown *param, async_operation_callback callback,                   \
-        operation_type **out )                                                                                    \
+static HRESULT prefix##_start( IUnknown *invoker, IUnknown *param, async_operation_callback callback,             \
+        TP_CALLBACK_ENVIRON *environment, HANDLE cancel, operation_type **out )                                   \
 {                                                                                                                 \
     struct prefix *impl;                                                                                          \
     HRESULT hr;                                                                                                   \
     if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;                                               \
     impl->iface.lpVtbl = &prefix##_vtbl;                                                                          \
     impl->async.ref = 1;                                                                                          \
-    if (FAILED(hr = async_info_create( invoker, param, callback, (IInspectable *)&impl->iface, NULL, NULL, &impl->async.inner )))\
+    if (FAILED(hr = async_info_create( invoker, param, callback, (IInspectable *)&impl->iface, environment,       \
+                                       cancel, &impl->async.inner )))                                             \
     {                                                                                                             \
         free( impl );                                                                                             \
         return hr;                                                                                                \
@@ -1127,6 +1128,27 @@ HRESULT prefix##_create( IUnknown *invoker, IUnknown *param, async_operation_cal
     else *out = &impl->iface;                                                                                     \
     return hr;                                                                                                    \
 }
+
+#define DEFINE_OBJECT_ASYNC( prefix, operation_type, ... )                                                        \
+DEFINE_OBJECT_ASYNC_IMPL( prefix, operation_type, __VA_ARGS__ )                                                   \
+HRESULT prefix##_create( IUnknown *invoker, IUnknown *param, async_operation_callback callback,                   \
+                         operation_type **out )                                                                   \
+{                                                                                                                 \
+    return prefix##_start( invoker, param, callback, NULL, NULL, out );                                           \
+}
+
+DEFINE_OBJECT_ASYNC_IMPL( async_operation_buffer, IAsyncOperation_IBuffer, IAsyncOperationCompletedHandler_IBuffer,
+        IBuffer, L"Windows.Foundation.IAsyncOperation`1<Windows.Storage.Streams.IBuffer>" )
+
+HRESULT async_operation_buffer_create( IUnknown *invoker, async_operation_callback callback,
+        TP_CALLBACK_ENVIRON *environment, HANDLE cancel_event, IAsyncOperation_IBuffer **out )
+{
+    return async_operation_buffer_start( invoker, NULL, callback, environment, cancel_event, out );
+}
+
+DEFINE_OBJECT_ASYNC( async_operation_basic_properties, IAsyncOperation_BasicProperties,
+        IAsyncOperationCompletedHandler_BasicProperties, IBasicProperties,
+        L"Windows.Foundation.IAsyncOperation`1<Windows.Storage.FileProperties.BasicProperties>", )
 
 DEFINE_OBJECT_ASYNC( async_operation_storage_folder, IAsyncOperation_StorageFolder,
         IAsyncOperationCompletedHandler_StorageFolder, IStorageFolder,

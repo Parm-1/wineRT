@@ -100,7 +100,7 @@ static void test_ActivationFactories(void)
     ok(!factory, "Got factory %p.\n", factory);
     factory = NULL;
     hr = RoGetActivationFactory(str, &IID_IActivationFactory, (void **)&factory);
-    todo_wine ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
     if(factory)
         IActivationFactory_Release(factory);
 
@@ -108,7 +108,7 @@ static void test_ActivationFactories(void)
     ok(hr == REGDB_E_CLASSNOTREG, "Unexpected hr %#lx.\n", hr);
 
     hr = RoActivateInstance(str, &inspect);
-    todo_wine ok(hr == S_OK, "UNexpected hr %#lx.\n", hr);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
     if(inspect)
         IInspectable_Release(inspect);
 

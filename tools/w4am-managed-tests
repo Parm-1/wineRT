@@ -202,6 +202,14 @@ class ManagedRouteBoundary(unittest.TestCase):
         self.assertEqual(managed["route_lineage"](self.root, route(active, original)),
                          {original["generation"], active["generation"]})
 
+    def test_successive_preview_is_admitted_without_legacy_waiver(self):
+        digest = "60d4375725f25efeb425c232345cceb6a0712abb98099ab9e4b198db85ade10d"
+        self.assertEqual(
+            managed["PREDECESSOR_RELEASES"][digest],
+            ("11.22.r1797139463.g21ee6f871bef-1",
+             "21ee6f871bef29ed0473b5c0ffa9c881240a463c"))
+        self.assertNotIn(digest, self.globals["LEGACY_ROUTE_SNAPSHOT_OPTIONAL"])
+
     def test_future_admission_does_not_imply_legacy_snapshot_waiver(self):
         _, predecessor, _, _ = self.generation(1)
         admitted, current, _, _ = self.generation(2)

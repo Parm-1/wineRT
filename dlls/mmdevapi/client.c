@@ -706,6 +706,8 @@ static ULONG WINAPI client_Release(IAudioClient3 *iface)
 
         if (This->stream)
             stream_release(This->stream);
+        if (This->event)
+            CloseHandle(This->event);
 
         free(This->device_name);
         free(This);
@@ -971,10 +973,17 @@ static HRESULT WINAPI client_SetEventHandle(IAudioClient3 *iface, HANDLE event)
     if (!This->stream)
         return AUDCLNT_E_NOT_INITIALIZED;
 
-    params.stream = This->stream;
-    params.event  = event;
+    /* Notifications can outlive Stop(). Keep the event until the driver has released the stream. */
+    if (!DuplicateHandle(GetCurrentProcess(), event, GetCurrentProcess(), &params.event,
+                         0, FALSE, DUPLICATE_SAME_ACCESS))
+        return HRESULT_FROM_WIN32(GetLastError());
 
+    params.stream = This->stream;
     wine_unix_call(set_event_handle, &params);
+    if (SUCCEEDED(params.result))
+        This->event = params.event;
+    else
+        CloseHandle(params.event);
 
     return params.result;
 }

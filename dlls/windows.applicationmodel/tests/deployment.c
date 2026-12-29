@@ -20,7 +20,7 @@
 #include "aclapi.h"
 #include "appmodel.h"
 #include "roapi.h"
-#include "shobjidl.h"
+#include "shlobj.h"
 #include "weakreference.h"
 #include "winstring.h"
 #include "xmllite.h"
@@ -1517,6 +1517,27 @@ static void test_package_strings( IPackageManager *manager, IUriRuntimeClass *ur
 static void test_leaf_frameworks( IPackageManager *manager );
 static void check_catalog_identity( IPackageManager *manager, HKEY key, HSTRING full );
 
+static void check_package_data_folders( const WCHAR *family )
+{
+    static const WCHAR *const folders[] = {L"LocalState", L"RoamingState"};
+    WCHAR profile[MAX_PATH], path[2 * MAX_PATH];
+    DWORD attributes;
+    unsigned int i;
+    HRESULT hr;
+
+    hr = SHGetFolderPathW( NULL, CSIDL_LOCAL_APPDATA, NULL, SHGFP_TYPE_CURRENT, profile );
+    ok( hr == S_OK, "Got hr %#lx.\n", hr );
+    if (hr != S_OK) return;
+
+    for (i = 0; i < ARRAY_SIZE(folders); ++i)
+    {
+        swprintf( path, ARRAY_SIZE(path), L"%s\\Packages\\%s\\%s", profile, family, folders[i] );
+        attributes = GetFileAttributesW( path );
+        ok( attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY),
+            "Expected %s at registration, got attributes %#lx.\n", wine_dbgstr_w(folders[i]), attributes );
+    }
+}
+
 static void test_package_registration( IPackageManager *manager )
 {
     static const WCHAR full_name[] = L"WineTest.Metadata_1.2.3.4_neutral__1dd93kt3jvn14";
@@ -1603,6 +1624,7 @@ static void test_package_registration( IPackageManager *manager )
     ok( hr == S_OK, "Registration returned %#lx.\n", hr );
     if (FAILED(hr)) goto done;
     registered = TRUE;
+    check_package_data_folders( L"WineTest.Metadata_1dd93kt3jvn14" );
     check_full_package_id_catalog( full_name );
     full_id = check_full_package_id( full_name, TRUE, &full_id_size );
     {
@@ -2694,7 +2716,8 @@ static void test_leaf_frameworks( IPackageManager *manager )
         {"<Framework>true</Framework>", "<Capabilities/>", APPX_E_INVALID_MANIFEST},
         {"<Framework>true</Framework>", application, APPX_E_INVALID_MANIFEST},
         {"<Framework>true</Framework>", "<Dependencies><PackageDependency Name=\"Unsupported.Graph\" Publisher=\"CN=Wine\" MinVersion=\"1.0.0.0\"/></Dependencies>", E_NOTIMPL},
-        {"<Framework>true</Framework>", "<Extensions/>", E_NOTIMPL},
+        {"<Framework>true</Framework>", "<Extensions/>", APPX_E_INVALID_MANIFEST},
+        {"<Framework>true</Framework>", "<Extensions></Extensions>", APPX_E_INVALID_MANIFEST},
         {"<Framework>true</Framework>", "<Capabilities/><mismatch></other>", APPX_E_INVALID_MANIFEST, FALSE, NULL,
          WC_E_ELEMENTMATCH},
         {"<Framework>true</Framework>", "", S_OK, TRUE, "IgnorableNamespaces=\"\""},
@@ -2890,9 +2913,21 @@ static void test_leaf_frameworks( IPackageManager *manager )
     ok(!ret,"Ordinary v1 snapshot returned %ld.\n",ret);
     if (!ret)
     {
+        struct wine_package_manifest_trailer trailer;
+
         data = (void *)before_data;
-        ok(data->format == 1 && data->application_count == 1 && data->name == 56,"V1 layout changed.\n");
-        memcpy((BYTE *)data + data->name,L"con",4*sizeof(WCHAR));
+        if (!wine_package_validate( data, size ) || data->format != 1 || data->application_count != 1 ||
+            data->name != 56 || !wine_package_read_manifest_trailer( data, &trailer ))
+        {
+            ok( 0, "Expected a current v1 registration with a manifest filename.\n" );
+            goto done;
+        }
+        memcpy( (BYTE *)data + data->name, L"con", 4 * sizeof(WCHAR) );
+        /* A shorter name leaves a gap, forbidden in records with a filename
+         * trailer. Historical v1 records ended after the application strings. */
+        ok( !wine_package_validate( data, size ), "Accepted a gap in a packed record.\n" );
+        data->size = size = trailer.offset;
+        ok( wine_package_validate( data, size ), "Rejected the historical v1 layout.\n" );
         ret = RegSetValueExW(key,L"con_1.2.3.4_neutral__1dd93kt3jvn14",0,REG_BINARY,before_data,size);
         ok(!ret,"Legacy replay write returned %ld.\n",ret);
         if (!ret)

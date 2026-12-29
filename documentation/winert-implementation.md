@@ -9,14 +9,13 @@ evidence when changing the base.
 ## Comparison snapshot
 
 This inventory compares [upstream Wine 11.22](https://github.com/Parm-1/wineRT/tree/wine-11.22)
-(`9f8c4ae4d35c`) with the [wineRT main baseline](https://github.com/Parm-1/wineRT/tree/ff3b4bffdcca128f0d953f7e9fc626b3804a250d)
-(`ff3b4bffdcc`). The baseline changes **65 DLL directories** and **64 C test
+(`9f8c4ae4d35c`) with the [source integrated into main](https://github.com/Parm-1/wineRT/tree/a4d7c68475109651d4edf0ed2e8d50974c0a306f)
+(`a4d7c684751`). The changes touch **69 DLL directories** and **76 C test
 files**, plus Wine server code, headers, programs, shader libraries and tools.
-These counts describe files touched. Some changes extend existing upstream
-implementations or adjust one error path.
+Some changes extend existing implementations or adjust one error path.
 
-The sections below describe code present in the baseline. Follow
-[candidate changes](#candidate-changes) for later work. See
+The subsystem guide is followed by an [index of integrated changes](#integrated-changes)
+with focused tests and source links. See
 [validation scope](w4am-verified-fixes.md) for the distinction between an
 API test, a package test and a working application.
 
@@ -69,11 +68,11 @@ See [loose package limits](w4am-distribution.md#loose-development-packages).
 
 | Look up | Implementation |
 | --- | --- |
-| `Windows.Storage.ApplicationData` | [windows.storage.applicationdata](../dlls/windows.storage.applicationdata) requires package identity for `Current`, exposes LocalState and persists LocalSettings, including UInt32 and DateTime. [shell32](../dlls/shell32/shellpath.c) handles package-related known-folder flags. |
+| `Windows.Storage.ApplicationData` | [windows.storage.applicationdata](../dlls/windows.storage.applicationdata) requires package identity for `Current`, exposes LocalState and persists LocalSettings, including UInt32 and DateTime. [ApplicationDataContainer](../dlls/windows.storage.applicationdata/settings.c) creates, reopens and deletes nested local settings containers. Its [Containers view](../dlls/windows.storage.applicationdata/containers.c) supports lookup and iteration. [shell32](../dlls/shell32/shellpath.c) handles package-related known-folder flags. |
 | `StorageFile`, `StorageFolder`, `FileIO`, `DataReader` | [windows.storage](../dlls/windows.storage) opens local files, resolves package URIs beneath the registered root, reads sequential streams and buffers, handles cancellation and writes text. It also implements desktop `FileSavePicker` paths. [shcore](../dlls/shcore) changes file stream allocation order. |
 | `Windows.Web.Http` | [HttpClient](../dlls/windows.web/http_client.c) passes requests through the [base protocol filter](../dlls/windows.web/http_base_protocol_filter.c) and [wire transport](../dlls/windows.web/http_wire.c) to [winhttp](../dlls/winhttp). Changes include cancellable sends, receive ordering, buffered `TrySendRequestAsync`, `HttpBufferContent` and typed content and cache headers. |
 | `Windows.Foundation.Uri` and `Windows.Data.Json` | [iertutil](../dlls/iertutil) adds canonical URI text, `IStringable` and parsed query iteration. [windows.web](../dlls/windows.web) extends JSON parsing, typed defaults, collection traversal, number handling and serialization. |
-| XML streams | [xmllite](../dlls/xmllite) handles pending input, namespace scope, expanded names and partial tags. The WinRT XML DOM is [candidate work](#candidate-changes). |
+| XML streams | [xmllite](../dlls/xmllite) handles pending input, namespace scope, expanded names and partial tags. See the [WinRT XML DOM tests](#integrated-changes). |
 
 For a failed `HttpContentHeaderCollection` activation, check both
 [registration](../dlls/windows.web/classes.idl) and the
@@ -167,23 +166,39 @@ Check input delivery separately.
 [User environment](../dlls/userenv/tests/userenv.c) ·
 [Thread pool](../dlls/ntdll/tests/threadpool.c) · [Tooling CI](../.github/workflows/w4am.yml)
 
-## Candidate changes
+<a id="candidate-changes"></a>
 
-These are additions on [candidate/http-content-headers](https://github.com/Parm-1/wineRT/tree/candidate/http-content-headers)
-through [`e9f51d89db0`](https://github.com/Parm-1/wineRT/commit/e9f51d89db02b5f0e03ca328b66033eaf748bab0).
-The table identifies a source snapshot independently of any release.
-[Compare it with the main baseline](https://github.com/Parm-1/wineRT/compare/ff3b4bffdcca128f0d953f7e9fc626b3804a250d...e9f51d89db02b5f0e03ca328b66033eaf748bab0).
+## Integrated changes
 
-| Area | Additional implementation | Regression test at that revision |
+The following changes landed after the [initial compatibility stack](https://github.com/Parm-1/wineRT/tree/580a5edf4cf985cedc610809edf56c001fc57532).
+[Compare the source snapshots](https://github.com/Parm-1/wineRT/compare/580a5edf4cf985cedc610809edf56c001fc57532...a4d7c68475109651d4edf0ed2e8d50974c0a306f).
+These tests cover specific API contracts. End-to-end application validation
+remains separate.
+
+| Area | Additional implementation | Tests and source at that revision |
 | --- | --- | --- |
-| XML DOM | `Windows.Data.Xml.Dom.XmlLoadSettings`, `XmlDocument`, parsing and node traversal backed by MSXML6 with MSXML3 node identity support. | [XML tests](https://github.com/Parm-1/wineRT/tree/e9f51d89db02b5f0e03ca328b66033eaf748bab0/dlls/msxml6/tests) |
-| COM and workers | Prepare an apartment for its first `IContextCallback`, disconnect stale callbacks when a single-threaded apartment ends and restore worker capacity after cancellation. | [Context](https://github.com/Parm-1/wineRT/blob/e9f51d89db02b5f0e03ca328b66033eaf748bab0/dlls/combase/tests/context.c) · [Thread pool](https://github.com/Parm-1/wineRT/blob/e9f51d89db02b5f0e03ca328b66033eaf748bab0/dlls/ntdll/tests/threadpool.c) |
-| Package state | Resolve forced AppData paths, implement `LocalCacheFolder`, support weak references and deliver `DataChanged` across processes in a package family. | [Shell paths](https://github.com/Parm-1/wineRT/blob/e9f51d89db02b5f0e03ca328b66033eaf748bab0/dlls/shell32/tests/shellpath.c) · [Application data](https://github.com/Parm-1/wineRT/blob/e9f51d89db02b5f0e03ca328b66033eaf748bab0/dlls/windows.storage.applicationdata/tests/data.c) |
-| Files | Create files with collision options, read buffers, write bytes, return basic property snapshots and rename by handle. | [FileIO](https://github.com/Parm-1/wineRT/blob/e9f51d89db02b5f0e03ca328b66033eaf748bab0/dlls/windows.storage/tests/file_io.c) · [Folders](https://github.com/Parm-1/wineRT/blob/e9f51d89db02b5f0e03ca328b66033eaf748bab0/dlls/windows.storage/tests/folder.c) |
-| HTTP | Finish chunk framing before connection reuse and flag early EOF in fixed-length responses. `ResponseHeadersRead` still returns `E_NOTIMPL` on the client's TrySend path. | [WinHTTP](https://github.com/Parm-1/wineRT/blob/e9f51d89db02b5f0e03ca328b66033eaf748bab0/dlls/winhttp/tests/winhttp.c) · [WinRT HTTP](https://github.com/Parm-1/wineRT/blob/e9f51d89db02b5f0e03ca328b66033eaf748bab0/dlls/windows.web/tests/http.c) |
-| UI and events | Recognize buffered mouse taps and interrupted contacts, read the transparency setting and handle power and closed caption change subscriptions. | [Input](https://github.com/Parm-1/wineRT/blob/e9f51d89db02b5f0e03ca328b66033eaf748bab0/dlls/ninput/tests/ninput.c) · [UI settings](https://github.com/Parm-1/wineRT/blob/e9f51d89db02b5f0e03ca328b66033eaf748bab0/dlls/windows.ui/tests/uisettings.c) · [Captions](https://github.com/Parm-1/wineRT/blob/e9f51d89db02b5f0e03ca328b66033eaf748bab0/dlls/windows.media/tests/media.c) |
-| Data conversion | Add default `DecimalFormatter` activation and formatting, plus Base64 decoding to WinRT buffers. | [Decimal](https://github.com/Parm-1/wineRT/blob/e9f51d89db02b5f0e03ca328b66033eaf748bab0/dlls/windows.globalization/tests/decimal.c) · [Buffers](https://github.com/Parm-1/wineRT/blob/e9f51d89db02b5f0e03ca328b66033eaf748bab0/dlls/cryptowinrt/tests/crypto.c) |
-| Launch and migration | Use the registered in-process shell activation manager, include the WinRT event helper in dependency tracking and admit the previous preview for staged migration. | [Activation fixture](https://github.com/Parm-1/wineRT/blob/e9f51d89db02b5f0e03ca328b66033eaf748bab0/tools/w4am-activation-tests) · [Migration tests](https://github.com/Parm-1/wineRT/blob/e9f51d89db02b5f0e03ca328b66033eaf748bab0/tools/w4am-managed-tests) |
+| XML DOM | `Windows.Data.Xml.Dom.XmlLoadSettings`, `XmlDocument`, parsing and node traversal backed by MSXML6 with MSXML3 node identity support. | [XML tests](https://github.com/Parm-1/wineRT/tree/a4d7c68475109651d4edf0ed2e8d50974c0a306f/dlls/msxml6/tests) |
+| COM and workers | Prepare an apartment for its first `IContextCallback`, disconnect stale callbacks when a single-threaded apartment ends and restore worker capacity after cancellation. | [Context](https://github.com/Parm-1/wineRT/blob/a4d7c68475109651d4edf0ed2e8d50974c0a306f/dlls/combase/tests/context.c) · [Thread pool](https://github.com/Parm-1/wineRT/blob/a4d7c68475109651d4edf0ed2e8d50974c0a306f/dlls/ntdll/tests/threadpool.c) |
+| Package state | Resolve forced AppData paths, implement `LocalCacheFolder`, support weak references and deliver `DataChanged` across processes in a package family. | [Shell paths](https://github.com/Parm-1/wineRT/blob/a4d7c68475109651d4edf0ed2e8d50974c0a306f/dlls/shell32/tests/shellpath.c) · [Application data](https://github.com/Parm-1/wineRT/blob/a4d7c68475109651d4edf0ed2e8d50974c0a306f/dlls/windows.storage.applicationdata/tests/data.c) |
+| Package registration | Create both `LocalState` and `RoamingState` before the first launch. The roaming directory exists locally. Synchronization across devices is outside this implementation. | [Registration](https://github.com/Parm-1/wineRT/blob/a4d7c68475109651d4edf0ed2e8d50974c0a306f/dlls/appxdeploymentclient/localstate.c) · [Deployment tests](https://github.com/Parm-1/wineRT/blob/a4d7c68475109651d4edf0ed2e8d50974c0a306f/dlls/windows.applicationmodel/tests/deployment.c) |
+| Files | Create files with collision options, read buffers, write bytes, return basic property snapshots and rename by handle. | [FileIO](https://github.com/Parm-1/wineRT/blob/a4d7c68475109651d4edf0ed2e8d50974c0a306f/dlls/windows.storage/tests/file_io.c) · [Folders](https://github.com/Parm-1/wineRT/blob/a4d7c68475109651d4edf0ed2e8d50974c0a306f/dlls/windows.storage/tests/folder.c) |
+| In-memory streams | Expose `InMemoryRandomAccessStream` across COM apartments and synchronize access to its data and position. File streams and HTTP content share an agile `IBuffer` implementation. | [Storage tests](https://github.com/Parm-1/wineRT/blob/a4d7c68475109651d4edf0ed2e8d50974c0a306f/dlls/windows.storage/tests/storage.c) · [Byte buffer](https://github.com/Parm-1/wineRT/blob/a4d7c68475109651d4edf0ed2e8d50974c0a306f/include/wine/winrt_buffer.h) |
+| HTTP | Finish chunk framing before connection reuse. On an orderly close, return the bytes received even when the body is shorter than `Content-Length`. Applications that require a complete download should check its size. Complete `TrySendRequestAsync2` at response headers when `ResponseHeadersRead` is requested and expose response bodies through `ReadAsInputStreamAsync`. | [WinHTTP](https://github.com/Parm-1/wineRT/blob/a4d7c68475109651d4edf0ed2e8d50974c0a306f/dlls/winhttp/tests/winhttp.c) · [WinRT HTTP](https://github.com/Parm-1/wineRT/blob/a4d7c68475109651d4edf0ed2e8d50974c0a306f/dlls/windows.web/tests/http.c) |
+| HTTP content and responses | Construct `HttpResponseMessage` with a default or explicit status. `HttpStreamContent` returns the original input stream until buffered. A buffered read caches bytes from the current position through EOF and closes the source. `WriteToStreamAsync` buffers the content in memory before copying it. | [Response](https://github.com/Parm-1/wineRT/blob/a4d7c68475109651d4edf0ed2e8d50974c0a306f/dlls/windows.web/http_response.c) · [Stream](https://github.com/Parm-1/wineRT/blob/a4d7c68475109651d4edf0ed2e8d50974c0a306f/dlls/windows.web/http_stream.c) · [HTTP tests](https://github.com/Parm-1/wineRT/blob/a4d7c68475109651d4edf0ed2e8d50974c0a306f/dlls/windows.web/tests/http.c) |
+| Cookies | Create `HttpCookie` values. Query, replace and delete them with `HttpCookieManager` on `HttpBaseProtocolFilter`. Collection views are snapshots. The process-local store is separate from persistent storage and WinHTTP transport cookies. | [Manager](https://github.com/Parm-1/wineRT/blob/a4d7c68475109651d4edf0ed2e8d50974c0a306f/dlls/windows.web/http_cookie_manager.c) · [Collections](https://github.com/Parm-1/wineRT/blob/a4d7c68475109651d4edf0ed2e8d50974c0a306f/dlls/windows.web/http_cookie_collection.c) |
+| URL queries | Activate `Windows.Foundation.WwwFormUrlDecoder` directly and share query parsing with `Uri.QueryParsed`. Preserve empty fields and return `E_INVALIDARG` for missing names. | [Query parser](https://github.com/Parm-1/wineRT/blob/a4d7c68475109651d4edf0ed2e8d50974c0a306f/dlls/iertutil/query.c) · [Decoder tests](https://github.com/Parm-1/wineRT/blob/a4d7c68475109651d4edf0ed2e8d50974c0a306f/dlls/iertutil/tests/iertutil.c) |
+| UI and events | Recognize buffered mouse taps and interrupted contacts, read the transparency setting and handle power and closed caption change subscriptions. | [Input](https://github.com/Parm-1/wineRT/blob/a4d7c68475109651d4edf0ed2e8d50974c0a306f/dlls/ninput/tests/ninput.c) · [UI settings](https://github.com/Parm-1/wineRT/blob/a4d7c68475109651d4edf0ed2e8d50974c0a306f/dlls/windows.ui/tests/uisettings.c) · [Captions](https://github.com/Parm-1/wineRT/blob/a4d7c68475109651d4edf0ed2e8d50974c0a306f/dlls/windows.media/tests/media.c) |
+| Rendering | Expose Aero animation transforms and timing curves, omit shared edges in stacked Direct2D rectangle outlines and redraw exposed pixels as internal window surfaces grow. | [Themes](https://github.com/Parm-1/wineRT/blob/a4d7c68475109651d4edf0ed2e8d50974c0a306f/dlls/uxtheme/tests/system.c) · [Outlines](https://github.com/Parm-1/wineRT/blob/a4d7c68475109651d4edf0ed2e8d50974c0a306f/dlls/d2d1/tests/d2d1.c) · [Window updates](https://github.com/Parm-1/wineRT/blob/a4d7c68475109651d4edf0ed2e8d50974c0a306f/dlls/win32u/window.c) |
+| DirectComposition | Route mouse input to visible nested composition sinks and report the current axis-aligned visual transform through `GetPointerInputTransform`. Respect capture and covering windows, and preserve foreground and keyboard focus when routing a click to an input sink. `DCompositionCreateSurfaceHandle` returns a recoverable error. Shared surface handle creation remains unsupported. Release idle frames when the last composition target is removed. | [Input transforms and surface handles](https://github.com/Parm-1/wineRT/blob/a4d7c68475109651d4edf0ed2e8d50974c0a306f/dlls/dcomp/tests/dcomp.c) |
+| WASAPI and PulseAudio | Keep the notification event alive across handle reuse. Report device loss on restart and end periodic notifications after invalidation. Preserve the last known endpoint state in the registry if a driver scan fails. Serve queued render data when PulseAudio requests it, even if the next timer tick is late. After a render stream stops, cache its clock sample while continuing to signal events and check for device loss. | [Render tests](https://github.com/Parm-1/wineRT/blob/a4d7c68475109651d4edf0ed2e8d50974c0a306f/dlls/mmdevapi/tests/render.c) · [Endpoint cache](https://github.com/Parm-1/wineRT/blob/a4d7c68475109651d4edf0ed2e8d50974c0a306f/dlls/mmdevapi/devenum.c) · [PulseAudio](https://github.com/Parm-1/wineRT/blob/a4d7c68475109651d4edf0ed2e8d50974c0a306f/dlls/winepulse.drv/pulse.c) |
+| Data conversion | Add default `DecimalFormatter` activation and formatting, plus Base64 decoding to WinRT buffers. | [Decimal](https://github.com/Parm-1/wineRT/blob/a4d7c68475109651d4edf0ed2e8d50974c0a306f/dlls/windows.globalization/tests/decimal.c) · [Buffers](https://github.com/Parm-1/wineRT/blob/a4d7c68475109651d4edf0ed2e8d50974c0a306f/dlls/cryptowinrt/tests/crypto.c) |
+| Launch and migration | Use the registered in-process shell activation manager, include the WinRT event helper in dependency tracking and admit the previous preview for staged migration. | [Activation fixture](https://github.com/Parm-1/wineRT/blob/a4d7c68475109651d4edf0ed2e8d50974c0a306f/tools/w4am-activation-tests) · [Migration tests](https://github.com/Parm-1/wineRT/blob/a4d7c68475109651d4edf0ed2e8d50974c0a306f/tools/w4am-managed-tests) |
+| WinRT marshaling | Register COM proxies for `IInspectable`, `IAsyncInfo`, `IAsyncOperation<HSTRING>` and its completion handler so string operations can cross apartments. | [Proxy definitions](../dlls/actxprxy/actxprxy_async.idl) · [Marshaling tests](../dlls/combase/tests/marshal.c) |
+| Settings containers | Persist child containers and enumerate them through the `Containers` view. | [Container tests](../dlls/windows.applicationmodel/tests/application.c) |
+| Media transport | Activate timeline properties and preserve music metadata across display updater type changes. | [Transport tests](../dlls/windows.media.mediacontrol/tests/mediacontrol.c) |
+| Pointer input | Translate continuous Wayland scrolling into wheel events. Use the composition input queue for cursor selection over an input sink. | [Wayland](../dlls/winewayland.drv/wayland_pointer.c) · [Cursor routing](../server/queue.c) · [Wheel tests](../dlls/user32/tests/mouse_pointer_wheel.c) |
+| Composition surfaces | Allow GDI updates to BGRA surfaces and retain effect groups and matrix transforms. General 3D projection and effect rendering remain unsupported. | [Composition tests](../dlls/dcomp/tests/dcomp.c) |
+| Direct2D paths | Triangulate separated rectangular figures directly. Touching or overlapping figures use general triangulation to preserve shared edges and fill rules. | [Geometry](../dlls/d2d1/geometry.c) · [Rectangle tests](../dlls/d2d1/tests/d2d1.c) |
 
 ## Search the source
 
@@ -198,6 +213,8 @@ base=$(sed -n 's/^Wine version /wine-/p' VERSION)
 git diff --name-status --find-renames "$base" HEAD
 git log --oneline "$base"..HEAD -- dlls/windows.web dlls/winhttp
 git grep -n 'HttpContentHeaderCollection' -- include dlls/windows.web
+git grep -n -E 'HttpStreamContent|HttpCookieManager' -- include dlls/windows.web
+git grep -n 'WwwFormUrlDecoder' -- include dlls/iertutil
 git grep -n 'IContextCallback' -- dlls/combase dlls/ole32
 ```
 

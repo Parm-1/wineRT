@@ -20,6 +20,7 @@ struct http_base_protocol_filter
 
     SRWLOCK lock;
     IHttpCacheControl *cache;
+    IHttpCookieManager *manager;
     boolean allow_auto_redirect;
     boolean allow_ui;
     boolean automatic_decompression;
@@ -90,6 +91,7 @@ static ULONG WINAPI filter_Release( IHttpBaseProtocolFilter *iface )
     if (!ref)
     {
         if (impl->cache) IHttpCacheControl_Release( impl->cache );
+        if (impl->manager) IHttpCookieManager_Release( impl->manager );
         filter_close_sessions( impl );
         free( impl );
     }
@@ -192,6 +194,24 @@ static HRESULT WINAPI filter_get_CacheControl( IHttpBaseProtocolFilter *iface, I
     return *value ? S_OK : RO_E_CLOSED;
 }
 
+static HRESULT WINAPI filter_get_CookieManager( IHttpBaseProtocolFilter *iface, IHttpCookieManager **value )
+{
+    struct http_base_protocol_filter *impl = impl_from_IHttpBaseProtocolFilter( iface );
+    HRESULT hr = S_OK;
+
+    if (!value) return E_POINTER;
+    *value = NULL;
+    AcquireSRWLockExclusive( &impl->lock );
+    if (!impl->cache) hr = RO_E_CLOSED;
+    else
+    {
+        if (!impl->manager) hr = http_cookie_manager_create( &impl->manager );
+        if ((*value = impl->manager)) IHttpCookieManager_AddRef( *value );
+    }
+    ReleaseSRWLockExclusive( &impl->lock );
+    return hr;
+}
+
 #define DEFINE_UNSUPPORTED_GETTER( prefix, iface_type, method, type, empty )                       \
     static HRESULT WINAPI prefix##_get_##method( iface_type *iface, type *value )                  \
     {                                                                                             \
@@ -200,7 +220,6 @@ static HRESULT WINAPI filter_get_CacheControl( IHttpBaseProtocolFilter *iface, I
         return E_NOTIMPL;                                                                         \
     }
 
-DEFINE_UNSUPPORTED_GETTER( filter, IHttpBaseProtocolFilter, CookieManager, __x_ABI_CWindows_CWeb_CHttp_CIHttpCookieManager *, NULL )
 DEFINE_UNSUPPORTED_GETTER( filter, IHttpBaseProtocolFilter, ClientCertificate,
                            __x_ABI_CWindows_CSecurity_CCryptography_CCertificates_CICertificate *, NULL )
 DEFINE_UNSUPPORTED_GETTER( filter, IHttpBaseProtocolFilter, IgnorableServerCertificateErrors, __FIVector_1_ChainValidationResult *, NULL )
@@ -268,7 +287,7 @@ static void filter_job_destroy( void *context )
     free( job );
 }
 
-static HRESULT filter_send_worker( void *context, HANDLE cancel, IHttpResponseMessage **out )
+static HRESULT filter_send_worker( void *context, HANDLE cancel, struct http_async_result *out )
 {
     struct filter_job *job = context;
     struct http_base_protocol_filter *impl = job->filter;
@@ -293,7 +312,7 @@ static HRESULT filter_send_worker( void *context, HANDLE cancel, IHttpResponseMe
         {
             if (SUCCEEDED(hr = http_wire_send( job->session, &captured.wire, &job->options, &wire )))
             {
-                hr = http_response_create( &wire, job->request, out );
+                hr = http_response_create( &wire, job->request, &out->response );
                 http_wire_response_clear( &wire );
             }
             http_request_data_clear( &captured );
@@ -308,10 +327,11 @@ static HRESULT filter_send_worker( void *context, HANDLE cancel, IHttpResponseMe
     return hr;
 }
 
-static HRESULT WINAPI http_filter_SendRequestAsync( IHttpFilter *iface, IHttpRequestMessage *request,
-        __FIAsyncOperationWithProgress_2_Windows__CWeb__CHttp__CHttpResponseMessage_HttpProgress **operation )
+static const IHttpFilterVtbl http_filter_vtbl;
+
+HRESULT http_filter_send( IHttpFilter *iface, IHttpRequestMessage *request, BOOL headers_only, http_response_op **operation )
 {
-    struct http_base_protocol_filter *impl = impl_from_IHttpFilter( iface );
+    struct http_base_protocol_filter *impl;
     struct filter_job *job;
     HINTERNET *session;
     HRESULT hr;
@@ -319,7 +339,11 @@ static HRESULT WINAPI http_filter_SendRequestAsync( IHttpFilter *iface, IHttpReq
     if (!operation) return E_POINTER;
     *operation = NULL;
     if (!request) return E_INVALIDARG;
+    /* A supplied filter owns its own completion policy. */
+    if (iface->lpVtbl != &http_filter_vtbl) return IHttpFilter_SendRequestAsync( iface, request, operation );
+    impl = impl_from_IHttpFilter( iface );
     if (!(job = calloc( 1, sizeof(*job) ))) return E_OUTOFMEMORY;
+    job->options.headers_only = headers_only;
     job->options.timeout = 30000;
     job->options.body_limit = 64 * 1024 * 1024;
     job->filter = impl;
@@ -354,19 +378,29 @@ static HRESULT WINAPI http_filter_SendRequestAsync( IHttpFilter *iface, IHttpReq
     return http_async_response( filter_send_worker, job, filter_job_destroy, operation );
 }
 
+static HRESULT WINAPI http_filter_SendRequestAsync( IHttpFilter *iface, IHttpRequestMessage *request,
+                                                    http_response_op **operation )
+{
+    return http_filter_send( iface, request, FALSE, operation );
+}
+
 static HRESULT WINAPI filter_closable_Close( IClosable *iface )
 {
     struct http_base_protocol_filter *impl = impl_from_IClosable( iface );
     IHttpCacheControl *cache;
+    IHttpCookieManager *manager;
     struct filter_job *job;
 
     AcquireSRWLockExclusive( &impl->lock );
+    manager = impl->manager;
+    impl->manager = NULL;
     cache = impl->cache;
     impl->cache = NULL;
     LIST_FOR_EACH_ENTRY( job, &impl->pending, struct filter_job, entry )
         SetEvent( job->options.cancel );
     if (list_empty( &impl->pending )) filter_close_sessions( impl );
     ReleaseSRWLockExclusive( &impl->lock );
+    if (manager) IHttpCookieManager_Release( manager );
     if (cache) IHttpCacheControl_Release( cache );
     return S_OK;
 }

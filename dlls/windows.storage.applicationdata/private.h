@@ -37,6 +37,9 @@
 
 extern IActivationFactory *application_data_factory;
 HRESULT application_data_create_local_settings( const WCHAR *family, IApplicationDataContainer **value );
+HRESULT settings_get_iids( ULONG *count, IID **iids, const IID *const *supported, ULONG size );
+HRESULT settings_create_view( IApplicationDataContainer **children, UINT32 count,
+                              IMapView_HSTRING_ApplicationDataContainer **result );
 
 #define DEFINE_IINSPECTABLE_( pfx, iface_type, impl_type, impl_from, iface_mem, expr )             \
     static inline impl_type *impl_from( iface_type *iface )                                        \

@@ -641,7 +641,7 @@
 @ stdcall GetPointerFrameTouchInfoHistory(long ptr ptr ptr)
 @ stdcall GetPointerInfo(long ptr)
 @ stdcall GetPointerInfoHistory(long ptr ptr)
-# @ stub GetPointerInputTransform
+@ stdcall GetPointerInputTransform(long long ptr)
 @ stdcall GetPointerPenInfo(long ptr)
 @ stdcall GetPointerPenInfoHistory(long ptr ptr)
 @ stdcall GetPointerTouchInfo(long ptr)

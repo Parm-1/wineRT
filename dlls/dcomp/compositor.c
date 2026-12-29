@@ -79,7 +79,7 @@ struct dcomp_compositor
     CONDITION_VARIABLE processed_event;
     HANDLE wake, thread;
     HMODULE module;
-    struct dcomp_batch *pending;
+    struct dcomp_batch *pending, *idle;
     UINT64 submitted, processed;
     HRESULT fatal_error, render_error;
     BOOL stopping, exited, destroy_on_exit;
@@ -410,7 +410,9 @@ static DWORD WINAPI compositor_run(void *context)
     for (;;)
     {
         EnterCriticalSection(&compositor->lock);
-        if (compositor->stopping)
+        current = compositor->idle;
+        compositor->idle = NULL;
+        if (compositor->stopping || FAILED(hr))
         {
             LeaveCriticalSection(&compositor->lock);
             break;
@@ -444,9 +446,10 @@ static DWORD WINAPI compositor_run(void *context)
             }
         EnterCriticalSection(&compositor->lock);
         compositor->render_error = error;
+        compositor->idle = current;
         LeaveCriticalSection(&compositor->lock);
         status = WaitForSingleObject(compositor->wake, timeout);
-        if (status == WAIT_FAILED) { hr = HRESULT_FROM_WIN32(GetLastError()); break; }
+        if (status == WAIT_FAILED) hr = HRESULT_FROM_WIN32(GetLastError());
     }
     error = destroy_batch(current, TRUE, NULL);
     if (SUCCEEDED(hr)) hr = error;
@@ -522,6 +525,17 @@ HRESULT dcomp_compositor_publish(struct dcomp_compositor *compositor, struct dco
 void dcomp_compositor_discard(struct dcomp_batch *batch)
 {
     destroy_batch(batch, FALSE, NULL);
+}
+
+struct dcomp_batch *dcomp_compositor_take_idle(struct dcomp_compositor *compositor)
+{
+    struct dcomp_batch *batch;
+
+    EnterCriticalSection(&compositor->lock);
+    batch = compositor->idle;
+    compositor->idle = NULL;
+    LeaveCriticalSection(&compositor->lock);
+    return batch;
 }
 
 HRESULT dcomp_compositor_prepare_scenes(struct dcomp_compositor *compositor,

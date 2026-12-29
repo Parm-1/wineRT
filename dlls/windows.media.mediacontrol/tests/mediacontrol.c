@@ -58,6 +58,159 @@ static void check_interface_GetForWindow( void *media_control_interop_statics, H
     if (media_control_statics) ISystemMediaTransportControls_Release( media_control_statics );
 }
 
+static void test_timeline_properties( ISystemMediaTransportControls2 *controls )
+{
+    const WCHAR *name = RuntimeClass_Windows_Media_SystemMediaTransportControlsTimelineProperties;
+    ISystemMediaTransportControlsTimelineProperties *properties;
+    IInspectable *instance;
+    HSTRING_HEADER header;
+    HSTRING class_name;
+    TimeSpan value;
+    HRESULT hr;
+
+    hr = WindowsCreateStringReference( name, wcslen(name), &header, &class_name );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = RoActivateInstance( class_name, &instance );
+    WindowsDeleteString( class_name );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    if (FAILED(hr)) return;
+
+    hr = IInspectable_QueryInterface( instance, &IID_ISystemMediaTransportControlsTimelineProperties,
+            (void **)&properties );
+    IInspectable_Release( instance );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    if (FAILED(hr)) return;
+
+    value.Duration = 5000000000LL;
+    hr = ISystemMediaTransportControlsTimelineProperties_put_EndTime( properties, value );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    value.Duration = 4700000000LL;
+    hr = ISystemMediaTransportControlsTimelineProperties_put_MaxSeekTime( properties, value );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    value.Duration = 1600000000;
+    hr = ISystemMediaTransportControlsTimelineProperties_put_Position( properties, value );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = ISystemMediaTransportControls2_UpdateTimelineProperties( controls, properties );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+
+    value.Duration = 0;
+    hr = ISystemMediaTransportControlsTimelineProperties_get_Position( properties, &value );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( value.Duration == 1600000000, "got position %I64d.\n", value.Duration );
+    hr = ISystemMediaTransportControlsTimelineProperties_get_MaxSeekTime( properties, &value );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( value.Duration == 4700000000LL, "got maximum %I64d.\n", value.Duration );
+    hr = ISystemMediaTransportControlsTimelineProperties_get_EndTime( properties, &value );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( value.Duration == 5000000000LL, "got end time %I64d.\n", value.Duration );
+    ISystemMediaTransportControlsTimelineProperties_Release( properties );
+}
+
+static void test_music_properties( ISystemMediaTransportControlsDisplayUpdater *updater,
+        IMusicDisplayProperties *music, IMusicDisplayProperties2 *music2 )
+{
+    IMusicDisplayProperties3 *music3 = NULL;
+    IMusicDisplayProperties *other = NULL;
+    MediaPlaybackType type;
+    HSTRING_HEADER header;
+    HSTRING artist, value;
+    UINT32 number;
+    HRESULT hr;
+    INT32 res;
+
+    hr = WindowsCreateStringReference( L"Various artists", wcslen( L"Various artists" ), &header, &artist );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IMusicDisplayProperties_put_AlbumArtist( music, artist );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    value = NULL;
+    hr = IMusicDisplayProperties_get_AlbumArtist( music, &value );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IMusicDisplayProperties_put_AlbumArtist( music, NULL );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = WindowsCompareStringOrdinal( artist, value, &res );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( !res, "got album artist %s.\n", debugstr_hstring( value ) );
+    ok( artist != value, "got same HSTRINGs %p, %p.\n", artist, value );
+    WindowsDeleteString( value );
+    WindowsDeleteString( artist );
+
+    hr = IMusicDisplayProperties2_get_TrackNumber( music2, &number );
+    ok( hr == HRESULT_FROM_WIN32(ERROR_NOT_FOUND), "got hr %#lx.\n", hr );
+    hr = IMusicDisplayProperties2_put_TrackNumber( music2, 0 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    number = ~0u;
+    hr = IMusicDisplayProperties2_get_TrackNumber( music2, &number );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( !number, "got track %u.\n", number );
+    hr = IMusicDisplayProperties2_put_TrackNumber( music2, 7 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+
+    hr = IMusicDisplayProperties_QueryInterface( music, &IID_IMusicDisplayProperties3, (void **)&music3 );
+    ok( hr == S_OK || broken(hr == E_NOINTERFACE) /* before Win10 1607 */, "got hr %#lx.\n", hr );
+    if (SUCCEEDED(hr))
+    {
+        hr = IMusicDisplayProperties3_get_AlbumTrackCount( music3, &number );
+        ok( hr == HRESULT_FROM_WIN32(ERROR_NOT_FOUND), "got hr %#lx.\n", hr );
+        hr = IMusicDisplayProperties3_put_AlbumTrackCount( music3, 19 );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        hr = IMusicDisplayProperties3_get_AlbumTrackCount( music3, &number );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        ok( number == 19, "got count %u.\n", number );
+    }
+
+    hr = ISystemMediaTransportControlsDisplayUpdater_put_Type( updater, MediaPlaybackType_Video );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = ISystemMediaTransportControlsDisplayUpdater_get_MusicProperties( updater, &other );
+    ok( hr == HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED), "got hr %#lx.\n", hr );
+    if (other) IMusicDisplayProperties_Release( other );
+    hr = IMusicDisplayProperties2_get_TrackNumber( music2, &number );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( number == 7, "got track %u.\n", number );
+
+    hr = ISystemMediaTransportControlsDisplayUpdater_put_Type( updater, MediaPlaybackType_Music );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = WindowsCreateString( L"id", 2, &value );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = ISystemMediaTransportControlsDisplayUpdater_put_AppMediaId( updater, value );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    WindowsDeleteString( value );
+    hr = ISystemMediaTransportControlsDisplayUpdater_ClearAll( updater );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = ISystemMediaTransportControlsDisplayUpdater_get_Type( updater, &type );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( type == MediaPlaybackType_Unknown, "got type %d.\n", type );
+    value = NULL;
+    hr = ISystemMediaTransportControlsDisplayUpdater_get_AppMediaId( updater, &value );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( !WindowsGetStringLen( value ), "got app media id %s.\n", debugstr_hstring( value ) );
+    WindowsDeleteString( value );
+    other = NULL;
+    hr = ISystemMediaTransportControlsDisplayUpdater_get_MusicProperties( updater, &other );
+    ok( hr == HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED), "got hr %#lx.\n", hr );
+    if (other) IMusicDisplayProperties_Release( other );
+    hr = IMusicDisplayProperties2_get_TrackNumber( music2, &number );
+    ok( hr == HRESULT_FROM_WIN32(ERROR_NOT_FOUND), "got hr %#lx.\n", hr );
+    if (music3)
+    {
+        hr = IMusicDisplayProperties3_get_AlbumTrackCount( music3, &number );
+        ok( hr == HRESULT_FROM_WIN32(ERROR_NOT_FOUND), "got hr %#lx.\n", hr );
+        IMusicDisplayProperties3_Release( music3 );
+    }
+    value = NULL;
+    hr = IMusicDisplayProperties_get_Title( music, &value );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( !WindowsGetStringLen( value ), "got title %s.\n", debugstr_hstring( value ) );
+    WindowsDeleteString( value );
+
+    hr = ISystemMediaTransportControlsDisplayUpdater_put_Type( updater, MediaPlaybackType_Music );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    other = NULL;
+    hr = ISystemMediaTransportControlsDisplayUpdater_get_MusicProperties( updater, &other );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( other == music, "got music properties %p, expected %p.\n", other, music );
+    if (other) IMusicDisplayProperties_Release( other );
+}
+
 static void test_MediaControlStatics(void)
 {
     static const WCHAR *media_control_statics_name = L"Windows.Media.SystemMediaTransportControls";
@@ -136,7 +289,11 @@ static void test_MediaControlStatics(void)
     hr = ISystemMediaTransportControls_QueryInterface( media_control_statics,
             &IID_ISystemMediaTransportControls2, (void **)&media_control2 );
     ok( hr == S_OK, "got hr %#lx.\n", hr );
-    if (media_control2) ISystemMediaTransportControls2_Release( media_control2 );
+    if (media_control2)
+    {
+        test_timeline_properties( media_control2 );
+        ISystemMediaTransportControls2_Release( media_control2 );
+    }
 
     hr = ISystemMediaTransportControls_put_PlaybackStatus( media_control_statics, -1 );
     ok( hr == E_INVALIDARG, "got hr %#lx.\n", hr );
@@ -271,6 +428,8 @@ static void test_MediaControlStatics(void)
     ok( str != ret_str, "got same HSTRINGs %p, %p.\n", str, ret_str );
     WindowsDeleteString( str );
     WindowsDeleteString( ret_str );
+
+    test_music_properties( display_updater, music_properties, music_properties2 );
 
     IMusicDisplayProperties2_Release( music_properties2 );
     IMusicDisplayProperties_Release( music_properties );

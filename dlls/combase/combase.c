@@ -2471,6 +2471,8 @@ static struct thread_context
     LONG ref;
     LONG reported_ref;
     OXID oxid;
+    BOOL multi_threaded;
+    LONG disconnected;
 } *mta_context;
 
 static inline struct thread_context *impl_from_IComThreadingInfo(IComThreadingInfo *iface)
@@ -2501,6 +2503,15 @@ static HRESULT WINAPI thread_context_info_QueryInterface(IComThreadingInfo *ifac
     }
     else if (IsEqualIID(riid, &IID_IContextCallback))
     {
+        struct tlsdata *data = NtCurrentTeb()->ReservedForOle;
+
+        /* The first call may come from another apartment before the owner
+         * makes a local call or enters a COM wait. Only prepare the context
+         * attached to this apartment, never a foreign or retired one. */
+        if (data && data->apt && data->context_token == &context->IObjContext_iface &&
+                data->apt->oxid == context->oxid)
+            rpc_start_remoting(data->apt);
+
         *obj = &context->IContextCallback_iface;
     }
     else if (IsEqualIID(riid, &IID_IObjContext))
@@ -2542,6 +2553,22 @@ static void context_token_release(IObjContext *iface)
 
         free(context);
     }
+}
+
+static void detach_context_token(struct tlsdata *data, BOOL keep_mta)
+{
+    struct thread_context *context;
+
+    if (!data->context_token) return;
+    context = impl_from_IObjContext(data->context_token);
+    if (context->multi_threaded && keep_mta) return;
+
+    /* A new STA on the same thread can reuse the OXID. Outstanding
+     * references must not dispatch into that new apartment. A shared
+     * MTA context, however, can still be active on other threads. */
+    if (!context->multi_threaded) InterlockedExchange(&context->disconnected, TRUE);
+    data->context_token = NULL;
+    context_token_release(&context->IObjContext_iface);
 }
 
 static ULONG WINAPI thread_context_info_Release(IComThreadingInfo *iface)
@@ -2654,6 +2681,8 @@ static HRESULT WINAPI thread_context_callback_ContextCallback(IContextCallback *
 
     if (!callback)
         return E_INVALIDARG;
+    if (ReadAcquire(&context->disconnected))
+        return RPC_E_DISCONNECTED;
 
     hr = CoGetContextToken((ULONG_PTR *)&current_context);
     if (FAILED(hr))
@@ -2860,16 +2889,8 @@ HRESULT WINAPI CoGetContextToken(ULONG_PTR *token)
         return CO_E_NOTINITIALIZED;
     }
 
-    if (tlsdata->context_token)
-    {
-        struct thread_context *context = impl_from_IObjContext(tlsdata->context_token);
-        if ((apt->multi_threaded && context != mta_context) ||
-            (!apt->multi_threaded && context == mta_context))
-        {
-            context_token_release(tlsdata->context_token);
-            tlsdata->context_token = NULL;
-        }
-    }
+    if (tlsdata->context_token && impl_from_IObjContext(tlsdata->context_token)->multi_threaded != apt->multi_threaded)
+        detach_context_token(tlsdata, FALSE);
 
     if (!tlsdata->context_token && apt->multi_threaded && mta_context)
     {
@@ -2899,6 +2920,7 @@ HRESULT WINAPI CoGetContextToken(ULONG_PTR *token)
         context->ref = 1;
         context->reported_ref = 0;
         context->oxid = apt->oxid;
+        context->multi_threaded = apt->multi_threaded;
 
         if (apt->multi_threaded)
         {
@@ -3089,6 +3111,7 @@ void WINAPI DECLSPEC_HOTPATCH CoUninitialize(void)
     }
 
     leave_apartment(tlsdata);
+    if (!tlsdata->inits) detach_context_token(tlsdata, TRUE);
 
     /*
      * Decrease the reference count.
@@ -3621,8 +3644,7 @@ static void com_cleanup_tlsdata(void)
         free(cursor);
     }
 
-    if (tlsdata->context_token)
-        context_token_release(tlsdata->context_token);
+    detach_context_token(tlsdata, FALSE);
 
     free(tlsdata);
     NtCurrentTeb()->ReservedForOle = NULL;

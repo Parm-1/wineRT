@@ -102,34 +102,31 @@ static void reset_data_stream( struct request *request )
 
 static BOOL netconn_end_of_data( struct data_stream *stream, struct request *request )
 {
-    return request->content_read == request->content_length || !netconn_is_valid( request->netconn );
+    if (request->content_length == ~0ull) return !netconn_is_valid( request->netconn );
+    return request->content_read >= request->content_length;
 }
 
 static DWORD netconn_fill_buffer( struct data_stream *stream, struct request *request, struct read_buffer *buf )
 {
-    DWORD to_read, ret = ERROR_SUCCESS;
+    DWORD to_read, ret;
     int received;
 
-    if (netconn_end_of_data( stream, request )) return ERROR_SUCCESS;
+    /* content_read counts bytes consumed, not bytes still in the buffer. */
+    if (buf->size || netconn_end_of_data( stream, request )) return ERROR_SUCCESS;
+    if (!netconn_is_valid( request->netconn )) return ERROR_WINHTTP_CONNECTION_ERROR;
 
-    if (buf->pos)
+    to_read = min( sizeof(buf->buf), request->content_length - request->content_read );
+    if ((ret = netconn_recv( request->netconn, buf->buf, to_read, 0, &received ))) return ret;
+    if (!received)
     {
-        if (buf->size) memmove( buf->buf, buf->buf + buf->pos, buf->size );
-        buf->pos = 0;
+        /* A clean EOF completes even a short response. Keep the original
+         * Content-Length header, but never cache the closed connection. */
+        request->content_length = request->content_read;
+        close_connection( request );
     }
-
-    to_read = sizeof(buf->buf) - buf->size;
-    to_read = min( to_read, request->content_length - request->content_read );
-
-    if (to_read > buf->size && netconn_is_valid( request->netconn ))
-    {
-        if (!(ret = netconn_recv( request->netconn, buf->buf + buf->size, to_read, 0, &received )))
-        {
-            if (!received) request->content_length = request->content_read;
-            buf->size += received;
-        }
-    }
-    return ret;
+    buf->pos = 0;
+    buf->size = received;
+    return ERROR_SUCCESS;
 }
 
 static DWORD netconn_drain_data( struct data_stream *stream, struct request *request )
@@ -169,6 +166,7 @@ struct chunked_stream
         CHUNKED_STREAM_STATE_READING_CHUNK,
         CHUNKED_STREAM_STATE_DISCARD_EOL_AFTER_DATA,
         CHUNKED_STREAM_STATE_DISCARD_EOL_AT_END,
+        CHUNKED_STREAM_STATE_DISCARD_TRAILER,
         CHUNKED_STREAM_STATE_END_OF_STREAM,
         CHUNKED_STREAM_STATE_ERROR
     } state;
@@ -180,7 +178,6 @@ static BOOL chunked_end_of_data( struct data_stream *stream, struct request *req
 
     switch (chunked_stream->state)
     {
-    case CHUNKED_STREAM_STATE_DISCARD_EOL_AT_END:
     case CHUNKED_STREAM_STATE_END_OF_STREAM:
     case CHUNKED_STREAM_STATE_ERROR:
         return TRUE;
@@ -200,7 +197,7 @@ static DWORD chunked_fill_buffer( struct data_stream *stream, struct request *re
 {
     struct chunked_stream *chunked_stream = (struct chunked_stream *)stream;
     DWORD to_read, offset = 0, ret = ERROR_SUCCESS;
-    BOOL continue_read = TRUE;
+    BOOL continue_read = TRUE, chunk_done = FALSE;
     int read_bytes;
     char ch;
 
@@ -220,16 +217,20 @@ static DWORD chunked_fill_buffer( struct data_stream *stream, struct request *re
         /* ensure that we have data in the buffer for states that need it */
         if (!chunked_stream->buf.size)
         {
+            /* A decoder can finish on the last byte of the payload. Consume
+             * buffered framing, but never wait for more before returning it. */
+            if (chunk_done) break;
             switch (chunked_stream->state)
             {
             case CHUNKED_STREAM_STATE_DISCARD_EOL_AT_END:
+            case CHUNKED_STREAM_STATE_DISCARD_TRAILER:
             case CHUNKED_STREAM_STATE_DISCARD_EOL_AFTER_SIZE:
             case CHUNKED_STREAM_STATE_READING_CHUNK_SIZE:
             case CHUNKED_STREAM_STATE_DISCARD_EOL_AFTER_DATA:
                 chunked_stream->buf.pos = 0;
                 ret = netconn_recv( request->netconn, chunked_stream->buf.buf, sizeof(chunked_stream->buf.buf), 0,
                                     &read_bytes );
-                if (ret == ERROR_SUCCESS)
+                if (ret == ERROR_SUCCESS && read_bytes)
                     chunked_stream->buf.size += read_bytes;
                 else
                     chunked_stream->state = CHUNKED_STREAM_STATE_ERROR;
@@ -272,7 +273,7 @@ static DWORD chunked_fill_buffer( struct data_stream *stream, struct request *re
 
         case CHUNKED_STREAM_STATE_READING_CHUNK:
             assert( chunked_stream->chunk_size );
-            if (!to_read)
+            if (chunk_done || !to_read)
             {
                 continue_read = FALSE;
                 break;
@@ -309,7 +310,7 @@ static DWORD chunked_fill_buffer( struct data_stream *stream, struct request *re
             if (!chunked_stream->chunk_size)
             {
                 chunked_stream->state = CHUNKED_STREAM_STATE_DISCARD_EOL_AFTER_DATA;
-                continue_read = FALSE; /* don't buffer more than 1 chunk */
+                chunk_done = TRUE; /* don't buffer more than 1 chunk */
             }
             break;
 
@@ -322,7 +323,12 @@ static DWORD chunked_fill_buffer( struct data_stream *stream, struct request *re
         case CHUNKED_STREAM_STATE_DISCARD_EOL_AT_END:
             ch = next_chunked_data_char( chunked_stream );
             if (ch == '\n') chunked_stream->state = CHUNKED_STREAM_STATE_END_OF_STREAM;
-            else if (ch != '\r') WARN( "unexpected char '%c'\n", ch );
+            else if (ch != '\r') chunked_stream->state = CHUNKED_STREAM_STATE_DISCARD_TRAILER;
+            break;
+
+        case CHUNKED_STREAM_STATE_DISCARD_TRAILER:
+            if (next_chunked_data_char( chunked_stream ) == '\n')
+                chunked_stream->state = CHUNKED_STREAM_STATE_DISCARD_EOL_AT_END;
             break;
 
         case CHUNKED_STREAM_STATE_END_OF_STREAM:
@@ -2249,6 +2255,18 @@ static void clear_response_headers( struct request *request )
     }
 }
 
+/* End of compressed data does not imply end of the HTTP message. A cached
+ * connection must be positioned at the start of the next response. */
+static BOOL chunked_response_pending( struct data_stream *stream )
+{
+    struct chunked_stream *chunked;
+
+    if (stream->vtbl == &gzip_stream_vtbl) stream = ((struct gzip_stream *)stream)->parent;
+    if (stream->vtbl != &chunked_stream_vtbl) return FALSE;
+    chunked = (struct chunked_stream *)stream;
+    return chunked->state != CHUNKED_STREAM_STATE_END_OF_STREAM || chunked->buf.size;
+}
+
 static void finished_reading( struct request *request )
 {
     struct netconn *netconn = detach_connection( request );
@@ -2260,6 +2278,7 @@ static void finished_reading( struct request *request )
 
     if (netconn->socket == -1 || InterlockedCompareExchange( &request->closing, 0, 0 )) close = TRUE;
     else if (request->hdr.disable_flags & WINHTTP_DISABLE_KEEP_ALIVE) close = TRUE;
+    else if (chunked_response_pending( request->data_stream )) close = TRUE;
     else if (!query_headers( request, WINHTTP_QUERY_CONNECTION, NULL, connection, &size, NULL ) ||
              !query_headers( request, WINHTTP_QUERY_PROXY_CONNECTION, NULL, connection, &size2, NULL ))
     {
@@ -2496,8 +2515,8 @@ static DWORD send_request( struct request *request, const WCHAR *headers, DWORD 
         goto end;
     }
 
-    drain_data_stream( request );
-    finished_reading( request );
+    if (drain_data_stream( request )) close_connection( request );
+    else finished_reading( request );
 
     if (session->agent)
         process_header( request, L"User-Agent", session->agent, WINHTTP_ADDREQ_FLAG_ADD_IF_NEW, TRUE );

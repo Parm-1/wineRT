@@ -49,3 +49,12 @@ HRESULT WINAPI DCompositionCreateSharedVisualHandle(HANDLE *handle)
 
     return dcomp_shared_handle_create(handle);
 }
+
+HRESULT WINAPI DCompositionCreateSurfaceHandle(DWORD access, SECURITY_ATTRIBUTES *attributes, HANDLE *handle)
+{
+    FIXME("access %#lx, attributes %p, handle %p stub!\n", access, attributes, handle);
+
+    if (!handle) return E_POINTER;
+    *handle = NULL;
+    return E_NOTIMPL;
+}

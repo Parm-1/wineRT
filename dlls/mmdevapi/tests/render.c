@@ -1242,7 +1242,7 @@ static void test_references(void)
 
 static void test_event(void)
 {
-    HANDLE event;
+    HANDLE event, copy;
     HRESULT hr;
     DWORD r;
     IAudioClient *ac;
@@ -1310,9 +1310,21 @@ static void test_event(void)
     r = WaitForSingleObject(event, 70);
     ok(r == WAIT_OBJECT_0, "Wait(NULL event) gave %lx\n", r);
 
+    /* The client signals the registered object even if the caller closes its handle. */
+    if (DuplicateHandle(GetCurrentProcess(), event, GetCurrentProcess(), &copy, 0, FALSE, DUPLICATE_SAME_ACCESS))
+    {
+        CloseHandle(event);
+        event = copy;
+    }
+    else
+        ok(0, "DuplicateHandle failed: %lu\n", GetLastError());
+
     /* test releasing a playing stream */
     hr = IAudioClient_Start(ac);
     ok(hr == S_OK, "Start failed: %08lx\n", hr);
+    ok(ResetEvent(event), "ResetEvent failed: %lu\n", GetLastError());
+    r = WaitForSingleObject(event, 250);
+    ok(r == WAIT_OBJECT_0, "Wait on duplicate after restart gave %lx\n", r);
     IAudioClient_Release(ac);
 
     CloseHandle(event);
@@ -3144,9 +3156,11 @@ static void test_audio_clock_adjustment(void)
     HRESULT hr;
     IAudioClient *ac;
     IAudioClockAdjustment *aca;
-    UINT bufsize, expected_bufsize;
+    IAudioRenderClient *render;
+    UINT32 bufsize = 0, expected_bufsize, padding;
     WAVEFORMATEX *pwfx;
     HANDLE event;
+    BYTE *data;
 
     const REFERENCE_TIME buffer_duration = 500000;
 
@@ -3158,16 +3172,26 @@ static void test_audio_clock_adjustment(void)
 
     hr = IAudioClient_GetMixFormat(ac, &pwfx);
     ok(hr == S_OK, "GetMixFormat failed: %08lx\n", hr);
+    if (FAILED(hr))
+    {
+        IAudioClient_Release(ac);
+        return;
+    }
 
     expected_bufsize = (buffer_duration / 10000000.) * pwfx->nSamplesPerSec;
 
     hr = IAudioClient_Initialize(ac, AUDCLNT_SHAREMODE_SHARED,
             AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_RATEADJUST, buffer_duration, 0, pwfx, NULL);
+    CoTaskMemFree(pwfx);
     ok(hr == S_OK, "Initialize failed: %08lx\n", hr);
     if(hr != S_OK)
+    {
+        IAudioClient_Release(ac);
         return;
+    }
 
     hr = IAudioClient_GetBufferSize(ac, &bufsize);
+    ok(hr == S_OK, "GetBufferSize failed: %08lx\n", hr);
     ok(bufsize == expected_bufsize, "unexpected bufsize %d expected %d\n", bufsize, expected_bufsize);
 
     hr = IAudioClient_GetService(ac, &IID_IAudioClockAdjustment, (void**)&aca);
@@ -3189,7 +3213,23 @@ static void test_audio_clock_adjustment(void)
     WaitForSingleObject(event, 1000);
 
     hr = IAudioClient_GetBufferSize(ac, &bufsize);
+    ok(hr == S_OK, "GetBufferSize failed: %08lx\n", hr);
     ok(bufsize == expected_bufsize, "unexpected bufsize %d expected %d\n", bufsize, expected_bufsize);
+
+    /* Change rate with a full buffer of submitted samples. */
+    hr = IAudioClient_GetService(ac, &IID_IAudioRenderClient, (void **)&render);
+    ok(hr == S_OK, "GetService failed: %08lx\n", hr);
+    if (SUCCEEDED(hr))
+    {
+        hr = IAudioRenderClient_GetBuffer(render, bufsize, &data);
+        ok(hr == S_OK, "GetBuffer failed: %08lx\n", hr);
+        if (SUCCEEDED(hr))
+        {
+            hr = IAudioRenderClient_ReleaseBuffer(render, bufsize, AUDCLNT_BUFFERFLAGS_SILENT);
+            ok(hr == S_OK, "ReleaseBuffer failed: %08lx\n", hr);
+        }
+        IAudioRenderClient_Release(render);
+    }
 
     hr = IAudioClockAdjustment_SetSampleRate(aca, 44100.00f);
     todo_wine_if(hr == E_NOTIMPL) ok(hr == S_OK, "SetSampleRate failed: %08lx\n", hr);
@@ -3198,10 +3238,21 @@ static void test_audio_clock_adjustment(void)
     WaitForSingleObject(event, 1000);
 
     hr = IAudioClient_GetBufferSize(ac, &bufsize);
+    ok(hr == S_OK, "GetBufferSize failed: %08lx\n", hr);
     ok(bufsize == expected_bufsize, "unexpected bufsize %d expected %d\n", bufsize, expected_bufsize);
+
+    hr = IAudioClient_Stop(ac);
+    ok(hr == S_OK, "Stop failed: %08lx\n", hr);
+    hr = IAudioClient_Reset(ac);
+    ok(hr == S_OK, "Reset failed: %08lx\n", hr);
+    hr = IAudioClient_GetCurrentPadding(ac, &padding);
+    ok(hr == S_OK, "GetCurrentPadding failed: %08lx\n", hr);
+    if (SUCCEEDED(hr))
+        ok(!padding, "Got %u frames after reset.\n", padding);
 
     IAudioClockAdjustment_Release(aca);
     IAudioClient_Release(ac);
+    CloseHandle(event);
 }
 
 START_TEST(render)

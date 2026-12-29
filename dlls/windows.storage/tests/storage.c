@@ -610,6 +610,36 @@ done:
     IActivationFactory_Release( factory );
 }
 
+static DWORD WINAPI resolve_memory_stream( void *param )
+{
+    IAgileReference *ref = param;
+    IRandomAccessStream *stream;
+    IInputStream *input;
+    UINT64 size;
+    HRESULT hr;
+
+    hr = RoInitialize( RO_INIT_SINGLETHREADED );
+    ok( hr == S_OK, "RoInitialize returned %#lx.\n", hr );
+    if (FAILED(hr)) return 0;
+    hr = IAgileReference_Resolve( ref, &IID_IInputStream, (void **)&input );
+    ok( hr == S_OK, "Resolve returned %#lx.\n", hr );
+    if (SUCCEEDED(hr))
+    {
+        hr = IInputStream_QueryInterface( input, &IID_IRandomAccessStream, (void **)&stream );
+        ok( hr == S_OK, "QueryInterface returned %#lx.\n", hr );
+        if (SUCCEEDED(hr))
+        {
+            hr = IRandomAccessStream_get_Size( stream, &size );
+            ok( hr == S_OK && !size, "Unexpected size %s, hr %#lx.\n", wine_dbgstr_longlong(size), hr );
+            IRandomAccessStream_Release( stream );
+        }
+        IInputStream_Release( input );
+    }
+    IAgileReference_Release( ref );
+    RoUninitialize();
+    return 0;
+}
+
 static void test_InMemoryRandomAccessStream(void)
 {
     static const WCHAR *in_memory_stream_statics_name = L"Windows.Storage.Streams.InMemoryRandomAccessStream";
@@ -624,6 +654,8 @@ static void test_InMemoryRandomAccessStream(void)
     IBufferFactory *buffer_factory;
     IOutputStream *output_stream;
     IInputStream *input_stream;
+    IAgileReference *ref_stream;
+    HSTRING name;
     BYTE byte_value = 0xab;
     BOOLEAN value_bool = 0;
     IClosable *closable;
@@ -657,6 +689,30 @@ static void test_InMemoryRandomAccessStream(void)
     check_interface( input_stream, &IID_IRandomAccessStream, FALSE );
     check_interface( input_stream, &IID_IOutputStream, FALSE );
     check_interface( input_stream, &IID_IClosable, FALSE );
+    check_interface( input_stream, &IID_IAgileObject, FALSE );
+    hr = IInputStream_GetRuntimeClassName( input_stream, &name );
+    ok( hr == S_OK, "GetRuntimeClassName returned %#lx.\n", hr );
+    if (SUCCEEDED(hr))
+    {
+        ok( !wcscmp( WindowsGetStringRawBuffer( name, NULL ), in_memory_stream_statics_name ),
+            "Unexpected name %s.\n", wine_dbgstr_w(WindowsGetStringRawBuffer( name, NULL )) );
+        WindowsDeleteString( name );
+    }
+
+    hr = RoGetAgileReference( AGILEREFERENCE_DEFAULT, &IID_IInputStream, (IUnknown *)input_stream, &ref_stream );
+    ok( hr == S_OK, "RoGetAgileReference returned %#lx.\n", hr );
+    if (SUCCEEDED(hr))
+    {
+        HANDLE thread = CreateThread( NULL, 0, resolve_memory_stream, ref_stream, 0, NULL );
+
+        ok( !!thread, "Failed to create thread.\n" );
+        if (thread)
+        {
+            ok( WaitForSingleObject( thread, 5000 ) == WAIT_OBJECT_0, "Thread timed out.\n" );
+            CloseHandle( thread );
+        }
+        else IAgileReference_Release( ref_stream );
+    }
 
     hr = IRandomAccessStream_QueryInterface( in_memory_stream, &IID_IOutputStream, (void **)&output_stream );
     ok( hr == S_OK, "got hr %#lx.\n", hr );

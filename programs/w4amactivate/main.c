@@ -54,7 +54,8 @@ int __cdecl wmain(int argc, WCHAR **argv)
         fprintf(stderr, "COM initialization failed (0x%08lx).\n", (unsigned long)(DWORD)hr);
         return 1;
     }
-    hr = CoCreateInstance(&CLSID_ApplicationActivationManager, NULL, CLSCTX_LOCAL_SERVER,
+    /* Wine registers the activation manager in shell32 as an in-process server. */
+    hr = CoCreateInstance(&CLSID_ApplicationActivationManager, NULL, CLSCTX_INPROC_SERVER,
                           &IID_IApplicationActivationManager, (void **)&manager);
     if (hr != S_OK || !manager)
     {

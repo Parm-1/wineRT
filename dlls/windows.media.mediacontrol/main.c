@@ -125,8 +125,15 @@ struct music_properties
 {
     IMusicDisplayProperties IMusicDisplayProperties_iface;
     IMusicDisplayProperties2 IMusicDisplayProperties2_iface;
+    IMusicDisplayProperties3 IMusicDisplayProperties3_iface;
     LONG ref;
 
+    SRWLOCK lock;
+    UINT32 track_number;
+    UINT32 album_track_count;
+    BOOL has_track_number;
+    BOOL has_album_track_count;
+    HSTRING album_artist;
     HSTRING album_title;
     HSTRING artist;
     HSTRING title;
@@ -147,22 +154,20 @@ static HRESULT WINAPI music_properties_QueryInterface( IMusicDisplayProperties *
         IsEqualGUID( iid, &IID_IInspectable ) ||
         IsEqualGUID( iid, &IID_IAgileObject ) ||
         IsEqualGUID( iid, &IID_IMusicDisplayProperties ))
-    {
         *out = &impl->IMusicDisplayProperties_iface;
-        IInspectable_AddRef( *out );
-        return S_OK;
-    }
-
-    if (IsEqualGUID( iid, &IID_IMusicDisplayProperties2 ))
-    {
+    else if (IsEqualGUID( iid, &IID_IMusicDisplayProperties2 ))
         *out = &impl->IMusicDisplayProperties2_iface;
-        IInspectable_AddRef( *out );
-        return S_OK;
+    else if (IsEqualGUID( iid, &IID_IMusicDisplayProperties3 ))
+        *out = &impl->IMusicDisplayProperties3_iface;
+    else
+    {
+        FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
+        *out = NULL;
+        return E_NOINTERFACE;
     }
 
-    FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
-    *out = NULL;
-    return E_NOINTERFACE;
+    IInspectable_AddRef( *out );
+    return S_OK;
 }
 
 static ULONG WINAPI music_properties_AddRef( IMusicDisplayProperties *iface )
@@ -171,6 +176,16 @@ static ULONG WINAPI music_properties_AddRef( IMusicDisplayProperties *iface )
     ULONG ref = InterlockedIncrement( &impl->ref );
     TRACE( "iface %p increasing refcount to %lu.\n", iface, ref );
     return ref;
+}
+
+static void music_properties_clear( struct music_properties *impl )
+{
+    WindowsDeleteString( impl->album_artist );
+    WindowsDeleteString( impl->album_title );
+    WindowsDeleteString( impl->artist );
+    WindowsDeleteString( impl->title );
+    impl->album_artist = impl->album_title = impl->artist = impl->title = NULL;
+    impl->has_track_number = impl->has_album_track_count = FALSE;
 }
 
 static ULONG WINAPI music_properties_Release( IMusicDisplayProperties *iface )
@@ -182,9 +197,7 @@ static ULONG WINAPI music_properties_Release( IMusicDisplayProperties *iface )
 
     if (!ref)
     {
-        WindowsDeleteString( impl->album_title );
-        WindowsDeleteString( impl->artist );
-        WindowsDeleteString( impl->title );
+        music_properties_clear( impl );
         free( impl );
     }
     return ref;
@@ -208,46 +221,77 @@ static HRESULT WINAPI music_properties_GetTrustLevel( IMusicDisplayProperties *i
     return E_NOTIMPL;
 }
 
+static HRESULT get_string_property( SRWLOCK *lock, HSTRING *field, HSTRING *value )
+{
+    HRESULT hr;
+
+    if (!value) return E_POINTER;
+    AcquireSRWLockShared( lock );
+    hr = WindowsDuplicateString( *field, value );
+    ReleaseSRWLockShared( lock );
+    return hr;
+}
+
+static HRESULT put_string_property( SRWLOCK *lock, HSTRING *field, HSTRING value )
+{
+    HSTRING replacement, previous;
+    HRESULT hr;
+
+    if (FAILED(hr = WindowsDuplicateString( value, &replacement ))) return hr;
+    AcquireSRWLockExclusive( lock );
+    previous = *field;
+    *field = replacement;
+    ReleaseSRWLockExclusive( lock );
+    WindowsDeleteString( previous );
+    return S_OK;
+}
+
 static HRESULT WINAPI music_properties_get_Title( IMusicDisplayProperties *iface, HSTRING *value )
 {
     struct music_properties *impl = impl_from_IMusicDisplayProperties( iface );
-    TRACE( "iface %p, value %p\n", iface, value );
-    return WindowsDuplicateString( impl->title, value );
+
+    TRACE( "iface %p, value %p.\n", iface, value );
+    return get_string_property( &impl->lock, &impl->title, value );
 }
 
 static HRESULT WINAPI music_properties_put_Title( IMusicDisplayProperties *iface, HSTRING value )
 {
     struct music_properties *impl = impl_from_IMusicDisplayProperties( iface );
-    TRACE( "iface %p, value %p\n", iface, value );
-    WindowsDeleteString( impl->title );
-    return WindowsDuplicateString( value, &impl->title );
+
+    TRACE( "iface %p, value %p.\n", iface, value );
+    return put_string_property( &impl->lock, &impl->title, value );
 }
 
 static HRESULT WINAPI music_properties_get_AlbumArtist( IMusicDisplayProperties *iface, HSTRING *value )
 {
-    FIXME( "iface %p, value %p stub!\n", iface, value );
-    return E_NOTIMPL;
+    struct music_properties *impl = impl_from_IMusicDisplayProperties( iface );
+
+    TRACE( "iface %p, value %p.\n", iface, value );
+    return get_string_property( &impl->lock, &impl->album_artist, value );
 }
 
 static HRESULT WINAPI music_properties_put_AlbumArtist( IMusicDisplayProperties *iface, HSTRING value )
 {
-    FIXME( "iface %p, value %s stub!\n", iface, debugstr_hstring(value) );
-    return E_NOTIMPL;
+    struct music_properties *impl = impl_from_IMusicDisplayProperties( iface );
+
+    TRACE( "iface %p, value %p.\n", iface, value );
+    return put_string_property( &impl->lock, &impl->album_artist, value );
 }
 
 static HRESULT WINAPI music_properties_get_Artist( IMusicDisplayProperties *iface, HSTRING *value )
 {
     struct music_properties *impl = impl_from_IMusicDisplayProperties( iface );
-    TRACE( "iface %p, value %p\n", iface, value );
-    return WindowsDuplicateString( impl->artist, value );
+
+    TRACE( "iface %p, value %p.\n", iface, value );
+    return get_string_property( &impl->lock, &impl->artist, value );
 }
 
 static HRESULT WINAPI music_properties_put_Artist( IMusicDisplayProperties *iface, HSTRING value )
 {
     struct music_properties *impl = impl_from_IMusicDisplayProperties( iface );
-    TRACE( "iface %p, value %p\n", iface, value );
-    WindowsDeleteString( impl->artist );
-    return WindowsDuplicateString( value, &impl->artist );
+
+    TRACE( "iface %p, value %p.\n", iface, value );
+    return put_string_property( &impl->lock, &impl->artist, value );
 }
 
 static const IMusicDisplayPropertiesVtbl music_properties_vtbl =
@@ -273,28 +317,43 @@ DEFINE_IINSPECTABLE( music_properties2, IMusicDisplayProperties2, struct music_p
 static HRESULT STDMETHODCALLTYPE music_properties2_get_AlbumTitle( IMusicDisplayProperties2 *iface, HSTRING *value )
 {
     struct music_properties *impl = impl_from_IMusicDisplayProperties2( iface );
-    TRACE( "iface %p, value %p\n", iface, value );
-    return WindowsDuplicateString( impl->album_title, value );
+
+    TRACE( "iface %p, value %p.\n", iface, value );
+    return get_string_property( &impl->lock, &impl->album_title, value );
 }
 
 static HRESULT STDMETHODCALLTYPE music_properties2_put_AlbumTitle( IMusicDisplayProperties2 *iface, HSTRING value )
 {
     struct music_properties *impl = impl_from_IMusicDisplayProperties2( iface );
-    TRACE( "iface %p, value %p\n", iface, value );
-    WindowsDeleteString( impl->album_title );
-    return WindowsDuplicateString( value, &impl->album_title );
+
+    TRACE( "iface %p, value %p.\n", iface, value );
+    return put_string_property( &impl->lock, &impl->album_title, value );
 }
 
-static HRESULT STDMETHODCALLTYPE music_properties2_get_TrackNumber( IMusicDisplayProperties2 *iface, UINT32 *value )
+static HRESULT WINAPI music_properties2_get_TrackNumber( IMusicDisplayProperties2 *iface, UINT32 *value )
 {
-    FIXME( "iface %p, value %p stub\n", iface, value );
-    return E_NOTIMPL;
+    struct music_properties *impl = impl_from_IMusicDisplayProperties2( iface );
+    HRESULT hr;
+
+    TRACE( "iface %p, value %p.\n", iface, value );
+    if (!value) return E_POINTER;
+    AcquireSRWLockShared( &impl->lock );
+    hr = impl->has_track_number ? S_OK : HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
+    if (SUCCEEDED(hr)) *value = impl->track_number;
+    ReleaseSRWLockShared( &impl->lock );
+    return hr;
 }
 
-static HRESULT STDMETHODCALLTYPE music_properties2_put_TrackNumber( IMusicDisplayProperties2 *iface, UINT32 value )
+static HRESULT WINAPI music_properties2_put_TrackNumber( IMusicDisplayProperties2 *iface, UINT32 value )
 {
-    FIXME( "iface %p, value %u stub\n", iface, value );
-    return E_NOTIMPL;
+    struct music_properties *impl = impl_from_IMusicDisplayProperties2( iface );
+
+    TRACE( "iface %p, value %u.\n", iface, value );
+    AcquireSRWLockExclusive( &impl->lock );
+    impl->track_number = value;
+    impl->has_track_number = TRUE;
+    ReleaseSRWLockExclusive( &impl->lock );
+    return S_OK;
 }
 
 static HRESULT STDMETHODCALLTYPE music_properties2_get_Genres( IMusicDisplayProperties2 *iface, IVector_HSTRING **value )
@@ -320,6 +379,46 @@ static const struct IMusicDisplayProperties2Vtbl music_properties2_vtbl =
     music_properties2_get_Genres,
 };
 
+DEFINE_IINSPECTABLE( music_properties3, IMusicDisplayProperties3, struct music_properties, IMusicDisplayProperties_iface )
+
+static HRESULT WINAPI music_properties3_get_AlbumTrackCount( IMusicDisplayProperties3 *iface, UINT32 *value )
+{
+    struct music_properties *impl = impl_from_IMusicDisplayProperties3( iface );
+    HRESULT hr;
+
+    TRACE( "iface %p, value %p.\n", iface, value );
+    if (!value) return E_POINTER;
+    AcquireSRWLockShared( &impl->lock );
+    hr = impl->has_album_track_count ? S_OK : HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
+    if (SUCCEEDED(hr)) *value = impl->album_track_count;
+    ReleaseSRWLockShared( &impl->lock );
+    return hr;
+}
+
+static HRESULT WINAPI music_properties3_put_AlbumTrackCount( IMusicDisplayProperties3 *iface, UINT32 value )
+{
+    struct music_properties *impl = impl_from_IMusicDisplayProperties3( iface );
+
+    TRACE( "iface %p, value %u.\n", iface, value );
+    AcquireSRWLockExclusive( &impl->lock );
+    impl->album_track_count = value;
+    impl->has_album_track_count = TRUE;
+    ReleaseSRWLockExclusive( &impl->lock );
+    return S_OK;
+}
+
+static const IMusicDisplayProperties3Vtbl music_properties3_vtbl =
+{
+    music_properties3_QueryInterface,
+    music_properties3_AddRef,
+    music_properties3_Release,
+    music_properties3_GetIids,
+    music_properties3_GetRuntimeClassName,
+    music_properties3_GetTrustLevel,
+    music_properties3_get_AlbumTrackCount,
+    music_properties3_put_AlbumTrackCount,
+};
+
 struct display_updater
 {
     ISystemMediaTransportControlsDisplayUpdater ISystemMediaTransportControlsDisplayUpdater_iface;
@@ -328,6 +427,7 @@ struct display_updater
     MediaPlaybackType playback_type;
     SRWLOCK property_lock;
     HSTRING app_media_id;
+    struct music_properties *music;
 };
 
 static inline struct display_updater *impl_from_ISystemMediaTransportControlsDisplayUpdater( ISystemMediaTransportControlsDisplayUpdater *iface )
@@ -373,6 +473,7 @@ static ULONG WINAPI display_updater_Release( ISystemMediaTransportControlsDispla
 
     if (!ref)
     {
+        if (impl->music) IMusicDisplayProperties_Release( &impl->music->IMusicDisplayProperties_iface );
         WindowsDeleteString( impl->app_media_id );
         free( impl );
     }
@@ -403,7 +504,9 @@ static HRESULT WINAPI display_updater_get_Type( ISystemMediaTransportControlsDis
 
     TRACE( "iface %p, value %p\n", iface, value );
 
+    AcquireSRWLockShared( &impl->property_lock );
     *value = impl->playback_type;
+    ReleaseSRWLockShared( &impl->property_lock );
     return S_OK;
 }
 
@@ -414,37 +517,26 @@ static HRESULT WINAPI display_updater_put_Type( ISystemMediaTransportControlsDis
     TRACE( "iface %p, value %d\n", iface, value );
 
     if (value < MediaPlaybackType_Unknown || value > MediaPlaybackType_Image) return E_INVALIDARG;
+    AcquireSRWLockExclusive( &impl->property_lock );
     impl->playback_type = value;
+    ReleaseSRWLockExclusive( &impl->property_lock );
     return S_OK;
 }
 
 static HRESULT WINAPI display_updater_get_AppMediaId( ISystemMediaTransportControlsDisplayUpdater *iface, HSTRING *value )
 {
     struct display_updater *impl = impl_from_ISystemMediaTransportControlsDisplayUpdater( iface );
-    HRESULT hr;
 
     TRACE( "iface %p, value %p.\n", iface, value );
-    if (!value) return E_POINTER;
-    AcquireSRWLockShared( &impl->property_lock );
-    hr = WindowsDuplicateString( impl->app_media_id, value );
-    ReleaseSRWLockShared( &impl->property_lock );
-    return hr;
+    return get_string_property( &impl->property_lock, &impl->app_media_id, value );
 }
 
 static HRESULT WINAPI display_updater_put_AppMediaId( ISystemMediaTransportControlsDisplayUpdater *iface, HSTRING value )
 {
     struct display_updater *impl = impl_from_ISystemMediaTransportControlsDisplayUpdater( iface );
-    HSTRING replacement, previous;
-    HRESULT hr;
 
     TRACE( "iface %p, value %p.\n", iface, value );
-    if (FAILED(hr = WindowsDuplicateString( value, &replacement ))) return hr;
-    AcquireSRWLockExclusive( &impl->property_lock );
-    previous = impl->app_media_id;
-    impl->app_media_id = replacement;
-    ReleaseSRWLockExclusive( &impl->property_lock );
-    WindowsDeleteString( previous );
-    return S_OK;
+    return put_string_property( &impl->property_lock, &impl->app_media_id, value );
 }
 
 static HRESULT WINAPI display_updater_get_Thumbnail( ISystemMediaTransportControlsDisplayUpdater *iface, IRandomAccessStreamReference **value )
@@ -463,19 +555,41 @@ static HRESULT WINAPI display_updater_put_Thumbnail( ISystemMediaTransportContro
 
 static HRESULT WINAPI display_updater_get_MusicProperties( ISystemMediaTransportControlsDisplayUpdater *iface, IMusicDisplayProperties **value )
 {
-    struct music_properties *impl;
+    struct display_updater *impl = impl_from_ISystemMediaTransportControlsDisplayUpdater( iface );
+    struct music_properties *music;
+    HRESULT hr = S_OK;
 
-    TRACE( "iface %p, value %p\n", iface, value );
+    TRACE( "iface %p, value %p.\n", iface, value );
+    if (!value) return E_POINTER;
 
-    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
+    *value = NULL;
+    AcquireSRWLockExclusive( &impl->property_lock );
+    if (impl->playback_type != MediaPlaybackType_Music)
+    {
+        hr = HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
+        goto done;
+    }
 
-    impl->IMusicDisplayProperties_iface.lpVtbl = &music_properties_vtbl;
-    impl->IMusicDisplayProperties2_iface.lpVtbl = &music_properties2_vtbl;
-    impl->ref = 1;
+    if (!(music = impl->music))
+    {
+        if (!(music = calloc( 1, sizeof(*music) )))
+        {
+            hr = E_OUTOFMEMORY;
+            goto done;
+        }
+        music->IMusicDisplayProperties_iface.lpVtbl = &music_properties_vtbl;
+        music->IMusicDisplayProperties2_iface.lpVtbl = &music_properties2_vtbl;
+        music->IMusicDisplayProperties3_iface.lpVtbl = &music_properties3_vtbl;
+        InitializeSRWLock( &music->lock );
+        music->ref = 1;
+        impl->music = music;
+    }
+    *value = &music->IMusicDisplayProperties_iface;
+    IMusicDisplayProperties_AddRef( *value );
 
-    *value = &impl->IMusicDisplayProperties_iface;
-    TRACE( "created IMusicDisplayProperties %p.\n", *value );
-    return S_OK;
+done:
+    ReleaseSRWLockExclusive( &impl->property_lock );
+    return hr;
 }
 
 static HRESULT WINAPI display_updater_get_VideoProperties( ISystemMediaTransportControlsDisplayUpdater *iface, __x_ABI_CWindows_CMedia_CIVideoDisplayProperties **value )
@@ -499,7 +613,22 @@ static HRESULT WINAPI display_updater_CopyFromFileAsync( ISystemMediaTransportCo
 
 static HRESULT WINAPI display_updater_ClearAll( ISystemMediaTransportControlsDisplayUpdater *iface )
 {
-    FIXME( "iface %p stub!\n", iface );
+    struct display_updater *impl = impl_from_ISystemMediaTransportControlsDisplayUpdater( iface );
+
+    TRACE( "iface %p.\n", iface );
+
+    AcquireSRWLockExclusive( &impl->property_lock );
+    impl->playback_type = MediaPlaybackType_Unknown;
+    WindowsDeleteString( impl->app_media_id );
+    impl->app_media_id = NULL;
+    /* Callers can still hold the original properties object. */
+    if (impl->music)
+    {
+        AcquireSRWLockExclusive( &impl->music->lock );
+        music_properties_clear( impl->music );
+        ReleaseSRWLockExclusive( &impl->music->lock );
+    }
+    ReleaseSRWLockExclusive( &impl->property_lock );
     return S_OK;
 }
 

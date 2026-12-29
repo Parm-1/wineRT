@@ -493,12 +493,12 @@ static void queue_cursor_message( struct desktop *desktop, user_handle_t win, un
     queue_hardware_message( desktop, msg, 1 );
 }
 
-static struct thread_input *get_desktop_cursor_thread_input( struct desktop *desktop )
+static struct thread_input *get_window_input( user_handle_t win )
 {
     struct thread_input *input = NULL;
     struct thread *thread;
 
-    if ((thread = get_window_thread( desktop->cursor_win )))
+    if ((thread = get_window_thread( win )))
     {
         if (thread->queue) input = thread->queue->input;
         release_object( thread );
@@ -507,25 +507,36 @@ static struct thread_input *get_desktop_cursor_thread_input( struct desktop *des
     return input;
 }
 
-static int update_desktop_cursor_window( struct desktop *desktop, user_handle_t win )
+/* The host owns the driver surface, but a composition sink can set the
+ * cursor from a different input queue. Keep capture on the host. */
+static int update_desktop_cursor_window( struct desktop *desktop, user_handle_t win, user_handle_t sink,
+                                         struct thread_input *changed )
 {
-    int updated = win != desktop->cursor_win;
-    struct thread_input *input;
+    struct thread_input *input, *target;
+    user_handle_t handle;
+    int updated;
+
+    if (!changed && desktop->cursor_win == win && desktop->cursor_sink == sink) return 0;
+    input = get_window_input( win );
+    if (sink && input && !input->shared->capture && (target = get_window_input( sink ))
+        && target->desktop == desktop)
+        input = target;
+    else
+        sink = 0;
+
+    updated = win != desktop->cursor_win || sink != desktop->cursor_sink;
     desktop->cursor_win = win;
+    desktop->cursor_sink = sink;
+    if (!input || (!updated && input != changed)) return updated;
 
-    if (updated && (input = get_desktop_cursor_thread_input( desktop )))
-    {
-        input_shm_t *input_shm = input->shared;
-        user_handle_t handle = input_shm->cursor_count < 0 ? 0 : input_shm->cursor;
-        /* when clipping send the message to the foreground window as well, as some driver have an artificial overlay window */
-        if (is_cursor_clipped( desktop )) queue_cursor_message( desktop, 0, WM_WINE_SETCURSOR, win, handle );
-        queue_cursor_message( desktop, win, WM_WINE_SETCURSOR, win, handle );
-    }
-
+    handle = input->shared->cursor_count < 0 ? 0 : input->shared->cursor;
+    /* When clipping, also notify the foreground window for drivers with an overlay. */
+    if (is_cursor_clipped( desktop )) queue_cursor_message( desktop, 0, WM_WINE_SETCURSOR, win, handle );
+    queue_cursor_message( desktop, win, WM_WINE_SETCURSOR, win, handle );
     return updated;
 }
 
-static int update_desktop_cursor_pos( struct desktop *desktop, user_handle_t win, int x, int y )
+static int update_desktop_cursor_pos( struct desktop *desktop, int x, int y )
 {
     desktop_shm_t *desktop_shm = desktop->shared;
     int updated;
@@ -543,22 +554,15 @@ static int update_desktop_cursor_pos( struct desktop *desktop, user_handle_t win
     }
     SHARED_WRITE_END;
 
-    if (!win || !is_window_visible( win ) || is_window_transparent( win ))
-        win = shallow_window_from_point( desktop, x, y );
-    if (update_desktop_cursor_window( desktop, win )) updated = 1;
-
     return updated;
 }
 
-static void update_desktop_cursor_handle( struct desktop *desktop, struct thread_input *input, user_handle_t handle )
+static user_handle_t get_cursor_window( struct desktop *desktop, user_handle_t win )
 {
-    if (input == get_desktop_cursor_thread_input( desktop ))
-    {
-        user_handle_t win = desktop->cursor_win;
-        /* when clipping send the message to the foreground window as well, as some driver have an artificial overlay window */
-        if (is_cursor_clipped( desktop )) queue_cursor_message( desktop, 0, WM_WINE_SETCURSOR, win, handle );
-        queue_cursor_message( desktop, win, WM_WINE_SETCURSOR, win, handle );
-    }
+    desktop_shm_t *shared = desktop->shared;
+
+    if (win && is_window_visible( win ) && !is_window_transparent( win )) return win;
+    return shallow_window_from_point( desktop, shared->cursor.x, shared->cursor.y );
 }
 
 /* set the cursor position and queue the corresponding mouse message */
@@ -570,7 +574,8 @@ static void set_cursor_pos( struct desktop *desktop, int x, int y )
 
     if ((device = current->process->rawinput_mouse) && (device->flags & RIDEV_NOLEGACY))
     {
-        update_desktop_cursor_pos( desktop, 0, x, y );
+        update_desktop_cursor_pos( desktop, x, y );
+        update_desktop_cursor_window( desktop, get_cursor_window( desktop, 0 ), 0, NULL );
         return;
     }
 
@@ -1765,12 +1770,13 @@ static user_handle_t find_hardware_message_window( struct desktop *desktop, stru
                                                    struct message *msg, unsigned int *msg_code,
                                                    struct thread **thread )
 {
+    struct hardware_msg_data *data = msg->data;
     input_shm_t *input_shm = input ? input->shared : NULL;
     user_handle_t win = 0;
 
     *thread = NULL;
     *msg_code = msg->msg;
-    ((struct hardware_msg_data *)msg->data)->composition = 0;
+    data->composition = 0;
     switch (get_hardware_msg_bit( msg->msg ))
     {
     case QS_POINTER:
@@ -1789,19 +1795,14 @@ static user_handle_t find_hardware_message_window( struct desktop *desktop, stru
     case QS_MOUSEBUTTON:
         if (!input || !(win = input_shm->capture))
         {
-            int matched;
-            user_handle_t redirected;
+            user_handle_t hit, redirected;
 
             if (is_window_visible( msg->win ) && !is_window_transparent( msg->win )) win = msg->win;
             else win = shallow_window_from_point( desktop, msg->x, msg->y );
-            redirected = dcomp_input_window_from_point( win, msg->x, msg->y, &matched );
-            if (matched)
-            {
-                ((struct hardware_msg_data *)msg->data)->composition = 1;
-                win = redirected;
-                break;
-            }
-            *thread = window_thread_from_point( win, msg->x, msg->y );
+            hit = window_handle_from_point( win, msg->x, msg->y );
+            redirected = dcomp_input_window_from_point( win, hit, msg->x, msg->y, data );
+            if (data->composition) win = redirected;
+            else *thread = get_window_thread( hit );
         }
         break;
     }
@@ -1874,7 +1875,7 @@ static void queue_hardware_message( struct desktop *desktop, struct message *msg
         prepend_cursor_history( msg->x, msg->y, msg->time, msg_data->info );
         /* fallthrough */
     case QS_MOUSEBUTTON:
-        if (update_desktop_cursor_pos( desktop, msg->win, msg->x, msg->y )) always_queue = 1;
+        if (update_desktop_cursor_pos( desktop, msg->x, msg->y )) always_queue = 1;
         if (desktop_shm->keystate[VK_LBUTTON] & 0x80)  msg->wparam |= MK_LBUTTON;
         if (desktop_shm->keystate[VK_MBUTTON] & 0x80)  msg->wparam |= MK_MBUTTON;
         if (desktop_shm->keystate[VK_RBUTTON] & 0x80)  msg->wparam |= MK_RBUTTON;
@@ -1895,6 +1896,13 @@ static void queue_hardware_message( struct desktop *desktop, struct message *msg
     else input = desktop->foreground_input;
 
     win = find_hardware_message_window( desktop, input, msg, &msg_code, &thread );
+    if (msg_bit & (QS_MOUSEMOVE | QS_MOUSEBUTTON))
+    {
+        user_handle_t host = get_cursor_window( desktop, msg->win );
+
+        if (update_desktop_cursor_window( desktop, host, msg_data->composition ? win : 0, NULL ))
+            always_queue = 1;
+    }
     flags = thread ? get_rawinput_device_flags( thread->process, msg ) : 0;
     if (thread) input = thread->queue->input;
     if (input && (get_hardware_msg_bit( msg->msg ) & (QS_KEY | QS_MOUSEBUTTON)))
@@ -3910,6 +3918,8 @@ DECL_HANDLER(set_capture_window)
             reply->full_handle = shared->capture;
         }
         SHARED_WRITE_END;
+        if (req->handle && input->desktop->cursor_sink && get_window_input( input->desktop->cursor_win ) == input)
+            update_desktop_cursor_window( input->desktop, input->desktop->cursor_win, 0, NULL );
         if (reply->previous && !req->handle && !req->flags)
             update_cursor_pos(input->desktop);
     }
@@ -4055,7 +4065,12 @@ DECL_HANDLER(set_cursor)
     if (req->flags & SET_CURSOR_NOCLIP) set_clip_rectangle( desktop, NULL, SET_CURSOR_NOCLIP, 0 );
 
     new_cursor = input_shm->cursor_count < 0 ? 0 : input_shm->cursor;
-    if (prev_cursor != new_cursor) update_desktop_cursor_handle( desktop, input, new_cursor );
+    if (prev_cursor != new_cursor)
+    {
+        user_handle_t sink = dcomp_cursor_window_from_point( desktop->cursor_win, desktop_shm->cursor.x,
+                                                            desktop_shm->cursor.y );
+        update_desktop_cursor_window( desktop, desktop->cursor_win, sink, input );
+    }
 
     reply->new_x       = desktop_shm->cursor.x;
     reply->new_y       = desktop_shm->cursor.y;

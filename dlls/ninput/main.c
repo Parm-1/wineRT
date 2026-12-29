@@ -37,6 +37,10 @@ struct interaction_context
     INTERACTION_CONTEXT_OUTPUT_CALLBACK callback;
     void *callback_data;
     BOOL processing;
+    BOOL pending;
+    POINTER_INFO packet, press;
+    enum { TAP_IDLE, TAP_TRACKING, TAP_CANCELLED } tap;
+    UINT64 last_time;
 };
 
 static void reset_context(struct interaction_context *context)
@@ -55,6 +59,8 @@ static void reset_context(struct interaction_context *context)
     context->callback = NULL;
     context->callback_data = NULL;
     context->processing = FALSE;
+    context->pending = FALSE;
+    context->tap = TAP_IDLE;
 }
 
 static struct interaction_context *context_from_handle(HINTERACTIONCONTEXT handle)
@@ -65,7 +71,7 @@ static struct interaction_context *context_from_handle(HINTERACTIONCONTEXT handl
 HRESULT WINAPI BufferPointerPacketsInteractionContext(HINTERACTIONCONTEXT context,
         UINT32 entries_count, const POINTER_INFO *pointer_info)
 {
-    FIXME("context %p, entries_count %u, pointer_info %p: stub!\n", context, entries_count, pointer_info);
+    struct interaction_context *impl = context_from_handle(context);
 
     if (!context)
         return E_HANDLE;
@@ -74,6 +80,20 @@ HRESULT WINAPI BufferPointerPacketsInteractionContext(HINTERACTIONCONTEXT contex
     if (!pointer_info)
         return E_POINTER;
 
+    if (impl->processing)
+        return INPUT_E_REENTRANCY;
+
+    /* Only single-packet mouse contacts are supported. Do not combine
+     * a packet from a batch with a previously observed press. */
+    if (entries_count != 1 || impl->pending)
+    {
+        impl->pending = FALSE;
+        impl->tap = TAP_IDLE;
+        return S_OK;
+    }
+
+    impl->packet = *pointer_info;
+    impl->pending = TRUE;
     return S_OK;
 }
 
@@ -168,14 +188,16 @@ HRESULT WINAPI GetMouseWheelParameterInteractionContext(HINTERACTIONCONTEXT hand
 HRESULT WINAPI GetStateInteractionContext(HINTERACTIONCONTEXT context,
         const POINTER_INFO *pointer_info, INTERACTION_STATE *state)
 {
-    FIXME("context %p, pointer_info %p, state %p: stub!.\n", context, pointer_info, state);
+    TRACE("context %p, pointer_info %p, state %p.\n", context, pointer_info, state);
 
     if (!context)
         return E_HANDLE;
     if (!state)
         return E_POINTER;
 
-    *state = INTERACTION_STATE_IDLE;
+    /* A drag remains in contact even after it stops qualifying as a tap. */
+    *state = !pointer_info && context_from_handle(context)->tap != TAP_IDLE
+            ? INTERACTION_STATE_IN_INTERACTION : INTERACTION_STATE_IDLE;
     return S_OK;
 }
 
@@ -194,6 +216,7 @@ HRESULT WINAPI SetPropertyInteractionContext(HINTERACTIONCONTEXT handle,
         case INTERACTION_CONTEXT_PROPERTY_MEASUREMENT_UNITS:
             if (value > 1)
                 return E_INVALIDARG;
+            if (!value) context->tap = TAP_IDLE;
             context->measurement_units = value;
             return S_OK;
 
@@ -206,6 +229,7 @@ HRESULT WINAPI SetPropertyInteractionContext(HINTERACTIONCONTEXT handle,
         case INTERACTION_CONTEXT_PROPERTY_FILTER_POINTERS:
             if (value != FALSE && value != TRUE)
                 return E_INVALIDARG;
+            if (value) context->tap = TAP_IDLE;
             context->filter_pointers = value;
             return S_OK;
 
@@ -260,6 +284,9 @@ HRESULT WINAPI SetInteractionConfigurationInteractionContext(HINTERACTIONCONTEXT
     {
         unsigned int index = configuration[i].interactionId - 1;
         context->config_flags[index] = configuration[i].enable;
+        if (configuration[i].interactionId == INTERACTION_ID_TAP &&
+                !(configuration[i].enable & INTERACTION_CONFIGURATION_FLAG_TAP))
+            context->tap = TAP_IDLE;
     }
 
     return S_OK;
@@ -329,13 +356,105 @@ HRESULT WINAPI ResetInteractionContext(HINTERACTIONCONTEXT handle)
     return S_OK;
 }
 
-HRESULT WINAPI ProcessBufferedPacketsInteractionContext(HINTERACTIONCONTEXT context)
+/* Match the pixel to HIMETRIC conversion used for mouse packets by win32u. */
+static BOOL mouse_position_matches(const POINTER_INFO *info, UINT dpi)
 {
-    FIXME("context %p: stub!\n", context);
+    return (LONGLONG)info->ptPixelLocation.x * 2540 / dpi == info->ptHimetricLocationRaw.x &&
+           (LONGLONG)info->ptPixelLocation.y * 2540 / dpi == info->ptHimetricLocationRaw.y;
+}
+
+static BOOL within_tap_bounds(const POINTER_INFO *press, const POINTER_INFO *info, BOOL release)
+{
+    LONGLONG dx = (LONGLONG)info->ptPixelLocation.x - press->ptPixelLocation.x;
+    LONGLONG dy = (LONGLONG)info->ptPixelLocation.y - press->ptPixelLocation.y;
+    int width, height;
+    UINT dpi;
+
+    if (!dx && !dy)
+        return info->ptHimetricLocationRaw.x == press->ptHimetricLocationRaw.x &&
+               info->ptHimetricLocationRaw.y == press->ptHimetricLocationRaw.y;
+
+    /* Tolerate jitter inside the DragDetect rectangle during contact,
+     * but require a release at the original location. */
+    if (release) return FALSE;
+    width = GetSystemMetrics(SM_CXDRAG);
+    height = GetSystemMetrics(SM_CYDRAG);
+    if (width <= 0 || height <= 0 || dx < -width || dx >= width || dy < -height || dy >= height)
+        return FALSE;
+    dpi = GetDpiForSystem();
+    return dpi && mouse_position_matches(press, dpi) && mouse_position_matches(info, dpi);
+}
+
+static BOOL continues_tap(const struct interaction_context *context, const POINTER_INFO *info, BOOL release)
+{
+    const POINTER_INFO *press = &context->press;
+    LARGE_INTEGER frequency;
+
+    if (info->pointerId != press->pointerId || info->sourceDevice != press->sourceDevice ||
+            info->hwndTarget != press->hwndTarget || info->PerformanceCount <= context->last_time)
+        return FALSE;
+
+    /* Measure the 250 ms tap interval from the first packet, even after updates. */
+    return QueryPerformanceFrequency(&frequency) &&
+            info->PerformanceCount - press->PerformanceCount <= frequency.QuadPart / 4 &&
+            within_tap_bounds(press, info, release);
+}
+
+HRESULT WINAPI ProcessBufferedPacketsInteractionContext(HINTERACTIONCONTEXT handle)
+{
+    struct interaction_context *context = context_from_handle(handle);
+    INTERACTION_CONTEXT_OUTPUT output = {0};
+    const POINTER_INFO *info;
+    BOOL release;
 
     if (!context)
         return E_HANDLE;
+    if (context->processing)
+        return INPUT_E_REENTRANCY;
+    if (!context->pending)
+        return S_OK;
+    context->pending = FALSE;
+    info = &context->packet;
+    release = info->pointerFlags == POINTER_FLAG_INRANGE;
+    if ((!release && info->pointerFlags != (POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT)) ||
+            info->pointerType != PT_MOUSE || info->ButtonChangeType != POINTER_CHANGE_NONE ||
+            context->filter_pointers || !context->callback || !context->measurement_units ||
+            !(context->config_flags[INTERACTION_ID_TAP - 1] & INTERACTION_CONFIGURATION_FLAG_TAP))
+    {
+        context->tap = TAP_IDLE;
+        return S_OK;
+    }
 
+    if (context->tap == TAP_IDLE)
+    {
+        if (release) return S_OK;
+        context->press = *info;
+        context->last_time = info->PerformanceCount;
+        context->tap = info->PerformanceCount ? TAP_TRACKING : TAP_CANCELLED;
+        return S_OK;
+    }
+
+    if (context->tap == TAP_TRACKING && !continues_tap(context, info, release))
+        context->tap = TAP_CANCELLED;
+    context->last_time = info->PerformanceCount;
+    if (!release) return S_OK;
+
+    if (context->tap == TAP_CANCELLED)
+    {
+        context->tap = TAP_IDLE;
+        return S_OK;
+    }
+
+    context->tap = TAP_IDLE;
+    output.interactionId = INTERACTION_ID_TAP;
+    output.interactionFlags = INTERACTION_FLAG_BEGIN | INTERACTION_FLAG_END;
+    output.inputType = PT_MOUSE;
+    output.x = info->ptPixelLocation.x;
+    output.y = info->ptPixelLocation.y;
+    output.arguments.tap.count = 1;
+    context->processing = TRUE;
+    context->callback(context->callback_data, &output);
+    context->processing = FALSE;
     return S_OK;
 }
 
@@ -366,6 +485,8 @@ HRESULT WINAPI ProcessPointerFramesInteractionContext(HINTERACTIONCONTEXT contex
     if (impl->filter_pointers)
         return S_OK;
 
+    impl->pending = FALSE;
+    impl->tap = TAP_IDLE;
     horizontal = !!(pointer_info->pointerFlags & POINTER_FLAG_HWHEEL);
     config = impl->config_flags[INTERACTION_ID_MANIPULATION - 1];
     if (!(config & INTERACTION_CONFIGURATION_FLAG_MANIPULATION) ||

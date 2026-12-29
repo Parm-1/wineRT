@@ -135,13 +135,6 @@ static const WCHAR *skip_ows( const WCHAR *p, const WCHAR *end )
     return p;
 }
 
-static const WCHAR *skip_token( const WCHAR *p, const WCHAR *end )
-{
-    while (p < end && ((*p >= '0' && *p <= '9') || (*p >= 'A' && *p <= 'Z') ||
-            (*p >= 'a' && *p <= 'z') || (*p && wcschr( L"!#$%&'*+-.^_`|~", *p )))) ++p;
-    return p;
-}
-
 struct parameter
 {
     const WCHAR *start, *end;
@@ -154,7 +147,7 @@ static const WCHAR *parse_parameter( const WCHAR *p, const WCHAR *end, struct pa
     if (!value->quoted)
     {
         value->start = p;
-        value->end = skip_token( p, end );
+        value->end = http_skip_token( p, end );
         return value->end != p ? value->end : NULL;
     }
 
@@ -201,9 +194,9 @@ HRESULT http_media_type_parse( HSTRING text, IHttpMediaTypeHeaderValue **out )
     raw = WindowsGetStringRawBuffer( text, &length );
     end = raw + length;
     start = skip_ows( raw, end );
-    p = skip_token( start, end );
+    p = http_skip_token( start, end );
     if (p == start || p == end || *p != '/') return E_INVALIDARG;
-    type_end = skip_token( ++p, end );
+    type_end = http_skip_token( ++p, end );
     if (type_end == p) return E_INVALIDARG;
 
     p = skip_ows( type_end, end );
@@ -211,7 +204,7 @@ HRESULT http_media_type_parse( HSTRING text, IHttpMediaTypeHeaderValue **out )
     {
         if (*p != ';') return E_INVALIDARG;
         name = skip_ows( p + 1, end );
-        name_end = skip_token( name, end );
+        name_end = http_skip_token( name, end );
         p = skip_ows( name_end, end );
         if (name_end == name || p == end || *p != '=') return E_INVALIDARG;
         p = skip_ows( p + 1, end );

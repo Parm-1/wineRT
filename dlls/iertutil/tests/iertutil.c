@@ -19,6 +19,7 @@
 #include <stdarg.h>
 #include "initguid.h"
 #include "roapi.h"
+#include "weakreference.h"
 #include "winbase.h"
 #include "winstring.h"
 #include "wine/debug.h"
@@ -33,6 +34,7 @@ static void test_IUriRuntimeClassFactory(void)
     static const WCHAR *class_name = L"Windows.Foundation.Uri";
     IAgileObject *agile_object = NULL, *tmp_agile_object = NULL;
     IInspectable *inspectable = NULL, *tmp_inspectable = NULL;
+    IWwwFormUrlDecoderRuntimeClassFactory *decoder_factory;
     IUriRuntimeClassFactory *uri_factory = NULL;
     IActivationFactory *factory = NULL;
     IUriRuntimeClass *uri_class = NULL;
@@ -59,6 +61,11 @@ static void test_IUriRuntimeClassFactory(void)
 
     hr = IActivationFactory_QueryInterface(factory, &IID_IAgileObject, (void **)&agile_object);
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+
+    hr = IActivationFactory_QueryInterface(factory, &IID_IWwwFormUrlDecoderRuntimeClassFactory,
+            (void **)&decoder_factory);
+    ok(hr == E_NOINTERFACE, "Unexpected decoder factory, hr %#lx.\n", hr);
+    if (SUCCEEDED(hr)) IWwwFormUrlDecoderRuntimeClassFactory_Release(decoder_factory);
 
     hr = IActivationFactory_QueryInterface(factory, &IID_IUriRuntimeClassFactory, (void **)&uri_factory);
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
@@ -795,10 +802,136 @@ done:
     RoUninitialize();
 }
 
+static void test_decoder_factory(void)
+{
+    static const WCHAR text[] = L"?x=first+value&x=second&&encoded=%26%3D&";
+    IWwwFormUrlDecoderRuntimeClassFactory *factory;
+    IWwwFormUrlDecoderRuntimeClass *decoder;
+    IVectorView_IWwwFormUrlDecoderEntry *view;
+    IWeakReferenceSource *source;
+    IWeakReference *weak = NULL;
+    IActivationFactory *activation;
+    IUriRuntimeClassFactory *uri;
+    IInspectable *instance;
+    HSTRING name, input, value;
+    UINT32 size;
+    HRESULT hr;
+
+    hr = RoInitialize(RO_INIT_MULTITHREADED);
+    ok(hr == S_OK, "RoInitialize returned %#lx.\n", hr);
+    if (FAILED(hr)) return;
+
+    hr = WindowsCreateString(RuntimeClass_Windows_Foundation_WwwFormUrlDecoder,
+            ARRAY_SIZE(RuntimeClass_Windows_Foundation_WwwFormUrlDecoder) - 1, &name);
+    ok(hr == S_OK, "WindowsCreateString returned %#lx.\n", hr);
+    hr = RoGetActivationFactory(name, &IID_IWwwFormUrlDecoderRuntimeClassFactory, (void **)&factory);
+    WindowsDeleteString(name);
+    ok(hr == S_OK, "Decoder factory returned %#lx.\n", hr);
+    if (FAILED(hr)) goto done;
+
+    hr = IWwwFormUrlDecoderRuntimeClassFactory_QueryInterface(factory, &IID_IUriRuntimeClassFactory, (void **)&uri);
+    ok(hr == E_NOINTERFACE, "Unexpected URI factory, hr %#lx.\n", hr);
+    if (SUCCEEDED(hr)) IUriRuntimeClassFactory_Release(uri);
+    hr = IWwwFormUrlDecoderRuntimeClassFactory_QueryInterface(factory, &IID_IActivationFactory, (void **)&activation);
+    ok(hr == S_OK, "Activation factory returned %#lx.\n", hr);
+    if (SUCCEEDED(hr))
+    {
+        hr = IActivationFactory_GetRuntimeClassName(activation, &name);
+        ok(hr == E_ILLEGAL_METHOD_CALL, "GetRuntimeClassName returned %#lx.\n", hr);
+        if (SUCCEEDED(hr)) WindowsDeleteString(name);
+        hr = IActivationFactory_ActivateInstance(activation, &instance);
+        ok(hr == E_NOTIMPL, "ActivateInstance returned %#lx.\n", hr);
+        if (SUCCEEDED(hr)) IInspectable_Release(instance);
+        IActivationFactory_Release(activation);
+    }
+
+    decoder = NULL;
+    hr = IWwwFormUrlDecoderRuntimeClassFactory_CreateWwwFormUrlDecoder(factory, NULL, &decoder);
+    ok(hr == E_POINTER && !decoder, "Null input returned %#lx, %p.\n", hr, decoder);
+    if (decoder) IWwwFormUrlDecoderRuntimeClass_Release(decoder);
+
+    hr = WindowsCreateString(L"?", 1, &input);
+    ok(hr == S_OK, "WindowsCreateString returned %#lx.\n", hr);
+    hr = IWwwFormUrlDecoderRuntimeClassFactory_CreateWwwFormUrlDecoder(factory, input, &decoder);
+    WindowsDeleteString(input);
+    ok(hr == S_OK, "CreateWwwFormUrlDecoder returned %#lx.\n", hr);
+    if (SUCCEEDED(hr))
+    {
+        hr = IWwwFormUrlDecoderRuntimeClass_QueryInterface(decoder, &IID_IVectorView_IWwwFormUrlDecoderEntry,
+                (void **)&view);
+        ok(hr == S_OK, "Vector view returned %#lx.\n", hr);
+        if (SUCCEEDED(hr))
+        {
+            hr = IVectorView_IWwwFormUrlDecoderEntry_get_Size(view, &size);
+            ok(hr == S_OK && size == 1, "Expected one empty field, got %u, hr %#lx.\n", size, hr);
+            IVectorView_IWwwFormUrlDecoderEntry_Release(view);
+        }
+        IWwwFormUrlDecoderRuntimeClass_Release(decoder);
+    }
+
+    hr = WindowsCreateString(text, ARRAY_SIZE(text) - 1, &input);
+    ok(hr == S_OK, "WindowsCreateString returned %#lx.\n", hr);
+    hr = IWwwFormUrlDecoderRuntimeClassFactory_CreateWwwFormUrlDecoder(factory, input, &decoder);
+    WindowsDeleteString(input);
+    IWwwFormUrlDecoderRuntimeClassFactory_Release(factory);
+    ok(hr == S_OK, "CreateWwwFormUrlDecoder returned %#lx.\n", hr);
+    if (FAILED(hr)) goto done;
+
+    hr = WindowsCreateString(L"x", 1, &name);
+    ok(hr == S_OK, "WindowsCreateString returned %#lx.\n", hr);
+    hr = IWwwFormUrlDecoderRuntimeClass_GetFirstValueByName(decoder, name, &value);
+    WindowsDeleteString(name);
+    ok(hr == S_OK && !wcscmp(WindowsGetStringRawBuffer(value, NULL), L"first value"),
+            "GetFirstValueByName returned %#lx.\n", hr);
+    if (SUCCEEDED(hr)) WindowsDeleteString(value);
+
+    hr = WindowsCreateString(L"missing", 7, &name);
+    ok(hr == S_OK, "WindowsCreateString returned %#lx.\n", hr);
+    value = NULL;
+    hr = IWwwFormUrlDecoderRuntimeClass_GetFirstValueByName(decoder, name, &value);
+    WindowsDeleteString(name);
+    ok(hr == E_INVALIDARG && !value, "Missing key returned %#lx, %p.\n", hr, value);
+    WindowsDeleteString(value);
+
+    hr = IWwwFormUrlDecoderRuntimeClass_QueryInterface(decoder, &IID_IWeakReferenceSource, (void **)&source);
+    ok(hr == S_OK, "IWeakReferenceSource returned %#lx.\n", hr);
+    if (SUCCEEDED(hr))
+    {
+        hr = IWeakReferenceSource_GetWeakReference(source, &weak);
+        ok(hr == S_OK, "GetWeakReference returned %#lx.\n", hr);
+        IWeakReferenceSource_Release(source);
+    }
+    hr = IWwwFormUrlDecoderRuntimeClass_QueryInterface(decoder, &IID_IVectorView_IWwwFormUrlDecoderEntry, (void **)&view);
+    IWwwFormUrlDecoderRuntimeClass_Release(decoder);
+    ok(hr == S_OK, "Vector view returned %#lx.\n", hr);
+    if (SUCCEEDED(hr))
+    {
+        hr = IVectorView_IWwwFormUrlDecoderEntry_get_Size(view, &size);
+        ok(hr == S_OK && size == 5, "Expected five entries including empty fields, got %u, hr %#lx.\n", size, hr);
+        if (weak)
+        {
+            hr = IWeakReference_Resolve(weak, &IID_IWwwFormUrlDecoderRuntimeClass, &instance);
+            ok(hr == S_OK && instance, "Resolve returned %#lx, %p.\n", hr, instance);
+            if (SUCCEEDED(hr) && instance) IInspectable_Release(instance);
+        }
+        IVectorView_IWwwFormUrlDecoderEntry_Release(view);
+    }
+    if (weak)
+    {
+        instance = (void *)0xdeadbeef;
+        hr = IWeakReference_Resolve(weak, &IID_IWwwFormUrlDecoderRuntimeClass, &instance);
+        ok(hr == S_OK && !instance, "Resolve after release returned %#lx, %p.\n", hr, instance);
+        IWeakReference_Release(weak);
+    }
+done:
+    RoUninitialize();
+}
+
 START_TEST(iertutil)
 {
     test_IUriRuntimeClassFactory();
     test_IUriRuntimeClass();
     test_canonical_uri();
     test_uri_query_parsed();
+    test_decoder_factory();
 }

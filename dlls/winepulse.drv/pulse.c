@@ -74,7 +74,7 @@ struct pulse_stream
     REFERENCE_TIME duration;
 
     INT32 locked;
-    BOOL started;
+    BOOL started, clock_stopped;
     SIZE_T bufsize_frames, real_bufsize_bytes, period_bytes;
     SIZE_T peek_ofs, read_offs_bytes, lcl_offs_bytes, pa_offs_bytes;
     SIZE_T tmp_buffer_bytes, held_bytes, peek_len, peek_buffer_len, pa_held_bytes;
@@ -391,7 +391,10 @@ static void pulse_stream_state(pa_stream *s, void *user)
 }
 
 static void pulse_attr_update(pa_stream *s, void *user) {
+    struct pulse_stream *stream = user;
     const pa_buffer_attr *attr = pa_stream_get_buffer_attr(s);
+
+    stream->clock_stopped = FALSE;
     TRACE("New attributes or device moved:\n");
     dump_attr(attr);
 }
@@ -1060,6 +1063,8 @@ static HRESULT pulse_spec_from_waveformat(struct pulse_stream *stream, const WAV
     return S_OK;
 }
 
+static void pulse_write_callback(pa_stream *s, size_t bytes, void *userdata);
+
 static HRESULT pulse_stream_connect(struct pulse_stream *stream, const char *pulse_name, UINT32 period_bytes)
 {
     pa_stream_flags_t flags = PA_STREAM_START_CORKED | PA_STREAM_START_UNMUTED | PA_STREAM_ADJUST_LATENCY;
@@ -1114,6 +1119,7 @@ static HRESULT pulse_stream_connect(struct pulse_stream *stream, const char *pul
     if (stream->dataflow == eRender) {
         pa_stream_set_underflow_callback(stream->stream, pulse_underflow_callback, stream);
         pa_stream_set_started_callback(stream->stream, pulse_started_callback, stream);
+        pa_stream_set_write_callback(stream->stream, pulse_write_callback, stream);
     }
     return S_OK;
 }
@@ -1484,6 +1490,16 @@ static void pulse_write(struct pulse_stream *stream)
     stream->pa_held_bytes -= to_write;
 }
 
+static void pulse_write_callback(pa_stream *s, size_t bytes, void *userdata)
+{
+    struct pulse_stream *stream = userdata;
+
+    /* The mainloop holds the pulse lock. Drain queued samples without waiting
+     * for the next timer tick, but leave client padding and events to the timer. */
+    if (stream->started && stream->pa_held_bytes && !pa_stream_is_corked(s))
+        pulse_write(stream);
+}
+
 static void pulse_read(struct pulse_stream *stream)
 {
     size_t bytes = pa_stream_readable_size(stream->stream);
@@ -1584,13 +1600,37 @@ static void pulse_read(struct pulse_stream *stream)
     }
 }
 
+static BOOL pulse_update_time(struct pulse_stream *stream, pa_usec_t *now)
+{
+    BOOL stopped;
+    int success = 0;
+
+    if (!pulse_stream_valid(stream)) return FALSE;
+
+    /* Sample the final render position once after Stop. A corked stream's
+     * clock cannot advance, but the client still needs its periodic event. */
+    stopped = stream->dataflow == eRender && !stream->started && pa_stream_is_corked(stream->stream) == 1;
+    if (stopped && stream->clock_stopped) return FALSE;
+
+    /* Set this before waiting, as a restart or device move can clear it
+     * while the mainloop holds the lock. */
+    stream->clock_stopped = stopped;
+    if (!wait_pa_operation_complete(pa_stream_update_timing_info(stream->stream, pulse_op_cb, &success)) || !success)
+        stream->clock_stopped = FALSE;
+    if (pa_stream_get_time(stream->stream, now) < 0)
+    {
+        stream->clock_stopped = FALSE;
+        return FALSE;
+    }
+    return TRUE;
+}
+
 static void pulse_timer_loop(void *args)
 {
     struct pulse_stream *stream = args;
     LARGE_INTEGER delay;
-    pa_usec_t last_time;
+    pa_usec_t last_time = 0;
     UINT32 adv_bytes;
-    int success;
 
     pulse_lock();
     delay.QuadPart = -stream->mmdev_period_usec * 10;
@@ -1600,7 +1640,7 @@ static void pulse_timer_loop(void *args)
     while (!stream->please_quit)
     {
         pa_usec_t now, adv_usec = 0;
-        int err;
+        BOOL valid;
 
         NtDelayExecution(FALSE, &delay);
 
@@ -1608,9 +1648,7 @@ static void pulse_timer_loop(void *args)
 
         delay.QuadPart = -stream->mmdev_period_usec * 10;
 
-        wait_pa_operation_complete(pa_stream_update_timing_info(stream->stream, pulse_op_cb, &success));
-        err = pa_stream_get_time(stream->stream, &now);
-        if (err == 0)
+        if (pulse_update_time(stream, &now))
         {
             TRACE("got now: %s, last time: %s\n", wine_dbgstr_longlong(now), wine_dbgstr_longlong(last_time));
             if (stream->started && (stream->dataflow == eCapture || stream->held_bytes))
@@ -1670,6 +1708,8 @@ static void pulse_timer_loop(void *args)
             }
         }
 
+        /* Wake the client once to report device loss. A disconnected stream cannot resume. */
+        valid = pulse_stream_valid(stream);
         if (stream->event)
             NtSetEvent(stream->event, NULL);
 
@@ -1679,7 +1719,21 @@ static void pulse_timer_loop(void *args)
                 (unsigned int)(-delay.QuadPart / 10));
 
         pulse_unlock();
+        if (!valid)
+            break;
     }
+}
+
+static HRESULT pulse_cork(struct pulse_stream *stream, BOOL cork)
+{
+    /* Disconnecting can cancel the operation without invoking pulse_op_cb. */
+    int success = 0;
+    BOOL completed;
+
+    completed = wait_pa_operation_complete(pa_stream_cork(stream->stream, cork, pulse_op_cb, &success));
+    if (!pulse_stream_valid(stream))
+        return AUDCLNT_E_DEVICE_INVALIDATED;
+    return completed && success ? S_OK : E_FAIL;
 }
 
 static NTSTATUS pulse_start(void *args)
@@ -1687,14 +1741,13 @@ static NTSTATUS pulse_start(void *args)
     struct start_params *params = args;
     struct pulse_stream *stream = handle_get_stream(params->stream);
     static const WCHAR name[] = {'a','u','d','i','o','_','c','l','i','e','n','t','_','t','i','m','e','r',0};
-    int success;
 
     params->result = S_OK;
     pulse_lock();
     if (!pulse_stream_valid(stream))
     {
         pulse_unlock();
-        params->result = S_OK;
+        params->result = AUDCLNT_E_DEVICE_INVALIDATED;
         return STATUS_SUCCESS;
     }
 
@@ -1715,20 +1768,17 @@ static NTSTATUS pulse_start(void *args)
     pulse_write(stream);
 
     if (pa_stream_is_corked(stream->stream))
-    {
-        if (!wait_pa_operation_complete(pa_stream_cork(stream->stream, 0, pulse_op_cb, &success)))
-            success = 0;
-        if (!success)
-            params->result = E_FAIL;
-    }
+        params->result = pulse_cork(stream, FALSE);
 
     if (SUCCEEDED(params->result))
     {
+        stream->clock_stopped = FALSE;
         stream->started = TRUE;
         stream->just_started = TRUE;
     }
     pulse_unlock();
-    if (!stream->timer_thread) create_unix_thread( &stream->timer_thread, name, pulse_timer_loop, stream );
+    if (SUCCEEDED(params->result) && !stream->timer_thread)
+        create_unix_thread( &stream->timer_thread, name, pulse_timer_loop, stream );
     return STATUS_SUCCESS;
 }
 
@@ -1736,7 +1786,6 @@ static NTSTATUS pulse_stop(void *args)
 {
     struct stop_params *params = args;
     struct pulse_stream *stream = handle_get_stream(params->stream);
-    int success;
 
     pulse_lock();
     if (!pulse_stream_valid(stream))
@@ -1753,14 +1802,7 @@ static NTSTATUS pulse_stop(void *args)
         return STATUS_SUCCESS;
     }
 
-    params->result = S_OK;
-    if (stream->dataflow == eRender)
-    {
-        if (!wait_pa_operation_complete(pa_stream_cork(stream->stream, 1, pulse_op_cb, &success)))
-            success = 0;
-        if (!success)
-            params->result = E_FAIL;
-    }
+    params->result = stream->dataflow == eRender ? pulse_cork(stream, TRUE) : S_OK;
     if (SUCCEEDED(params->result))
         stream->started = FALSE;
     pulse_unlock();
@@ -1806,6 +1848,7 @@ static NTSTATUS pulse_reset(void *args)
             return STATUS_SUCCESS;
         }
 
+        stream->clock_stopped = FALSE;
         stream->clock_lastpos = stream->clock_written = 0;
         stream->pa_offs_bytes = stream->lcl_offs_bytes = 0;
         stream->held_bytes = stream->pa_held_bytes = 0;
@@ -2420,6 +2463,8 @@ static NTSTATUS pulse_set_sample_rate(void *args)
         goto exit;
     }
 
+    /* A write request may arrive while we wait for the flush to complete. */
+    stream->pa_held_bytes = 0;
     if (stream->held_bytes)
         wait_pa_operation_complete(pa_stream_flush(stream->stream, pulse_op_cb, &success));
 
@@ -2428,6 +2473,7 @@ static NTSTATUS pulse_set_sample_rate(void *args)
     stream->held_bytes = stream->pa_held_bytes = 0;
     stream->period_bytes = pa_frame_size(&new_ss) * muldiv(stream->mmdev_period_usec, new_ss.rate, 1000000);
     stream->ss = new_ss;
+    stream->clock_stopped = FALSE;
 
     silence_buffer(new_ss.format, stream->local_buffer, stream->real_bufsize_bytes);
 

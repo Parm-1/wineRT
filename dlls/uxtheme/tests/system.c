@@ -50,6 +50,8 @@ static HDC (WINAPI *pGetBufferedPaintTargetDC)(HPAINTBUFFER);
 static HRESULT (WINAPI *pGetBufferedPaintTargetRect)(HPAINTBUFFER, RECT *);
 static HRESULT (WINAPI *pGetThemeAnimationProperty)(HTHEME, int, int, TA_PROPERTY,
         void *, DWORD, DWORD *);
+static HRESULT (WINAPI *pGetThemeAnimationTransform)(HTHEME, int, int, DWORD, TA_TRANSFORM *, DWORD, DWORD *);
+static HRESULT (WINAPI *pGetThemeTimingFunction)(HTHEME, int, TA_TIMINGFUNCTION *, DWORD, DWORD *);
 static HRESULT (WINAPI *pGetThemeIntList)(HTHEME, int, int, int, INTLIST *);
 static HRESULT (WINAPI *pGetThemeTransitionDuration)(HTHEME, int, int, int, int, DWORD *);
 static BOOLEAN (WINAPI *pShouldSystemUseDarkMode)(void);
@@ -105,6 +107,8 @@ static void init_funcs(void)
     GET_PROC(uxtheme, GetBufferedPaintTargetDC)
     GET_PROC(uxtheme, GetBufferedPaintTargetRect)
     GET_PROC(uxtheme, GetThemeAnimationProperty)
+    GET_PROC(uxtheme, GetThemeAnimationTransform)
+    GET_PROC(uxtheme, GetThemeTimingFunction)
     GET_PROC(uxtheme, GetThemeIntList)
     GET_PROC(uxtheme, GetThemeTransitionDuration)
     GET_PROC(uxtheme, OpenThemeDataEx)
@@ -1662,6 +1666,71 @@ done:
     DestroyWindow(hwnd);
 }
 
+static void test_animation_transforms(void)
+{
+    HTHEME animations, timing;
+    TA_TRANSFORM_2D move;
+    TA_TRANSFORM_OPACITY opacity;
+    TA_CUBIC_BEZIER curve;
+    DWORD size, count;
+    HRESULT hr;
+
+    if (!pGetThemeAnimationProperty || !pGetThemeAnimationTransform || !pGetThemeTimingFunction)
+    {
+        win_skip("Theme animation APIs are unavailable.\n");
+        return;
+    }
+
+    animations = OpenThemeData(NULL, L"Animations");
+    timing = OpenThemeData(NULL, L"TimingFunction");
+    if (!animations || !timing)
+    {
+        skip("Theme animation or timing data unavailable.\n");
+        goto done;
+    }
+
+    size = count = 0;
+    hr = pGetThemeAnimationProperty(animations, 1, 1, TAP_TRANSFORMCOUNT, &count, sizeof(count), &size);
+    ok(hr == S_OK && count == 1, "Got hr %#lx, count %lu.\n", hr, count);
+    hr = pGetThemeAnimationTransform(animations, 1, 1, count, &move.header, sizeof(move), &size);
+    ok(hr == E_INVALIDARG, "Out of range index returned %#lx.\n", hr);
+
+    size = 0;
+    hr = pGetThemeAnimationTransform(animations, 1, 1, 0, NULL, 0, &size);
+    ok(hr == HRESULT_FROM_WIN32(ERROR_MORE_DATA) && size == sizeof(move), "Got hr %#lx, size %lu.\n", hr, size);
+    memset(&move, 0xcc, sizeof(move));
+    hr = pGetThemeAnimationTransform(animations, 1, 1, 0, &move.header, sizeof(move) - 1, &size);
+    ok(hr == HRESULT_FROM_WIN32(ERROR_MORE_DATA) && size == sizeof(move), "Got hr %#lx, size %lu.\n", hr, size);
+    ok(move.header.dwDurationTime == 0xcccccccc, "Short buffer was modified.\n");
+    hr = pGetThemeAnimationTransform(animations, 1, 1, 0, &move.header, sizeof(move), &size);
+    ok(hr == S_OK && size == sizeof(move), "Got hr %#lx, size %lu.\n", hr, size);
+    if (FAILED(hr)) goto done;
+    ok(move.header.eTransformType == TATT_TRANSLATE_2D, "Type %d.\n", move.header.eTransformType);
+    ok(move.header.dwTimingFunctionId == 4, "Timing ID %lu.\n", move.header.dwTimingFunctionId);
+    ok(move.header.dwDurationTime == 367, "Duration %lu.\n", move.header.dwDurationTime);
+
+    size = 0;
+    hr = pGetThemeTimingFunction(timing, move.header.dwTimingFunctionId, NULL, 0, &size);
+    ok(hr == HRESULT_FROM_WIN32(ERROR_MORE_DATA) && size == sizeof(curve), "Got hr %#lx, size %lu.\n", hr, size);
+    hr = pGetThemeTimingFunction(timing, move.header.dwTimingFunctionId, &curve.header, sizeof(curve), &size);
+    ok(hr == S_OK && size == sizeof(curve), "Got hr %#lx, size %lu.\n", hr, size);
+    if (SUCCEEDED(hr))
+    {
+        ok(curve.header.eTimingFunctionType == TTFT_CUBIC_BEZIER, "Type %d.\n", curve.header.eTimingFunctionType);
+        ok(curve.rX0 == 0.1f && curve.rY0 == 0.9f && curve.rX1 == 0.2f && curve.rY1 == 1.0f,
+                "Curve (%g, %g), (%g, %g).\n", curve.rX0, curve.rY0, curve.rX1, curve.rY1);
+    }
+
+    hr = pGetThemeAnimationTransform(animations, 32, 1, 1, &opacity.header, sizeof(opacity), &size);
+    ok(hr == S_OK && size == sizeof(opacity), "Got hr %#lx, size %lu.\n", hr, size);
+    if (SUCCEEDED(hr))
+        ok(opacity.header.eTransformType == TATT_OPACITY, "Type %d.\n", opacity.header.eTransformType);
+
+done:
+    if (timing) CloseThemeData(timing);
+    if (animations) CloseThemeData(animations);
+}
+
 static void test_GetThemeAnimationProperty(void)
 {
     static const DWORD expected[] = {0x7, 2, 35, 333, 0x3f800000, 0};
@@ -3121,6 +3190,7 @@ START_TEST(system)
     test_GetThemeIntList();
     test_GetThemeTransitionDuration();
     test_GetThemeAnimationProperty();
+    test_animation_transforms();
     test_DrawThemeParentBackground();
     test_DrawThemeBackgroundEx();
     test_GetThemeBackgroundRegion();

@@ -1,13 +1,16 @@
 MODULE    = actxprxy.dll
-IMPORTS   = uuid oleaut32 ole32 rpcrt4
+IMPORTS   = uuid oleaut32 ole32 rpcrt4 combase
 
 SOURCES = \
+	actxprxy.rc \
 	actxprxy_activscp.idl \
+	actxprxy_async.idl \
 	actxprxy_comcat.idl \
 	actxprxy_docobj.idl \
 	actxprxy_hlink.idl \
 	actxprxy_htiface.idl \
 	actxprxy_htiframe.idl \
+	actxprxy_inspectable.idl \
 	actxprxy_objsafe.idl \
 	actxprxy_ocmm.idl \
 	actxprxy_servprov.idl \

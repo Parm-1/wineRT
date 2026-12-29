@@ -173,6 +173,9 @@ namespace Windows.Web.Http {
 
     interface IHttpContent;
     interface IHttpBufferContentFactory;
+    interface IHttpStreamContentFactory;
+    interface IHttpCookie;
+    interface IHttpCookieFactory;
     interface IHttpCookieManager;
     interface IHttpMethod;
     interface IHttpMethodFactory;
@@ -182,6 +185,9 @@ namespace Windows.Web.Http {
     interface IHttpTransportInformation;
 
     runtimeclass HttpClient;
+    runtimeclass HttpCookie;
+    runtimeclass HttpCookieCollection;
+    runtimeclass HttpCookieManager;
     runtimeclass HttpGetBufferResult;
     runtimeclass HttpGetInputStreamResult;
     runtimeclass HttpGetStringResult;
@@ -190,6 +196,7 @@ namespace Windows.Web.Http {
     runtimeclass HttpResponseMessage;
     runtimeclass HttpMethod;
     runtimeclass HttpBufferContent;
+    runtimeclass HttpStreamContent;
     runtimeclass HttpTransportInformation;
 }
 
@@ -490,6 +497,9 @@ namespace Windows.Web.Http {
     };
 
     declare {
+        interface Windows.Foundation.Collections.IIterable<Windows.Web.Http.HttpCookie *>;
+        interface Windows.Foundation.Collections.IIterator<Windows.Web.Http.HttpCookie *>;
+        interface Windows.Foundation.Collections.IVectorView<Windows.Web.Http.HttpCookie *>;
         interface Windows.Foundation.IAsyncOperationWithProgress<Windows.Storage.Streams.IBuffer *, UINT64>;
         interface Windows.Foundation.AsyncOperationProgressHandler<Windows.Storage.Streams.IBuffer *, UINT64>;
         interface Windows.Foundation.AsyncOperationWithProgressCompletedHandler<Windows.Storage.Streams.IBuffer *, UINT64>;
@@ -554,6 +564,17 @@ namespace Windows.Web.Http {
         HRESULT CreateFromBufferWithOffset([in] Windows.Storage.Streams.IBuffer *content,
                                            [in] UINT32 offset, [in] UINT32 count,
                                            [out, retval] Windows.Web.Http.HttpBufferContent **value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        exclusiveto(Windows.Web.Http.HttpStreamContent),
+        uuid(f3e64d9d-f725-407e-942f-0eda189809f4)
+    ]
+    interface IHttpStreamContentFactory : IInspectable
+    {
+        HRESULT CreateFromInputStream([in] Windows.Storage.Streams.IInputStream *content,
+                                      [out, retval] Windows.Web.Http.HttpStreamContent **value);
     }
 
     [
@@ -642,6 +663,72 @@ namespace Windows.Web.Http {
     interface IHttpClientFactory : IInspectable
     {
         HRESULT Create([in] Windows.Web.Http.Filters.IHttpFilter *filter, [out, retval] Windows.Web.Http.HttpClient **value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        exclusiveto(Windows.Web.Http.HttpCookie),
+        uuid(1f5488e2-cc2d-4779-86a7-88f10687d249)
+    ]
+    interface IHttpCookie : IInspectable
+    {
+        [propget] HRESULT Name([out, retval] HSTRING *value);
+        [propget] HRESULT Domain([out, retval] HSTRING *value);
+        [propget] HRESULT Path([out, retval] HSTRING *value);
+        [propget] HRESULT Expires([out, retval] Windows.Foundation.IReference<Windows.Foundation.DateTime> **value);
+        [propput] HRESULT Expires([in] Windows.Foundation.IReference<Windows.Foundation.DateTime> *value);
+        [propget] HRESULT HttpOnly([out, retval] boolean *value);
+        [propput] HRESULT HttpOnly([in] boolean value);
+        [propget] HRESULT Secure([out, retval] boolean *value);
+        [propput] HRESULT Secure([in] boolean value);
+        [propget] HRESULT Value([out, retval] HSTRING *value);
+        [propput] HRESULT Value([in] HSTRING value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        exclusiveto(Windows.Web.Http.HttpCookie),
+        uuid(6a0585a9-931c-4cd1-a96d-c21701785c5f)
+    ]
+    interface IHttpCookieFactory : IInspectable
+    {
+        HRESULT Create([in] HSTRING name, [in] HSTRING domain, [in] HSTRING path,
+                       [out, retval] Windows.Web.Http.HttpCookie **value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        marshaling_behavior(agile),
+        threading(both)
+    ]
+    runtimeclass HttpCookieCollection
+    {
+        [default] interface Windows.Foundation.Collections.IVectorView<Windows.Web.Http.HttpCookie *>;
+        interface Windows.Foundation.Collections.IIterable<Windows.Web.Http.HttpCookie *>;
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        exclusiveto(Windows.Web.Http.HttpCookieManager),
+        uuid(7a431780-cd4f-4e57-a84a-5b0a53d6bb96)
+    ]
+    interface IHttpCookieManager : IInspectable
+    {
+        [overload("SetCookie")] HRESULT SetCookie([in] Windows.Web.Http.HttpCookie *cookie, [out, retval] boolean *replaced);
+        [overload("SetCookie")] HRESULT SetCookieWithThirdParty([in] Windows.Web.Http.HttpCookie *cookie,
+                                                               [in] boolean third_party, [out, retval] boolean *replaced);
+        HRESULT DeleteCookie([in] Windows.Web.Http.HttpCookie *cookie);
+        HRESULT GetCookies([in] Windows.Foundation.Uri *uri, [out, retval] Windows.Web.Http.HttpCookieCollection **cookies);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        marshaling_behavior(agile),
+        threading(both)
+    ]
+    runtimeclass HttpCookieManager
+    {
+        [default] interface Windows.Web.Http.IHttpCookieManager;
     }
 
     [
@@ -759,6 +846,17 @@ namespace Windows.Web.Http {
     }
 
     [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        exclusiveto(Windows.Web.Http.HttpResponseMessage),
+        uuid(52a8af99-f095-43da-b60f-7cfc2bc7ea2f)
+    ]
+    interface IHttpResponseMessageFactory : IInspectable
+    {
+        HRESULT Create([in] Windows.Web.Http.HttpStatusCode statusCode,
+                       [out, retval] Windows.Web.Http.HttpResponseMessage **value);
+    }
+
+    [
         contract(Windows.Foundation.UniversalApiContract, 8.0),
         exclusiveto(Windows.Web.Http.HttpGetBufferResult),
         uuid(53d08e7c-e209-404e-9a49-742d8236fd3a)
@@ -865,6 +963,18 @@ namespace Windows.Web.Http {
     }
 
     [
+        activatable(Windows.Web.Http.IHttpCookieFactory, Windows.Foundation.UniversalApiContract, 1.0),
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        marshaling_behavior(agile),
+        threading(both)
+    ]
+    runtimeclass HttpCookie
+    {
+        [default] interface Windows.Web.Http.IHttpCookie;
+        [contract(Windows.Foundation.UniversalApiContract, 1.0)] interface Windows.Foundation.IStringable;
+    }
+
+    [
         activatable(Windows.Web.Http.IHttpMethodFactory, Windows.Foundation.UniversalApiContract, 1.0),
         contract(Windows.Foundation.UniversalApiContract, 1.0),
         marshaling_behavior(agile),
@@ -891,6 +1001,19 @@ namespace Windows.Web.Http {
     }
 
     [
+        activatable(Windows.Web.Http.IHttpStreamContentFactory, Windows.Foundation.UniversalApiContract, 1.0),
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        marshaling_behavior(agile),
+        threading(both)
+    ]
+    runtimeclass HttpStreamContent
+    {
+        [default] interface Windows.Web.Http.IHttpContent;
+        interface Windows.Foundation.IClosable;
+        interface Windows.Foundation.IStringable;
+    }
+
+    [
         contract(Windows.Foundation.UniversalApiContract, 1.0),
         marshaling_behavior(agile),
         threading(both)
@@ -902,8 +1025,11 @@ namespace Windows.Web.Http {
     }
 
     [
+        activatable(Windows.Foundation.UniversalApiContract, 1.0),
+        activatable(Windows.Web.Http.IHttpResponseMessageFactory, Windows.Foundation.UniversalApiContract, 1.0),
         contract(Windows.Foundation.UniversalApiContract, 1.0),
-        marshaling_behavior(agile)
+        marshaling_behavior(agile),
+        threading(both)
     ]
     runtimeclass HttpResponseMessage
     {

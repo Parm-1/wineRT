@@ -23,6 +23,7 @@
 #include "initguid.h"
 #include "d3d11.h"
 #include "dcomp.h"
+#include "winternl.h"
 #include "wine/test.h"
 
 static HRESULT (WINAPI *pDCompositionCreateDevice)(IDXGIDevice *, REFIID, void **);
@@ -167,6 +168,61 @@ done:
     if (second) IDCompositionVisual_Release(second);
     if (child) IDCompositionVisual_Release(child);
     if (sibling) IDCompositionVisual_Release(sibling);
+}
+
+static void test_effect_group(IDCompositionDevice *device, IDCompositionDevice *other)
+{
+    IDCompositionMatrixTransform3D *matrix = NULL, *foreign = NULL;
+    IDCompositionEffectGroup *group = NULL;
+    IDCompositionVisual *visual;
+    D3DMATRIX value = {0};
+    HRESULT hr;
+
+    if (!(visual = create_visual(device))) return;
+    hr = IDCompositionDevice_CreateEffectGroup(device, &group);
+    ok(hr == S_OK && group, "CreateEffectGroup returned %#lx.\n", hr);
+    if (!group) goto done;
+    check_identity(group, &IID_IDCompositionEffectGroup);
+    check_identity(group, &IID_IDCompositionEffect);
+    hr = IDCompositionEffectGroup_SetOpacity(group, 0.5f);
+    ok(hr == S_OK, "Setting opacity returned %#lx.\n", hr);
+    hr = IDCompositionEffectGroup_SetOpacity(group, NAN);
+    ok(hr == E_INVALIDARG, "Setting NaN opacity returned %#lx.\n", hr);
+    hr = IDCompositionDevice_CreateMatrixTransform3D(device, &matrix);
+    ok(hr == S_OK && matrix, "CreateMatrixTransform3D returned %#lx.\n", hr);
+    hr = IDCompositionDevice_CreateMatrixTransform3D(other, &foreign);
+    ok(hr == S_OK && foreign, "Creating foreign matrix returned %#lx.\n", hr);
+    if (!matrix || !foreign) goto done;
+    check_identity(matrix, &IID_IDCompositionMatrixTransform3D);
+    check_identity(matrix, &IID_IDCompositionTransform3D);
+    check_identity(matrix, &IID_IDCompositionEffect);
+    value.m[0][0] = value.m[1][1] = value.m[2][2] = value.m[3][3] = 1.0f;
+    hr = IDCompositionMatrixTransform3D_SetMatrix(matrix, &value);
+    ok(hr == S_OK, "Setting identity returned %#lx.\n", hr);
+    hr = IDCompositionMatrixTransform3D_SetMatrixElement(matrix, 3, 0, 5.0f);
+    ok(hr == S_OK, "Setting translation returned %#lx.\n", hr);
+    hr = IDCompositionMatrixTransform3D_SetMatrixElement(matrix, 4, 0, 1.0f);
+    ok(hr == E_INVALIDARG, "Invalid matrix row returned %#lx.\n", hr);
+    hr = IDCompositionEffectGroup_SetTransform3D(group, (IDCompositionTransform3D *)matrix);
+    ok(hr == S_OK, "Binding matrix returned %#lx.\n", hr);
+    IDCompositionMatrixTransform3D_Release(matrix);
+    matrix = NULL;
+    hr = IDCompositionEffectGroup_SetTransform3D(group, (IDCompositionTransform3D *)foreign);
+    ok(hr == E_INVALIDARG, "Binding foreign matrix returned %#lx.\n", hr);
+    hr = IDCompositionVisual_SetEffect(visual, (IDCompositionEffect *)group);
+    ok(hr == S_OK, "Setting effect returned %#lx.\n", hr);
+    IDCompositionEffectGroup_Release(group);
+    group = NULL;
+    commit(device);
+    hr = IDCompositionVisual_SetEffect(visual, NULL);
+    ok(hr == S_OK, "Clearing effect returned %#lx.\n", hr);
+    commit(device);
+
+done:
+    if (foreign) IDCompositionMatrixTransform3D_Release(foreign);
+    if (matrix) IDCompositionMatrixTransform3D_Release(matrix);
+    if (group) IDCompositionEffectGroup_Release(group);
+    IDCompositionVisual_Release(visual);
 }
 
 static void test_objects(IDCompositionDevice *device, IDCompositionDevice *other)
@@ -383,6 +439,26 @@ static IDXGISurface *begin_surface_draw(IDCompositionSurface *surface, ID3D11Dev
     /* Initialize every pixel, including when only API state is being tested. */
     ID3D11DeviceContext_UpdateSubresource(context, (ID3D11Resource *)texture, 0, &box, pixels, 16 * sizeof(*pixels), 0);
     ID3D11DeviceContext_Release(context);
+    if (desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM)
+    {
+        RECT dirty = {offset.x, offset.y, offset.x + 1, offset.y + 1};
+        IDXGISurface1 *surface1;
+        HDC dc = NULL;
+
+        hr = IDXGISurface_QueryInterface(update, &IID_IDXGISurface1, (void **)&surface1);
+        ok(hr == S_OK, "Querying IDXGISurface1 returned %#lx.\n", hr);
+        if (SUCCEEDED(hr))
+        {
+            hr = IDXGISurface1_GetDC(surface1, FALSE, &dc);
+            ok(hr == S_OK && dc, "GetDC returned %#lx, %p.\n", hr, dc);
+            if (SUCCEEDED(hr))
+            {
+                hr = IDXGISurface1_ReleaseDC(surface1, &dirty);
+                ok(hr == S_OK, "ReleaseDC returned %#lx.\n", hr);
+            }
+            IDXGISurface1_Release(surface1);
+        }
+    }
     ID3D11Texture2D_Release(texture);
     return update;
 
@@ -391,6 +467,73 @@ failed:
     IDXGISurface_Release(update);
     IDCompositionSurface_EndDraw(surface);
     return NULL;
+}
+
+static void test_target_release(IDCompositionDevice *device, ID3D11Device *d3d_device,
+        IDXGIDevice *dxgi_device)
+{
+    IDCompositionVisual *visuals[2] = {0};
+    IDCompositionTarget *targets[2] = {0};
+    IDCompositionSurface *surface = NULL;
+    IDXGISurface *update;
+    HWND windows[2] = {0};
+    unsigned int i;
+    HRESULT hr;
+
+    hr = IDCompositionDevice_CreateSurface(device, 16, 16, DXGI_FORMAT_B8G8R8A8_UNORM,
+            DXGI_ALPHA_MODE_PREMULTIPLIED, &surface);
+    ok(hr == S_OK, "CreateSurface returned %#lx.\n", hr);
+    if (FAILED(hr)) return;
+    if (!(update = begin_surface_draw(surface, d3d_device, dxgi_device, NULL))) goto done;
+    IDXGISurface_Release(update);
+    hr = IDCompositionSurface_EndDraw(surface);
+    ok(hr == S_OK, "EndDraw returned %#lx.\n", hr);
+    if (FAILED(hr)) goto done;
+
+    for (i = 0; i < ARRAY_SIZE(targets); ++i)
+    {
+        windows[i] = CreateWindowA("static", "", WS_POPUP | WS_VISIBLE, 32 * i, 0, 16, 16,
+                NULL, NULL, NULL, NULL);
+        ok(!!windows[i], "Failed to create window, error %lu.\n", GetLastError());
+        if (!windows[i] || !(visuals[i] = create_visual(device))) goto done;
+        hr = IDCompositionVisual_SetContent(visuals[i], (IUnknown *)surface);
+        ok(hr == S_OK, "SetContent returned %#lx.\n", hr);
+        hr = IDCompositionDevice_CreateTargetForHwnd(device, windows[i], FALSE, &targets[i]);
+        ok(hr == S_OK, "CreateTargetForHwnd returned %#lx.\n", hr);
+        if (FAILED(hr)) goto done;
+        hr = IDCompositionTarget_SetRoot(targets[i], visuals[i]);
+        ok(hr == S_OK, "SetRoot returned %#lx.\n", hr);
+    }
+    commit(device);
+
+    /* Removing one target must leave the other usable. Release the last
+     * target before waiting for its outstanding commit. */
+    IDCompositionTarget_Release(targets[0]);
+    targets[0] = NULL;
+    hr = IDCompositionVisual_SetOffsetX(visuals[1], 1.0f);
+    ok(hr == S_OK, "SetOffsetX returned %#lx.\n", hr);
+    hr = IDCompositionDevice_Commit(device);
+    ok(hr == S_OK, "Commit returned %#lx.\n", hr);
+    IDCompositionTarget_Release(targets[1]);
+    targets[1] = NULL;
+    hr = IDCompositionDevice_WaitForCommitCompletion(device);
+    ok(hr == S_OK, "WaitForCommitCompletion returned %#lx.\n", hr);
+
+    hr = IDCompositionDevice_CreateTargetForHwnd(device, windows[0], FALSE, &targets[0]);
+    ok(hr == S_OK, "Recreating the target returned %#lx.\n", hr);
+    if (FAILED(hr)) goto done;
+    hr = IDCompositionTarget_SetRoot(targets[0], visuals[0]);
+    ok(hr == S_OK, "Rebinding the root returned %#lx.\n", hr);
+    commit(device);
+
+done:
+    for (i = 0; i < ARRAY_SIZE(targets); ++i)
+    {
+        if (targets[i]) IDCompositionTarget_Release(targets[i]);
+        if (visuals[i]) IDCompositionVisual_Release(visuals[i]);
+        if (windows[i]) DestroyWindow(windows[i]);
+    }
+    IDCompositionSurface_Release(surface);
 }
 
 static void test_surfaces(IDCompositionDevice *device, IDCompositionDevice *other,
@@ -758,6 +901,237 @@ done:
     if (factory) ID2D1Factory1_Release(factory);
 }
 
+#ifdef __x86_64__
+static BOOL (WINAPI *get_pointer_info)(UINT32, POINTER_INFO *);
+static BOOL (WINAPI *get_pointer_transform)(UINT32, UINT32, INPUT_TRANSFORM *);
+static HWND sink_window;
+static unsigned int sink_edges, ordinary_edges, pointer_edges, activation_requests;
+static POINT origin;
+
+static LRESULT CALLBACK input_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    if (hwnd == sink_window && msg == WM_MOUSEACTIVATE) activation_requests++;
+    if (msg == WM_POINTERDOWN || msg == WM_POINTERUP)
+    {
+        UINT32 id = GET_POINTERID_WPARAM(wp);
+        INPUT_TRANSFORM transform;
+        POINTER_INFO info;
+        BOOL ret;
+
+        if (hwnd == sink_window) sink_edges |= msg == WM_POINTERDOWN ? 1 : 2;
+        else pointer_edges |= msg == WM_POINTERDOWN ? 1 : 2;
+        ret = get_pointer_info(id, &info);
+        ok(ret, "GetPointerInfo failed, error %lu.\n", GetLastError());
+        if (ret)
+        {
+            ok(info.hwndTarget == hwnd, "Got target %p, expected %p.\n", info.hwndTarget, hwnd);
+            ok(!!(info.pointerFlags & POINTER_FLAG_HASTRANSFORM) == (hwnd == sink_window),
+                    "Got flags %#x for window %p.\n", info.pointerFlags, hwnd);
+        }
+        ret = get_pointer_transform(id, 1, &transform);
+        if (hwnd != sink_window)
+        {
+            ok(!ret, "Ordinary input reused a composition transform.\n");
+            return 0;
+        }
+        ok(ret, "GetPointerInputTransform failed, error %lu.\n", GetLastError());
+        if (ret)
+        {
+            INPUT_TRANSFORM expected = {0};
+
+            expected._11 = 2.0f;
+            expected._22 = 1.5f;
+            expected._33 = expected._44 = 1.0f;
+            expected._41 = origin.x + 3.5f;
+            expected._42 = origin.y + 5.25f;
+            ok(!memcmp(&transform, &expected, sizeof(expected)),
+                    "Got scale %g,%g and translation %g,%g for origin %ld,%ld.\n",
+                    transform._11, transform._22, transform._41, transform._42, origin.x, origin.y);
+        }
+        return 0;
+    }
+    if (hwnd != sink_window && (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP))
+    {
+        ordinary_edges |= msg == WM_LBUTTONDOWN ? 1 : 2;
+        return 0;
+    }
+    return DefWindowProcA(hwnd, msg, wp, lp);
+}
+
+static void click_target(HWND hwnd, HWND hit, BOOL redirected)
+{
+    INPUT events[2] = {{0}};
+    POINT point = {40, 32};
+    DWORD start;
+    MSG msg;
+
+    ClientToScreen(hwnd, &point);
+    if (WindowFromPoint(point) != hit)
+    {
+        skip("Test window is obscured.\n");
+        return;
+    }
+    SetCursorPos(point.x, point.y);
+    while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) DispatchMessageA(&msg);
+    sink_edges = ordinary_edges = pointer_edges = 0;
+    events[0].type = events[1].type = INPUT_MOUSE;
+    events[0].mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
+    events[1].mi.dwFlags = MOUSEEVENTF_LEFTUP;
+    ok(SendInput(2, events, sizeof(INPUT)) == 2, "SendInput failed, error %lu.\n", GetLastError());
+    start = GetTickCount();
+    do
+    {
+        while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) DispatchMessageA(&msg);
+        if ((sink_edges | ordinary_edges) == 3) break;
+        MsgWaitForMultipleObjects(0, NULL, FALSE, 50, QS_ALLINPUT);
+    } while (GetTickCount() - start < 2000);
+    ok(sink_edges == (redirected ? 3 : 0) && ordinary_edges == (redirected ? 0 : 3)
+            && pointer_edges == ordinary_edges, "Redirected %d, sink %#x, mouse %#x, pointer %#x.\n",
+            redirected, sink_edges, ordinary_edges, pointer_edges);
+}
+
+/* Exercise the private x64 composition sink ABI with a message-only recipient.
+ * Only enable ordinary mouse promotion after checking the sink. */
+static void test_input_transform(IDCompositionDevice *device)
+{
+    static const GUID restricted_iid =
+            {0x2c4eef28, 0x1bc0, 0x4736, {0xb7, 0xdd, 0xb6, 0x26, 0x92, 0xf9, 0xbd, 0x67}};
+    struct restricted_visual_vtbl
+    {
+        void *unused[35];
+        HRESULT (WINAPI *set_input_sink)(IUnknown *, HANDLE);
+    };
+    struct
+    {
+        UINT64 size;
+        struct { UINT type, reserved; UINT64 hwnd; BYTE padding[40]; } records[4];
+    } descriptor = {0};
+    NTSTATUS (WINAPI *create_sink)(const void *, HANDLE *);
+    NTSTATUS (WINAPI *close_sink)(HANDLE);
+    BOOL (WINAPI *enable_mouse_in_pointer)(BOOL);
+    D2D_MATRIX_3X2_F matrix = {.m11 = 2, .m22 = 1.5f, .dx = 3.5f, .dy = 5.25f};
+    HMODULE win32u = GetModuleHandleA("win32u.dll"), user32 = GetModuleHandleA("user32.dll");
+    WNDCLASSA cls = {.lpfnWndProc = input_proc, .lpszClassName = "dcomp_input"};
+    IDCompositionSurface *surface = NULL;
+    IDCompositionTarget *target = NULL;
+    IDCompositionVisual *visual = NULL;
+    IUnknown *restricted = NULL;
+    HWND parent, child, cover;
+    HANDLE sink = NULL;
+    NTSTATUS status;
+    unsigned int i;
+    POINT saved;
+    HRESULT hr;
+
+    if (!win32u || !GetProcAddress(win32u, "NtWineDCompAttach")) return;
+    create_sink = (void *)GetProcAddress(win32u, "NtCreateCompositionInputSink");
+    close_sink = (void *)GetProcAddress(win32u, "NtCloseCompositionInputSink");
+    enable_mouse_in_pointer = (void *)GetProcAddress(user32, "EnableMouseInPointer");
+    get_pointer_info = (void *)GetProcAddress(user32, "GetPointerInfo");
+    get_pointer_transform = (void *)GetProcAddress(user32, "GetPointerInputTransform");
+    ok(create_sink && close_sink && get_pointer_info && get_pointer_transform, "Missing pointer APIs.\n");
+    if (!create_sink || !close_sink || !get_pointer_info || !get_pointer_transform) return;
+
+    cls.hInstance = GetModuleHandleA(NULL);
+    if (!RegisterClassA(&cls))
+    {
+        ok(0, "RegisterClass failed, error %lu.\n", GetLastError());
+        return;
+    }
+    GetCursorPos(&saved);
+    parent = CreateWindowA(cls.lpszClassName, "", WS_POPUP | WS_VISIBLE, 40, 40, 200, 160,
+            NULL, NULL, cls.hInstance, NULL);
+    child = CreateWindowA(cls.lpszClassName, "", WS_CHILD | WS_VISIBLE, 12, 17, 150, 120,
+            parent, NULL, cls.hInstance, NULL);
+    sink_window = CreateWindowExA(WS_EX_NOACTIVATE, cls.lpszClassName, "", WS_POPUP, 0, 0, 0, 0,
+            HWND_MESSAGE, NULL, cls.hInstance, NULL);
+    ok(parent && child && sink_window, "Failed to create windows, error %lu.\n", GetLastError());
+    if (!parent || !child || !sink_window) goto done;
+    descriptor.size = sizeof(descriptor);
+    for (i = 0; i < ARRAY_SIZE(descriptor.records); ++i)
+    {
+        descriptor.records[i].type = 2;
+        descriptor.records[i].hwnd = (UINT_PTR)sink_window;
+    }
+    status = create_sink(&descriptor, &sink);
+    ok(!status, "Got status %#lx.\n", status);
+    if (status) goto done;
+    if (!(visual = create_visual(device))) goto done;
+    hr = IDCompositionVisual_QueryInterface(visual, &restricted_iid, (void **)&restricted);
+    ok(hr == S_OK, "QueryInterface returned %#lx.\n", hr);
+    if (FAILED(hr)) goto done;
+    hr = ((const struct restricted_visual_vtbl *)restricted->lpVtbl)->set_input_sink(restricted, sink);
+    ok(hr == S_OK, "SetInputSink returned %#lx.\n", hr);
+    hr = IDCompositionVisual_SetTransform(visual, &matrix);
+    ok(hr == S_OK, "SetTransform returned %#lx.\n", hr);
+    hr = IDCompositionDevice_CreateSurface(device, 32, 32, DXGI_FORMAT_B8G8R8A8_UNORM,
+            DXGI_ALPHA_MODE_PREMULTIPLIED, &surface);
+    ok(hr == S_OK, "CreateSurface returned %#lx.\n", hr);
+    if (FAILED(hr)) goto done;
+    hr = IDCompositionVisual_SetContent(visual, (IUnknown *)surface);
+    ok(hr == S_OK, "SetContent returned %#lx.\n", hr);
+    hr = IDCompositionDevice_CreateTargetForHwnd(device, child, FALSE, &target);
+    ok(hr == S_OK, "CreateTargetForHwnd returned %#lx.\n", hr);
+    if (FAILED(hr)) goto done;
+    hr = IDCompositionTarget_SetRoot(target, visual);
+    ok(hr == S_OK, "SetRoot returned %#lx.\n", hr);
+    commit(device);
+    SetForegroundWindow(parent);
+    SetFocus(parent);
+    ClientToScreen(child, &origin);
+    click_target(child, child, TRUE);
+    ok(!activation_requests, "Got %u activation requests for the sink.\n", activation_requests);
+    ok(GetForegroundWindow() == parent, "Foreground window changed to %p.\n", GetForegroundWindow());
+    ok(GetFocus() == parent, "Focus changed to %p.\n", GetFocus());
+    if (!enable_mouse_in_pointer || !enable_mouse_in_pointer(TRUE))
+    {
+        ok(0, "Failed to enable mouse-in-pointer.\n");
+        goto done;
+    }
+    SetCapture(parent);
+    click_target(child, child, FALSE);
+    ReleaseCapture();
+    cover = CreateWindowA(cls.lpszClassName, "", WS_CHILD | WS_VISIBLE, 0, 0, 180, 140,
+            parent, NULL, cls.hInstance, NULL);
+    ok(cover && BringWindowToTop(cover), "Failed to cover target, error %lu.\n", GetLastError());
+    if (cover) click_target(child, cover, FALSE);
+done:
+    if (target) IDCompositionTarget_Release(target);
+    if (surface) IDCompositionSurface_Release(surface);
+    if (restricted) IUnknown_Release(restricted);
+    if (visual) IDCompositionVisual_Release(visual);
+    if (sink && sink != INVALID_HANDLE_VALUE) close_sink(sink);
+    if (sink_window) DestroyWindow(sink_window);
+    if (parent) DestroyWindow(parent);
+    SetCursorPos(saved.x, saved.y);
+    UnregisterClassA(cls.lpszClassName, cls.hInstance);
+}
+#endif
+
+static void test_surface_handle(HMODULE module)
+{
+    HRESULT (WINAPI *create_surface_handle)(DWORD, SECURITY_ATTRIBUTES *, HANDLE *);
+    HANDLE handle = INVALID_HANDLE_VALUE;
+    HRESULT hr;
+
+    if (!(create_surface_handle = (void *)GetProcAddress(module, "DCompositionCreateSurfaceHandle")))
+    {
+        win_skip("DCompositionCreateSurfaceHandle is unavailable.\n");
+        return;
+    }
+
+    hr = create_surface_handle(COMPOSITIONOBJECT_ALL_ACCESS, NULL, &handle);
+    todo_wine ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    if (SUCCEEDED(hr))
+    {
+        ok(handle && handle != INVALID_HANDLE_VALUE, "Got handle %p.\n", handle);
+        if (handle && handle != INVALID_HANDLE_VALUE)
+            ok(CloseHandle(handle), "Failed to close handle, error %lu.\n", GetLastError());
+    }
+    else if (hr == E_NOTIMPL)
+        ok(!handle, "Got handle %p on failure.\n", handle);
+}
+
 START_TEST(dcomp)
 {
     ID3D11Device *d3d_device = NULL;
@@ -780,6 +1154,7 @@ START_TEST(dcomp)
         return;
     }
     init = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    test_surface_handle(module);
     hr = D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
             NULL, 0, D3D11_SDK_VERSION, &d3d_device, NULL, NULL);
     if (FAILED(hr))
@@ -802,10 +1177,13 @@ START_TEST(dcomp)
     if (!other) goto done;
     test_visuals(device, other);
     test_objects(device, other);
+    test_effect_group(device, other);
     test_surfaces(device, other, d3d_device, dxgi_device);
+    test_target_release(device, d3d_device, dxgi_device);
     test_device2(dxgi_device);
 #ifdef __x86_64__
     test_device_internal2(dxgi_device);
+    test_input_transform(device);
 #endif
 
 done:
