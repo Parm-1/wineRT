@@ -920,11 +920,10 @@ static void test_error_reporting(void)
        if (hr == S_OK && r_info) test_IRestrictedErrorInfo(r_info, test_codes[i], NULL, NULL);
        exception_caught = FALSE;
        ret = RoOriginateLanguageException(test_codes[i], NULL, NULL);
-       todo_wine ok(ret, "RoOriginateLanguageException returned %d.\n", ret);
-       todo_wine_if(debugger)
+       ok(ret, "RoOriginateLanguageException returned %d.\n", ret);
        ok(exception_caught == debugger, "Got unexpected exception_caught %d.\n", exception_caught);
        hr = GetRestrictedErrorInfo(&r_info);
-       todo_wine ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+       ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
        if (hr == S_OK) test_IRestrictedErrorInfo(r_info, test_codes[i], NULL, NULL);
 
        /* A NULL string with a non-zero length is accepted. */
@@ -962,11 +961,10 @@ static void test_error_reporting(void)
        if (hr == S_OK && r_info) test_IRestrictedErrorInfo(r_info, test_codes[i], message, NULL);
        exception_caught = FALSE;
        ret = RoOriginateLanguageException(test_codes[i], msg, NULL);
-       todo_wine ok(ret, "RoOriginateLanguageException returned %d.\n", ret);
-       todo_wine_if(debugger)
+       ok(ret, "RoOriginateLanguageException returned %d.\n", ret);
        ok(exception_caught == debugger, "Got unexpected exception_caught %d.\n", exception_caught);
        hr = GetRestrictedErrorInfo(&r_info);
-       todo_wine ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+       ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
        if(hr == S_OK) test_IRestrictedErrorInfo(r_info, test_codes[i], message, NULL);
 
        set_error_reporting_flags(RO_ERROR_REPORTING_USESETERRORINFO | RO_ERROR_REPORTING_FORCEEXCEPTIONS);
@@ -999,10 +997,10 @@ static void test_error_reporting(void)
        if (hr == S_OK && r_info) test_IRestrictedErrorInfo(r_info, test_codes[i], message_trunc, NULL);
        exception_caught = FALSE;
        ret = RoOriginateLanguageException(test_codes[i], msg, NULL);
-       todo_wine ok(ret, "RoOriginateLanguageException returned %d.\n", ret);
-       todo_wine ok(exception_caught, "Got unexpected exception_caught %d.\n", exception_caught);
+       ok(ret, "RoOriginateLanguageException returned %d.\n", ret);
+       ok(exception_caught, "Got unexpected exception_caught %d.\n", exception_caught);
        hr = GetRestrictedErrorInfo(&r_info);
-       todo_wine ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+       ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
        if(hr == S_OK) test_IRestrictedErrorInfo(r_info, test_codes[i], message_trunc, NULL);
 
        exception_caught = FALSE;
@@ -1046,10 +1044,10 @@ static void test_error_reporting(void)
        }
        exception_caught = FALSE;
        ret = RoOriginateLanguageException(test_codes[i], msg, NULL);
-       todo_wine ok(ret, "RoOriginateLanguageException returned %d.\n", ret);
-       todo_wine ok(exception_caught, "Got unexpected exception_caught %d.\n", exception_caught);
+       ok(ret, "RoOriginateLanguageException returned %d.\n", ret);
+       ok(exception_caught, "Got unexpected exception_caught %d.\n", exception_caught);
        hr = GetRestrictedErrorInfo(&r_info);
-       todo_wine ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+       ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
        if(hr == S_OK) test_IRestrictedErrorInfo(r_info, test_codes[i], message_nul, NULL);
        WindowsDeleteString(msg);
 
@@ -1076,7 +1074,7 @@ static void test_error_reporting(void)
     ok(!r_info, "Got unexpected r_info %p\n", r_info);
     exception_caught = FALSE;
     ret = RoOriginateLanguageException(E_FAIL, NULL, NULL);
-    todo_wine ok(ret, "RoOriginateLanguageException returned %d.\n", ret);
+    ok(ret, "RoOriginateLanguageException returned %d.\n", ret);
     ok(!exception_caught, "Got unexpected exception_caught %d.\n", exception_caught);
     hr = GetRestrictedErrorInfo(&r_info);
     ok(hr == S_FALSE, "Got unexpected hr %#lx.\n", hr);
@@ -1090,12 +1088,119 @@ static void test_error_reporting(void)
     hr = GetRestrictedErrorInfo(&r_info);
     ok(hr == S_FALSE, "Got unexpected hr %#lx.\n", hr);
     ret = RoOriginateLanguageException(E_FAIL, NULL, NULL);
-    todo_wine ok(ret, "RoOriginateLanguageException returned %d.\n", ret);
+    ok(ret, "RoOriginateLanguageException returned %d.\n", ret);
     hr = GetRestrictedErrorInfo(&r_info);
     ok(hr == S_FALSE, "Got unexpected hr %#lx.\n", hr);
 
     /* Restore the default flags. */
     set_error_reporting_flags(RO_ERROR_REPORTING_USESETERRORINFO);
+}
+
+static LONG exception_refs = 1;
+
+static HRESULT WINAPI exception_QueryInterface(IUnknown *iface, REFIID iid, void **out)
+{
+    *out = NULL;
+    if (!IsEqualGUID(iid, &IID_IUnknown) && !IsEqualGUID(iid, &IID_IAgileObject))
+        return E_NOINTERFACE;
+    *out = iface;
+    IUnknown_AddRef(iface);
+    return S_OK;
+}
+
+static ULONG WINAPI exception_AddRef(IUnknown *iface)
+{
+    return InterlockedIncrement(&exception_refs);
+}
+
+static ULONG WINAPI exception_Release(IUnknown *iface)
+{
+    return InterlockedDecrement(&exception_refs);
+}
+
+static const IUnknownVtbl exception_vtbl =
+{
+    exception_QueryInterface,
+    exception_AddRef,
+    exception_Release,
+};
+
+static void check_language_exception(IUnknown *expected)
+{
+    IUnknown *exception = (IUnknown *)0xdeadbeef, *identity = NULL, *other = NULL;
+    ILanguageExceptionErrorInfo *language;
+    IRestrictedErrorInfo *info;
+    HRESULT hr;
+
+    hr = GetRestrictedErrorInfo(&info);
+    ok(hr == S_OK, "GetRestrictedErrorInfo returned %#lx.\n", hr);
+    if (hr != S_OK) return;
+
+    hr = IRestrictedErrorInfo_QueryInterface(info, &IID_ILanguageExceptionErrorInfo, (void **)&language);
+    ok(hr == S_OK, "QueryInterface(ILanguageExceptionErrorInfo) returned %#lx.\n", hr);
+    if (SUCCEEDED(hr))
+    {
+        hr = IRestrictedErrorInfo_QueryInterface(info, &IID_IUnknown, (void **)&identity);
+        ok(hr == S_OK, "QueryInterface(IUnknown) returned %#lx.\n", hr);
+        hr = ILanguageExceptionErrorInfo_QueryInterface(language, &IID_IUnknown, (void **)&other);
+        ok(hr == S_OK, "QueryInterface(IUnknown) returned %#lx.\n", hr);
+        ok(identity == other, "Got identity %p, expected %p.\n", other, identity);
+        if (identity) IUnknown_Release(identity);
+        if (other) IUnknown_Release(other);
+        IRestrictedErrorInfo_Release(info);
+
+        hr = ILanguageExceptionErrorInfo_GetLanguageException(language, &exception);
+        ok(hr == S_OK, "GetLanguageException returned %#lx.\n", hr);
+        ok(exception == expected, "Got exception %p, expected %p.\n", exception, expected);
+        ILanguageExceptionErrorInfo_Release(language);
+        if (expected) EXPECT_REF(expected, 2);
+        if (SUCCEEDED(hr) && exception && exception != (IUnknown *)0xdeadbeef) IUnknown_Release(exception);
+    }
+    else IRestrictedErrorInfo_Release(info);
+
+    hr = GetRestrictedErrorInfo(&info);
+    ok(hr == S_FALSE && !info, "Got second error %#lx, info %p.\n", hr, info);
+    if (hr == S_OK && info) IRestrictedErrorInfo_Release(info);
+}
+
+static void test_language_exception(void)
+{
+    static IUnknown object = {&exception_vtbl};
+    IRestrictedErrorInfo *info;
+    HRESULT hr;
+    BOOL ret;
+
+    set_error_reporting_flags(RO_ERROR_REPORTING_USESETERRORINFO | RO_ERROR_REPORTING_SUPPRESSEXCEPTIONS);
+    ret = RoOriginateError(E_FAIL, NULL);
+    ok(ret, "RoOriginateError failed.\n");
+    check_language_exception(NULL);
+
+    ret = RoOriginateLanguageException(S_OK, NULL, &object);
+    ok(!ret, "Unexpected success.\n");
+    EXPECT_REF(&object, 1);
+    ret = RoOriginateLanguageException(E_NOINTERFACE, NULL, &object);
+    ok(ret, "RoOriginateLanguageException failed.\n");
+    EXPECT_REF(&object, 2);
+    check_language_exception(&object);
+    EXPECT_REF(&object, 1);
+
+    /* Replacing an unread error releases the stored exception. */
+    ret = RoOriginateLanguageException(E_FAIL, NULL, &object);
+    ok(ret, "RoOriginateLanguageException failed.\n");
+    EXPECT_REF(&object, 2);
+    ret = RoOriginateLanguageException(E_FAIL, NULL, NULL);
+    ok(ret, "RoOriginateLanguageException failed.\n");
+    EXPECT_REF(&object, 1);
+    check_language_exception(NULL);
+
+    set_error_reporting_flags(RO_ERROR_REPORTING_USESETERRORINFO | RO_ERROR_REPORTING_SUPPRESSEXCEPTIONS |
+                              RO_ERROR_REPORTING_SUPPRESSSETERRORINFO);
+    ret = RoOriginateLanguageException(E_FAIL, NULL, &object);
+    ok(ret, "RoOriginateLanguageException failed.\n");
+    EXPECT_REF(&object, 1);
+    hr = GetRestrictedErrorInfo(&info);
+    ok(hr == S_FALSE && !info, "Got error %#lx, info %p.\n", hr, info);
+    if (hr == S_OK && info) IRestrictedErrorInfo_Release(info);
 }
 
 START_TEST(roerror)
@@ -1121,6 +1226,7 @@ START_TEST(roerror)
     test_RoCaptureErrorContext();
     test_RoTransformError();
     test_error_reporting();
+    test_language_exception();
 
     hr = SetErrorInfo(0, NULL);
     ok(hr == S_OK, "SetErrorInfo returned %#lx.\n", hr);

@@ -3621,6 +3621,7 @@ static void com_cleanup_tlsdata(void)
 {
     struct tlsdata *tlsdata = NtCurrentTeb()->ReservedForOle;
     struct init_spy *cursor, *cursor2;
+    IErrorInfo *error_info;
 
     if (!tlsdata)
         return;
@@ -3631,8 +3632,9 @@ static void com_cleanup_tlsdata(void)
     if (tlsdata->implicit_mta_cookie)
         apartment_decrement_mta_usage(tlsdata->implicit_mta_cookie);
 
-    if (tlsdata->errorinfo)
-        IErrorInfo_Release(tlsdata->errorinfo);
+    error_info = tlsdata->errorinfo;
+    tlsdata->errorinfo = NULL;
+    if (error_info) IErrorInfo_Release(error_info);
     if (tlsdata->state)
         IUnknown_Release(tlsdata->state);
 

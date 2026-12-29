@@ -591,6 +591,8 @@ struct restricted_error_info
 {
     IRestrictedErrorInfo IRestrictedErrorInfo_iface;
     IErrorInfo IErrorInfo_iface;
+    ILanguageExceptionErrorInfo ILanguageExceptionErrorInfo_iface;
+    IUnknown *language_exception;
     BSTR description;
     BSTR restricted_description;
     HRESULT code;
@@ -614,6 +616,12 @@ static HRESULT WINAPI restricted_error_info_QueryInterface(IRestrictedErrorInfo 
     if (IsEqualGUID(iid, &IID_IUnknown) || IsEqualGUID(iid, &IID_IRestrictedErrorInfo))
     {
         IRestrictedErrorInfo_AddRef((*out = &impl->IRestrictedErrorInfo_iface));
+        return S_OK;
+    }
+    if (IsEqualGUID(iid, &IID_ILanguageExceptionErrorInfo))
+    {
+        *out = &impl->ILanguageExceptionErrorInfo_iface;
+        IRestrictedErrorInfo_AddRef(iface);
         return S_OK;
     }
     if (IsEqualGUID(iid, &IID_IErrorInfo))
@@ -644,6 +652,7 @@ static ULONG WINAPI restricted_error_info_Release(IRestrictedErrorInfo *iface)
     if (!ref)
     {
         SysFreeString(impl->description);
+        if (impl->language_exception) IUnknown_Release(impl->language_exception);
         SysFreeString(impl->restricted_description);
         free(impl);
     }
@@ -829,8 +838,51 @@ static const IErrorInfoVtbl error_info_vtbl =
     error_info_GetHelpContext
 };
 
+static inline struct restricted_error_info *impl_from_ILanguageExceptionErrorInfo(ILanguageExceptionErrorInfo *iface)
+{
+    return CONTAINING_RECORD(iface, struct restricted_error_info, ILanguageExceptionErrorInfo_iface);
+}
+
+static HRESULT WINAPI language_error_QueryInterface(ILanguageExceptionErrorInfo *iface, REFIID iid, void **out)
+{
+    struct restricted_error_info *impl = impl_from_ILanguageExceptionErrorInfo(iface);
+
+    return IRestrictedErrorInfo_QueryInterface(&impl->IRestrictedErrorInfo_iface, iid, out);
+}
+
+static ULONG WINAPI language_error_AddRef(ILanguageExceptionErrorInfo *iface)
+{
+    struct restricted_error_info *impl = impl_from_ILanguageExceptionErrorInfo(iface);
+
+    return IRestrictedErrorInfo_AddRef(&impl->IRestrictedErrorInfo_iface);
+}
+
+static ULONG WINAPI language_error_Release(ILanguageExceptionErrorInfo *iface)
+{
+    struct restricted_error_info *impl = impl_from_ILanguageExceptionErrorInfo(iface);
+
+    return IRestrictedErrorInfo_Release(&impl->IRestrictedErrorInfo_iface);
+}
+
+static HRESULT WINAPI language_error_GetLanguageException(ILanguageExceptionErrorInfo *iface, IUnknown **exception)
+{
+    struct restricted_error_info *impl = impl_from_ILanguageExceptionErrorInfo(iface);
+
+    if (!exception) return E_POINTER;
+    if ((*exception = impl->language_exception)) IUnknown_AddRef(*exception);
+    return S_OK;
+}
+
+static const ILanguageExceptionErrorInfoVtbl language_error_vtbl =
+{
+    language_error_QueryInterface,
+    language_error_AddRef,
+    language_error_Release,
+    language_error_GetLanguageException,
+};
+
 static HRESULT restricted_error_info_create(HRESULT code, ULONG len_msg, const WCHAR *message, ULONG len_desc,
-                                           const WCHAR *desc, IErrorInfo **info)
+                                           const WCHAR *desc, IUnknown *exception, IErrorInfo **info)
 {
     struct restricted_error_info *impl;
 
@@ -839,6 +891,7 @@ static HRESULT restricted_error_info_create(HRESULT code, ULONG len_msg, const W
 
     impl->IRestrictedErrorInfo_iface.lpVtbl = &restricted_error_info_vtbl;
     impl->IErrorInfo_iface.lpVtbl = &error_info_vtbl;
+    impl->ILanguageExceptionErrorInfo_iface.lpVtbl = &language_error_vtbl;
     impl->code = code;
     impl->ref = 1;
     InitializeSRWLock(&impl->context_lock);
@@ -859,6 +912,7 @@ static HRESULT restricted_error_info_create(HRESULT code, ULONG len_msg, const W
         free(impl);
         return E_OUTOFMEMORY;
     }
+    if ((impl->language_exception = exception)) IUnknown_AddRef(exception);
     *info = &impl->IErrorInfo_iface;
     return S_OK;
 }
@@ -1013,29 +1067,6 @@ HRESULT WINAPI RoCaptureErrorContext(HRESULT error)
     return hr;
 }
 
-/***********************************************************************
- *      RoOriginateLanguageException (combase.@)
- */
-BOOL WINAPI RoOriginateLanguageException(HRESULT error, HSTRING message, IUnknown *language_exception)
-{
-    FIXME("%#lx, %s, %p: stub\n", error, debugstr_hstring(message), language_exception);
-    return FALSE;
-}
-
-/***********************************************************************
- *      RoOriginateError (combase.@)
- */
-BOOL WINAPI RoOriginateError(HRESULT error, HSTRING message)
-{
-    const WCHAR *buf;
-    UINT32 len;
-
-    TRACE("%#lx, %s\n", error, debugstr_hstring(message));
-
-    buf = WindowsGetStringRawBuffer(message, &len);
-    return RoOriginateErrorW(error, len, buf);
-}
-
 static LONG WINAPI rooriginate_handler(EXCEPTION_POINTERS *ptrs)
 {
     EXCEPTION_RECORD *rec = ptrs->ExceptionRecord;
@@ -1050,16 +1081,13 @@ static LONG WINAPI rotransform_handler(EXCEPTION_POINTERS *ptrs)
             ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH;
 }
 
-/***********************************************************************
- *      RoOriginateErrorW (combase.@)
- */
-BOOL WINAPI RoOriginateErrorW(HRESULT error, UINT max_len, const WCHAR *message)
+static BOOL originate_error(HRESULT error, UINT max_len, const WCHAR *message, IUnknown *exception)
 {
     BOOL set_error, raise_exception, ret = TRUE;
     UINT32 flags, len_msg = 0, len_desc;
     WCHAR desc[512];
 
-    TRACE("%#lx, %u, %p\n", error, max_len, message);
+    TRACE("%#lx, %u, %p, %p\n", error, max_len, message, exception);
 
     if (SUCCEEDED(error)) return FALSE;
     RoGetErrorReportingFlags(&flags);
@@ -1086,7 +1114,7 @@ BOOL WINAPI RoOriginateErrorW(HRESULT error, UINT max_len, const WCHAR *message)
         IErrorInfo *info = NULL;
         HRESULT hr;
 
-        if (FAILED(restricted_error_info_create(error, len_msg, message, len_desc, desc, &info)))
+        if (FAILED(restricted_error_info_create(error, len_msg, message, len_desc, desc, exception, &info)))
             ret = FALSE;
         /* If restricted_error_info_create failed, this clears the current error object. */
         if (FAILED(hr = set_error_info(info)))
@@ -1122,6 +1150,34 @@ BOOL WINAPI RoOriginateErrorW(HRESULT error, UINT max_len, const WCHAR *message)
     }
 
     return ret;
+}
+
+/***********************************************************************
+ *      RoOriginateLanguageException (combase.@)
+ */
+BOOL WINAPI RoOriginateLanguageException(HRESULT error, HSTRING message, IUnknown *language_exception)
+{
+    const WCHAR *buf;
+    UINT32 len;
+
+    buf = WindowsGetStringRawBuffer(message, &len);
+    return originate_error(error, len, buf, language_exception);
+}
+
+/***********************************************************************
+ *      RoOriginateError (combase.@)
+ */
+BOOL WINAPI RoOriginateError(HRESULT error, HSTRING message)
+{
+    return RoOriginateLanguageException(error, message, NULL);
+}
+
+/***********************************************************************
+ *      RoOriginateErrorW (combase.@)
+ */
+BOOL WINAPI RoOriginateErrorW(HRESULT error, UINT max_len, const WCHAR *message)
+{
+    return originate_error(error, max_len, message, NULL);
 }
 
 /***********************************************************************
@@ -1189,7 +1245,7 @@ BOOL WINAPI RoTransformErrorW(HRESULT old_error, HRESULT new_error,
         }
 
         if (FAILED(restricted_error_info_create(new_error, len_msg, message,
-                len_desc, desc, &new_info)))
+                len_desc, desc, NULL, &new_info)))
         {
             ret = FALSE;
         }

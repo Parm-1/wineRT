@@ -33,3 +33,13 @@ interface IRestrictedErrorInfo : IUnknown
 
     HRESULT GetReference ([out] BSTR *reference);
 }
+
+[
+    object,
+    uuid(04a2dbf3-df83-116c-0946-0812abf6e07d),
+    pointer_default(unique)
+]
+interface ILanguageExceptionErrorInfo : IUnknown
+{
+    HRESULT GetLanguageException([out] IUnknown **exception);
+}

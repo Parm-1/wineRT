@@ -378,6 +378,7 @@ HRESULT WINAPI GetErrorInfo(ULONG reserved, IErrorInfo **error_info)
 HRESULT set_error_info(IErrorInfo *error_info)
 {
     struct tlsdata *tlsdata;
+    IErrorInfo *previous;
     HRESULT hr;
 
     TRACE("%p\n", error_info);
@@ -385,12 +386,11 @@ HRESULT set_error_info(IErrorInfo *error_info)
     if (FAILED(hr = com_get_tlsdata(&tlsdata)))
         return hr;
 
-    if (tlsdata->errorinfo)
-        IErrorInfo_Release(tlsdata->errorinfo);
-
+    /* Releasing a language exception can reenter error reporting. */
+    if (error_info) IErrorInfo_AddRef(error_info);
+    previous = tlsdata->errorinfo;
     tlsdata->errorinfo = error_info;
-    if (error_info)
-        IErrorInfo_AddRef(error_info);
+    if (previous) IErrorInfo_Release(previous);
 
     return S_OK;
 }
