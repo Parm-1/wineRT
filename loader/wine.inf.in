@@ -1335,6 +1335,7 @@ sortdefault.nls
 
 [WinmdFiles]
 windows.applicationmodel.winmd
+windows.foundation.diagnostics.winmd
 windows.globalization.winmd
 windows.graphics.winmd
 windows.media.winmd
