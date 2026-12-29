@@ -210,6 +210,7 @@ a runtime class across declarations, implementations and tests.
 ./tools/w4am-fetch-wine-tag
 git rev-parse HEAD
 base=$(sed -n 's/^Wine version /wine-/p' VERSION)
+base="refs/w4am/recovery/$base"
 git diff --name-status --find-renames "$base" HEAD
 git log --oneline "$base"..HEAD -- dlls/windows.web dlls/winhttp
 git grep -n 'HttpContentHeaderCollection' -- include dlls/windows.web
@@ -225,13 +226,8 @@ if a handle or process crosses the client/server boundary. A declaration
 can still lead to a stub. Record the actual return value and loaded module.
 
 The ordinary GitHub Actions job checks build and packaging tools. Run
-the same tests locally with Python 3.12 or newer.
-
-```sh
-python3 tools/w4am-fetch-wine-tag-tests
-python3 tools/w4am-managed-tests
-python3 tools/w4am-package-tests
-```
+the [tooling checks](../CONTRIBUTING.md#run-the-checks) locally with
+Python 3.12 or newer.
 
 For runtime tests, use an isolated prefix and display. Report the source
 commit, build and package checksums, backend, test name and any skips or

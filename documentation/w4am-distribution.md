@@ -1,11 +1,10 @@
-# Wine integration for Apple Music on Linux
+# wineRT runtime and packaging
 
-This project builds a Wine-derived runtime for x86-64 Arch Linux. The
-runtime and launcher are available for preview testing. A distribution
-build has yet to demonstrate verified Apple Music setup, sign-in, and
-playback. See the [installation guide](w4am-install.md) for supported
-preview use and [validation scope](w4am-verified-fixes.md) for what has
-been checked.
+The x86-64 Arch Linux preview provides a Wine runtime, a managed launcher
+and tools for local package development. Apple Music for Windows is the
+first application target. See the [preview guide](w4am-install.md) for the
+build procedure and [validation record](w4am-verified-fixes.md) for known
+limitations.
 
 ## Wine 11.22 build pin
 
@@ -25,16 +24,18 @@ previous preview's reproducibility check compared independent fresh
 checkouts on one host using the same pinned SDK. New revisions require
 their own comparison.
 
+## Runtime profiles
+
 The ordinary Wine profile reports Universal API Contract major 10. A managed
 runtime may explicitly select the bounded `WINE_WINRT_UNIVERSAL_API_CONTRACT_MAJOR`
-profile; the packaged controller admits only the qualified major 12 value and
+profile. The packaged controller admits only the qualified major 12 value and
 carries it through fresh profile creation, loose registration, migration,
 reopen and activation. The controller also exposes a bounded fixed-WebView2
-setup contract: it copies a caller-verified runtime with the loose layout,
+setup contract. It copies a caller-verified runtime with the loose layout,
 writes only explicitly named WebView2 policy values to generation-local paths,
 and verifies the required runtime files and policies before each qualified
-launch. It distributes or downloads no WebView2 payload. The Apple-facing
-package owns the runtime identity and whether to request either profile.
+launch. It distributes or downloads no WebView2 payload. A caller must
+provide the runtime and explicitly select the profile.
 Reporting a contract does not imply that every API in it is
 implemented, and ambient user settings are not release policy.
 
@@ -55,20 +56,18 @@ Processes already running retain the package graph selected at startup.
 Ordinary child processes started without a separate activation use the
 parent's credentials and have no V5 package identity.
 
-## RFC 3161 timestamp verification repair
+## Signed packages and timestamps
 
-The local Wine 11.22 source candidate
-`5cd75fa62c36e1f91bc7457c98385089b67921f2` updates the timestamp verifier to
-parse additional ESS certificate references, handle large issuer serials as
-integer blobs, and build its supporting store from public-key X.509 certificate
-choices while retaining attribute-certificate choices in the signed token. A
-focused, isolated Crypt32 component overlay matched the retained Windows
-comparison for four genuine timestamp tokens and rejected unrelated data with
-`NTE_BAD_HASH`. This verifies the public timestamp API path only; it does not
-establish APPX package trust, Store policy, package installation, or Apple Music
-compatibility. The exact source commit is identified above; the corresponding
-private evidence record is `wine-11.22-timestamp-ess-r1`. Independent review
-remains outstanding, and the candidate has not been released or pushed.
+The [AppX reader](https://github.com/Parm-1/wineRT/tree/main/dlls/appxpackaging) checks archive integrity, signature
+footprints, signed content and package identity. [Crypt32](https://github.com/Parm-1/wineRT/tree/main/dlls/crypt32)
+implements RFC 3161 timestamp handling, including certificate references
+and large issuer serial numbers. [Deployment](https://github.com/Parm-1/wineRT/tree/main/dlls/appxdeploymentclient)
+applies additional publisher, chain, timestamp and staging checks.
+
+A successful reader or timestamp test covers only that operation. Store
+licensing, deployment of a complete bundle, rollback and application launch
+each require their own verification. Keep the system trust policy in force
+when testing signed packages.
 
 ## Licensing and source
 
