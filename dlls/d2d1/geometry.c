@@ -5161,13 +5161,100 @@ static HRESULT STDMETHODCALLTYPE d2d_ellipse_geometry_StrokeContainsPoint(ID2D1E
     return E_NOTIMPL;
 }
 
+static BOOL d2d_ellipse_contains_point(double x, double y, double rx, double ry, double tolerance)
+{
+    double u, v, lower, upper, t, dx, dy;
+    unsigned int i;
+
+    x = fabs(x);
+    y = fabs(y);
+    if (x - rx >= tolerance || y - ry >= tolerance) return FALSE;
+
+    /* A collapsed ellipse is a line segment or a point. */
+    if (!rx || !ry || !x || !y)
+    {
+        x = max(x - rx, 0.0);
+        y = max(y - ry, 0.0);
+        return x * x + y * y < tolerance * tolerance;
+    }
+
+    u = x / rx;
+    v = y / ry;
+    if (u * u + v * v <= 1.0) return TRUE;
+
+    /* The closest point on the ellipse is (rx * u, ry * v), where
+     * u = rx * x / (rx^2 + t), v = ry * y / (ry^2 + t) and u^2 + v^2 = 1.
+     * The distance vector is t * (u / rx, v / ry), so only t between
+     * tolerance times the two radii can change the hit test result.
+     * Bisect on a logarithmic scale for very different radii. */
+    lower = tolerance * min(rx, ry);
+    upper = tolerance * max(rx, ry);
+    for (i = 0; i < 64; ++i)
+    {
+        t = sqrt(lower * upper);
+        u = rx * x / (rx * rx + t);
+        v = ry * y / (ry * ry + t);
+        dx = t * x / (rx * rx + t);
+        dy = t * y / (ry * ry + t);
+        if (u * u + v * v > 1.0)
+        {
+            if (dx * dx + dy * dy >= tolerance * tolerance) return FALSE;
+            lower = t;
+        }
+        else
+        {
+            if (dx * dx + dy * dy < tolerance * tolerance) return TRUE;
+            upper = t;
+        }
+    }
+
+    return FALSE;
+}
+
 static HRESULT STDMETHODCALLTYPE d2d_ellipse_geometry_FillContainsPoint(ID2D1EllipseGeometry *iface,
         D2D1_POINT_2F point, const D2D1_MATRIX_3X2_F *transform, float tolerance, BOOL *contains)
 {
-    FIXME("iface %p, point %s, transform %p, tolerance %.8e, contains %p stub!\n",
+    const D2D1_ELLIPSE *ellipse = &impl_from_ID2D1EllipseGeometry(iface)->u.ellipse.ellipse;
+    double rx = fabs(ellipse->radiusX), ry = fabs(ellipse->radiusY);
+    D2D1_POINT_2F center = ellipse->point;
+    double x, y;
+
+    TRACE("iface %p, point %s, transform %p, tolerance %.8e, contains %p.\n",
             iface, debug_d2d_point_2f(&point), transform, tolerance, contains);
 
-    return E_NOTIMPL;
+    if (tolerance <= 0.0f) tolerance = D2D1_DEFAULT_FLATTENING_TOLERANCE;
+    if (transform) d2d_point_transform(&center, transform, center.x, center.y);
+    x = (double)point.x - center.x;
+    y = (double)point.y - center.y;
+
+    /* Tolerance is measured after the transform. Rotate the query into the
+     * principal axes of the transformed ellipse, preserving distances. */
+    if (transform)
+    {
+        double a = rx * transform->_11, b = rx * transform->_12;
+        double c = ry * transform->_21, d = ry * transform->_22;
+        double xx = a * a + c * c, yy = b * b + d * d, xy = a * b + c * d;
+
+        if (xy)
+        {
+            double angle = 0.5 * atan2(2.0 * xy, xx - yy);
+            double cs = cos(angle), sn = sin(angle);
+            double tmp = x * cs + y * sn;
+
+            y = y * cs - x * sn;
+            x = tmp;
+            rx = sqrt(xx * cs * cs + 2.0 * xy * cs * sn + yy * sn * sn);
+            ry = fabs(a * d - b * c) / rx;
+        }
+        else
+        {
+            rx = sqrt(xx);
+            ry = sqrt(yy);
+        }
+    }
+
+    *contains = d2d_ellipse_contains_point(x, y, rx, ry, tolerance);
+    return S_OK;
 }
 
 static HRESULT STDMETHODCALLTYPE d2d_ellipse_geometry_CompareWithGeometry(ID2D1EllipseGeometry *iface,

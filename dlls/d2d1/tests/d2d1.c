@@ -18465,6 +18465,74 @@ static void test_band_outline(void)
     ID2D1Factory_Release(factory);
 }
 
+static void test_ellipse_fill_contains_point(void)
+{
+    static const D2D1_MATRIX_3X2_F rotate = {{{0.0f, 2.0f, -3.0f, 0.0f, 11.0f, 13.0f}}};
+    static const D2D1_MATRIX_3X2_F shear = {{{1.0f, 0.0f, 1.0f, 1.0f, 0.0f, 0.0f}}};
+    static const D2D1_MATRIX_3X2_F scale = {{{10.0f, 0.0f, 0.0f, 10.0f, 0.0f, 0.0f}}};
+    static const D2D1_MATRIX_3X2_F flatten = {{{1.0f, 0.0f, 0.0f, 0.0f, 3.0f, 9.0f}}};
+    static const struct
+    {
+        float rx, ry;
+        D2D1_POINT_2F point;
+        const D2D1_MATRIX_3X2_F *transform;
+        float tolerance;
+        BOOL contains;
+    }
+    tests[] =
+    {
+        {10, 5, {2, 3}, NULL, 0, TRUE},
+        {10, 5, {12, 8}, NULL, 0, FALSE},
+        {10, 5, {8, 7}, NULL, 0, TRUE},
+        {10, 5, {8.2f, 7}, NULL, 0, TRUE},
+        {10, 5, {10, 7}, NULL, 0, FALSE},
+        {10, 5, {12.2f, 3}, NULL, 0, TRUE},
+        {10, 5, {12.25f, 3}, NULL, 0, FALSE},
+        {10, 5, {12.5f, 3}, NULL, 1, TRUE},
+        {10, 5, {13, 3}, NULL, 1, FALSE},
+        {10, 5, {12.5f, 3}, NULL, -1, FALSE},
+        {10, 5, {2, 35}, &rotate, 0, TRUE},
+        {10, 5, {2, 37.3f}, &rotate, 0, FALSE},
+        {10, 5, {15, 3}, &shear, 0, TRUE},
+        {10, 5, {120.2f, 30}, &scale, 0, TRUE},
+        {10, 5, {120.5f, 30}, &scale, 0, FALSE},
+        {10, 5, {5, 9}, &flatten, 0, TRUE},
+        {10, 5, {5, 10}, &flatten, 0, FALSE},
+        {0, 5, {2, 8}, NULL, 0, TRUE},
+        {0, 5, {12, 3}, NULL, 0, FALSE},
+        {0, 0, {2, 3}, NULL, 0, TRUE},
+        {-10, 5, {9, 6}, NULL, 0, TRUE},
+    };
+    ID2D1EllipseGeometry *geometry;
+    ID2D1Factory *factory;
+    unsigned int i;
+    HRESULT hr;
+
+    hr = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, &IID_ID2D1Factory, NULL, (void **)&factory);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    if (FAILED(hr)) return;
+
+    for (i = 0; i < ARRAY_SIZE(tests); ++i)
+    {
+        D2D1_ELLIPSE ellipse = {{2.0f, 3.0f}, tests[i].rx, tests[i].ry};
+        BOOL contains = !tests[i].contains;
+
+        winetest_push_context("Test %u", i);
+        hr = ID2D1Factory_CreateEllipseGeometry(factory, &ellipse, &geometry);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        if (SUCCEEDED(hr))
+        {
+            hr = ID2D1EllipseGeometry_FillContainsPoint(geometry, tests[i].point, tests[i].transform,
+                    tests[i].tolerance, &contains);
+            ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+            ok(!!contains == tests[i].contains, "Got unexpected hit test result %d.\n", contains);
+            ID2D1EllipseGeometry_Release(geometry);
+        }
+        winetest_pop_context();
+    }
+    ID2D1Factory_Release(factory);
+}
+
 START_TEST(d2d1)
 {
     HMODULE d2d1_dll = GetModuleHandleA("d2d1.dll");
@@ -18495,6 +18563,7 @@ START_TEST(d2d1)
 
     test_path_rectangles();
     test_band_outline();
+    test_ellipse_fill_contains_point();
     print_adapter_info();
 
     queue_test(test_clip);
