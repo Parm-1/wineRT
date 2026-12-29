@@ -24,21 +24,36 @@ asynchronous review. Release authority and account custody are unchanged.
 
 - `main` is the reproducible engineering baseline. Do not merge lab work into
   it without distribution-owner coordination and the required review.
-- `lab/wine-11.22-parity` carries isolated frontier development. Continue from
-  the existing lab worktree, preserve all uncommitted work, and inventory the
-  full dirty state before staging.
-- Keep clean parity work on the active candidate branch. Direct commits are
-  permitted there. Preserve a bisectable history.
+- `candidate/http-content-headers` carries clean parity work. Direct commits
+  are permitted there. Preserve a bisectable history.
+- The lab owns its local `lab/wine-11.22-parity` worktree and any uncommitted
+  experiments. The GitHub archive captures only the published checkpoint.
 
-Before editing, verify local and remote `main`, the remote lab branch, the
-current branch, and the complete worktree status. Do not reset, replace, or
-clean unrelated lab changes.
+Before editing, verify the current branch, its remote tip, the `main`
+baseline and the complete worktree status. For historical lab comparisons,
+verify the archive tag against the checkpoint below. Leave the lab worktree
+and its local branch unchanged.
+
+## Archived GitHub branches
+
+The following tags preserve the last published tips as of 2026-12-29.
+
+| Tag | Checkpoint | Disposition |
+| --- | --- | --- |
+| `archive/2026-12-29/lab/wine-11.22-parity` | `aeae9ae3b36b` | All published commits were already reachable from `main`. |
+| `archive/2026-12-29/codex/w4am-r601-d2d-rect-fastpath` | `aebc352719f3` | Candidate commit `06713be1c721` adapts the rectangle optimization. Touching figures retain general triangulation to avoid gaps and overdraw under transforms. |
+
+The Direct2D branch also contained a standby notification experiment
+(`8da116e72c07`). Keep the measured WNF subscription denial from
+`7f0bcdc76883` and the architecture restriction from `32593cf73d13`.
+Merging the archived branch wholesale would reintroduce a conflicting
+subscription implementation.
 
 ## Checkpoints and pull requests
 
 Commit one attributable Wine fix with its focused regression test or exact
-target observation. Push source-only lab checkpoints to the private lab branch.
-Never use a broad add command in the mixed lab worktree.
+target observation. Use the lab's sealed evidence for new handoffs. Keep
+the archive tags fixed and do not recreate the retired GitHub branches.
 
 Pull requests are optional for candidate work. Record the exact tested
 commit and distinguish the following results.
