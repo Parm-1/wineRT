@@ -5,6 +5,7 @@ PARENTSRC = ../appxdeploymentclient
 SOURCES = \
 	applicationdata.c \
 	classes.idl \
+	containers.c \
 	localstate.c \
 	main.c \
 	settings.c \

@@ -208,6 +208,118 @@ static void test_local_cache_folder( IApplicationData *data )
     WindowsDeleteString( str );
 }
 
+static void test_settings_containers( IApplicationData *data )
+{
+    IIterable_IKeyValuePair_HSTRING_ApplicationDataContainer *iterable;
+    IIterator_IKeyValuePair_HSTRING_ApplicationDataContainer *iter;
+    IKeyValuePair_HSTRING_ApplicationDataContainer *pair, *items[2];
+    IMapView_HSTRING_ApplicationDataContainer *view;
+    IApplicationDataContainer *root, *parent, *child, *other;
+    HSTRING name, key, result;
+    UINT32 count = 0;
+    boolean found = FALSE;
+    HRESULT hr;
+
+    hr = IApplicationData_get_LocalSettings( data, &root );
+    ok( hr == S_OK, "LocalSettings returned %#lx.\n", hr );
+    if (FAILED(hr)) return;
+
+    hr = WindowsCreateString( L"WineTest.Containers", 19, &name );
+    ok( hr == S_OK, "WindowsCreateString returned %#lx.\n", hr );
+    hr = WindowsCreateString( L"Child", 5, &key );
+    ok( hr == S_OK, "WindowsCreateString returned %#lx.\n", hr );
+    hr = IApplicationDataContainer_CreateContainer( root, name, ApplicationDataCreateDisposition_Always, &parent );
+    ok( hr == S_OK, "CreateContainer returned %#lx.\n", hr );
+    if (FAILED(hr)) goto done;
+
+    hr = IApplicationDataContainer_get_Containers( parent, &view );
+    ok( hr == S_OK, "Containers returned %#lx.\n", hr );
+    if (FAILED(hr)) goto cleanup;
+    hr = IMapView_HSTRING_ApplicationDataContainer_HasKey( view, key, &found );
+    ok( hr == S_OK && !found, "HasKey returned %#lx, found %u.\n", hr, found );
+    hr = IMapView_HSTRING_ApplicationDataContainer_Lookup( view, key, &child );
+    ok( hr == E_BOUNDS, "Lookup returned %#lx.\n", hr );
+    if (SUCCEEDED(hr)) IApplicationDataContainer_Release( child );
+    IMapView_HSTRING_ApplicationDataContainer_Release( view );
+
+    hr = IApplicationDataContainer_CreateContainer( parent, key, ApplicationDataCreateDisposition_Always, &child );
+    ok( hr == S_OK, "CreateContainer returned %#lx.\n", hr );
+    if (FAILED(hr)) goto cleanup;
+    IApplicationDataContainer_Release( child );
+    hr = IApplicationDataContainer_CreateContainer( parent, key, ApplicationDataCreateDisposition_Existing, &child );
+    ok( hr == S_OK, "Opening existing child returned %#lx.\n", hr );
+    if (SUCCEEDED(hr)) IApplicationDataContainer_Release( child );
+
+    hr = IApplicationDataContainer_get_Containers( parent, &view );
+    ok( hr == S_OK, "Containers returned %#lx.\n", hr );
+    if (FAILED(hr)) goto cleanup;
+    hr = IMapView_HSTRING_ApplicationDataContainer_get_Size( view, &count );
+    ok( hr == S_OK && count == 1, "Size returned %#lx, count %u.\n", hr, count );
+    hr = IMapView_HSTRING_ApplicationDataContainer_Lookup( view, key, &child );
+    ok( hr == S_OK, "Lookup returned %#lx.\n", hr );
+    if (SUCCEEDED(hr)) IApplicationDataContainer_Release( child );
+
+    hr = IMapView_HSTRING_ApplicationDataContainer_QueryInterface( view,
+            &IID_IIterable_IKeyValuePair_HSTRING_ApplicationDataContainer, (void **)&iterable );
+    ok( hr == S_OK, "QueryInterface returned %#lx.\n", hr );
+    IMapView_HSTRING_ApplicationDataContainer_Release( view );
+    if (FAILED(hr)) goto cleanup;
+    hr = IIterable_IKeyValuePair_HSTRING_ApplicationDataContainer_First( iterable, &iter );
+    ok( hr == S_OK, "First returned %#lx.\n", hr );
+    IIterable_IKeyValuePair_HSTRING_ApplicationDataContainer_Release( iterable );
+    if (FAILED(hr)) goto cleanup;
+    hr = IIterator_IKeyValuePair_HSTRING_ApplicationDataContainer_get_HasCurrent( iter, &found );
+    ok( hr == S_OK && found, "HasCurrent returned %#lx, found %u.\n", hr, found );
+    hr = IIterator_IKeyValuePair_HSTRING_ApplicationDataContainer_get_Current( iter, &pair );
+    ok( hr == S_OK, "Current returned %#lx.\n", hr );
+    if (SUCCEEDED(hr)) IKeyValuePair_HSTRING_ApplicationDataContainer_Release( pair );
+    hr = IIterator_IKeyValuePair_HSTRING_ApplicationDataContainer_GetMany( iter, ARRAY_SIZE(items), items, &count );
+    ok( hr == S_OK && count == 1, "GetMany returned %#lx, count %u.\n", hr, count );
+    if (FAILED(hr)) count = 0;
+    hr = IIterator_IKeyValuePair_HSTRING_ApplicationDataContainer_get_HasCurrent( iter, &found );
+    ok( hr == S_OK && !found, "HasCurrent returned %#lx, found %u.\n", hr, found );
+    IIterator_IKeyValuePair_HSTRING_ApplicationDataContainer_Release( iter );
+    if (count)
+    {
+        hr = IKeyValuePair_HSTRING_ApplicationDataContainer_get_Key( items[0], &result );
+        ok( hr == S_OK && !wcscmp( WindowsGetStringRawBuffer( result, NULL ), L"Child" ), "Key returned %#lx.\n", hr );
+        if (SUCCEEDED(hr)) WindowsDeleteString( result );
+        hr = IKeyValuePair_HSTRING_ApplicationDataContainer_get_Value( items[0], &other );
+        ok( hr == S_OK, "Value returned %#lx.\n", hr );
+        if (SUCCEEDED(hr))
+        {
+            hr = IApplicationDataContainer_get_Name( other, &result );
+            ok( hr == S_OK && !wcscmp( WindowsGetStringRawBuffer( result, NULL ), L"Child" ), "Name returned %#lx.\n", hr );
+            if (SUCCEEDED(hr)) WindowsDeleteString( result );
+            IApplicationDataContainer_Release( other );
+        }
+        while (count)
+        {
+            --count;
+            IKeyValuePair_HSTRING_ApplicationDataContainer_Release( items[count] );
+        }
+    }
+    hr = IApplicationDataContainer_DeleteContainer( parent, key );
+    ok( hr == S_OK, "DeleteContainer returned %#lx.\n", hr );
+    hr = IApplicationDataContainer_get_Containers( parent, &view );
+    ok( hr == S_OK, "Containers returned %#lx.\n", hr );
+    if (SUCCEEDED(hr))
+    {
+        hr = IMapView_HSTRING_ApplicationDataContainer_get_Size( view, &count );
+        ok( hr == S_OK && !count, "Size returned %#lx, count %u.\n", hr, count );
+        IMapView_HSTRING_ApplicationDataContainer_Release( view );
+    }
+
+cleanup:
+    IApplicationDataContainer_Release( parent );
+    hr = IApplicationDataContainer_DeleteContainer( root, name );
+    ok( hr == S_OK, "DeleteContainer returned %#lx.\n", hr );
+done:
+    WindowsDeleteString( key );
+    WindowsDeleteString( name );
+    IApplicationDataContainer_Release( root );
+}
+
 static void test_ApplicationDataStatics(void)
 {
     static const WCHAR *application_data_statics_name = L"Windows.Storage.ApplicationData";
@@ -247,6 +359,7 @@ static void test_ApplicationDataStatics(void)
         test_data_weak_reference( application_data );
         test_data_changed( application_data );
         test_local_cache_folder( application_data );
+        test_settings_containers( application_data );
     }
 
     ref = IApplicationData_Release( application_data );
