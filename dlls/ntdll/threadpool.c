@@ -3105,7 +3105,7 @@ static BOOL tp_set_timer( TP_TIMER *timer, LARGE_INTEGER *timeout, LONG period, 
 {
     struct threadpool_object *this = impl_from_TP_TIMER( timer );
     BOOL submit_timer = FALSE, was_timer_set;
-    struct threadpool_object *other_timer;
+    struct threadpool_object *other_timer, *first;
     struct list *pending_timers;
     ULONGLONG timestamp;
 
@@ -3172,8 +3172,9 @@ static BOOL tp_set_timer( TP_TIMER *timer, LARGE_INTEGER *timeout, LONG period, 
         }
         list_add_before( &other_timer->u.timer.timer_entry, &this->u.timer.timer_entry );
 
-        /* Update timeout if needed. */
-        if (list_head( pending_timers ) == &this->u.timer.timer_entry )
+        /* A later timer can move the next wakeup within the first timer's window. */
+        first = LIST_ENTRY( list_head( pending_timers ), struct threadpool_object, u.timer.timer_entry );
+        if (first == this || timestamp - first->u.timer.timeout < (ULONGLONG)first->u.timer.window_length * 10000)
         {
             LARGE_INTEGER rel_now;
             NtQueryPerformanceCounter( &rel_now, NULL );

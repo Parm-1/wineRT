@@ -1820,6 +1820,7 @@ static void test_tp_window_length(void)
     TP_CALLBACK_ENVIRON environment;
     TP_TIMER *timer1, *timer2;
     LARGE_INTEGER when;
+    unsigned int i;
     HANDLE semaphore;
     NTSTATUS status;
     TP_POOL *pool;
@@ -1890,25 +1891,38 @@ static void test_tp_window_length(void)
     merged = info2.ticks >= info1.ticks - 50 && info2.ticks <= info1.ticks + 50;
     ok(merged || broken(!merged) /* Win 10 */, "expected that timers are merged\n");
 
-    /* on Windows the timers also get merged in this case */
-    info1.ticks = 0;
-    info2.ticks = 0;
+    /* Adding a later timer inside the first timer's window can also
+     * postpone the wakeup. Absolute and relative timers use separate queues. */
+    for (i = 0; i < 2; ++i)
+    {
+        winetest_push_context("%s", i ? "relative" : "absolute");
+        info1.ticks = info2.ticks = 0;
 
-    NtQuerySystemTime( &when );
-    when.QuadPart += (ULONGLONG)100 * 10000;
-    pTpSetTimer(timer1, &when, 0, 200);
-    Sleep(50);
-    when.QuadPart += (ULONGLONG)150 * 10000;
-    pTpSetTimer(timer2, &when, 0, 0);
+        if (i)
+            when.QuadPart = -100 * 10000;
+        else
+        {
+            NtQuerySystemTime(&when);
+            when.QuadPart += 100 * 10000;
+        }
+        pTpSetTimer(timer1, &when, 0, 200);
+        Sleep(50);
+        if (i)
+            when.QuadPart = -200 * 10000;
+        else
+            when.QuadPart += 150 * 10000;
+        pTpSetTimer(timer2, &when, 0, 0);
 
-    result = WaitForSingleObject(semaphore, 1000);
-    ok(result == WAIT_OBJECT_0, "WaitForSingleObject returned %lu\n", result);
-    result = WaitForSingleObject(semaphore, 1000);
-    ok(result == WAIT_OBJECT_0, "WaitForSingleObject returned %lu\n", result);
-    ok(info1.ticks != 0 && info2.ticks != 0, "expected that ticks are nonzero\n");
-    merged = info2.ticks >= info1.ticks - 50 && info2.ticks <= info1.ticks + 50;
-    todo_wine
-    ok(merged || broken(!merged) /* Win 10 */, "expected that timers are merged\n");
+        result = WaitForSingleObject(semaphore, 1000);
+        ok(result == WAIT_OBJECT_0, "WaitForSingleObject returned %lu\n", result);
+        result = WaitForSingleObject(semaphore, 1000);
+        ok(result == WAIT_OBJECT_0, "WaitForSingleObject returned %lu\n", result);
+        ok(info1.ticks && info2.ticks, "expected that ticks are nonzero\n");
+        merged = info2.ticks >= info1.ticks - 50 && info2.ticks <= info1.ticks + 50;
+        ok(merged || broken(!merged) /* Win 10 */, "expected merged timers, got %lu and %lu\n",
+                info1.ticks, info2.ticks);
+        winetest_pop_context();
+    }
 
     /* cleanup */
     pTpReleaseTimer(timer1);
