@@ -27,13 +27,14 @@ enum dcomp_object_type
 {
     DCOMP_OBJECT_TRANSLATE, DCOMP_OBJECT_SCALE, DCOMP_OBJECT_ROTATE,
     DCOMP_OBJECT_SKEW, DCOMP_OBJECT_MATRIX, DCOMP_OBJECT_GROUP, DCOMP_OBJECT_CLIP,
+    DCOMP_OBJECT_EFFECT_GROUP, DCOMP_OBJECT_MATRIX3D,
 };
 
 struct dcomp_object;
 struct dcomp_object_capture
 {
     struct dcomp_object *object;
-    float values[12];
+    float values[16];
 };
 
 extern SRWLOCK dcomp_graph_lock;
@@ -43,6 +44,7 @@ HRESULT dcomp_transform_group_create(IDCompositionDevice *device, IDCompositionT
         unsigned int count, IDCompositionTransform **out);
 struct dcomp_object *dcomp_transform_from_iface(IDCompositionTransform *iface);
 struct dcomp_object *dcomp_clip_from_iface(IDCompositionClip *iface);
+struct dcomp_object *dcomp_effect_from_iface(IDCompositionEffect *iface);
 BOOL dcomp_object_has_device(struct dcomp_object *object, IDCompositionDevice *device);
 ULONG dcomp_object_addref(struct dcomp_object *object);
 ULONG dcomp_object_release(struct dcomp_object *object);

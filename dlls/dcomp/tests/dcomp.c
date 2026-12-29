@@ -170,6 +170,61 @@ done:
     if (sibling) IDCompositionVisual_Release(sibling);
 }
 
+static void test_effect_group(IDCompositionDevice *device, IDCompositionDevice *other)
+{
+    IDCompositionMatrixTransform3D *matrix = NULL, *foreign = NULL;
+    IDCompositionEffectGroup *group = NULL;
+    IDCompositionVisual *visual;
+    D3DMATRIX value = {0};
+    HRESULT hr;
+
+    if (!(visual = create_visual(device))) return;
+    hr = IDCompositionDevice_CreateEffectGroup(device, &group);
+    ok(hr == S_OK && group, "CreateEffectGroup returned %#lx.\n", hr);
+    if (!group) goto done;
+    check_identity(group, &IID_IDCompositionEffectGroup);
+    check_identity(group, &IID_IDCompositionEffect);
+    hr = IDCompositionEffectGroup_SetOpacity(group, 0.5f);
+    ok(hr == S_OK, "Setting opacity returned %#lx.\n", hr);
+    hr = IDCompositionEffectGroup_SetOpacity(group, NAN);
+    ok(hr == E_INVALIDARG, "Setting NaN opacity returned %#lx.\n", hr);
+    hr = IDCompositionDevice_CreateMatrixTransform3D(device, &matrix);
+    ok(hr == S_OK && matrix, "CreateMatrixTransform3D returned %#lx.\n", hr);
+    hr = IDCompositionDevice_CreateMatrixTransform3D(other, &foreign);
+    ok(hr == S_OK && foreign, "Creating foreign matrix returned %#lx.\n", hr);
+    if (!matrix || !foreign) goto done;
+    check_identity(matrix, &IID_IDCompositionMatrixTransform3D);
+    check_identity(matrix, &IID_IDCompositionTransform3D);
+    check_identity(matrix, &IID_IDCompositionEffect);
+    value.m[0][0] = value.m[1][1] = value.m[2][2] = value.m[3][3] = 1.0f;
+    hr = IDCompositionMatrixTransform3D_SetMatrix(matrix, &value);
+    ok(hr == S_OK, "Setting identity returned %#lx.\n", hr);
+    hr = IDCompositionMatrixTransform3D_SetMatrixElement(matrix, 3, 0, 5.0f);
+    ok(hr == S_OK, "Setting translation returned %#lx.\n", hr);
+    hr = IDCompositionMatrixTransform3D_SetMatrixElement(matrix, 4, 0, 1.0f);
+    ok(hr == E_INVALIDARG, "Invalid matrix row returned %#lx.\n", hr);
+    hr = IDCompositionEffectGroup_SetTransform3D(group, (IDCompositionTransform3D *)matrix);
+    ok(hr == S_OK, "Binding matrix returned %#lx.\n", hr);
+    IDCompositionMatrixTransform3D_Release(matrix);
+    matrix = NULL;
+    hr = IDCompositionEffectGroup_SetTransform3D(group, (IDCompositionTransform3D *)foreign);
+    ok(hr == E_INVALIDARG, "Binding foreign matrix returned %#lx.\n", hr);
+    hr = IDCompositionVisual_SetEffect(visual, (IDCompositionEffect *)group);
+    ok(hr == S_OK, "Setting effect returned %#lx.\n", hr);
+    IDCompositionEffectGroup_Release(group);
+    group = NULL;
+    commit(device);
+    hr = IDCompositionVisual_SetEffect(visual, NULL);
+    ok(hr == S_OK, "Clearing effect returned %#lx.\n", hr);
+    commit(device);
+
+done:
+    if (foreign) IDCompositionMatrixTransform3D_Release(foreign);
+    if (matrix) IDCompositionMatrixTransform3D_Release(matrix);
+    if (group) IDCompositionEffectGroup_Release(group);
+    IDCompositionVisual_Release(visual);
+}
+
 static void test_objects(IDCompositionDevice *device, IDCompositionDevice *other)
 {
     IDCompositionTranslateTransform *translate = NULL;
@@ -1122,6 +1177,7 @@ START_TEST(dcomp)
     if (!other) goto done;
     test_visuals(device, other);
     test_objects(device, other);
+    test_effect_group(device, other);
     test_surfaces(device, other, d3d_device, dxgi_device);
     test_target_release(device, d3d_device, dxgi_device);
     test_device2(dxgi_device);

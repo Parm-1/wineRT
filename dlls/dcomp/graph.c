@@ -140,7 +140,7 @@ struct visual_state
     enum DCOMPOSITION_COMPOSITE_MODE composite;
     enum DCOMPOSITION_BACKFACE_VISIBILITY backface_visibility;
     struct content *content;
-    struct dcomp_object *transform, *clip;
+    struct dcomp_object *transform, *clip, *effect;
     struct dcomp_input_sink *input;
     struct dcomp_visual **children;
 };
@@ -458,6 +458,7 @@ static struct visual_state *state_clone(struct visual_state *state)
     if ((copy->content = state->content)) InterlockedIncrement(&copy->content->refs);
     if ((copy->transform = state->transform)) dcomp_object_addref(copy->transform);
     if ((copy->clip = state->clip)) dcomp_object_addref(copy->clip);
+    if ((copy->effect = state->effect)) dcomp_object_addref(copy->effect);
     if ((copy->input = state->input)) input_sink_addref(copy->input);
     return copy;
 }
@@ -553,6 +554,7 @@ static void garbage_destroy(struct garbage *garbage)
         content_release(state->content);
         if (state->transform) dcomp_object_release(state->transform);
         if (state->clip) dcomp_object_release(state->clip);
+        if (state->effect) dcomp_object_release(state->effect);
         input_sink_release(state->input);
         free(state->children);
         free(state);
@@ -1011,7 +1013,20 @@ static HRESULT WINAPI visual_SetTransformParent(IDCompositionVisual *iface, IDCo
 
 static HRESULT WINAPI visual_SetEffect(IDCompositionVisual *iface, IDCompositionEffect *effect)
 {
-    return effect ? E_NOTIMPL : S_OK;
+    struct dcomp_visual *visual = visual_from_iface(iface);
+    struct dcomp_object *object = dcomp_effect_from_iface(effect), *old;
+    struct visual_state *state;
+    struct garbage garbage;
+
+    if (effect && (!object || !dcomp_object_has_device(object, &visual->device->IDCompositionDevice_iface)))
+        return E_INVALIDARG;
+    if (!(state = lock_state(visual, &garbage))) return E_OUTOFMEMORY;
+    if (object) dcomp_object_addref(object);
+    old = state->effect;
+    state->effect = object;
+    unlock_state(&garbage);
+    if (old) dcomp_object_release(old);
+    return S_OK;
 }
 
 static HRESULT WINAPI visual_SetBitmapInterpolationMode(IDCompositionVisual *iface,
@@ -2353,9 +2368,8 @@ static HRESULT WINAPI device_CreateRotateTransform3D(IDCompositionDevice *iface,
 
 static HRESULT WINAPI device_CreateMatrixTransform3D(IDCompositionDevice *iface, IDCompositionMatrixTransform3D **transform_3d)
 {
-    if (!transform_3d) return E_POINTER;
-    *transform_3d = NULL;
-    return E_NOTIMPL;
+    if (!transform_3d) return E_INVALIDARG;
+    return dcomp_object_create(iface, DCOMP_OBJECT_MATRIX3D, (void **)transform_3d);
 }
 
 static HRESULT WINAPI device_CreateTransform3DGroup(IDCompositionDevice *iface, IDCompositionTransform3D **transforms_3d, UINT elements, IDCompositionTransform3D **transform_3d_group)
@@ -2367,9 +2381,8 @@ static HRESULT WINAPI device_CreateTransform3DGroup(IDCompositionDevice *iface, 
 
 static HRESULT WINAPI device_CreateEffectGroup(IDCompositionDevice *iface, IDCompositionEffectGroup **effect_group)
 {
-    if (!effect_group) return E_POINTER;
-    *effect_group = NULL;
-    return E_NOTIMPL;
+    if (!effect_group) return E_INVALIDARG;
+    return dcomp_object_create(iface, DCOMP_OBJECT_EFFECT_GROUP, (void **)effect_group);
 }
 
 static HRESULT WINAPI device_CreateRectangleClip(IDCompositionDevice *iface, IDCompositionRectangleClip **clip)
