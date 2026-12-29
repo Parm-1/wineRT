@@ -1063,6 +1063,8 @@ static HRESULT pulse_spec_from_waveformat(struct pulse_stream *stream, const WAV
     return S_OK;
 }
 
+static void pulse_write_callback(pa_stream *s, size_t bytes, void *userdata);
+
 static HRESULT pulse_stream_connect(struct pulse_stream *stream, const char *pulse_name, UINT32 period_bytes)
 {
     pa_stream_flags_t flags = PA_STREAM_START_CORKED | PA_STREAM_START_UNMUTED | PA_STREAM_ADJUST_LATENCY;
@@ -1117,6 +1119,7 @@ static HRESULT pulse_stream_connect(struct pulse_stream *stream, const char *pul
     if (stream->dataflow == eRender) {
         pa_stream_set_underflow_callback(stream->stream, pulse_underflow_callback, stream);
         pa_stream_set_started_callback(stream->stream, pulse_started_callback, stream);
+        pa_stream_set_write_callback(stream->stream, pulse_write_callback, stream);
     }
     return S_OK;
 }
@@ -1485,6 +1488,16 @@ static void pulse_write(struct pulse_stream *stream)
     stream->pa_offs_bytes += to_write;
     stream->pa_offs_bytes %= stream->real_bufsize_bytes;
     stream->pa_held_bytes -= to_write;
+}
+
+static void pulse_write_callback(pa_stream *s, size_t bytes, void *userdata)
+{
+    struct pulse_stream *stream = userdata;
+
+    /* The mainloop holds the pulse lock. Drain queued samples without waiting
+     * for the next timer tick, but leave client padding and events to the timer. */
+    if (stream->started && stream->pa_held_bytes && !pa_stream_is_corked(s))
+        pulse_write(stream);
 }
 
 static void pulse_read(struct pulse_stream *stream)
@@ -2450,6 +2463,8 @@ static NTSTATUS pulse_set_sample_rate(void *args)
         goto exit;
     }
 
+    /* A write request may arrive while we wait for the flush to complete. */
+    stream->pa_held_bytes = 0;
     if (stream->held_bytes)
         wait_pa_operation_complete(pa_stream_flush(stream->stream, pulse_op_cb, &success));
 
