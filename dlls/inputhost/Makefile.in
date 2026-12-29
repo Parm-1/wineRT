@@ -1,6 +1,7 @@
 MODULE  = inputhost.dll
-IMPORTS = combase
+IMPORTS = combase win32u ntdll
 
 SOURCES = \
 	inputhost.rc \
-	main.c
+	main.c \
+	site.c

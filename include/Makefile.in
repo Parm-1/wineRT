@@ -1148,6 +1148,7 @@ SOURCES = \
 	wine/hid.h \
 	wine/http.h \
 	wine/iaccessible2.idl \
+	wine/inputhost.h \
 	wine/irot.idl \
 	wine/irpcss.idl \
 	wine/itss.idl \

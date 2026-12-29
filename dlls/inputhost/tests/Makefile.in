@@ -1,5 +1,5 @@
 TESTDLL = inputhost.dll
-IMPORTS = combase
+IMPORTS = combase user32
 
 SOURCES = \
 	activation.c

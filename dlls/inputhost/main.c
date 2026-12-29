@@ -13,6 +13,8 @@
 #include "winbase.h"
 #include "winstring.h"
 #include "activation.h"
+#include "windows.foundation.h"
+#include "inputhost_private.h"
 #include "wine/debug.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(inputhost);
@@ -20,6 +22,8 @@ WINE_DEFAULT_DEBUG_CHANNEL(inputhost);
 struct input_factory
 {
     IActivationFactory IActivationFactory_iface;
+    IInspectable statics;
+    const IID *statics_iid;
     LONG ref;
     const WCHAR *name;
 };
@@ -31,21 +35,24 @@ static inline struct input_factory *impl_from_IActivationFactory( IActivationFac
 
 static HRESULT WINAPI factory_QueryInterface( IActivationFactory *iface, REFIID iid, void **out )
 {
+    struct input_factory *factory = impl_from_IActivationFactory( iface );
+
     TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid(iid), out );
 
     if (!out) return E_POINTER;
     *out = NULL;
     if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable )
             || IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IActivationFactory ))
-    {
         *out = iface;
-        IActivationFactory_AddRef( iface );
-        return S_OK;
+    else if (IsEqualGUID( iid, factory->statics_iid ))
+        *out = &factory->statics;
+    else
+    {
+        FIXME( "Unsupported interface %s for %s.\n", debugstr_guid(iid), debugstr_w(factory->name) );
+        return E_NOINTERFACE;
     }
-
-    FIXME( "Unsupported interface %s for %s.\n", debugstr_guid(iid),
-           debugstr_w(impl_from_IActivationFactory( iface )->name) );
-    return E_NOINTERFACE;
+    IActivationFactory_AddRef( iface );
+    return S_OK;
 }
 
 static ULONG WINAPI factory_AddRef( IActivationFactory *iface )
@@ -66,9 +73,10 @@ static HRESULT WINAPI factory_GetIids( IActivationFactory *iface, ULONG *count, 
 {
     if (!count || !iids) return E_POINTER;
     *count = 0;
-    if (!(*iids = CoTaskMemAlloc( sizeof(**iids) ))) return E_OUTOFMEMORY;
-    **iids = IID_IActivationFactory;
-    *count = 1;
+    if (!(*iids = CoTaskMemAlloc( 2 * sizeof(**iids) ))) return E_OUTOFMEMORY;
+    (*iids)[0] = IID_IActivationFactory;
+    (*iids)[1] = *impl_from_IActivationFactory( iface )->statics_iid;
+    *count = 2;
     return S_OK;
 }
 
@@ -104,10 +112,59 @@ static const IActivationFactoryVtbl factory_vtbl =
     factory_ActivateInstance,
 };
 
+static IActivationFactory *factory_from_statics( IInspectable *iface )
+{
+    return &CONTAINING_RECORD( iface, struct input_factory, statics )->IActivationFactory_iface;
+}
+
+static HRESULT WINAPI statics_QueryInterface( IInspectable *iface, REFIID iid, void **out )
+{
+    return IActivationFactory_QueryInterface( factory_from_statics( iface ), iid, out );
+}
+
+static ULONG WINAPI statics_AddRef( IInspectable *iface )
+{
+    return IActivationFactory_AddRef( factory_from_statics( iface ) );
+}
+
+static ULONG WINAPI statics_Release( IInspectable *iface )
+{
+    return IActivationFactory_Release( factory_from_statics( iface ) );
+}
+
+static HRESULT WINAPI statics_GetIids( IInspectable *iface, ULONG *count, IID **iids )
+{
+    return IActivationFactory_GetIids( factory_from_statics( iface ), count, iids );
+}
+
+static HRESULT WINAPI statics_GetRuntimeClassName( IInspectable *iface, HSTRING *name )
+{
+    return IActivationFactory_GetRuntimeClassName( factory_from_statics( iface ), name );
+}
+
+static HRESULT WINAPI statics_GetTrustLevel( IInspectable *iface, TrustLevel *level )
+{
+    return IActivationFactory_GetTrustLevel( factory_from_statics( iface ), level );
+}
+
+static const struct input_statics_vtbl site_statics_vtbl =
+{
+    {statics_QueryInterface, statics_AddRef, statics_Release,
+     statics_GetIids, statics_GetRuntimeClassName, statics_GetTrustLevel},
+    get_input_site,
+};
+
+static const struct input_statics_vtbl configuration_statics_vtbl =
+{
+    {statics_QueryInterface, statics_AddRef, statics_Release,
+     statics_GetIids, statics_GetRuntimeClassName, statics_GetTrustLevel},
+    get_input_configuration,
+};
+
 static struct input_factory factories[] =
 {
-    {{&factory_vtbl}, 1, L"Windows.UI.Internal.Input.ActivationConfigurationInputObject"},
-    {{&factory_vtbl}, 1, L"Windows.UI.Internal.Input.InputSite"},
+    {{&factory_vtbl}, {&site_statics_vtbl.base}, &IID_input_site_factory, 1, site_name},
+    {{&factory_vtbl}, {&configuration_statics_vtbl.base}, &IID_input_configuration_factory, 1, configuration_name},
 };
 
 HRESULT WINAPI DllGetActivationFactory( HSTRING classid, IActivationFactory **factory )
