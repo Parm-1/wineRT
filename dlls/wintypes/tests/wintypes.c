@@ -1500,9 +1500,8 @@ static void test_RoResolveNamespace(void)
         count = 0;
         paths = NULL;
         hr = RoResolveNamespace(name, NULL, 0, NULL, &count, &paths, 0, NULL);
-        todo_wine_if(hr == RO_E_METADATA_NAME_NOT_FOUND) ok(hr == S_OK, "got %#lx\n", hr);
-        todo_wine_if(hr == RO_E_METADATA_NAME_NOT_FOUND)
-            test_metadata_file_paths(paths, count, tests[i].path, tests[i].path_wow64);
+        ok(hr == S_OK, "got %#lx\n", hr);
+        test_metadata_file_paths(paths, count, tests[i].path, tests[i].path_wow64);
 
         WindowsDeleteString(name);
         winetest_pop_context();
