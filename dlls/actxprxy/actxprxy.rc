@@ -1,0 +1,5 @@
+/* SPDX-License-Identifier: LGPL-2.1-or-later */
+
+/* WinRT IDL registration only covers activatable classes. */
+/* @makedep: actxprxy.rgs */
+1 WINE_REGISTRY actxprxy.rgs

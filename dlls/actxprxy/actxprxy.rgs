@@ -1,0 +1,21 @@
+HKCR
+{
+    NoRemove Interface
+    {
+        '{00000036-0000-0000-C000-000000000046}' = s 'IAsyncInfo'
+        {
+            ProxyStubClsid32 = s '{B8DA6310-E19B-11D0-933C-00A0C90DCAA9}'
+            NumMethods = s '11'
+        }
+        '{3E1FE603-F897-5263-B328-0806426B8A79}' = s 'IAsyncOperation<HSTRING>'
+        {
+            ProxyStubClsid32 = s '{B8DA6310-E19B-11D0-933C-00A0C90DCAA9}'
+            NumMethods = s '9'
+        }
+        '{B79A741F-7FB5-50AE-9E99-911201EC3D41}' = s 'IAsyncOperationCompletedHandler<HSTRING>'
+        {
+            ProxyStubClsid32 = s '{B8DA6310-E19B-11D0-933C-00A0C90DCAA9}'
+            NumMethods = s '4'
+        }
+    }
+}
