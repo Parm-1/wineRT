@@ -74,7 +74,7 @@ struct pulse_stream
     REFERENCE_TIME duration;
 
     INT32 locked;
-    BOOL started;
+    BOOL started, clock_stopped;
     SIZE_T bufsize_frames, real_bufsize_bytes, period_bytes;
     SIZE_T peek_ofs, read_offs_bytes, lcl_offs_bytes, pa_offs_bytes;
     SIZE_T tmp_buffer_bytes, held_bytes, peek_len, peek_buffer_len, pa_held_bytes;
@@ -391,7 +391,10 @@ static void pulse_stream_state(pa_stream *s, void *user)
 }
 
 static void pulse_attr_update(pa_stream *s, void *user) {
+    struct pulse_stream *stream = user;
     const pa_buffer_attr *attr = pa_stream_get_buffer_attr(s);
+
+    stream->clock_stopped = FALSE;
     TRACE("New attributes or device moved:\n");
     dump_attr(attr);
 }
@@ -1584,13 +1587,37 @@ static void pulse_read(struct pulse_stream *stream)
     }
 }
 
+static BOOL pulse_update_time(struct pulse_stream *stream, pa_usec_t *now)
+{
+    BOOL stopped;
+    int success = 0;
+
+    if (!pulse_stream_valid(stream)) return FALSE;
+
+    /* Sample the final render position once after Stop. A corked stream's
+     * clock cannot advance, but the client still needs its periodic event. */
+    stopped = stream->dataflow == eRender && !stream->started && pa_stream_is_corked(stream->stream) == 1;
+    if (stopped && stream->clock_stopped) return FALSE;
+
+    /* Set this before waiting, as a restart or device move can clear it
+     * while the mainloop holds the lock. */
+    stream->clock_stopped = stopped;
+    if (!wait_pa_operation_complete(pa_stream_update_timing_info(stream->stream, pulse_op_cb, &success)) || !success)
+        stream->clock_stopped = FALSE;
+    if (pa_stream_get_time(stream->stream, now) < 0)
+    {
+        stream->clock_stopped = FALSE;
+        return FALSE;
+    }
+    return TRUE;
+}
+
 static void pulse_timer_loop(void *args)
 {
     struct pulse_stream *stream = args;
     LARGE_INTEGER delay;
-    pa_usec_t last_time;
+    pa_usec_t last_time = 0;
     UINT32 adv_bytes;
-    int success;
 
     pulse_lock();
     delay.QuadPart = -stream->mmdev_period_usec * 10;
@@ -1601,7 +1628,6 @@ static void pulse_timer_loop(void *args)
     {
         pa_usec_t now, adv_usec = 0;
         BOOL valid;
-        int err;
 
         NtDelayExecution(FALSE, &delay);
 
@@ -1609,9 +1635,7 @@ static void pulse_timer_loop(void *args)
 
         delay.QuadPart = -stream->mmdev_period_usec * 10;
 
-        wait_pa_operation_complete(pa_stream_update_timing_info(stream->stream, pulse_op_cb, &success));
-        err = pa_stream_get_time(stream->stream, &now);
-        if (err == 0)
+        if (pulse_update_time(stream, &now))
         {
             TRACE("got now: %s, last time: %s\n", wine_dbgstr_longlong(now), wine_dbgstr_longlong(last_time));
             if (stream->started && (stream->dataflow == eCapture || stream->held_bytes))
@@ -1735,6 +1759,7 @@ static NTSTATUS pulse_start(void *args)
 
     if (SUCCEEDED(params->result))
     {
+        stream->clock_stopped = FALSE;
         stream->started = TRUE;
         stream->just_started = TRUE;
     }
@@ -1810,6 +1835,7 @@ static NTSTATUS pulse_reset(void *args)
             return STATUS_SUCCESS;
         }
 
+        stream->clock_stopped = FALSE;
         stream->clock_lastpos = stream->clock_written = 0;
         stream->pa_offs_bytes = stream->lcl_offs_bytes = 0;
         stream->held_bytes = stream->pa_held_bytes = 0;
@@ -2432,6 +2458,7 @@ static NTSTATUS pulse_set_sample_rate(void *args)
     stream->held_bytes = stream->pa_held_bytes = 0;
     stream->period_bytes = pa_frame_size(&new_ss) * muldiv(stream->mmdev_period_usec, new_ss.rate, 1000000);
     stream->ss = new_ss;
+    stream->clock_stopped = FALSE;
 
     silence_buffer(new_ss.format, stream->local_buffer, stream->real_bufsize_bytes);
 
