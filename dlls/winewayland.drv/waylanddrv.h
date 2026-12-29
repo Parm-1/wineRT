@@ -107,6 +107,12 @@ struct wayland_cursor
     int hotspot_x, hotspot_y;
 };
 
+struct wayland_scroll_axis
+{
+    int64_t distance;
+    BOOL wheel, stopped;
+};
+
 struct wayland_pointer
 {
     struct wl_pointer *wl_pointer;
@@ -121,6 +127,7 @@ struct wayland_pointer
     uint32_t enter_serial;
     uint32_t button_serial;
     struct wayland_cursor cursor;
+    struct wayland_scroll_axis scroll[2];
     double accum_x;
     double accum_y;
     pthread_mutex_t mutex;

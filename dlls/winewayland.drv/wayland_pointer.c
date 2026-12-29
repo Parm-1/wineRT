@@ -197,6 +197,7 @@ static void pointer_handle_enter(void *data, struct wl_pointer *wl_pointer,
     pthread_mutex_lock(&pointer->mutex);
     pointer->focused_hwnd = hwnd;
     pointer->enter_serial = serial;
+    memset(pointer->scroll, 0, sizeof(pointer->scroll));
     pthread_mutex_unlock(&pointer->mutex);
 
     /* The cursor is undefined at every enter, so we set it again with
@@ -270,29 +271,7 @@ static void pointer_handle_button(void *data, struct wl_pointer *wl_pointer,
     NtUserSendHardwareInput(hwnd, SEND_HWMSG_RAWINPUT, &input, 0);
 }
 
-static void pointer_handle_axis(void *data, struct wl_pointer *wl_pointer,
-                                uint32_t time, uint32_t axis, wl_fixed_t value)
-{
-}
-
-static void pointer_handle_frame(void *data, struct wl_pointer *wl_pointer)
-{
-    static const INPUT input = { .type = INPUT_MOUSE, .mi.dwFlags = MOUSEEVENTF_MOVE_NOCOALESCE };
-    NtUserSendHardwareInput(NULL, SEND_HWMSG_RAWINPUT, &input, 0); /* flush win32u accumulated motion */
-}
-
-static void pointer_handle_axis_source(void *data, struct wl_pointer *wl_pointer,
-                                       uint32_t axis_source)
-{
-}
-
-static void pointer_handle_axis_stop(void *data, struct wl_pointer *wl_pointer,
-                                     uint32_t time, uint32_t axis)
-{
-}
-
-static void pointer_handle_axis_value120(void *data, struct wl_pointer *wl_pointer,
-                                         uint32_t axis, int32_t value120)
+static void send_wheel(uint32_t axis, int32_t value120)
 {
     INPUT input = {0};
     HWND hwnd;
@@ -305,18 +284,78 @@ static void pointer_handle_axis_value120(void *data, struct wl_pointer *wl_point
     {
     case WL_POINTER_AXIS_VERTICAL_SCROLL:
         input.mi.dwFlags = MOUSEEVENTF_WHEEL;
-        input.mi.mouseData = -value120;
+        input.mi.mouseData = -(DWORD)value120;
         break;
     case WL_POINTER_AXIS_HORIZONTAL_SCROLL:
         input.mi.dwFlags = MOUSEEVENTF_HWHEEL;
         input.mi.mouseData = value120;
         break;
-    default: break;
+    default: return;
     }
 
     TRACE("hwnd=%p axis=%u value120=%d\n", hwnd, axis, value120);
 
     NtUserSendHardwareInput(hwnd, SEND_HWMSG_RAWINPUT, &input, 0);
+}
+
+static void flush_scroll_axis(uint32_t axis)
+{
+    struct wayland_scroll_axis *scroll = &process_wayland.pointer.scroll[axis];
+    /* Use the common compositor convention of 15 surface units per detent.
+     * Keep fractional wheel units in Wayland fixed point until the next frame. */
+    const int unit = wl_fixed_from_int(15) / WHEEL_DELTA;
+    int delta = 0;
+
+    /* A discrete or value120 event already reported this axis for the frame. */
+    if (!scroll->wheel) delta = scroll->distance / unit;
+    if (scroll->wheel || scroll->stopped) scroll->distance = 0;
+    else scroll->distance %= unit;
+    scroll->wheel = scroll->stopped = FALSE;
+
+    if (delta) send_wheel(axis, delta);
+}
+
+static void pointer_handle_axis(void *data, struct wl_pointer *wl_pointer,
+                                uint32_t time, uint32_t axis, wl_fixed_t value)
+{
+    struct wayland_pointer *pointer = &process_wayland.pointer;
+
+    if (axis >= ARRAY_SIZE(pointer->scroll)) return;
+    pointer->scroll[axis].distance += value;
+    if (wl_pointer_get_version(wl_pointer) < WL_POINTER_FRAME_SINCE_VERSION)
+        flush_scroll_axis(axis);
+}
+
+static void pointer_handle_frame(void *data, struct wl_pointer *wl_pointer)
+{
+    static const INPUT input = { .type = INPUT_MOUSE, .mi.dwFlags = MOUSEEVENTF_MOVE_NOCOALESCE };
+
+    NtUserSendHardwareInput(NULL, SEND_HWMSG_RAWINPUT, &input, 0); /* flush win32u accumulated motion */
+    flush_scroll_axis(WL_POINTER_AXIS_VERTICAL_SCROLL);
+    flush_scroll_axis(WL_POINTER_AXIS_HORIZONTAL_SCROLL);
+}
+
+static void pointer_handle_axis_source(void *data, struct wl_pointer *wl_pointer,
+                                       uint32_t axis_source)
+{
+}
+
+static void pointer_handle_axis_stop(void *data, struct wl_pointer *wl_pointer,
+                                     uint32_t time, uint32_t axis)
+{
+    struct wayland_pointer *pointer = &process_wayland.pointer;
+
+    if (axis < ARRAY_SIZE(pointer->scroll)) pointer->scroll[axis].stopped = TRUE;
+}
+
+static void pointer_handle_axis_value120(void *data, struct wl_pointer *wl_pointer,
+                                         uint32_t axis, int32_t value120)
+{
+    struct wayland_pointer *pointer = &process_wayland.pointer;
+
+    if (axis >= ARRAY_SIZE(pointer->scroll)) return;
+    pointer->scroll[axis].wheel = TRUE;
+    send_wheel(axis, value120);
 }
 
 static void pointer_handle_axis_discrete(void *data, struct wl_pointer *wl_pointer,
