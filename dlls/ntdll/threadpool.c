@@ -374,7 +374,7 @@ static void CALLBACK threadpool_worker_proc( void *param );
 static void tp_object_submit( struct threadpool_object *object, BOOL signaled );
 static void tp_object_execute( struct threadpool_object *object, BOOL wait_thread );
 static void tp_object_prepare_shutdown( struct threadpool_object *object );
-static BOOL tp_object_release( struct threadpool_object *object );
+static void tp_object_release( struct threadpool_object *object );
 static struct threadpool *default_threadpool = NULL;
 
 static BOOL array_reserve(void **elements, unsigned int *capacity, unsigned int count, unsigned int size)
@@ -2242,15 +2242,10 @@ static void tp_instance_cleanup( struct threadpool_instance *instance )
 }
 
 /***********************************************************************
- *           tp_object_release    (internal)
- *
- * Releases a reference to a threadpool object.
+ *           tp_object_destroy    (internal)
  */
-static BOOL tp_object_release( struct threadpool_object *object )
+static void tp_object_destroy( struct threadpool_object *object )
 {
-    if (InterlockedDecrement( &object->refcount ))
-        return FALSE;
-
     TRACE( "destroying object %p of type %u\n", object, object->type );
 
     assert( object->shutdown );
@@ -2304,7 +2299,11 @@ static BOOL tp_object_release( struct threadpool_object *object )
         NtSetEvent( object->completed_event, NULL );
 
     RtlFreeHeap( GetProcessHeap(), 0, object );
-    return TRUE;
+}
+
+static void tp_object_release( struct threadpool_object *object )
+{
+    if (!InterlockedDecrement( &object->refcount )) tp_object_destroy( object );
 }
 
 static struct list *threadpool_get_next_item( const struct threadpool *pool )
@@ -2487,9 +2486,11 @@ static void CALLBACK threadpool_worker_proc( void *param )
 
             if (object->type == TP_OBJECT_TYPE_TIMER && object->finalization_callback)
             {
-                /* Finalization can invoke application code. */
+                /* Drop the callback reference before TpWaitForTimer can return.
+                 * Only the last release needs to run application code outside the lock. */
+                if (InterlockedDecrement( &object->refcount )) continue;
                 RtlLeaveCriticalSection( &pool->cs );
-                tp_object_release( object );
+                tp_object_destroy( object );
                 RtlEnterCriticalSection( &pool->cs );
             }
             else
