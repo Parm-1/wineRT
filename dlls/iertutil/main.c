@@ -452,7 +452,12 @@ static const IUriRuntimeClassWithAbsoluteCanonicalUriVtbl uri_canonical_vtbl =
 struct iertutil
 {
     IActivationFactory IActivationFactory_iface;
-    IUriRuntimeClassFactory IUriRuntimeClassFactory_iface;
+    const IID *iid;
+    union
+    {
+        IUriRuntimeClassFactory uri;
+        IWwwFormUrlDecoderRuntimeClassFactory decoder;
+    } factory;
     LONG ref;
 };
 
@@ -466,27 +471,18 @@ static HRESULT STDMETHODCALLTYPE iertutil_QueryInterface(IActivationFactory *ifa
 {
     struct iertutil *impl = impl_from_IActivationFactory(iface);
 
-    TRACE("iface %p, iid %s, out %p stub!\n", iface, debugstr_guid(iid), out);
-
-    if (IsEqualGUID(iid, &IID_IUnknown)
-        || IsEqualGUID(iid, &IID_IInspectable)
-        || IsEqualGUID(iid, &IID_IAgileObject)
-        || IsEqualGUID(iid, &IID_IActivationFactory))
-    {
-        IUnknown_AddRef(iface);
-        *out = iface;
-        return S_OK;
-    }
-    else if (IsEqualGUID(iid, &IID_IUriRuntimeClassFactory))
-    {
-        IUriRuntimeClassFactory_AddRef(&impl->IUriRuntimeClassFactory_iface);
-        *out = &impl->IUriRuntimeClassFactory_iface;
-        return S_OK;
-    }
-
-    FIXME("%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid));
+    if (!out) return E_POINTER;
     *out = NULL;
-    return E_NOINTERFACE;
+    if (IsEqualGUID(iid, &IID_IUnknown) || IsEqualGUID(iid, &IID_IInspectable)
+            || IsEqualGUID(iid, &IID_IAgileObject) || IsEqualGUID(iid, &IID_IActivationFactory))
+        *out = iface;
+    else if (IsEqualGUID(iid, impl->iid))
+        *out = &impl->factory;
+    else
+        return E_NOINTERFACE;
+
+    IActivationFactory_AddRef(iface);
+    return S_OK;
 }
 
 static ULONG STDMETHODCALLTYPE iertutil_AddRef(IActivationFactory *iface)
@@ -508,28 +504,38 @@ static ULONG STDMETHODCALLTYPE iertutil_Release(IActivationFactory *iface)
 static HRESULT STDMETHODCALLTYPE iertutil_GetIids(IActivationFactory *iface, ULONG *iid_count,
                                                   IID **iids)
 {
-    FIXME("iface %p, iid_count %p, iids %p stub!\n", iface, iid_count, iids);
-    return E_NOTIMPL;
+    struct iertutil *impl = impl_from_IActivationFactory(iface);
+
+    if (!iid_count || !iids) return E_POINTER;
+    *iid_count = 0;
+    if (!(*iids = CoTaskMemAlloc(2 * sizeof(**iids)))) return E_OUTOFMEMORY;
+    (*iids)[0] = IID_IActivationFactory;
+    (*iids)[1] = *impl->iid;
+    *iid_count = 2;
+    return S_OK;
 }
 
 static HRESULT STDMETHODCALLTYPE iertutil_GetRuntimeClassName(IActivationFactory *iface,
                                                               HSTRING *class_name)
 {
-    FIXME("iface %p, class_name %p stub!\n", iface, class_name);
-    return E_NOTIMPL;
+    if (!class_name) return E_POINTER;
+    *class_name = NULL;
+    return E_ILLEGAL_METHOD_CALL;
 }
 
 static HRESULT STDMETHODCALLTYPE iertutil_GetTrustLevel(IActivationFactory *iface,
                                                         TrustLevel *trust_level)
 {
-    FIXME("iface %p, trust_level %p stub!\n", iface, trust_level);
-    return E_NOTIMPL;
+    if (!trust_level) return E_POINTER;
+    *trust_level = BaseTrust;
+    return S_OK;
 }
 
 static HRESULT STDMETHODCALLTYPE iertutil_ActivateInstance(IActivationFactory *iface,
                                                            IInspectable **instance)
 {
-    FIXME("iface %p, instance %p stub!\n", iface, instance);
+    if (!instance) return E_POINTER;
+    *instance = NULL;
     return E_NOTIMPL;
 }
 
@@ -546,7 +552,8 @@ static const struct IActivationFactoryVtbl activation_factory_vtbl =
     iertutil_ActivateInstance,
 };
 
-DEFINE_IINSPECTABLE(uri_factory, IUriRuntimeClassFactory, struct iertutil, IActivationFactory_iface)
+DEFINE_IINSPECTABLE_(uri_factory, IUriRuntimeClassFactory, struct iertutil,
+        impl_from_IUriRuntimeClassFactory, factory.uri, &impl->IActivationFactory_iface)
 
 static HRESULT STDMETHODCALLTYPE uri_factory_CreateUri(IUriRuntimeClassFactory *iface,
                                                        HSTRING uri_string,
@@ -611,10 +618,42 @@ static const struct IUriRuntimeClassFactoryVtbl uri_factory_vtbl =
     uri_factory_CreateWithRelativeUri,
 };
 
-static struct iertutil iertutil =
+DEFINE_IINSPECTABLE_(decoder_factory, IWwwFormUrlDecoderRuntimeClassFactory, struct iertutil,
+        impl_from_IWwwFormUrlDecoderRuntimeClassFactory, factory.decoder, &impl->IActivationFactory_iface)
+
+static HRESULT WINAPI decoder_factory_CreateWwwFormUrlDecoder(IWwwFormUrlDecoderRuntimeClassFactory *iface,
+        HSTRING query, IWwwFormUrlDecoderRuntimeClass **out)
+{
+    if (!out) return E_POINTER;
+    *out = NULL;
+    if (!query) return E_POINTER;
+    return www_form_url_decoder_create(query, out);
+}
+
+static const IWwwFormUrlDecoderRuntimeClassFactoryVtbl decoder_factory_vtbl =
+{
+    decoder_factory_QueryInterface,
+    decoder_factory_AddRef,
+    decoder_factory_Release,
+    decoder_factory_GetIids,
+    decoder_factory_GetRuntimeClassName,
+    decoder_factory_GetTrustLevel,
+    decoder_factory_CreateWwwFormUrlDecoder,
+};
+
+static struct iertutil uri_factory =
 {
     {&activation_factory_vtbl},
-    {&uri_factory_vtbl},
+    &IID_IUriRuntimeClassFactory,
+    {.uri = {&uri_factory_vtbl}},
+    1
+};
+
+static struct iertutil decoder_factory =
+{
+    {&activation_factory_vtbl},
+    &IID_IWwwFormUrlDecoderRuntimeClassFactory,
+    {.decoder = {&decoder_factory_vtbl}},
     1
 };
 
@@ -706,8 +745,23 @@ HRESULT WINAPI DllGetClassObject(REFCLSID clsid, REFIID riid, void **out)
 
 HRESULT WINAPI DllGetActivationFactory(HSTRING classid, IActivationFactory **factory)
 {
+    static const WCHAR *const uri = RuntimeClass_Windows_Foundation_Uri;
+    static const WCHAR *const decoder = RuntimeClass_Windows_Foundation_WwwFormUrlDecoder;
+    const WCHAR *name;
+    UINT32 length;
+
     TRACE("classid %s, factory %p.\n", debugstr_hstring(classid), factory);
-    *factory = &iertutil.IActivationFactory_iface;
-    IUnknown_AddRef(*factory);
+
+    if (!factory) return E_POINTER;
+    *factory = NULL;
+    name = WindowsGetStringRawBuffer(classid, &length);
+    if (length == wcslen(uri) && !memcmp(name, uri, length * sizeof(*name)))
+        *factory = &uri_factory.IActivationFactory_iface;
+    else if (length == wcslen(decoder) && !memcmp(name, decoder, length * sizeof(*name)))
+        *factory = &decoder_factory.IActivationFactory_iface;
+    else
+        return CLASS_E_CLASSNOTAVAILABLE;
+
+    IActivationFactory_AddRef(*factory);
     return S_OK;
 }
