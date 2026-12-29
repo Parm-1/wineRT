@@ -1,5 +1,5 @@
 TESTDLL = windows.applicationmodel.dll
-IMPORTS = combase advapi32 shlwapi ole32
+IMPORTS = combase advapi32 shell32 shlwapi ole32
 
 application_EXTRADLLFLAGS = -mconsole
 

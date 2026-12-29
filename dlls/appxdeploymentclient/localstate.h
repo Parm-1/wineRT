@@ -26,7 +26,7 @@
 struct package_local_state
 {
     WCHAR *path;
-    HANDLE directories[4];
+    HANDLE directories[5]; /* profile, Packages, family, LocalState or LocalCache, RoamingState */
     unsigned int created;
     BOOL leaf_pending;
 };
@@ -36,7 +36,7 @@ BOOL package_local_state_family( const PACKAGE_ID *id, WCHAR family[PACKAGE_FAMI
 HRESULT package_local_state_open( const WCHAR *profile, const WCHAR *family, HANDLE install,
                                   struct package_local_state *state );
 HRESULT package_local_cache_open( const WCHAR *profile, const WCHAR *family, struct package_local_state *state );
-HRESULT package_local_state_create_leaf( struct package_local_state *state, HANDLE install );
+HRESULT package_local_state_create_folders( struct package_local_state *state, HANDLE install );
 void package_local_state_close( struct package_local_state *state, BOOL rollback );
 
 #endif

@@ -20,7 +20,7 @@
 #include "aclapi.h"
 #include "appmodel.h"
 #include "roapi.h"
-#include "shobjidl.h"
+#include "shlobj.h"
 #include "weakreference.h"
 #include "winstring.h"
 #include "xmllite.h"
@@ -1517,6 +1517,27 @@ static void test_package_strings( IPackageManager *manager, IUriRuntimeClass *ur
 static void test_leaf_frameworks( IPackageManager *manager );
 static void check_catalog_identity( IPackageManager *manager, HKEY key, HSTRING full );
 
+static void check_package_data_folders( const WCHAR *family )
+{
+    static const WCHAR *const folders[] = {L"LocalState", L"RoamingState"};
+    WCHAR profile[MAX_PATH], path[2 * MAX_PATH];
+    DWORD attributes;
+    unsigned int i;
+    HRESULT hr;
+
+    hr = SHGetFolderPathW( NULL, CSIDL_LOCAL_APPDATA, NULL, SHGFP_TYPE_CURRENT, profile );
+    ok( hr == S_OK, "Got hr %#lx.\n", hr );
+    if (hr != S_OK) return;
+
+    for (i = 0; i < ARRAY_SIZE(folders); ++i)
+    {
+        swprintf( path, ARRAY_SIZE(path), L"%s\\Packages\\%s\\%s", profile, family, folders[i] );
+        attributes = GetFileAttributesW( path );
+        ok( attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY),
+            "Expected %s at registration, got attributes %#lx.\n", wine_dbgstr_w(folders[i]), attributes );
+    }
+}
+
 static void test_package_registration( IPackageManager *manager )
 {
     static const WCHAR full_name[] = L"WineTest.Metadata_1.2.3.4_neutral__1dd93kt3jvn14";
@@ -1603,6 +1624,7 @@ static void test_package_registration( IPackageManager *manager )
     ok( hr == S_OK, "Registration returned %#lx.\n", hr );
     if (FAILED(hr)) goto done;
     registered = TRUE;
+    check_package_data_folders( L"WineTest.Metadata_1dd93kt3jvn14" );
     check_full_package_id_catalog( full_name );
     full_id = check_full_package_id( full_name, TRUE, &full_id_size );
     {

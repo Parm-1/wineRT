@@ -344,18 +344,29 @@ void package_local_state_close( struct package_local_state *state, BOOL rollback
     free( state->path );
 }
 
-HRESULT package_local_state_create_leaf( struct package_local_state *state, HANDLE install )
+HRESULT package_local_state_create_folders( struct package_local_state *state, HANDLE install )
 {
+    static const WCHAR *const folders[] = {L"LocalState", L"RoamingState"};
+    WCHAR *leaf = wcsrchr( state->path, '\\' ) + 1;
     char *install_path;
-    BOOL created = FALSE;
+    unsigned int i;
     NTSTATUS status;
 
     if ((status = get_directory_host_path( install, &install_path )))
         return HRESULT_FROM_WIN32( RtlNtStatusToDosError( status ) );
-    status = open_directory( state->path, L"LocalState", state->directories[2], FILE_CREATE,
-                             &state->directories[3], &created );
-    if (created) state->created |= 1u << 3;
-    if (!status) status = check_directory_overlap( state->directories[3], install_path, TRUE );
+
+    /* An existing LocalState has already been opened and checked. */
+    for (i = !state->leaf_pending; i < ARRAY_SIZE(folders); ++i)
+    {
+        BOOL created = FALSE;
+
+        wcscpy( leaf, folders[i] );
+        status = open_directory( state->path, folders[i], state->directories[2], FILE_CREATE,
+                                 &state->directories[3 + i], &created );
+        if (created) state->created |= 1u << (3 + i);
+        if (status || (status = check_directory_overlap( state->directories[3 + i], install_path, TRUE ))) break;
+    }
+    wcscpy( leaf, L"LocalState" );
     free( install_path );
     return HRESULT_FROM_WIN32( RtlNtStatusToDosError( status ) );
 }
@@ -373,8 +384,9 @@ static HRESULT open_package_folder( const WCHAR *profile, const WCHAR *family, H
     if (!profile || !wine_package_valid_path( profile )) return HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
     length = wcslen( profile );
     while (length > 3 && profile[length - 1] == '\\') --length;
-    count = length + wcslen( family ) + ARRAY_SIZE(L"\\Packages\\\\") + wcslen( components[2] ) -
-            (profile[length - 1] == '\\');
+    /* Registration also needs room for the longer RoamingState sibling. */
+    count = length + wcslen( family ) + ARRAY_SIZE(L"\\Packages\\\\") +
+            wcslen( install ? L"RoamingState" : components[2] ) - (profile[length - 1] == '\\');
     /* The count includes the NUL. DOS-to-NT conversion may reserve another
      * four characters each for the NT and UNC prefixes in a USHORT capacity. */
     if (count > PROFILE_PATH_MAX_CHARS - 8) return HRESULT_FROM_WIN32( ERROR_FILENAME_EXCED_RANGE );
