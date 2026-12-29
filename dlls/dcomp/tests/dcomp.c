@@ -1089,12 +1089,33 @@ static void test_input_transform(IDCompositionDevice *device)
         goto done;
     }
     SetCapture(parent);
+    ok(GetCapture() == parent, "Failed to capture the pointer.\n");
     click_target(child, child, FALSE);
-    ReleaseCapture();
+    ok(ReleaseCapture(), "ReleaseCapture failed, error %lu.\n", GetLastError());
+    click_target(child, child, TRUE);
+
+    /* Keep the hit window and pointer position fixed while moving the visual
+     * away from the pointer and back across it. */
+    hr = IDCompositionVisual_SetOffsetX(visual, 80.0f);
+    ok(hr == S_OK, "SetOffsetX returned %#lx.\n", hr);
+    commit(device);
+    click_target(child, child, FALSE);
+    hr = IDCompositionVisual_SetOffsetX(visual, 0.0f);
+    ok(hr == S_OK, "SetOffsetX returned %#lx.\n", hr);
+    commit(device);
+    click_target(child, child, TRUE);
+
     cover = CreateWindowA(cls.lpszClassName, "", WS_CHILD | WS_VISIBLE, 0, 0, 180, 140,
             parent, NULL, cls.hInstance, NULL);
     ok(cover && BringWindowToTop(cover), "Failed to cover target, error %lu.\n", GetLastError());
-    if (cover) click_target(child, cover, FALSE);
+    if (cover)
+    {
+        click_target(child, cover, FALSE);
+        ok(DestroyWindow(cover), "DestroyWindow failed, error %lu.\n", GetLastError());
+        click_target(child, child, TRUE);
+    }
+    ok(!activation_requests, "Got %u activation requests for the sink.\n", activation_requests);
+    ok(GetForegroundWindow() == parent, "Foreground window changed to %p.\n", GetForegroundWindow());
 done:
     if (target) IDCompositionTarget_Release(target);
     if (surface) IDCompositionSurface_Release(surface);
