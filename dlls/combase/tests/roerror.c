@@ -1203,6 +1203,86 @@ static void test_language_exception(void)
     if (hr == S_OK && info) IRestrictedErrorInfo_Release(info);
 }
 
+static ILanguageExceptionErrorInfo2 *get_language_error(IRestrictedErrorInfo *info)
+{
+    ILanguageExceptionErrorInfo2 *language = NULL;
+    HRESULT hr;
+
+    hr = IRestrictedErrorInfo_QueryInterface(info, &IID_ILanguageExceptionErrorInfo2, (void **)&language);
+    ok(hr == S_OK, "QueryInterface(ILanguageExceptionErrorInfo2) returned %#lx.\n", hr);
+    return language;
+}
+
+static void test_propagation_context(void)
+{
+    static IUnknown object = {&exception_vtbl};
+    ILanguageExceptionErrorInfo2 *root, *first = NULL, *second = NULL, *previous = NULL, *nested = NULL;
+    IRestrictedErrorInfo *info;
+    IUnknown *exception;
+    HRESULT hr;
+
+    set_error_reporting_flags(RO_ERROR_REPORTING_USESETERRORINFO | RO_ERROR_REPORTING_SUPPRESSEXCEPTIONS);
+    ok(RoOriginateErrorW(E_FAIL, 0, L"origin"), "RoOriginateErrorW failed.\n");
+    hr = GetRestrictedErrorInfo(&info);
+    ok(hr == S_OK, "GetRestrictedErrorInfo returned %#lx.\n", hr);
+    if (hr != S_OK) return;
+    root = get_language_error(info);
+    IRestrictedErrorInfo_Release(info);
+    if (!root) return;
+
+    hr = ILanguageExceptionErrorInfo2_GetPropagationContextHead(root, &first);
+    ok(hr == S_OK && !first, "Got hr %#lx, head %p.\n", hr, first);
+    hr = ILanguageExceptionErrorInfo2_CapturePropagationContext(root, &object);
+    ok(hr == S_OK, "CapturePropagationContext returned %#lx.\n", hr);
+    EXPECT_REF(&object, 2);
+    hr = ILanguageExceptionErrorInfo2_GetPropagationContextHead(root, &first);
+    ok(hr == S_OK && !!first, "Got hr %#lx, head %p.\n", hr, first);
+    hr = ILanguageExceptionErrorInfo2_CapturePropagationContext(root, NULL);
+    ok(hr == S_OK, "CapturePropagationContext returned %#lx.\n", hr);
+    hr = ILanguageExceptionErrorInfo2_GetPropagationContextHead(root, &second);
+    ok(hr == S_OK && second && second != first, "Got hr %#lx, head %p.\n", hr, second);
+    ILanguageExceptionErrorInfo2_Release(root);
+    if (first) ILanguageExceptionErrorInfo2_Release(first);
+    if (!second) return;
+
+    /* The held head owns the earlier capture even after the root is released. */
+    hr = ILanguageExceptionErrorInfo2_GetLanguageException(second, &exception);
+    ok(hr == S_OK && !exception, "Got hr %#lx, exception %p.\n", hr, exception);
+    hr = ILanguageExceptionErrorInfo2_GetPreviousLanguageExceptionErrorInfo(second, &previous);
+    ok(hr == S_OK && previous == first, "Got hr %#lx, previous %p, expected %p.\n", hr, previous, first);
+    if (previous)
+    {
+        hr = ILanguageExceptionErrorInfo2_GetLanguageException(previous, &exception);
+        ok(hr == S_OK && exception == &object, "Got hr %#lx, exception %p.\n", hr, exception);
+        if (exception) IUnknown_Release(exception);
+        hr = ILanguageExceptionErrorInfo2_QueryInterface(previous, &IID_IRestrictedErrorInfo, (void **)&info);
+        ok(hr == S_OK, "QueryInterface returned %#lx.\n", hr);
+        if (SUCCEEDED(hr))
+        {
+            check_matching_error(info, E_FAIL, L"origin");
+            IRestrictedErrorInfo_Release(info);
+        }
+        ILanguageExceptionErrorInfo2_Release(previous);
+    }
+
+    /* Capturing on a history entry starts an independent list. */
+    hr = ILanguageExceptionErrorInfo2_CapturePropagationContext(second, &object);
+    ok(hr == S_OK, "CapturePropagationContext returned %#lx.\n", hr);
+    hr = ILanguageExceptionErrorInfo2_GetPropagationContextHead(second, &nested);
+    ok(hr == S_OK && nested && nested != first, "Got hr %#lx, nested %p.\n", hr, nested);
+    if (nested)
+    {
+        hr = ILanguageExceptionErrorInfo2_GetPreviousLanguageExceptionErrorInfo(nested, &previous);
+        ok(hr == S_OK && !previous, "Got hr %#lx, previous %p.\n", hr, previous);
+        if (previous) ILanguageExceptionErrorInfo2_Release(previous);
+        ILanguageExceptionErrorInfo2_Release(nested);
+    }
+    ILanguageExceptionErrorInfo2_Release(second);
+    EXPECT_REF(&object, 1);
+    hr = GetRestrictedErrorInfo(&info);
+    ok(hr == S_FALSE && !info, "Got hr %#lx, info %p.\n", hr, info);
+}
+
 START_TEST(roerror)
 {
     UINT32 original_flags;
@@ -1227,6 +1307,7 @@ START_TEST(roerror)
     test_RoTransformError();
     test_error_reporting();
     test_language_exception();
+    test_propagation_context();
 
     hr = SetErrorInfo(0, NULL);
     ok(hr == S_OK, "SetErrorInfo returned %#lx.\n", hr);

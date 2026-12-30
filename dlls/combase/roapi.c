@@ -591,13 +591,16 @@ struct restricted_error_info
 {
     IRestrictedErrorInfo IRestrictedErrorInfo_iface;
     IErrorInfo IErrorInfo_iface;
-    ILanguageExceptionErrorInfo ILanguageExceptionErrorInfo_iface;
+    ILanguageExceptionErrorInfo2 ILanguageExceptionErrorInfo2_iface;
     IUnknown *language_exception;
     BSTR description;
     BSTR restricted_description;
     HRESULT code;
     LONG ref;
 
+    /* Only the head can change after publication. Each link owns a reference. */
+    struct restricted_error_info *previous, *head;
+    struct restricted_error_info *release_next;
     SRWLOCK context_lock;
     struct error_context context;
 };
@@ -618,9 +621,9 @@ static HRESULT WINAPI restricted_error_info_QueryInterface(IRestrictedErrorInfo 
         IRestrictedErrorInfo_AddRef((*out = &impl->IRestrictedErrorInfo_iface));
         return S_OK;
     }
-    if (IsEqualGUID(iid, &IID_ILanguageExceptionErrorInfo))
+    if (IsEqualGUID(iid, &IID_ILanguageExceptionErrorInfo) || IsEqualGUID(iid, &IID_ILanguageExceptionErrorInfo2))
     {
-        *out = &impl->ILanguageExceptionErrorInfo_iface;
+        *out = &impl->ILanguageExceptionErrorInfo2_iface;
         IRestrictedErrorInfo_AddRef(iface);
         return S_OK;
     }
@@ -649,14 +652,32 @@ static ULONG WINAPI restricted_error_info_Release(IRestrictedErrorInfo *iface)
 
     TRACE("(%p)\n", iface);
 
-    if (!ref)
+    if (ref) return ref;
+
+    /* An entry may itself have a history. Walk both links without recursing
+     * or allocating memory while releasing a potentially long chain. */
+    impl->release_next = NULL;
+    while (impl)
     {
+        struct restricted_error_info *next = impl->release_next;
+
+        if (impl->previous && !InterlockedDecrement(&impl->previous->ref))
+        {
+            impl->previous->release_next = next;
+            next = impl->previous;
+        }
+        if (impl->head && !InterlockedDecrement(&impl->head->ref))
+        {
+            impl->head->release_next = next;
+            next = impl->head;
+        }
         SysFreeString(impl->description);
         if (impl->language_exception) IUnknown_Release(impl->language_exception);
         SysFreeString(impl->restricted_description);
         free(impl);
+        impl = next;
     }
-    return ref;
+    return 0;
 }
 
 static HRESULT WINAPI restricted_error_info_GetErrorDetails(IRestrictedErrorInfo *iface, BSTR *ret_desc, HRESULT *code,
@@ -838,47 +859,76 @@ static const IErrorInfoVtbl error_info_vtbl =
     error_info_GetHelpContext
 };
 
-static inline struct restricted_error_info *impl_from_ILanguageExceptionErrorInfo(ILanguageExceptionErrorInfo *iface)
+static inline struct restricted_error_info *impl_from_ILanguageExceptionErrorInfo2(ILanguageExceptionErrorInfo2 *iface)
 {
-    return CONTAINING_RECORD(iface, struct restricted_error_info, ILanguageExceptionErrorInfo_iface);
+    return CONTAINING_RECORD(iface, struct restricted_error_info, ILanguageExceptionErrorInfo2_iface);
 }
 
-static HRESULT WINAPI language_error_QueryInterface(ILanguageExceptionErrorInfo *iface, REFIID iid, void **out)
+static HRESULT WINAPI language_error_QueryInterface(ILanguageExceptionErrorInfo2 *iface, REFIID iid, void **out)
 {
-    struct restricted_error_info *impl = impl_from_ILanguageExceptionErrorInfo(iface);
+    struct restricted_error_info *impl = impl_from_ILanguageExceptionErrorInfo2(iface);
 
     return IRestrictedErrorInfo_QueryInterface(&impl->IRestrictedErrorInfo_iface, iid, out);
 }
 
-static ULONG WINAPI language_error_AddRef(ILanguageExceptionErrorInfo *iface)
+static ULONG WINAPI language_error_AddRef(ILanguageExceptionErrorInfo2 *iface)
 {
-    struct restricted_error_info *impl = impl_from_ILanguageExceptionErrorInfo(iface);
+    struct restricted_error_info *impl = impl_from_ILanguageExceptionErrorInfo2(iface);
 
     return IRestrictedErrorInfo_AddRef(&impl->IRestrictedErrorInfo_iface);
 }
 
-static ULONG WINAPI language_error_Release(ILanguageExceptionErrorInfo *iface)
+static ULONG WINAPI language_error_Release(ILanguageExceptionErrorInfo2 *iface)
 {
-    struct restricted_error_info *impl = impl_from_ILanguageExceptionErrorInfo(iface);
+    struct restricted_error_info *impl = impl_from_ILanguageExceptionErrorInfo2(iface);
 
     return IRestrictedErrorInfo_Release(&impl->IRestrictedErrorInfo_iface);
 }
 
-static HRESULT WINAPI language_error_GetLanguageException(ILanguageExceptionErrorInfo *iface, IUnknown **exception)
+static HRESULT WINAPI language_error_GetLanguageException(ILanguageExceptionErrorInfo2 *iface, IUnknown **exception)
 {
-    struct restricted_error_info *impl = impl_from_ILanguageExceptionErrorInfo(iface);
+    struct restricted_error_info *impl = impl_from_ILanguageExceptionErrorInfo2(iface);
 
     if (!exception) return E_POINTER;
     if ((*exception = impl->language_exception)) IUnknown_AddRef(*exception);
     return S_OK;
 }
 
-static const ILanguageExceptionErrorInfoVtbl language_error_vtbl =
+static HRESULT WINAPI language_error_GetPreviousLanguageExceptionErrorInfo(ILanguageExceptionErrorInfo2 *iface,
+        ILanguageExceptionErrorInfo2 **previous)
+{
+    struct restricted_error_info *impl = impl_from_ILanguageExceptionErrorInfo2(iface);
+
+    if (!previous) return E_POINTER;
+    *previous = impl->previous ? &impl->previous->ILanguageExceptionErrorInfo2_iface : NULL;
+    if (*previous) ILanguageExceptionErrorInfo2_AddRef(*previous);
+    return S_OK;
+}
+
+static HRESULT WINAPI language_error_CapturePropagationContext(ILanguageExceptionErrorInfo2 *iface, IUnknown *exception);
+
+static HRESULT WINAPI language_error_GetPropagationContextHead(ILanguageExceptionErrorInfo2 *iface,
+        ILanguageExceptionErrorInfo2 **head)
+{
+    struct restricted_error_info *impl = impl_from_ILanguageExceptionErrorInfo2(iface);
+
+    if (!head) return E_POINTER;
+    AcquireSRWLockShared(&impl->context_lock);
+    *head = impl->head ? &impl->head->ILanguageExceptionErrorInfo2_iface : NULL;
+    if (*head) ILanguageExceptionErrorInfo2_AddRef(*head);
+    ReleaseSRWLockShared(&impl->context_lock);
+    return S_OK;
+}
+
+static const ILanguageExceptionErrorInfo2Vtbl language_error_vtbl =
 {
     language_error_QueryInterface,
     language_error_AddRef,
     language_error_Release,
     language_error_GetLanguageException,
+    language_error_GetPreviousLanguageExceptionErrorInfo,
+    language_error_CapturePropagationContext,
+    language_error_GetPropagationContextHead,
 };
 
 static HRESULT restricted_error_info_create(HRESULT code, ULONG len_msg, const WCHAR *message, ULONG len_desc,
@@ -891,7 +941,7 @@ static HRESULT restricted_error_info_create(HRESULT code, ULONG len_msg, const W
 
     impl->IRestrictedErrorInfo_iface.lpVtbl = &restricted_error_info_vtbl;
     impl->IErrorInfo_iface.lpVtbl = &error_info_vtbl;
-    impl->ILanguageExceptionErrorInfo_iface.lpVtbl = &language_error_vtbl;
+    impl->ILanguageExceptionErrorInfo2_iface.lpVtbl = &language_error_vtbl;
     impl->code = code;
     impl->ref = 1;
     InitializeSRWLock(&impl->context_lock);
@@ -914,6 +964,30 @@ static HRESULT restricted_error_info_create(HRESULT code, ULONG len_msg, const W
     }
     if ((impl->language_exception = exception)) IUnknown_AddRef(exception);
     *info = &impl->IErrorInfo_iface;
+    return S_OK;
+}
+
+static HRESULT WINAPI language_error_CapturePropagationContext(ILanguageExceptionErrorInfo2 *iface, IUnknown *exception)
+{
+    struct restricted_error_info *impl = impl_from_ILanguageExceptionErrorInfo2(iface), *entry;
+    IErrorInfo *info;
+    HRESULT hr;
+
+    /* Calling the supplied object or walking the stack can reenter COM. */
+    hr = restricted_error_info_create(impl->code, SysStringLen(impl->restricted_description),
+            impl->restricted_description, SysStringLen(impl->description), impl->description, exception, &info);
+    if (FAILED(hr)) return hr;
+    entry = impl_from_IErrorInfo(info);
+    if (FAILED(hr = capture_restricted_error_context(&entry->IRestrictedErrorInfo_iface)))
+    {
+        IErrorInfo_Release(info);
+        return hr;
+    }
+
+    AcquireSRWLockExclusive(&impl->context_lock);
+    entry->previous = impl->head;
+    impl->head = entry;
+    ReleaseSRWLockExclusive(&impl->context_lock);
     return S_OK;
 }
 
