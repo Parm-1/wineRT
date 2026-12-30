@@ -13,7 +13,7 @@ for the source and [preview guide](w4am-install.md) for build instructions.
 | Sign-in and navigation | Verify that the clean package gets past Start Listening, persists a session across restarts and reliably displays Home, Search and library navigation. |
 | Rendering and input | Check app-specific icons, hover state, scrolling, resize and pointer routing on both X11 and native Wayland. |
 | Playback | Verify catalog playback, pause, resume, seeking, device changes and normal shutdown in the app. |
-| Audio quality | Resolve intermittent silence in synthetic output. Verify sustained playback and lossless output separately on physical hardware. |
+| Audio quality | Repeat long-duration continuity tests under load. Verify application decoding and lossless output separately on physical hardware. |
 | Installation and recovery | Repeat installation, managed startup, upgrade, profile reopen and rollback on the exact package selected for distribution. |
 
 ## Recorded checks
@@ -38,7 +38,53 @@ Both passing environments returned the expected interface, runtime class
 name and distinct live instances. The probe exercised class activation
 independently of application deployment.
 
-### Arch package tests
+### Arch candidate 43957be
+
+An isolated x86-64 installation of
+[`43957be561dc`](https://github.com/Parm-1/wineRT/commit/43957be561dc433f24239207c1a52c1eddd20cab)
+used Wine 11.22 and the companion at `1aaba7484fd6933f0f2e408420d470a744c7e37f`.
+Pacman found no altered files across 3,171 Wine and 27 companion files.
+The installed inventory matched the managed manifest.
+
+| Build input or output | SHA-256 |
+| --- | --- |
+| SDK image | `7e493b5e8eb72e63dd0545f5bd6835d18b51c8ec376349afb3be2182389bb325` |
+| Wine source archive | `d8013c75f8aed6b0b4d93aa91c45933e94576e942503543e7fc1d38dc9f0188e` |
+| Wine package | `b3292f5f48f204d893467854fb9fac75a9a5967e54b57bee73b39132ba54fc26` |
+| Companion source archive | `60a0eeff35f0393ba5dd8005e472c08688cdf2bc9f414deecf84a9e484bd700d` |
+| Companion package | `b499ad6fce7f7fd2aca74eca7aed77e317618c3c95f2c0b06284e06c4a80b333` |
+
+**Selected regression tests.** Across 42 Wine test groups, 803,985 checks
+reported 795 marked todo, five skips and zero failures. Separate Windows 11
+comparisons matched 140 media property observations. Three reference counts
+still differed across two error propagation probes.
+
+**Synthetic audio.** Four candidate trials used a numbered 24-bit stereo
+signal at 48 kHz, a private PipeWire sink and two simultaneous monitors.
+At both 256 and 1,024 frames per cycle, the monitors found no gaps within
+played sections or across an active seek. Each ten-second pause was silent
+and playback resumed. Stopping or resetting can discard queued frames.
+These short trials leave the earlier long-duration failures below open.
+
+**Offline startup.** Apple Music 1.1792.39941.0 opened in a fresh prefix
+on Xvfb and reopened after Wine stopped. The observer verified 27 loaded
+files on each launch. Both windows answered five checks and closed normally.
+No library agent appeared in either run. Starting the agent independently
+before launch left it running 48 seconds after the window closed. The tests
+stopped before accepting the agreement and used no account.
+
+**Separate graphics tests.** Two later commits changed only the test
+executables. With the same installed runtime, the revised
+[DXGI tests](https://github.com/Parm-1/wineRT/commit/b1f660213cf9dd96083c53fc210b34ecedf18ace)
+passed 10,904 checks on a 39-mode Wine desktop. They reported 29 failures
+on single-resolution Xvfb and six with RandR disabled. The revised
+[D3DKMT tests](https://github.com/Parm-1/wineRT/commit/bdab47d803b7fe0045afd9e7bec4c52ece84738d)
+reported zero failures without Vulkan. With matching Mesa 26.2.7 OpenGL
+and lavapipe drivers, ten assertions failed on timeline limits and external
+semaphores. Two checks marked todo unexpectedly passed. Mixing Mesa 26.3.1
+OpenGL with 26.2.7 lavapipe caused two additional node mask failures.
+
+### Earlier Arch package d12bfa36
 
 The following results cover Wine source
 [`d12bfa36c8f8`](https://github.com/Parm-1/wineRT/commit/d12bfa36c8f8feb84c56f9022a78386a17f11414).
