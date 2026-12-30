@@ -173,6 +173,59 @@ class ManagedRouteBoundary(unittest.TestCase):
         with self.assertRaises(ManagedError):
             action()
 
+    def launch_fixed_app(self, run):
+        self.root = self.root.rename(self.root.with_name("wine-w4am-managed-example"))
+        generation, pair, raw, release = self.generation(1)
+        (self.root / "route.json").write_bytes(route(pair))
+        webview = generation / "prefix/drive_c/w4am-layout/webview2"
+        (webview / "EBWebView/x64").mkdir(parents=True)
+        for path in ("msedgewebview2.exe", "EBWebView/x64/EmbeddedBrowserWebView.dll"):
+            (webview / path).touch(mode=0o600)
+
+        with mock.patch.dict(self.globals, {
+                "verify_controller": lambda: self.count,
+                "installed_release": lambda: (raw, release),
+                "subprocess": mock.Mock(run=run),
+        }):
+            desktop = {"DISPLAY": ":42", managed["COMPATIBILITY_ENV"]: "12"}
+            managed["service"](self.root.parent, desktop,
+                               ["--profile", "example", "--app-id", "Example.Package!App",
+                                "--require-webview2-fixed", "webview2", "Example.exe"])
+
+    def test_fixed_app_closes_headless_preflight_before_desktop_activation(self):
+        run = mock.Mock(side_effect=[
+            mock.Mock(stdout=b"Example.exe REG_SZ C:\\w4am-layout\\webview2\r\n"),
+            mock.Mock(stdout=b"Example.exe REG_SZ C:\\w4am-webview-data\r\n"),
+            None, mock.Mock(), None,
+        ])
+        self.launch_fixed_app(run)
+        browser, data, preflight, launch, shutdown = run.call_args_list
+        policy = r"HKLM\Software\Policies\Microsoft\Edge\WebView2"
+        for call, setting in ((browser, "BrowserExecutableFolder"), (data, "UserDataFolder")):
+            self.assertEqual(call.args[0][1:], ["reg.exe", "query", policy + "\\" + setting,
+                                                "/v", "Example.exe"])
+        for call in (browser, data, preflight):
+            self.assertNotIn("DISPLAY", call.kwargs["env"])
+        for call in (preflight, shutdown):
+            self.assertEqual(call.args[0][0].name, "wineserver")
+            self.assertEqual(call.args[0][1:], ["-w"])
+        self.assertEqual(launch.args[0][1:], ["w4amactivate.exe", "Example.Package!App"])
+        for call in (launch, shutdown):
+            self.assertEqual(call.kwargs["env"]["DISPLAY"], ":42")
+        prefix = str(launch.kwargs["cwd"] / "prefix")
+        for call in run.call_args_list:
+            self.assertEqual(call.kwargs["env"][managed["COMPATIBILITY_ENV"]], "12")
+            self.assertEqual(call.kwargs["env"]["WINEPREFIX"], prefix)
+
+    def test_fixed_app_drains_failed_policy_check_without_activation(self):
+        run = mock.Mock(side_effect=[mock.Mock(stdout=b"Example.exe REG_SZ C:\\other\r\n"), None])
+        with self.assertRaisesRegex(ManagedError, "WebView2 policy does not match"):
+            self.launch_fixed_app(run)
+        query, shutdown = run.call_args_list
+        self.assertEqual(query.args[0][1:3], ["reg.exe", "query"])
+        self.assertEqual(shutdown.args[0][0].name, "wineserver")
+        self.assertEqual(shutdown.args[0][1:], ["-w"])
+
     def test_integrated_preview_receipt_is_exactly_admitted(self):
         self.assertEqual(
             managed["PREDECESSOR_RELEASES"][
