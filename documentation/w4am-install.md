@@ -186,11 +186,11 @@ Arch's `vulkan-tools` package in the same test environment as Wine. Check
 that it lists a physical device and record the driver name and version.
 The Vulkan loader alone cannot supply a device.
 
-In an isolated X11 test without GPU access, the app window remained a
-single color with only the loader installed. With Mesa's software Vulkan
-driver (`vulkan-swrast`), the same Wine build drew content. A forced
-repaint could still clear the window. Check the result again after a
-repaint and record whether the test used software or hardware rendering.
+In an isolated X11 test of `3262261` without GPU access, the app window
+remained a single color with only the loader installed. With Mesa's
+software Vulkan driver (`vulkan-swrast`), the same Wine build drew content.
+Check again after a repaint. If the image disappears, include the Wine
+revision, display backend and driver in your report.
 
 ### Stage the pinned Apple Music bundle
 
