@@ -494,3 +494,4 @@
 @ stdcall -private StrStrW(wstr wstr) shlwapi.StrStrW
 @ stdcall WOWShellExecute(long str str str str long ptr)
 @ stdcall -private __wine_check_loose_package_activation(wstr wstr)
+@ stdcall -private __wine_start_packaged_com_server(ptr ptr)

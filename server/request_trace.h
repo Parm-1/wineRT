@@ -3844,7 +3844,8 @@ static void dump_create_loose_package_token_request( const struct create_loose_p
     fprintf( stderr, ", image=%04x", req->image );
     dump_uint64( ", generation=", &req->generation );
     fprintf( stderr, ", name_size=%u", req->name_size );
-    dump_varargs_bytes( ", name=", cur_size );
+    fprintf( stderr, ", clsid_size=%u", req->clsid_size );
+    dump_varargs_bytes( ", selector=", cur_size );
 }
 
 static void dump_create_loose_package_token_reply( const struct create_loose_package_token_reply *req )

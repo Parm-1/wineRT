@@ -2623,6 +2623,7 @@ C_ASSERT( offsetof(struct create_loose_package_token_request, root) == 20 );
 C_ASSERT( offsetof(struct create_loose_package_token_request, image) == 24 );
 C_ASSERT( offsetof(struct create_loose_package_token_request, generation) == 32 );
 C_ASSERT( offsetof(struct create_loose_package_token_request, name_size) == 40 );
+C_ASSERT( offsetof(struct create_loose_package_token_request, clsid_size) == 44 );
 C_ASSERT( sizeof(struct create_loose_package_token_request) == 48 );
 C_ASSERT( offsetof(struct create_loose_package_token_reply, handle) == 8 );
 C_ASSERT( sizeof(struct create_loose_package_token_reply) == 16 );

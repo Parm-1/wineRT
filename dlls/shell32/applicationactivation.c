@@ -230,7 +230,7 @@ static HRESULT create_package_token( const WCHAR *full_name, const WCHAR *app_id
 }
 
 static HRESULT create_loose_activation_token( const struct wine_loose_package *package, const WCHAR *id,
-        const WCHAR *path, const WCHAR *member, HANDLE *token, HANDLE *image )
+        const WCHAR *path, const WCHAR *member, const CLSID *clsid, HANDLE *token, HANDLE *image )
 {
     OBJECT_ATTRIBUTES attr;
     UNICODE_STRING name;
@@ -262,6 +262,8 @@ static HRESULT create_loose_activation_token( const struct wine_loose_package *p
             req->image = wine_server_obj_handle( *image );
             req->generation = package->generation;
             req->name_size = (wcslen( package->name ) + 1) * sizeof(WCHAR);
+            req->clsid_size = clsid ? sizeof(*clsid) : 0;
+            if (clsid) wine_server_add_data( req, clsid, sizeof(*clsid) );
             wine_server_add_data( req, package->name, req->name_size );
             wine_server_add_data( req, id, (wcslen( id ) + 1) * sizeof(WCHAR) );
             status = wine_server_call( req );
@@ -323,19 +325,101 @@ static HRESULT launch_application_process( HANDLE token, const WCHAR *executable
     return hr;
 }
 
+static HRESULT launch_package_member( HANDLE token, HANDLE image, const WCHAR *path, const WCHAR *relative_exe,
+                                      const WCHAR *arguments, BOOL embedding, DWORD *pid, HANDLE *process )
+{
+    WCHAR directory[MAX_PATH], *executable = NULL, *command_line = NULL;
+    SIZE_T path_len, exe_len, args_len, length;
+    unsigned int directory_len;
+    HRESULT hr;
+
+    *process = NULL;
+    path_len = wcslen( path );
+    exe_len = wcslen( relative_exe );
+    args_len = arguments ? wcslen( arguments ) : 0;
+    if (path_len > 32767 || args_len > 32767 || path_len + exe_len + args_len + 6 > 32767)
+    {
+        hr = HRESULT_FROM_WIN32( ERROR_FILENAME_EXCED_RANGE );
+        goto done;
+    }
+    length = path_len + exe_len + 2;
+    if (!(executable = malloc( length * sizeof(WCHAR) )) ||
+        !(command_line = malloc( (length + args_len + 4) * sizeof(WCHAR) )))
+    {
+        hr = E_OUTOFMEMORY;
+        goto done;
+    }
+    swprintf( executable, length, L"%s\\%s", path, relative_exe );
+    swprintf( command_line, length + args_len + 4, L"\"%s\" %s%s",
+              executable, arguments ? arguments : L"", args_len && !embedding ? L" " : L"" );
+    if (!(directory_len = GetSystemDirectoryW( directory, ARRAY_SIZE(directory) )))
+    {
+        hr = HRESULT_FROM_WIN32( GetLastError() );
+        goto done;
+    }
+    if (directory_len >= ARRAY_SIZE(directory))
+    {
+        hr = HRESULT_FROM_WIN32( ERROR_FILENAME_EXCED_RANGE );
+        goto done;
+    }
+    hr = launch_application_process( token, executable, command_line, directory,
+                                     PROCESS_CREATION_DESKTOP_APP_BREAKAWAY_OVERRIDE, image, pid, process );
+done:
+    free( command_line );
+    free( executable );
+    return hr;
+}
+
+/* A COM server inherits the declaring application's identity but has its
+ * own executable. Keep the checked image open until process creation. */
+HRESULT WINAPI __wine_start_packaged_com_server( REFCLSID clsid, HANDLE *process )
+{
+    struct wine_package_extension com;
+    struct wine_loose_package loose;
+    const WCHAR *path, *member, *id;
+    HANDLE token, image;
+    DWORD pid;
+    LONG status;
+    HRESULT hr = REGDB_E_CLASSNOTREG;
+
+    *process = NULL;
+    status = wine_appx_query_current_loose( APPX_LOOSE_MATCH_SNAPSHOT, NULL, &loose );
+    if (status) return wine_appx_loose_unavailable( status ) ? hr : HRESULT_FROM_WIN32( status );
+    if (!wine_package_get_com_extension( loose.data, &com ) || !IsEqualGUID( clsid, &com.clsid )) goto done;
+    /* Only the default command line has a known launch contract. */
+    if (com.arguments)
+    {
+        hr = E_NOTIMPL;
+        goto done;
+    }
+    id = wine_package_string( loose.data, com.application_id );
+    member = wine_package_string( loose.data, com.executable );
+    path = wine_package_string( loose.data, loose.data->path );
+    if (!wine_package_valid_executable( member ) || wcschr( path, '"' ))
+    {
+        hr = HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
+        goto done;
+    }
+    if (FAILED(hr = create_loose_activation_token( &loose, id, path, member, clsid, &token, &image ))) goto done;
+    hr = launch_package_member( token, image, path, member, L"-Embedding", TRUE, &pid, process );
+    CloseHandle( image );
+    CloseHandle( token );
+done:
+    HeapFree( GetProcessHeap(), 0, loose.data );
+    return hr;
+}
+
 static HRESULT activate_application( const WCHAR *app_id, const WCHAR *arguments, ACTIVATEOPTIONS options,
                                      DWORD *pid, const WCHAR *expected_loose_package )
 {
     WCHAR family[PACKAGE_FAMILY_NAME_MAX_LENGTH + 1], full_name[PACKAGE_FULL_NAME_MAX_LENGTH + 1];
-    WCHAR directory[MAX_PATH], *executable = NULL, *command_line = NULL;
     const WCHAR *relative_id, *path, *relative_exe;
     struct wine_loose_package loose;
     struct wine_package_data *data;
     struct wine_package_graph *graph = NULL;
-    SIZE_T path_len, exe_len, args_len, length;
     DWORD graph_size = 0;
     HANDLE process, token = NULL, image = NULL;
-    unsigned int i, directory_len;
+    unsigned int i;
     HRESULT hr;
     LONG status;
 
@@ -383,48 +467,17 @@ static HRESULT activate_application( const WCHAR *app_id, const WCHAR *arguments
     if (expected_loose_package)
     {
         /* Verify the same receipt and file identity as launch, then discard the unused token. */
-        hr = create_loose_activation_token( &loose, relative_id, path, relative_exe, &token, &image );
+        hr = create_loose_activation_token( &loose, relative_id, path, relative_exe, NULL, &token, &image );
         goto done;
     }
-    path_len = wcslen( path );
-    exe_len = wcslen( relative_exe );
-    args_len = arguments ? wcslen( arguments ) : 0;
-    if (path_len > 32767 || args_len > 32767 || path_len + exe_len + args_len + 6 > 32767)
-    {
-        hr = HRESULT_FROM_WIN32( ERROR_FILENAME_EXCED_RANGE );
-        goto done;
-    }
-    length = path_len + exe_len + 2;
-    if (!(executable = malloc( length * sizeof(WCHAR) )) ||
-        !(command_line = malloc( (length + args_len + 4) * sizeof(WCHAR) )))
-    {
-        hr = E_OUTOFMEMORY;
-        goto done;
-    }
-    swprintf( executable, length, L"%s\\%s", path, relative_exe );
-    swprintf( command_line, length + args_len + 4, L"\"%s\" %s%s",
-              executable, arguments ? arguments : L"", args_len ? L" " : L"" );
-    if (!(directory_len = GetSystemDirectoryW( directory, ARRAY_SIZE(directory) )))
-    {
-        hr = HRESULT_FROM_WIN32( GetLastError() );
-        goto done;
-    }
-    if (directory_len >= ARRAY_SIZE(directory))
-    {
-        hr = HRESULT_FROM_WIN32( ERROR_FILENAME_EXCED_RANGE );
-        goto done;
-    }
-    if (loose.data) hr = create_loose_activation_token( &loose, relative_id, path, relative_exe, &token, &image );
+    if (loose.data) hr = create_loose_activation_token( &loose, relative_id, path, relative_exe, NULL, &token, &image );
     else hr = create_package_token( full_name, relative_id, path, graph, graph_size, &token );
     if (FAILED(hr)) goto done;
-    hr = launch_application_process( token, executable, command_line, directory,
-                                     PROCESS_CREATION_DESKTOP_APP_BREAKAWAY_OVERRIDE, image, pid, &process );
+    hr = launch_package_member( token, image, path, relative_exe, arguments, FALSE, pid, &process );
     if (process) CloseHandle( process );
 done:
     if (image) CloseHandle( image );
     if (token) CloseHandle( token );
-    free( command_line );
-    free( executable );
     HeapFree( GetProcessHeap(), 0, data );
     HeapFree( GetProcessHeap(), 0, graph );
     return hr;

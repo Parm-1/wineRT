@@ -4688,15 +4688,16 @@ struct appx_reopen_entry
     VARARG(package,bytes);
 @END
 
-/* Issue one checked startup for the selected loose package application. */
+/* Issue one checked startup for a loose application or its COM server. */
 @REQ(create_loose_package_token)
     obj_handle_t        user;           /* read handle to the effective user's hive root */
     obj_handle_t        token;          /* rights-checked source token */
     obj_handle_t        root;           /* held registered package directory */
-    obj_handle_t        image;          /* held selected application image */
+    obj_handle_t        image;          /* held selected executable image */
     file_pos_t          generation;
     data_size_t         name_size;      /* full name including NUL */
-    VARARG(name,bytes);                 /* NUL-terminated full name and application ID */
+    data_size_t         clsid_size;     /* optional COM class before the two strings */
+    VARARG(selector,bytes);             /* optional CLSID, NUL-terminated full name and application ID */
 @REPLY
     obj_handle_t        handle;
 @END

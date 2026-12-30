@@ -622,6 +622,21 @@ static HRESULT create_surrogate_server(REFCLSID rclsid, HANDLE *process)
     return S_OK;
 }
 
+/* Keep the shell out of combase's import graph. Only consult package
+ * registrations after the ordinary local activation routes miss. */
+static HRESULT create_packaged_server( REFCLSID clsid, HANDLE *process )
+{
+    HRESULT (WINAPI *start_server)( REFCLSID, HANDLE * );
+    HRESULT hr = REGDB_E_CLASSNOTREG;
+    HMODULE shell;
+
+    if (!(shell = LoadLibraryExW( L"shell32.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32 ))) return hr;
+    start_server = (void *)GetProcAddress( shell, "__wine_start_packaged_com_server" );
+    if (start_server) hr = start_server( clsid, process );
+    FreeLibrary( shell );
+    return hr;
+}
+
 HRESULT rpc_get_local_class_object(REFCLSID rclsid, REFIID riid, void **obj)
 {
     PMInterfacePointer objref = NULL;
@@ -648,7 +663,10 @@ HRESULT rpc_get_local_class_object(REFCLSID rclsid, REFIID riid, void **obj)
         {
             if ((hr = create_local_service(rclsid)) && (hr = create_server(rclsid, &process)) &&
                 (hr = create_surrogate_server(rclsid, &process)) )
-                return hr;
+            {
+                if (hr != REGDB_E_CLASSNOTREG) return hr;
+                if (FAILED(hr = create_packaged_server( rclsid, &process ))) return hr;
+            }
         }
 
         /* Waiting without a handle through CoWaitForMultipleHandles fails immediately. */

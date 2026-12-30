@@ -4341,7 +4341,7 @@ bool appx_loose_family_reserved( const struct sid *user, struct unicode_str fami
 }
 
 static NTSTATUS select_loose_application( struct save_branch_info *branch, UINT64 generation,
-        const WCHAR *name, const WCHAR *application, struct dir *root, struct file *image,
+        const WCHAR *name, const WCHAR *application, const GUID *clsid, struct dir *root, struct file *image,
         struct appx_loose_view *view, const struct wine_package_data **frameworks, unsigned int *count )
 {
     struct unicode_str full_name = {name, wine_package_strlen( name ) * sizeof(WCHAR)};
@@ -4359,6 +4359,18 @@ static NTSTATUS select_loose_application( struct save_branch_info *branch, UINT6
     if (i == data->application_count) return STATUS_NOT_FOUND;
     if (!wine_package_entry_point( wine_package_string( data, data->applications[i].entry_point ) ))
         return STATUS_NOT_SUPPORTED;
+    if (clsid)
+    {
+        /* The optional COM selector follows the application selectors, even
+         * when its executable is shared with an ordinary application. */
+        const struct appx_loose_selector *selector;
+
+        if (view->header->selector_count <= data->application_count) return STATUS_NOT_FOUND;
+        selector = &view->selectors[data->application_count];
+        if (selector->route != APPX_LOOSE_COM || selector->application != i ||
+            memcmp( &selector->clsid, clsid, sizeof(*clsid) )) return STATUS_NOT_FOUND;
+        i = data->application_count;
+    }
     member = &view->members[view->selectors[i].member];
     path = wine_package_string( data, member->path );
     directory = wine_package_string( data, data->path );
@@ -4370,7 +4382,8 @@ static NTSTATUS select_loose_application( struct save_branch_info *branch, UINT6
 }
 
 struct wine_package_graph *get_loose_package_launch_graph( obj_handle_t user, UINT64 generation, const WCHAR *name,
-        const WCHAR *application, struct dir *root, struct file *image, data_size_t *graph_size )
+        const WCHAR *application, const GUID *clsid, struct dir *root, struct file *image,
+        data_size_t *graph_size )
 {
     const struct wine_package_data *frameworks[WINE_PACKAGE_V5_MAX_DEPENDENCIES], *data;
     struct save_branch_info *branch;
@@ -4381,7 +4394,7 @@ struct wine_package_graph *get_loose_package_launch_graph( obj_handle_t user, UI
     NTSTATUS status;
 
     if (!(branch = get_loose_read_branch( user ))) return NULL;
-    if ((status = select_loose_application( branch, generation, name, application, root, image, &view,
+    if ((status = select_loose_application( branch, generation, name, application, clsid, root, image, &view,
                                             frameworks, &count )))
     {
         set_error( status );
@@ -4422,7 +4435,8 @@ struct wine_package_graph *get_loose_package_launch_graph( obj_handle_t user, UI
 }
 
 NTSTATUS check_loose_package_launch( UINT64 generation, const WCHAR *name, const WCHAR *application,
-                                     struct dir *root, struct file *image, const struct wine_package_graph *graph )
+                                     const GUID *clsid, struct dir *root, struct file *image,
+                                     const struct wine_package_graph *graph )
 {
     const struct wine_package_data *frameworks[WINE_PACKAGE_V5_MAX_DEPENDENCIES], *data, *snapshot;
     struct token *token = current->token ? current->token : current->process->token;
@@ -4434,7 +4448,7 @@ NTSTATUS check_loose_package_launch( UINT64 generation, const WCHAR *name, const
     if (!equal_sid( token_get_user( token ), &local_user_sid ) || !(branch = local_loose_branch()))
         return STATUS_ACCESS_DENIED;
     if (!check_object_access( token, &branch->key->obj, &access )) return get_error();
-    if ((status = select_loose_application( branch, generation, name, application, root, image, &view,
+    if ((status = select_loose_application( branch, generation, name, application, clsid, root, image, &view,
                                             frameworks, &count ))) return status;
     if (graph->count != count + 1) return STATUS_TRANSACTIONAL_CONFLICT;
     for (i = 0; i <= count; ++i)

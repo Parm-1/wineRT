@@ -94,9 +94,10 @@ struct file;
 struct fd;
 extern bool appx_loose_family_reserved( const struct sid *user, struct unicode_str family );
 extern struct wine_package_graph *get_loose_package_launch_graph( obj_handle_t user, UINT64 generation,
-        const WCHAR *name, const WCHAR *application, struct dir *root, struct file *image, data_size_t *graph_size );
+        const WCHAR *name, const WCHAR *application, const GUID *clsid, struct dir *root, struct file *image,
+        data_size_t *graph_size );
 extern NTSTATUS check_loose_package_launch( UINT64 generation, const WCHAR *name, const WCHAR *application,
-        struct dir *root, struct file *image, const struct wine_package_graph *graph );
+        const GUID *clsid, struct dir *root, struct file *image, const struct wine_package_graph *graph );
 extern bool token_is_loose_package( const struct token *token );
 extern void strip_inherited_loose_package( struct token *token );
 extern bool token_has_reserved_legacy_package( const struct token *token );

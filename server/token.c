@@ -152,6 +152,8 @@ struct token
     struct dir    *launch_root;      /* retained only by the one-shot activation token */
     struct file   *launch_image;
     UINT64         launch_generation;
+    bool           launch_com;
+    GUID           launch_clsid;
 };
 
 struct privilege
@@ -539,6 +541,7 @@ static struct token *create_token( unsigned int primary, unsigned int session_id
         token->launch_root = NULL;
         token->launch_image = NULL;
         token->launch_generation = 0;
+        token->launch_com = false;
 
         /* copy user */
         token->user = memdup( user, sid_len( user ));
@@ -995,7 +998,8 @@ invalid:
 
 DECL_HANDLER(create_loose_package_token)
 {
-    const WCHAR *name = get_req_data(), *app, *path, *canonical_app;
+    const WCHAR *name, *app, *path, *canonical_app;
+    GUID clsid;
     data_size_t size = get_req_data_size(), full_name_size = req->name_size, app_size, path_size, graph_size;
     struct wine_package_graph *graph = NULL;
     WCHAR family[PACKAGE_FAMILY_NAME_MAX_LENGTH + 1];
@@ -1007,6 +1011,17 @@ DECL_HANDLER(create_loose_package_token)
     data_size_t family_size;
     unsigned int i;
 
+    if (req->clsid_size)
+    {
+        if (req->clsid_size != sizeof(clsid) || size < sizeof(clsid))
+        {
+            set_error( STATUS_INVALID_PARAMETER );
+            return;
+        }
+        memcpy( &clsid, get_req_data(), sizeof(clsid) );
+        size -= sizeof(clsid);
+    }
+    name = (const WCHAR *)((const char *)get_req_data() + req->clsid_size);
     if (!req->generation || full_name_size >= size ||
         !package_string_valid( name, full_name_size, PACKAGE_FULL_NAME_MAX_LENGTH ) ||
         !package_string_valid( name + full_name_size / sizeof(WCHAR), size - full_name_size,
@@ -1032,7 +1047,8 @@ DECL_HANDLER(create_loose_package_token)
     if (!(root = get_dir_obj( current->process, req->root, FILE_TRAVERSE | FILE_READ_ATTRIBUTES ))) goto done;
     if (!(image = get_file_obj( current->process, req->image, FILE_READ_DATA | FILE_READ_ATTRIBUTES | FILE_EXECUTE )))
         goto done;
-    if (!(graph = get_loose_package_launch_graph( req->user, req->generation, name, app, root, image, &graph_size )))
+    if (!(graph = get_loose_package_launch_graph( req->user, req->generation, name, app,
+                                                  req->clsid_size ? &clsid : NULL, root, image, &graph_size )))
         goto done;
     head = wine_package_graph_entry( graph, 0 );
     canonical_app = NULL;
@@ -1061,6 +1077,8 @@ DECL_HANDLER(create_loose_package_token)
         token->launch_root = (struct dir *)grab_object( root );
         token->launch_image = (struct file *)grab_object( image );
         token->launch_generation = req->generation;
+        token->launch_com = !!req->clsid_size;
+        if (token->launch_com) token->launch_clsid = clsid;
         allocate_luid( &token->modified_id );
         reply->handle = alloc_handle( current->process, token, TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY, 0 );
         release_object( token );
@@ -1113,8 +1131,8 @@ NTSTATUS consume_loose_package_launch( struct token *token, struct fd *image )
     release_object( admitted );
     if (!matches) return STATUS_INVALID_IMAGE_FORMAT;
     status = check_loose_package_launch( token->launch_generation, package->data,
-                package->data + package->full_name_size / sizeof(WCHAR), token->launch_root, token->launch_image,
-                package->graph );
+                package->data + package->full_name_size / sizeof(WCHAR),
+                token->launch_com ? &token->launch_clsid : NULL, token->launch_root, token->launch_image, package->graph );
     if (status) return status;
     release_object( token->launch_root );
     release_object( token->launch_image );

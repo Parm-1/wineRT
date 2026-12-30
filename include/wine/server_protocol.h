@@ -6740,8 +6740,8 @@ struct create_loose_package_token_request
     char __pad_28[4];
     file_pos_t          generation;
     data_size_t         name_size;
-    /* VARARG(name,bytes); */
-    char __pad_44[4];
+    data_size_t         clsid_size;
+    /* VARARG(selector,bytes); */
 };
 struct create_loose_package_token_reply
 {
@@ -7900,6 +7900,6 @@ union generic_reply
     struct dcomp_input_regions_set_reply dcomp_input_regions_set_reply;
 };
 
-#define SERVER_PROTOCOL_VERSION 1002
+#define SERVER_PROTOCOL_VERSION 1003
 
 #endif /* __WINE_WINE_SERVER_PROTOCOL_H */
