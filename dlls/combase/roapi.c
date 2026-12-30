@@ -1054,67 +1054,48 @@ void WINAPI RoClearError(void)
         IErrorInfo_Release(error_info);
 }
 
-/***********************************************************************
- *      RoGetMatchingRestrictedErrorInfo (combase.@)
- */
-HRESULT WINAPI RoGetMatchingRestrictedErrorInfo(HRESULT error, IRestrictedErrorInfo **info)
+static BOOL originate_error(HRESULT error, UINT max_len, const WCHAR *message, IUnknown *exception, BOOL capture);
+
+static HRESULT take_matching_error(HRESULT error, IRestrictedErrorInfo **info, BOOL capture)
 {
-    IRestrictedErrorInfo *current = NULL;
-    HRESULT hr, current_error = S_OK;
-
-    TRACE("%#lx, %p.\n", error, info);
-
-    if (!info)
-        return E_POINTER;
+    IRestrictedErrorInfo *current;
+    HRESULT hr, code;
 
     *info = NULL;
-
     hr = GetRestrictedErrorInfo(&current);
-    if (FAILED(hr))
-        return hr;
-
-    if (current)
+    if (FAILED(hr)) return hr;
+    if (hr == S_OK)
     {
-        hr = get_restricted_error_code(current, &current_error);
+        hr = get_restricted_error_code(current, &code);
         if (FAILED(hr))
         {
             SetRestrictedErrorInfo(current);
             IRestrictedErrorInfo_Release(current);
             return hr;
         }
-
-        if (current_error == error)
+        if (code == error)
         {
-            hr = SetRestrictedErrorInfo(current);
-            if (FAILED(hr))
-            {
-                IRestrictedErrorInfo_Release(current);
-                return hr;
-            }
-
             *info = current;
             return S_OK;
         }
-
         IRestrictedErrorInfo_Release(current);
     }
 
-    if (!RoOriginateError(error, NULL))
-        return E_FAIL;
+    if (SUCCEEDED(error)) return E_UNEXPECTED;
+    if (!originate_error(error, 0, NULL, NULL, capture)) return E_FAIL;
+    hr = GetRestrictedErrorInfo(info);
+    return hr == S_FALSE ? E_UNEXPECTED : hr;
+}
 
-    hr = GetRestrictedErrorInfo(&current);
-    if (hr != S_OK)
-        return FAILED(hr) ? hr : E_FAIL;
+/***********************************************************************
+ *      RoGetMatchingRestrictedErrorInfo (combase.@)
+ */
+HRESULT WINAPI RoGetMatchingRestrictedErrorInfo(HRESULT error, IRestrictedErrorInfo **info)
+{
+    TRACE("%#lx, %p.\n", error, info);
 
-    hr = SetRestrictedErrorInfo(current);
-    if (FAILED(hr))
-    {
-        IRestrictedErrorInfo_Release(current);
-        return hr;
-    }
-
-    *info = current;
-    return S_OK;
+    if (!info) return E_POINTER;
+    return take_matching_error(error, info, FALSE);
 }
 
 /***********************************************************************
@@ -1122,24 +1103,21 @@ HRESULT WINAPI RoGetMatchingRestrictedErrorInfo(HRESULT error, IRestrictedErrorI
  */
 HRESULT WINAPI RoCaptureErrorContext(HRESULT error)
 {
-    IRestrictedErrorInfo *info = NULL;
+    IRestrictedErrorInfo *info;
     HRESULT hr;
 
     TRACE("%#lx.\n", error);
 
-    if (!FAILED(error))
-        return S_OK;
+    if (SUCCEEDED(error))
+    {
+        RoClearError();
+        return E_INVALIDARG;
+    }
 
-    hr = RoGetMatchingRestrictedErrorInfo(error, &info);
-    if (FAILED(hr))
-        return hr;
-
-    if (!info)
-        return E_FAIL;
-
+    if (FAILED(hr = take_matching_error(error, &info, TRUE))) return hr;
     hr = capture_restricted_error_context(info);
+    if (SUCCEEDED(hr)) hr = SetRestrictedErrorInfo(info);
     IRestrictedErrorInfo_Release(info);
-
     return hr;
 }
 
@@ -1157,7 +1135,7 @@ static LONG WINAPI rotransform_handler(EXCEPTION_POINTERS *ptrs)
             ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH;
 }
 
-static BOOL originate_error(HRESULT error, UINT max_len, const WCHAR *message, IUnknown *exception)
+static BOOL originate_error(HRESULT error, UINT max_len, const WCHAR *message, IUnknown *exception, BOOL capture)
 {
     BOOL set_error, raise_exception, ret = TRUE;
     UINT32 flags, len_msg = 0, len_desc;
@@ -1167,8 +1145,9 @@ static BOOL originate_error(HRESULT error, UINT max_len, const WCHAR *message, I
 
     if (SUCCEEDED(error)) return FALSE;
     RoGetErrorReportingFlags(&flags);
-    /* We call SetErrorInfo if USESETERRORINFO is set and SUPPRESSSETERRORINFO is *not* set. */
-    set_error = flags & RO_ERROR_REPORTING_USESETERRORINFO && !(flags & RO_ERROR_REPORTING_SUPPRESSSETERRORINFO);
+    /* An explicit context capture publishes an error even if automatic storage is disabled. */
+    set_error = capture || ((flags & RO_ERROR_REPORTING_USESETERRORINFO) &&
+                            !(flags & RO_ERROR_REPORTING_SUPPRESSSETERRORINFO));
     /* We raise a structured exception if a debugger is present and SUPPRESSEXCEPTIONS is not set.
      * However, FORCEEXCEPTIONS being set will always cause an exception to be raised. */
     raise_exception = (IsDebuggerPresent() && !(flags & RO_ERROR_REPORTING_SUPPRESSEXCEPTIONS)) ||
@@ -1237,7 +1216,7 @@ BOOL WINAPI RoOriginateLanguageException(HRESULT error, HSTRING message, IUnknow
     UINT32 len;
 
     buf = WindowsGetStringRawBuffer(message, &len);
-    return originate_error(error, len, buf, language_exception);
+    return originate_error(error, len, buf, language_exception, FALSE);
 }
 
 /***********************************************************************
@@ -1253,7 +1232,7 @@ BOOL WINAPI RoOriginateError(HRESULT error, HSTRING message)
  */
 BOOL WINAPI RoOriginateErrorW(HRESULT error, UINT max_len, const WCHAR *message)
 {
-    return originate_error(error, max_len, message, NULL);
+    return originate_error(error, max_len, message, NULL, FALSE);
 }
 
 /***********************************************************************

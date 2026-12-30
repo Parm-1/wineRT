@@ -510,7 +510,7 @@ static void check_matching_error_(int line, IRestrictedErrorInfo *info,
 static void test_RoGetMatchingRestrictedErrorInfo(void)
 {
     static const WCHAR matching_message[] = L"Matching restricted error.";
-    IRestrictedErrorInfo *info;
+    IRestrictedErrorInfo *info, *current;
     HSTRING_HEADER header;
     HSTRING message;
     HRESULT hr;
@@ -528,8 +528,9 @@ static void test_RoGetMatchingRestrictedErrorInfo(void)
     if (hr == S_OK && info)
         check_matching_error(info, E_INVALIDARG, NULL);
 
-    hr = SetRestrictedErrorInfo(NULL);
-    ok(hr == S_OK, "SetRestrictedErrorInfo returned %#lx.\n", hr);
+    hr = GetRestrictedErrorInfo(&current);
+    ok(hr == S_FALSE && !current, "Got hr %#lx, current %p.\n", hr, current);
+    if (current) IRestrictedErrorInfo_Release(current);
     if (info)
         release_current_error(info);
 
@@ -552,8 +553,9 @@ static void test_RoGetMatchingRestrictedErrorInfo(void)
     if (hr == S_OK && info)
         check_matching_error(info, E_FAIL, matching_message);
 
-    hr = SetRestrictedErrorInfo(NULL);
-    ok(hr == S_OK, "SetRestrictedErrorInfo returned %#lx.\n", hr);
+    hr = GetRestrictedErrorInfo(&current);
+    ok(hr == S_FALSE && !current, "Got hr %#lx, current %p.\n", hr, current);
+    if (current) IRestrictedErrorInfo_Release(current);
     if (info)
         release_current_error(info);
 
@@ -572,8 +574,9 @@ static void test_RoGetMatchingRestrictedErrorInfo(void)
     if (hr == S_OK && info)
         check_matching_error(info, E_INVALIDARG, NULL);
 
-    hr = SetRestrictedErrorInfo(NULL);
-    ok(hr == S_OK, "SetRestrictedErrorInfo returned %#lx.\n", hr);
+    hr = GetRestrictedErrorInfo(&current);
+    ok(hr == S_FALSE && !current, "Got hr %#lx, current %p.\n", hr, current);
+    if (current) IRestrictedErrorInfo_Release(current);
     if (info)
         release_current_error(info);
 }
@@ -615,6 +618,54 @@ static void test_RoCaptureErrorContext(void)
         check_matching_error(info, E_FAIL, capture_message);
         release_current_error(info);
     }
+}
+
+static void test_error_storage(void)
+{
+    static const UINT32 flags[] =
+    {
+        RO_ERROR_REPORTING_SUPPRESSEXCEPTIONS,
+        RO_ERROR_REPORTING_SUPPRESSEXCEPTIONS | RO_ERROR_REPORTING_USESETERRORINFO |
+                RO_ERROR_REPORTING_SUPPRESSSETERRORINFO,
+    };
+    IRestrictedErrorInfo *info;
+    unsigned int i;
+    HRESULT hr;
+
+    for (i = 0; i < ARRAY_SIZE(flags); ++i)
+    {
+        set_error_reporting_flags(flags[i]);
+        hr = RoGetMatchingRestrictedErrorInfo(E_FAIL, &info);
+        ok(hr == E_UNEXPECTED && !info, "Got hr %#lx, info %p.\n", hr, info);
+        if (info) IRestrictedErrorInfo_Release(info);
+
+        hr = RoCaptureErrorContext(E_FAIL);
+        ok(hr == S_OK, "RoCaptureErrorContext returned %#lx.\n", hr);
+        hr = RoGetMatchingRestrictedErrorInfo(E_FAIL, &info);
+        ok(hr == S_OK && !!info, "Got hr %#lx, info %p.\n", hr, info);
+        if (info)
+        {
+            check_matching_error(info, E_FAIL, NULL);
+            release_current_error(info);
+        }
+
+        hr = RoCaptureErrorContext(E_INVALIDARG);
+        ok(hr == S_OK, "RoCaptureErrorContext returned %#lx.\n", hr);
+        hr = RoCaptureErrorContext(S_FALSE);
+        ok(hr == E_INVALIDARG, "RoCaptureErrorContext returned %#lx.\n", hr);
+        hr = GetRestrictedErrorInfo(&info);
+        ok(hr == S_FALSE && !info, "Got hr %#lx, info %p.\n", hr, info);
+        if (info) IRestrictedErrorInfo_Release(info);
+    }
+
+    set_error_reporting_flags(RO_ERROR_REPORTING_USESETERRORINFO | RO_ERROR_REPORTING_SUPPRESSEXCEPTIONS);
+    ok(RoOriginateError(E_FAIL, NULL), "RoOriginateError failed.\n");
+    hr = RoGetMatchingRestrictedErrorInfo(S_OK, &info);
+    ok(hr == E_UNEXPECTED && !info, "Got hr %#lx, info %p.\n", hr, info);
+    if (info) IRestrictedErrorInfo_Release(info);
+    hr = GetRestrictedErrorInfo(&info);
+    ok(hr == S_FALSE && !info, "Got hr %#lx, info %p.\n", hr, info);
+    if (info) IRestrictedErrorInfo_Release(info);
 }
 
 static void test_RoTransformError(void)
@@ -1353,6 +1404,7 @@ START_TEST(roerror)
     test_error_lifetime();
     test_RoGetMatchingRestrictedErrorInfo();
     test_RoCaptureErrorContext();
+    test_error_storage();
     test_RoTransformError();
     test_error_reporting();
     test_language_exception();
