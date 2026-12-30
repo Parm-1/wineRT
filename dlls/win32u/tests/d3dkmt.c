@@ -4173,11 +4173,18 @@ static VkSemaphore export_vulkan_semaphore( struct vulkan_device *dev, uint64_t 
     type_info.initialValue = value;
     vr = p_vkCreateSemaphore( dev->device, &create_info, NULL, &semaphore );
     ok_vk( VK_SUCCESS, vr );
+    if (vr != VK_SUCCESS) return VK_NULL_HANDLE;
 
     get_handle_info.semaphore = semaphore;
     get_handle_info.handleType = handle_type;
     vr = p_vkGetSemaphoreWin32HandleKHR( dev->device, &get_handle_info, handle );
     ok_vk( VK_SUCCESS, vr );
+    if (vr != VK_SUCCESS)
+    {
+        destroy_vulkan_semaphore( dev, semaphore );
+        *handle = NULL;
+        return VK_NULL_HANDLE;
+    }
 
     return semaphore;
 }
@@ -4198,17 +4205,20 @@ static VkResult import_vulkan_semaphore( struct vulkan_device *dev, VkSemaphoreT
     p_vkCreateSemaphore = (void *)p_vkGetDeviceProcAddr( dev->device, "vkCreateSemaphore" );
     p_vkImportSemaphoreWin32HandleKHR = (void *)p_vkGetDeviceProcAddr( dev->device, "vkImportSemaphoreWin32HandleKHR" );
 
+    *out = VK_NULL_HANDLE;
     type_info.semaphoreType = type;
     create_info.flags = 0;
     vr = p_vkCreateSemaphore( dev->device, &create_info, NULL, &semaphore );
     ok_vk( VK_SUCCESS, vr );
+    if (vr != VK_SUCCESS) return vr;
 
     import_info.semaphore = semaphore;
     import_info.handleType = handle_type;
     import_info.handle = name ? NULL : handle;
     import_info.name = name;
     vr = p_vkImportSemaphoreWin32HandleKHR( dev->device, &import_info );
-    *out = semaphore;
+    if (vr == VK_SUCCESS) *out = semaphore;
+    else destroy_vulkan_semaphore( dev, semaphore );
     return vr;
 }
 
@@ -5964,6 +5974,7 @@ static void test_vulkan_semaphore_from_d3d12_fence( struct vulkan_device *dev, I
     ok_x8( value, ==, 0 );
     vr = import_vulkan_semaphore( dev, VK_SEMAPHORE_TYPE_BINARY, NULL, handle, VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D12_FENCE_BIT, &sem );
     ok_vk( VK_SUCCESS, vr );
+    if (vr != VK_SUCCESS) return;
 
     memset( &submit, 0, sizeof(submit) );
     submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
@@ -6033,6 +6044,7 @@ static void test_vulkan_semaphore_from_d3d12_fence( struct vulkan_device *dev, I
     ok_x8( value, ==, 0 );
     vr = import_vulkan_semaphore( dev, VK_SEMAPHORE_TYPE_TIMELINE, NULL, handle, VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D12_FENCE_BIT, &sem );
     ok_vk( VK_SUCCESS, vr );
+    if (vr != VK_SUCCESS) return;
 
     memset( &submit, 0, sizeof(submit) );
     submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
@@ -6102,6 +6114,7 @@ static void test_vulkan_semaphore_from_d3d12_fence( struct vulkan_device *dev, I
     ok_x8( value, ==, 0 );
     vr = import_vulkan_semaphore( dev, VK_SEMAPHORE_TYPE_TIMELINE, NULL, handle, VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D12_FENCE_BIT, &sem );
     ok_vk( VK_SUCCESS, vr );
+    if (vr != VK_SUCCESS) return;
 
     memset( &submit, 0, sizeof(submit) );
     submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
@@ -6171,6 +6184,7 @@ static void test_vulkan_semaphore_from_d3d12_fence( struct vulkan_device *dev, I
     ok_x8( value, ==, 0 );
     vr = import_vulkan_semaphore( dev, VK_SEMAPHORE_TYPE_TIMELINE, NULL, handle, VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D12_FENCE_BIT, &sem );
     ok_vk( VK_SUCCESS, vr );
+    if (vr != VK_SUCCESS) return;
 
     memset( &submit, 0, sizeof(submit) );
     submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
@@ -6687,11 +6701,11 @@ static void test_shared_fences(void)
             {
                 vr = import_vulkan_semaphore( vulkan_imp, VK_SEMAPHORE_TYPE_BINARY, name, handle, VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT, &sem_imp );
                 ok_vk( VK_SUCCESS, vr );
-                destroy_vulkan_semaphore( vulkan_imp, sem_imp );
+                if (vr == VK_SUCCESS) destroy_vulkan_semaphore( vulkan_imp, sem_imp );
 
                 vr = import_vulkan_semaphore( vulkan_imp, VK_SEMAPHORE_TYPE_TIMELINE, name, handle, VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT, &sem_imp );
                 ok_vk( VK_SUCCESS, vr );
-                destroy_vulkan_semaphore( vulkan_imp, sem_imp );
+                if (vr == VK_SUCCESS) destroy_vulkan_semaphore( vulkan_imp, sem_imp );
             }
             else
             {
