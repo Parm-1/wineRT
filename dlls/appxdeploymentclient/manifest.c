@@ -1900,7 +1900,17 @@ HRESULT package_manifest_read_registration( const WCHAR *filename, WCHAR **full_
 
     *directory = *file = NULL;
     hr = read_package_manifest_file( filename, FALSE, full_name, data, &fallback, extended_error );
-    if (hr != E_NOTIMPL || fallback != PACKAGE_MANIFEST_FALLBACK_EXTENSIONS) return hr;
+    /* A COM-only declaration fits the older metadata format, but activation
+     * needs the same checked executable receipt as mixed extensions. Reparse
+     * the held manifest so that the published record uses the V5 selectors. */
+    if (SUCCEEDED(hr) && (*data)->format == WINE_PACKAGE_DATA_VERSION_4)
+    {
+        free( *full_name );
+        free( *data );
+        *full_name = NULL;
+        *data = NULL;
+    }
+    else if (hr != E_NOTIMPL || fallback != PACKAGE_MANIFEST_FALLBACK_EXTENSIONS) return hr;
 
     basename = wcsrchr( filename, '\\' ) + 1;
     if (!wine_package_valid_manifest_filename( basename ))

@@ -46,8 +46,12 @@ supports one active x86-64 package per Wine prefix. The package directory
 and executables must remain at their registered paths. Dependencies must
 resolve to exactly one explicitly registered framework per declaration.
 Current-user discovery and ordinary application activation use the checked
-registration. Extensions such as aliases, file or protocol handlers, and
-packaged COM are stored as metadata pending their runtime implementations.
+registration. For a full-trust application with a single declared COM
+executable server and no custom arguments, a local class lookup can
+start the declared executable with `-Embedding`. Wine checks the registered
+file and uses the declaring application's identity, even when the server
+has its own executable. This path does not install proxy stubs. Aliases,
+file handlers and protocol handlers remain metadata only.
 Administrative queries across all users remain unavailable.
 
 Removing one of these development packages retires its registration.

@@ -45,7 +45,8 @@ See [loose package limits](w4am-distribution.md#loose-development-packages).
 **Tests** · [Bundle reader](../dlls/appxpackaging/tests/bundle.c) ·
 [Deployment](../dlls/windows.applicationmodel/tests/deployment.c) ·
 [App model](../dlls/windows.applicationmodel/tests/model.c) ·
-[Launcher](../dlls/windows.system/tests/system.c)
+[Launcher](../dlls/windows.system/tests/system.c) ·
+[Packaged COM server](../tools/w4am-com-tests)
 
 ## WinRT and COM
 
