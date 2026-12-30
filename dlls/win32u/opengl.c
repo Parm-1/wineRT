@@ -4206,6 +4206,24 @@ const struct opengl_funcs *__wine_get_opengl_driver( UINT version )
     return &display_funcs;
 }
 
+BOOL get_opengl_renderer( const GUID *uuid, BOOL *accelerated )
+{
+    static const GUID empty_uuid;
+    struct egl_platform *egl;
+
+    if (IsEqualGUID( uuid, &empty_uuid )) return FALSE;
+    if (!__wine_get_opengl_driver( WINE_OPENGL_DRIVER_VERSION )) return FALSE;
+
+    LIST_FOR_EACH_ENTRY( egl, &devices_egl, struct egl_platform, entry )
+    {
+        if (!IsEqualGUID( uuid, &egl->device_uuid )) continue;
+        if (!egl->core_version && !egl->compat_version) continue;
+        *accelerated = egl->accelerated;
+        return TRUE;
+    }
+    return FALSE;
+}
+
 BOOL get_opengl_gpus( struct list *gpus )
 {
     struct egl_platform *egl;

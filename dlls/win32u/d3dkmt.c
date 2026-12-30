@@ -747,7 +747,7 @@ static struct vulkan_physical_device *get_vulkan_physical_device( struct vulkan_
 {
     GUID uuid;
 
-    if (!get_gpu_uuid_from_luid( luid, &uuid ))
+    if (!get_gpu_info_from_luid( luid, &uuid, NULL ))
     {
         WARN( "Failed to find Vulkan device with LUID %08x:%08x.\n", luid->HighPart, luid->LowPart );
         return NULL;
@@ -843,30 +843,41 @@ NTSTATUS WINAPI NtGdiDdDDIQueryAdapterInfo( D3DKMT_QUERYADAPTERINFO *desc )
     {
         struct d3dkmt_adapter *adapter;
         struct vulkan_physical_device *physical;
-        VkPhysicalDeviceProperties2 properties = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+        enum { render_supported = 1, display_supported = 2, software_device = 4 };
         UINT value = 0, source_count;
+        GUID uuid;
 
         if (desc->PrivateDriverDataSize != sizeof(value)) return STATUS_INVALID_PARAMETER;
         if (!(adapter = get_d3dkmt_adapter( desc->hAdapter ))) return STATUS_INVALID_PARAMETER;
-        if (!(physical = adapter->physical_device)) return STATUS_NOT_IMPLEMENTED;
-        if (!get_gpu_source_count_from_luid( &adapter->luid, &source_count )) return STATUS_INVALID_PARAMETER;
+        if (!get_gpu_info_from_luid( &adapter->luid, &uuid, &source_count )) return STATUS_INVALID_PARAMETER;
 
-        physical->instance->p_vkGetPhysicalDeviceProperties2KHR( physical->host.physical_device, &properties );
-        /* Rendering support is established by a graphics queue, not by GPU vendor. */
+        if ((physical = adapter->physical_device))
         {
+            VkPhysicalDeviceProperties2 properties = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
             VkQueueFamilyProperties *queues;
             uint32_t count = 0, i;
+
+            physical->instance->p_vkGetPhysicalDeviceProperties2KHR( physical->host.physical_device, &properties );
+            if (properties.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU) value |= software_device;
+
             physical->instance->p_vkGetPhysicalDeviceQueueFamilyProperties( physical->host.physical_device,
                     &count, NULL );
             if (!(queues = calloc( count ? count : 1, sizeof(*queues) ))) return STATUS_NO_MEMORY;
             physical->instance->p_vkGetPhysicalDeviceQueueFamilyProperties( physical->host.physical_device,
                     &count, queues );
             for (i = 0; i < count; ++i)
-                if (queues[i].queueCount && (queues[i].queueFlags & VK_QUEUE_GRAPHICS_BIT)) value |= 1;
+                if (queues[i].queueCount && (queues[i].queueFlags & VK_QUEUE_GRAPHICS_BIT)) value |= render_supported;
             free( queues );
         }
-        if (source_count) value |= 2;
-        if (properties.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU) value |= 4;
+        else
+        {
+            BOOL accelerated;
+
+            if (!get_opengl_renderer( &uuid, &accelerated )) return STATUS_NOT_IMPLEMENTED;
+            value |= render_supported;
+            if (!accelerated) value |= software_device;
+        }
+        if (source_count) value |= display_supported;
         *(UINT *)desc->pPrivateDriverData = value;
         return STATUS_SUCCESS;
     }

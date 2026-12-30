@@ -1599,6 +1599,7 @@ static void test_D3DKMTQueryAdapterInfo(void)
     }
     tests[] =
     {
+        {KMTQAITYPE_ADAPTERTYPE, sizeof(UINT)},
         {KMTQAITYPE_CHECKDRIVERUPDATESTATUS, sizeof(BOOL)},
         {KMTQAITYPE_DRIVERVERSION, sizeof(D3DKMT_DRIVERVERSION)},
     };
@@ -1640,6 +1641,12 @@ static void test_D3DKMTQueryAdapterInfo(void)
 
         switch (tests[i].type)
         {
+        case KMTQAITYPE_ADAPTERTYPE:
+        {
+            UINT *value = query_adapter_info.pPrivateDriverData;
+            ok( *value & 2, "Expected DisplaySupported on the primary adapter, got %#x.\n", *value );
+            break;
+        }
         case KMTQAITYPE_CHECKDRIVERUPDATESTATUS:
         {
             BOOL *value = query_adapter_info.pPrivateDriverData;

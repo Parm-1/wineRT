@@ -210,8 +210,7 @@ extern void reset_monitor_update_serial(void);
 extern void user_lock(void);
 extern void user_unlock(void);
 extern void user_check_not_lock(void);
-extern BOOL get_gpu_uuid_from_luid( const LUID *luid, GUID *uuid );
-extern BOOL get_gpu_source_count_from_luid( const LUID *luid, UINT *count );
+extern BOOL get_gpu_info_from_luid( const LUID *luid, GUID *uuid, UINT *source_count );
 extern BOOL get_gpu_info_from_uuid( const GUID *uuid, LUID *luid, UINT32 *node_mask, char *name );
 extern BOOL use_default_gamma_ramp(void);
 extern BOOL get_float_gamma_ramp( float *ramp, LONG *serial );
@@ -258,6 +257,7 @@ extern NTSTATUS d3dkmt_swapchain_queue_present( D3DKMT_HANDLE local, UINT index 
 
 /* opengl.c */
 
+extern BOOL get_opengl_renderer( const GUID *uuid, BOOL *accelerated );
 extern BOOL get_opengl_gpus( struct list *gpus );
 extern void cleanup_opengl_thread(void);
 
