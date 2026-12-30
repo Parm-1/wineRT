@@ -181,16 +181,17 @@ Wine, sign-in, session persistence and playback are still open.
 
 ### Check the graphics driver
 
-If the window opens but stays blank, run `vulkaninfo --summary` from
-Arch's `vulkan-tools` package in the same test environment as Wine. Check
-that it lists a physical device and record the driver name and version.
-The Vulkan loader alone cannot supply a device.
+If a window opens but stays blank, check the renderer in the same test
+environment as Wine. On X11, `glxinfo -B` from Arch's `mesa-utils` shows
+the OpenGL renderer. For Vulkan, `vulkaninfo --summary` from `vulkan-tools`
+lists the devices available to the loader. Record the driver and version.
 
-In an isolated X11 test of `3262261` without GPU access, the app window
-remained a single color with only the loader installed. With Mesa's
-software Vulkan driver (`vulkan-swrast`), the same Wine build drew content.
-Check again after a repaint. If the image disappears, include the Wine
-revision, display backend and driver in your report.
+In an isolated X11 test without GPU access, `7d6e1b7` drew content with
+Mesa's software Vulkan driver (`vulkan-swrast`) but showed a single color
+with only OpenGL available. A focused test of the adapter changes through
+`4f0ed50` drew content with Mesa's llvmpipe and no Vulkan driver. Check
+again after a repaint. Include the Wine revision, display backend, renderer
+and whether the image survived the repaint in a bug report.
 
 ### Stage the pinned Apple Music bundle
 
