@@ -504,6 +504,8 @@ HKLM,%Control%\Session Manager\Memory Management,WriteWatch,0x00040002,1
 HKLM,%Control%\Session Manager\Memory Management\PrefetchParameters,BootId,0x10003,1
 
 [Fonts]
+; Use Wine's Tahoma when Segoe UI is missing. Preserve user replacements on update.
+HKCU,Software\Wine\Fonts\Replacements,"Segoe UI",2,"Tahoma"
 HKLM,%FontSubStr%,"Arial Baltic,186",,"Arial,186"
 HKLM,%FontSubStr%,"Arial CE,238",,"Arial,238"
 HKLM,%FontSubStr%,"Arial CYR,204",,"Arial,204"

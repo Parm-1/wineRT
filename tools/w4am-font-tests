@@ -1,0 +1,37 @@
+#!/bin/sh
+# Check the installed UI font default and preservation of user replacements.
+# SPDX-License-Identifier: LGPL-2.1-or-later
+set -eu
+umask 077
+ulimit -c 0
+
+if [ "$#" != 1 ]; then
+    echo "Usage: $0 RUNTIME_DIRECTORY" >&2
+    exit 2
+fi
+runtime=$(realpath -e -- "$1")
+probe=$(realpath -e -- "$(dirname -- "$0")/w4am-font-probe.c")
+for file in bin/wine bin/wineserver share/wine/wine.inf share/wine/fonts/tahoma.ttf; do
+    test -f "$runtime/$file"
+done
+
+# Only expose the fonts supplied by the runtime. In particular, a host copy
+# of the requested family would make the replacement test meaningless.
+timeout -k 5 150 bwrap --unshare-all --new-session --die-with-parent --clearenv \
+    --ro-bind /usr /usr --tmpfs /usr/share/fonts \
+    --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib /lib64 \
+    --ro-bind /etc/passwd /etc/passwd --ro-bind /etc/group /etc/group --ro-bind /etc/fonts /etc/fonts \
+    --proc /proc --dev /dev --tmpfs /tmp --tmpfs /state --ro-bind "$runtime" /wine \
+    --ro-bind "$probe" /probe.c --setenv HOME /state --setenv XDG_RUNTIME_DIR /state \
+    --setenv PATH /wine/bin:/usr/bin \
+    --setenv WINEPREFIX /state/prefix --setenv WINEDEBUG -all --setenv LC_ALL C \
+    --setenv WINEDLLOVERRIDES 'mscoree,mshtml,winemenubuilder.exe,winedbg.exe=d' \
+    --chdir /state sh -eu <<'TEST'
+x86_64-w64-mingw32-gcc -Wall -Werror -O2 -municode /probe.c -o probe.exe -ldwrite
+trap 'wineserver -k || :; timeout 10 wineserver -w' EXIT
+wine wineboot.exe -i
+wine probe.exe Tahoma
+wine reg.exe add 'HKCU\Software\Wine\Fonts\Replacements' /v 'Segoe UI' /d Marlett /f
+wine wineboot.exe -u
+wine probe.exe Marlett
+TEST

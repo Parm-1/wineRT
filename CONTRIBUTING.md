@@ -61,3 +61,14 @@ The [Arch build guide](documentation/w4am-install.md#build-from-source)
 covers the pinned SDK and package format. Report source tests and
 installed-package checks separately. Review [known limitations](documentation/w4am-verified-fixes.md)
 before making compatibility claims.
+
+For UI font changes, run the following check on the staged Arch runtime
+with Bubblewrap and the x86-64 MinGW GCC toolchain installed.
+
+```sh
+./tools/w4am-font-tests /absolute/path/to/new-build/stage/opt/wine-w4am
+```
+
+The check uses a disposable prefix without host fonts. It verifies that
+DirectWrite resolves a missing Segoe UI family to Wine's Tahoma and that
+a user replacement survives a prefix update.
