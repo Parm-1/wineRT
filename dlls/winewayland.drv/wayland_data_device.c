@@ -722,7 +722,12 @@ void wayland_data_device_init(void)
     else if (process_wayland.wl_data_device_manager)
     {
         if (data_device->wl_data_device)
-            wl_data_device_release(data_device->wl_data_device);
+        {
+            if (wl_data_device_get_version(data_device->wl_data_device) >= WL_DATA_DEVICE_RELEASE_SINCE_VERSION)
+                wl_data_device_release(data_device->wl_data_device);
+            else
+                wl_data_device_destroy(data_device->wl_data_device);
+        }
         data_device->wl_data_device =
             wl_data_device_manager_get_data_device(
                 process_wayland.wl_data_device_manager,

@@ -187,7 +187,8 @@ static void registry_handle_global(void *data, struct wl_registry *registry,
     else if (strcmp(interface, "wl_data_device_manager") == 0)
     {
         process_wayland.wl_data_device_manager =
-            wl_registry_bind(registry, id, &wl_data_device_manager_interface, 2);
+            wl_registry_bind(registry, id, &wl_data_device_manager_interface,
+                             version < 2 ? version : 2);
     }
     else if (strcmp(interface, "xdg_toplevel_icon_manager_v1") == 0)
     {
