@@ -489,7 +489,7 @@ void apartment_release(struct apartment *apt)
 
             memset(&zero, 0, sizeof(zero));
             IStream_Seek(local_server->marshal_stream, zero, STREAM_SEEK_SET, NULL);
-            CoReleaseMarshalData(local_server->marshal_stream);
+            release_marshal_data(local_server->marshal_stream, apt);
             IStream_Release(local_server->marshal_stream);
             local_server->marshal_stream = NULL;
 
