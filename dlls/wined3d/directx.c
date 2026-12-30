@@ -1845,12 +1845,62 @@ HRESULT CDECL wined3d_adapter_get_decode_profile(struct wined3d_adapter *adapter
     return S_OK;
 }
 
+struct raster_timing
+{
+    LONGLONG frequency, frame_ticks, line_ticks;
+};
+
+static BOOL get_raster_timing(const struct wined3d_display_mode *mode, struct raster_timing *timing)
+{
+    LARGE_INTEGER frequency;
+
+    if (!mode->width || !mode->height || !QueryPerformanceFrequency(&frequency))
+        return FALSE;
+
+    /* Both 0 and 1 specify the default refresh rate. Keep GetRasterStatus
+     * and vertical blank waits on the same simulated 20-line blanking interval. */
+    timing->frequency = frequency.QuadPart;
+    timing->frame_ticks = frequency.QuadPart / (mode->refresh_rate > 1 ? mode->refresh_rate : 60);
+    timing->line_ticks = timing->frame_ticks / (mode->height + 20LL);
+    return timing->line_ticks > 0;
+}
+
+HRESULT CDECL wined3d_output_wait_for_vblank(const struct wined3d_output *output)
+{
+    struct wined3d_display_mode mode;
+    LARGE_INTEGER counter, timeout;
+    struct raster_timing timing;
+    LONGLONG remaining, deadline;
+    HRESULT hr;
+
+    TRACE("output %p.\n", output);
+
+    wined3d_mutex_lock();
+    hr = wined3d_output_get_display_mode(output, &mode, NULL);
+    wined3d_mutex_unlock();
+    if (FAILED(hr)) return hr;
+    if (!get_raster_timing(&mode, &timing)) return WINED3DERR_NOTAVAILABLE;
+    if (!QueryPerformanceCounter(&counter)) return E_FAIL;
+
+    /* Wait for the next leading edge, even if already in the blanking interval. */
+    deadline = counter.QuadPart - counter.QuadPart % timing.frame_ticks + mode.height * timing.line_ticks;
+    if (deadline <= counter.QuadPart) deadline += timing.frame_ticks;
+    do
+    {
+        remaining = deadline - counter.QuadPart;
+        timeout.QuadPart = -((remaining * 10000000 + timing.frequency - 1) / timing.frequency);
+        if (NtDelayExecution(FALSE, &timeout) || !QueryPerformanceCounter(&counter)) return E_FAIL;
+    } while (counter.QuadPart < deadline);
+
+    return WINED3D_OK;
+}
+
 HRESULT CDECL wined3d_output_get_raster_status(const struct wined3d_output *output,
         struct wined3d_raster_status *raster_status)
 {
-    LONGLONG freq_per_frame, freq_per_line;
-    LARGE_INTEGER counter, freq_per_sec;
     struct wined3d_display_mode mode;
+    struct raster_timing timing;
+    LARGE_INTEGER counter;
     static UINT once;
 
     if (!once++)
@@ -1858,24 +1908,13 @@ HRESULT CDECL wined3d_output_get_raster_status(const struct wined3d_output *outp
     else
         WARN("output %p, raster_status %p semi-stub!\n", output, raster_status);
 
-    /* Obtaining the raster status is a widely implemented but optional
-     * feature. When this method returns OK StarCraft 2 expects the
-     * raster_status->InVBlank value to actually change over time.
-     * And Endless Alice Crysis doesn't care even if this method fails.
-     * Thus this method returns OK and fakes raster_status by
-     * QueryPerformanceCounter. */
-
-    if (!QueryPerformanceCounter(&counter) || !QueryPerformanceFrequency(&freq_per_sec))
+    /* StarCraft 2 expects InVBlank to change over time when raster status
+     * is supported. Approximate the scan position with the performance counter. */
+    if (FAILED(wined3d_output_get_display_mode(output, &mode, NULL))
+            || !get_raster_timing(&mode, &timing) || !QueryPerformanceCounter(&counter))
         return WINED3DERR_INVALIDCALL;
-    if (FAILED(wined3d_output_get_display_mode(output, &mode, NULL)))
-        return WINED3DERR_INVALIDCALL;
-    if (mode.refresh_rate == DEFAULT_REFRESH_RATE)
-        mode.refresh_rate = 60;
 
-    freq_per_frame = freq_per_sec.QuadPart / mode.refresh_rate;
-    /* Assume 20 scan lines in the vertical blank. */
-    freq_per_line = freq_per_frame / (mode.height + 20);
-    raster_status->scan_line = (counter.QuadPart % freq_per_frame) / freq_per_line;
+    raster_status->scan_line = (counter.QuadPart % timing.frame_ticks) / timing.line_ticks;
     if (raster_status->scan_line < mode.height)
         raster_status->in_vblank = FALSE;
     else

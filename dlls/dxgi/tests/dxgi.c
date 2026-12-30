@@ -1449,6 +1449,49 @@ static void test_parents(void)
     ok(!refcount, "Device has %lu references left.\n", refcount);
 }
 
+static void test_wait_for_vblank(IDXGIOutput *output)
+{
+    LARGE_INTEGER start, end, frequency;
+    DEVMODEW mode = {0};
+    DXGI_OUTPUT_DESC desc;
+    unsigned int i;
+    HRESULT hr;
+
+    hr = IDXGIOutput_GetDesc(output, &desc);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    if (FAILED(hr) || !desc.AttachedToDesktop) return;
+
+    mode.dmSize = sizeof(mode);
+    if (!EnumDisplaySettingsW(desc.DeviceName, ENUM_CURRENT_SETTINGS, &mode))
+    {
+        skip("Could not query the current display mode.\n");
+        return;
+    }
+
+    QueryPerformanceFrequency(&frequency);
+    QueryPerformanceCounter(&start);
+    for (i = 0; i < 4; ++i)
+    {
+        hr = IDXGIOutput_WaitForVBlank(output);
+        if (hr == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE)
+        {
+            skip("Vertical blank timing unavailable.\n");
+            return;
+        }
+        ok(hr == S_OK, "Wait %u returned %#lx.\n", i, hr);
+        if (FAILED(hr)) return;
+    }
+    QueryPerformanceCounter(&end);
+
+    /* The first wait can return immediately. Allow for variable refresh rates
+     * and scheduling jitter, but reject a series of nonblocking calls. */
+    if (mode.dmDisplayFrequency > 1)
+        ok((end.QuadPart - start.QuadPart) * mode.dmDisplayFrequency >= frequency.QuadPart,
+                "Four waits took only %s ticks at %lu Hz (frequency %s).\n",
+                wine_dbgstr_longlong(end.QuadPart - start.QuadPart), mode.dmDisplayFrequency,
+                wine_dbgstr_longlong(frequency.QuadPart));
+}
+
 static void test_output(void)
 {
     unsigned int mode_count, mode_count_comp, i, last_height, last_width;
@@ -1496,6 +1539,7 @@ static void test_output(void)
         IDXGIDevice_Release(device);
         return;
     }
+    test_wait_for_vblank(output);
     mode_count_comp = mode_count;
 
     hr = IDXGIOutput_GetDisplayModeList(output, 0, 0, &mode_count, NULL);
