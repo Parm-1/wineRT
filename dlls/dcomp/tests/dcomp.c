@@ -398,7 +398,7 @@ done:
 }
 
 static IDXGISurface *begin_surface_draw(IDCompositionSurface *surface, ID3D11Device *device,
-        IDXGIDevice *dxgi_device, const RECT *rect)
+        IDXGIDevice *dxgi_device, const RECT *rect, DWORD color)
 {
     unsigned int width = rect ? rect->right - rect->left : 16, height = rect ? rect->bottom - rect->top : 16;
     ID3D11Texture2D *texture = NULL;
@@ -406,7 +406,8 @@ static IDXGISurface *begin_surface_draw(IDCompositionSurface *surface, ID3D11Dev
     IUnknown *owner = NULL, *identity = NULL;
     D3D11_TEXTURE2D_DESC desc;
     IDXGISurface *update = NULL;
-    DWORD pixels[16 * 16] = {0};
+    DWORD pixels[16 * 16];
+    unsigned int i;
     D3D11_BOX box;
     POINT offset;
     BOOL fits, matches;
@@ -437,6 +438,7 @@ static IDXGISurface *begin_surface_draw(IDCompositionSurface *surface, ID3D11Dev
     ID3D11Device_GetImmediateContext(device, &context);
     box = (D3D11_BOX){offset.x, offset.y, 0, offset.x + width, offset.y + height, 1};
     /* Initialize every pixel, including when only API state is being tested. */
+    for (i = 0; i < ARRAY_SIZE(pixels); ++i) pixels[i] = color;
     ID3D11DeviceContext_UpdateSubresource(context, (ID3D11Resource *)texture, 0, &box, pixels, 16 * sizeof(*pixels), 0);
     ID3D11DeviceContext_Release(context);
     if (desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM)
@@ -469,6 +471,51 @@ failed:
     return NULL;
 }
 
+static COLORREF get_screen_color(POINT point)
+{
+    HDC dc = GetDC(NULL);
+    COLORREF color = GetPixel(dc, point.x, point.y);
+
+    ReleaseDC(NULL, dc);
+    return color;
+}
+
+static void check_target_repaint(HWND window)
+{
+    POINT point = {8, 8};
+    COLORREF color;
+    DWORD start;
+    MSG msg;
+
+    ClientToScreen(window, &point);
+    start = GetTickCount();
+    do
+    {
+        while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) DispatchMessageA(&msg);
+        if ((color = get_screen_color(point)) == RGB(0, 255, 0)) break;
+        MsgWaitForMultipleObjects(0, NULL, FALSE, 20, QS_ALLINPUT);
+    } while (GetTickCount() - start < 1000);
+    if (color != RGB(0, 255, 0) || WindowFromPoint(point) != window)
+    {
+        skip("Cannot observe the committed surface, color %#lx.\n", color);
+        return;
+    }
+
+    /* A background erase should not require a new composition commit. */
+    ok(RedrawWindow(window, NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW),
+            "RedrawWindow failed, error %lu.\n", GetLastError());
+    GdiFlush();
+    start = GetTickCount();
+    do
+    {
+        while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) DispatchMessageA(&msg);
+        MsgWaitForMultipleObjects(0, NULL, FALSE, 20, QS_ALLINPUT);
+    } while (GetTickCount() - start < 200);
+    color = get_screen_color(point);
+    if (WindowFromPoint(point) != window) skip("Test window is obscured.\n");
+    else ok(color == RGB(0, 255, 0), "Repaint changed the composition surface to %#lx.\n", color);
+}
+
 static void test_target_release(IDCompositionDevice *device, ID3D11Device *d3d_device,
         IDXGIDevice *dxgi_device)
 {
@@ -484,7 +531,7 @@ static void test_target_release(IDCompositionDevice *device, ID3D11Device *d3d_d
             DXGI_ALPHA_MODE_PREMULTIPLIED, &surface);
     ok(hr == S_OK, "CreateSurface returned %#lx.\n", hr);
     if (FAILED(hr)) return;
-    if (!(update = begin_surface_draw(surface, d3d_device, dxgi_device, NULL))) goto done;
+    if (!(update = begin_surface_draw(surface, d3d_device, dxgi_device, NULL, 0xff00ff00))) goto done;
     IDXGISurface_Release(update);
     hr = IDCompositionSurface_EndDraw(surface);
     ok(hr == S_OK, "EndDraw returned %#lx.\n", hr);
@@ -492,10 +539,11 @@ static void test_target_release(IDCompositionDevice *device, ID3D11Device *d3d_d
 
     for (i = 0; i < ARRAY_SIZE(targets); ++i)
     {
-        windows[i] = CreateWindowA("static", "", WS_POPUP | WS_VISIBLE, 32 * i, 0, 16, 16,
+        windows[i] = CreateWindowA("static", "", WS_POPUP | WS_VISIBLE | SS_NOTIFY, 32 * i, 0, 16, 16,
                 NULL, NULL, NULL, NULL);
         ok(!!windows[i], "Failed to create window, error %lu.\n", GetLastError());
         if (!windows[i] || !(visuals[i] = create_visual(device))) goto done;
+        UpdateWindow(windows[i]);
         hr = IDCompositionVisual_SetContent(visuals[i], (IUnknown *)surface);
         ok(hr == S_OK, "SetContent returned %#lx.\n", hr);
         hr = IDCompositionDevice_CreateTargetForHwnd(device, windows[i], FALSE, &targets[i]);
@@ -505,6 +553,7 @@ static void test_target_release(IDCompositionDevice *device, ID3D11Device *d3d_d
         ok(hr == S_OK, "SetRoot returned %#lx.\n", hr);
     }
     commit(device);
+    check_target_repaint(windows[1]);
 
     /* Removing one target must leave the other usable. Release the last
      * target before waiting for its outstanding commit. */
@@ -580,7 +629,7 @@ static void test_surfaces(IDCompositionDevice *device, IDCompositionDevice *othe
         unexpected = NULL;
         IDCompositionSurface_EndDraw(surface);
     }
-    if (!(update = begin_surface_draw(surface, d3d_device, dxgi_device, NULL))) goto done;
+    if (!(update = begin_surface_draw(surface, d3d_device, dxgi_device, NULL, 0))) goto done;
     IDXGISurface_Release(update);
     update = NULL;
     hr = IDCompositionSurface_BeginDraw(second, NULL, &IID_IDXGISurface, (void **)&unexpected, &offset);
@@ -597,7 +646,7 @@ static void test_surfaces(IDCompositionDevice *device, IDCompositionDevice *othe
     ok(hr == S_OK, "SuspendDraw returned %#lx.\n", hr);
     hr = IDCompositionSurface_SuspendDraw(surface);
     ok(hr == DCOMPOSITION_ERROR_SURFACE_BEING_RENDERED, "Repeated SuspendDraw returned %#lx.\n", hr);
-    if ((update = begin_surface_draw(second, d3d_device, dxgi_device, NULL)))
+    if ((update = begin_surface_draw(second, d3d_device, dxgi_device, NULL, 0)))
     {
         IDXGISurface_Release(update);
         update = NULL;
@@ -611,7 +660,7 @@ static void test_surfaces(IDCompositionDevice *device, IDCompositionDevice *othe
     hr = IDCompositionSurface_EndDraw(surface);
     ok(hr == DCOMPOSITION_ERROR_SURFACE_NOT_BEING_RENDERED, "Repeated EndDraw returned %#lx.\n", hr);
     commit(device);
-    if (!(update = begin_surface_draw(surface, d3d_device, dxgi_device, &partial))) goto done;
+    if (!(update = begin_surface_draw(surface, d3d_device, dxgi_device, &partial, 0))) goto done;
     hr = IDCompositionSurface_EndDraw(surface);
     ok(hr == S_OK, "Partial EndDraw returned %#lx.\n", hr);
     IDCompositionSurface_Release(surface);

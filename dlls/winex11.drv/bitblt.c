@@ -1848,11 +1848,16 @@ static BOOL x11drv_surface_flush( struct window_surface *window_surface, const R
 #endif /* HAVE_LIBXSHAPE */
     }
 
+    /* Keep parent GDI repaints out of the retained composition planes. */
+    XLockDisplay( gdi_display );
+    XSetSubwindowMode( gdi_display, surface->gc,
+                       is_composition_parent( surface->window ) ? ClipByChildren : IncludeInferiors );
     if (!put_shm_image( ximage, &surface->image->shminfo, surface->window, surface->gc, rect, dirty ))
         XPutImage( gdi_display, surface->window, surface->gc, ximage, dirty->left,
                    dirty->top, rect->left + dirty->left, rect->top + dirty->top,
                    dirty->right - dirty->left, dirty->bottom - dirty->top );
 
+    XUnlockDisplay( gdi_display );
     XFlush( gdi_display );
 
     return TRUE;
@@ -1945,7 +1950,6 @@ static struct window_surface *create_surface( HWND hwnd, Window window, const XV
         surface->byteswap = byteswap;
         surface->window = window;
         surface->gc = XCreateGC( gdi_display, window, 0, NULL );
-        XSetSubwindowMode( gdi_display, surface->gc, IncludeInferiors );
     }
 
     return window_surface;

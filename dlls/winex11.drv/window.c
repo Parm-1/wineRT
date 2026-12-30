@@ -2547,12 +2547,38 @@ static BOOL query_composition_children( Window window, Window **children, unsign
     return ret;
 }
 
+/* A surface flush already holds the window surface mutex and cannot take
+ * win_data_mutex. Track mapped planes under the display lock so that the
+ * parent check and the subsequent image upload can share that lock. */
+static struct list mapped_planes = LIST_INIT( mapped_planes );
+
+static void set_composition_parent( struct x11drv_client_surface *surface, Window parent )
+{
+    if (surface->composition_parent == parent) return;
+
+    XLockDisplay( gdi_display );
+    if (surface->composition_parent) list_remove( &surface->mapped_entry );
+    surface->composition_parent = parent;
+    if (parent) list_add_tail( &mapped_planes, &surface->mapped_entry );
+    XUnlockDisplay( gdi_display );
+}
+
+/* Caller holds the gdi_display lock. */
+BOOL is_composition_parent( Window window )
+{
+    struct x11drv_client_surface *surface;
+
+    LIST_FOR_EACH_ENTRY( surface, &mapped_planes, struct x11drv_client_surface, mapped_entry )
+        if (surface->composition_parent == window) return TRUE;
+    return FALSE;
+}
+
 static void unlink_composition_window( struct x11drv_client_surface *surface )
 {
     list_remove( &surface->composition_entry );
     list_init( &surface->composition_entry );
     surface->composition_toplevel = 0;
-    surface->composition_parent = 0;
+    set_composition_parent( surface, 0 );
 }
 
 static void forget_composition_window( struct x11drv_client_surface *surface )
@@ -2739,7 +2765,7 @@ static BOOL sync_composition_windows( struct x11drv_win_data *data, Window first
         if (X11DRV_check_error()) goto failed;
 
         LIST_FOR_EACH_ENTRY( surface, &data->composition_surfaces, struct x11drv_client_surface, composition_entry )
-            surface->composition_parent = data->whole_window;
+            set_composition_parent( surface, data->whole_window );
     }
     XFree( previous );
     data->client_order_dirty = FALSE;
@@ -2788,7 +2814,7 @@ static void remove_composition_window( struct x11drv_client_surface *surface )
     }
     list_init( &surface->composition_entry );
     surface->composition_toplevel = 0;
-    surface->composition_parent = 0;
+    set_composition_parent( surface, 0 );
 }
 
 static BOOL attach_composition_window( struct x11drv_client_surface *surface, HWND toplevel )
@@ -2877,7 +2903,7 @@ static BOOL stage_composition_window( struct x11drv_client_surface *surface )
     {
         list_add_tail( &data->pending_composition_surfaces, &surface->composition_entry );
         surface->composition_toplevel = toplevel;
-        surface->composition_parent = data->whole_window;
+        set_composition_parent( surface, data->whole_window );
     }
     else
     {
@@ -2963,7 +2989,7 @@ static void park_composition_windows( struct x11drv_win_data *data, BOOL destroy
                               struct x11drv_client_surface, composition_entry )
     {
         if (!surface->composition_parent) continue;
-        surface->composition_parent = 0;
+        set_composition_parent( surface, 0 );
         if (!destroyed) park_composition_window( surface );
         else forget_composition_window( surface );
     }

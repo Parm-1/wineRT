@@ -369,6 +369,7 @@ struct x11drv_client_surface
 {
     struct client_surface client;
     struct list composition_entry;
+    struct list mapped_entry;
     XWindowChanges changes;
     Colormap colormap;
     Window window;
@@ -762,6 +763,7 @@ extern Window create_client_window( HWND hwnd, RECT client_rect, const XVisualIn
 extern void detach_client_window( struct x11drv_win_data *data, Window client_window );
 extern void attach_client_window( struct x11drv_win_data *data, Window client_window );
 extern void destroy_client_window( HWND hwnd, Window client_window );
+extern BOOL is_composition_parent( Window window );
 extern Window create_composition_window( const RECT *rect, const XVisualInfo *visual, Colormap colormap );
 extern void update_composition_window( struct x11drv_client_surface *surface );
 extern BOOL prepare_composition_present( struct client_surface *client, void *arg );
