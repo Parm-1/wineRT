@@ -672,8 +672,27 @@ NTSTATUS WINAPI NtGdiDdDDIOpenAdapterFromHdc( D3DKMT_OPENADAPTERFROMHDC *desc )
  */
 NTSTATUS WINAPI NtGdiDdDDIEscape( const D3DKMT_ESCAPE *desc )
 {
+    if (!desc) return STATUS_INVALID_PARAMETER;
+
     switch (desc->Type)
     {
+    case D3DKMT_ESCAPE_DIAGNOSTICS:
+    {
+        UINT length;
+
+        /* The leading DWORD is the available payload size on input and the
+         * required size on output. Wine has no diagnostic records to return. */
+        if (!desc->pPrivateDriverData || desc->PrivateDriverDataSize < sizeof(length))
+            return STATUS_INVALID_PARAMETER;
+        memcpy( &length, desc->pPrivateDriverData, sizeof(length) );
+        if (length != desc->PrivateDriverDataSize - sizeof(length)) return STATUS_INVALID_PARAMETER;
+
+        TRACE( "Diagnostics buffer size %u.\n", length );
+        if (!length) return STATUS_BUFFER_OVERFLOW;
+        memset( desc->pPrivateDriverData, 0, sizeof(length) );
+        return STATUS_SUCCESS;
+    }
+
     case D3DKMT_ESCAPE_UPDATE_RESOURCE_WINE:
     {
         struct d3dkmt_resource *resource;

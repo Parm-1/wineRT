@@ -6735,6 +6735,49 @@ skip_tests:
     DestroyWindow( hwnd );
 }
 
+static void test_diagnostics_escape(void)
+{
+    D3DKMT_ESCAPE escape = {0};
+    UINT length = 0, *report;
+    NTSTATUS status;
+
+    escape.Type = D3DKMT_ESCAPE_DIAGNOSTICS;
+    escape.PrivateDriverDataSize = sizeof(length);
+    ok_nt( STATUS_INVALID_PARAMETER, D3DKMTEscape( &escape ) );
+
+    escape.pPrivateDriverData = &length;
+    escape.PrivateDriverDataSize = sizeof(length) - 1;
+    ok_nt( STATUS_INVALID_PARAMETER, D3DKMTEscape( &escape ) );
+
+    escape.PrivateDriverDataSize = sizeof(length);
+    length = 1;
+    ok_nt( STATUS_INVALID_PARAMETER, D3DKMTEscape( &escape ) );
+
+    length = 0;
+    status = D3DKMTEscape( &escape );
+    ok_nt( STATUS_BUFFER_OVERFLOW, status );
+    if (status != STATUS_BUFFER_OVERFLOW) return;
+    ok_nt( STATUS_INVALID_PARAMETER, D3DKMTEscape( NULL ) );
+
+    /* The report can grow between calls. Leave some room for new records. */
+    if (length > 64 * 1024 * 1024)
+    {
+        skip( "Unexpectedly large diagnostic report (%u bytes).\n", length );
+        return;
+    }
+    escape.PrivateDriverDataSize = sizeof(*report) + length + 1024;
+    report = calloc( 1, escape.PrivateDriverDataSize );
+    ok( !!report, "Failed to allocate the diagnostic report.\n" );
+    if (!report) return;
+    escape.pPrivateDriverData = report;
+    ok_nt( STATUS_INVALID_PARAMETER, D3DKMTEscape( &escape ) );
+    *report = escape.PrivateDriverDataSize - sizeof(*report);
+    status = D3DKMTEscape( &escape );
+    ok_nt( STATUS_SUCCESS, status );
+    if (!status) ok_u4( *report, <=, escape.PrivateDriverDataSize - (UINT)sizeof(*report) );
+    free( report );
+}
+
 static void test_escape(void)
 {
     D3DKMT_ESCAPE escape = {0};
@@ -6787,4 +6830,5 @@ START_TEST( d3dkmt )
     test_shared_resources();
     test_shared_fences();
     test_escape();
+    test_diagnostics_escape();
 }
