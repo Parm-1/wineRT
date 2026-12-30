@@ -2645,6 +2645,7 @@ static BOOL update_display_cache_from_registry( UINT64 serial )
             break;
         }
 
+        source->gpu->source_count++;
         list_add_tail( &sources, &source->entry );
         if (!(hkey = reg_open_ascii_key( config_key, source->path ))) continue;
 

@@ -702,6 +702,7 @@ static void test_D3DKMTOpenAdapterFromHdc(void)
 
 static void test_D3DKMTEnumAdapters2(void)
 {
+    D3DKMT_OPENADAPTERFROMGDIDISPLAYNAME primary;
     D3DKMT_ENUMADAPTERS2 enum_adapters_2_desc = {0};
     D3DKMT_CLOSEADAPTER close_adapter_desc;
     D3DKMT_HANDLE next_local = 0;
@@ -738,6 +739,27 @@ static void test_D3DKMTEnumAdapters2(void)
         close_adapter_desc.hAdapter = enum_adapters_2_desc.pAdapters[i].hAdapter;
         status = D3DKMTCloseAdapter( &close_adapter_desc );
         ok( status == STATUS_SUCCESS, "Got unexpected return code %#lx.\n", status );
+    }
+
+    /* Render-only adapters can have no sources, but the primary display needs one. */
+    if (get_primary_adapter_name( primary.DeviceName ))
+    {
+        status = D3DKMTOpenAdapterFromGdiDisplayName( &primary );
+        ok( status == STATUS_SUCCESS, "Got unexpected return code %#lx.\n", status );
+        if (!status)
+        {
+            for (i = 0; i < enum_adapters_2_desc.NumAdapters; ++i)
+            {
+                const D3DKMT_ADAPTERINFO *info = &enum_adapters_2_desc.pAdapters[i];
+                if (!RtlEqualLuid( &primary.AdapterLuid, &info->AdapterLuid )) continue;
+                ok( info->NumOfSources, "Primary display adapter has no sources.\n" );
+                break;
+            }
+            ok( i < enum_adapters_2_desc.NumAdapters, "Primary display adapter missing.\n" );
+            close_adapter_desc.hAdapter = primary.hAdapter;
+            status = D3DKMTCloseAdapter( &close_adapter_desc );
+            ok( status == STATUS_SUCCESS, "Got unexpected return code %#lx.\n", status );
+        }
     }
 
     /* Check for insufficient buffer */
