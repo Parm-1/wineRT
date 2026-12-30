@@ -2244,6 +2244,9 @@ static void test_create_swapchain(IUnknown *device, BOOL is_d3d12)
     creation_desc.Windowed = FALSE;
     hr = IDXGIFactory_CreateSwapChain(factory, obj, &creation_desc, &swapchain);
     ok(hr == S_OK || hr == DXGI_STATUS_OCCLUDED, "Got unexpected hr %#lx.\n", hr);
+    if (FAILED(hr))
+        goto done;
+
     hr = IDXGISwapChain_GetDesc(swapchain, &result_desc);
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
     hr = IDXGISwapChain_SetFullscreenState(swapchain, FALSE, NULL);
@@ -2277,6 +2280,12 @@ static void test_create_swapchain(IUnknown *device, BOOL is_d3d12)
 
     hr = IDXGIFactory_CreateSwapChain(factory, obj, &creation_desc, &swapchain);
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    if (FAILED(hr))
+    {
+        IDXGIOutput_Release(expected_state.target);
+        goto done;
+    }
+
     hr = IDXGISwapChain_GetDesc(swapchain, &result_desc);
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
     todo_wine ok(result_desc.BufferDesc.Width == expected_width, "Got width %u, expected %u.\n",
@@ -2301,6 +2310,12 @@ static void test_create_swapchain(IUnknown *device, BOOL is_d3d12)
 
     hr = IDXGIFactory_CreateSwapChain(factory, obj, &creation_desc, &swapchain);
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    if (FAILED(hr))
+    {
+        IDXGIOutput_Release(expected_state.target);
+        goto done;
+    }
+
     hr = IDXGISwapChain_GetDesc(swapchain, &result_desc);
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
     todo_wine ok(result_desc.BufferDesc.Width == expected_width, "Got width %u, expected %u.\n",
@@ -2334,6 +2349,9 @@ static void test_create_swapchain(IUnknown *device, BOOL is_d3d12)
     creation_desc.Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH;
     hr = IDXGIFactory_CreateSwapChain(factory, obj, &creation_desc, &swapchain);
     ok(hr == DXGI_STATUS_OCCLUDED || hr == S_OK /* <= Win10 22H2 */, "Got unexpected hr %#lx.\n", hr);
+    if (FAILED(hr))
+        goto done;
+
     hr = IDXGISwapChain_QueryInterface(swapchain, &IID_IDXGISwapChain1, (void **)&swapchain1);
     ok(hr == S_OK || broken(hr == E_NOINTERFACE) /* Not available on all Windows versions. */,
             "Got unexpected hr %#lx.\n", hr);
@@ -2365,6 +2383,9 @@ static void test_create_swapchain(IUnknown *device, BOOL is_d3d12)
     creation_desc.BufferDesc.Height = 0;
     hr = IDXGIFactory_CreateSwapChain(factory, obj, &creation_desc, &swapchain);
     ok(hr == DXGI_STATUS_OCCLUDED || hr == S_OK /* <= Win10 22H2 */, "Got unexpected hr %#lx.\n", hr);
+    if (FAILED(hr))
+        goto done;
+
     hr = IDXGISwapChain_QueryInterface(swapchain, &IID_IDXGISwapChain1, (void **)&swapchain1);
     ok(hr == S_OK || broken(hr == E_NOINTERFACE) /* Not available on all Windows versions. */,
             "Got unexpected hr %#lx.\n", hr);
@@ -2398,6 +2419,9 @@ static void test_create_swapchain(IUnknown *device, BOOL is_d3d12)
     creation_desc.BufferDesc.Scaling = 0xdeadbeef;
     hr = IDXGIFactory_CreateSwapChain(factory, obj, &creation_desc, &swapchain);
     ok(hr == DXGI_STATUS_OCCLUDED || hr == S_OK /* <= Win10 22H2 */, "Got unexpected hr %#lx.\n", hr);
+    if (FAILED(hr))
+        goto done;
+
     hr = IDXGISwapChain_QueryInterface(swapchain, &IID_IDXGISwapChain1, (void **)&swapchain1);
     ok(hr == S_OK || broken(hr == E_NOINTERFACE) /* Not available on all Windows versions. */,
             "Got unexpected hr %#lx.\n", hr);
@@ -2429,6 +2453,9 @@ static void test_create_swapchain(IUnknown *device, BOOL is_d3d12)
     creation_desc.BufferDesc.Height = 0;
     hr = IDXGIFactory_CreateSwapChain(factory, obj, &creation_desc, &swapchain);
     ok(hr == DXGI_STATUS_OCCLUDED || hr == S_OK /* <= Win10 22H2 */, "Got unexpected hr %#lx.\n", hr);
+    if (FAILED(hr))
+        goto done;
+
     hr = IDXGISwapChain_QueryInterface(swapchain, &IID_IDXGISwapChain1, (void **)&swapchain1);
     ok(hr == S_OK || broken(hr == E_NOINTERFACE) /* Not available on all Windows versions. */,
             "Got unexpected hr %#lx.\n", hr);
@@ -4038,6 +4065,9 @@ static void test_inexact_modes(void)
 
     hr = IDXGIFactory_CreateSwapChain(factory, (IUnknown *)device, &swapchain_desc, &swapchain);
     ok(hr == S_OK || hr == DXGI_STATUS_OCCLUDED, "Got unexpected hr %#lx.\n", hr);
+    if (FAILED(hr))
+        goto done;
+
     hr = IDXGISwapChain_GetDesc(swapchain, &result_desc);
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
     hr = IDXGISwapChain_SetFullscreenState(swapchain, FALSE, NULL);
@@ -4075,6 +4105,8 @@ static void test_inexact_modes(void)
 
         hr = IDXGIFactory_CreateSwapChain(factory, (IUnknown *)device, &swapchain_desc, &swapchain);
         ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        if (FAILED(hr))
+            continue;
 
         check_swapchain_fullscreen_state(swapchain, &expected_state);
         hr = IDXGISwapChain_GetDesc(swapchain, &result_desc);
@@ -4098,6 +4130,8 @@ static void test_inexact_modes(void)
 
         hr = IDXGIFactory_CreateSwapChain(factory, (IUnknown *)device, &swapchain_desc, &swapchain);
         ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        if (FAILED(hr))
+            continue;
 
         hr = IDXGISwapChain_SetFullscreenState(swapchain, TRUE, output);
         ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
@@ -4124,6 +4158,8 @@ static void test_inexact_modes(void)
 
         hr = IDXGIFactory_CreateSwapChain(factory, (IUnknown *)device, &swapchain_desc, &swapchain);
         ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        if (FAILED(hr))
+            continue;
 
         hr = IDXGISwapChain_SetFullscreenState(swapchain, TRUE, output);
         ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
@@ -6849,6 +6885,8 @@ static void test_swapchain_window_messages(IUnknown *device, BOOL is_d3d12)
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
     flush_events();
     expect_no_messages = FALSE;
+    if (FAILED(hr))
+        goto done;
 
     /* resize target */
     expect_messages = resize_target_messages;
@@ -6881,7 +6919,7 @@ static void test_swapchain_window_messages(IUnknown *device, BOOL is_d3d12)
     if (FAILED(hr))
     {
         skip("Could not change fullscreen state.\n");
-        goto done;
+        goto release_swapchain;
     }
     flush_events();
     todo_wine
@@ -6914,6 +6952,9 @@ static void test_swapchain_window_messages(IUnknown *device, BOOL is_d3d12)
     expect_messages_broken = enter_fullscreen_messages_vista;
     hr = IDXGIFactory_CreateSwapChain(factory, device, &swapchain_desc, &swapchain);
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    if (FAILED(hr))
+        goto done;
+
     flush_events();
     todo_wine
     ok(!expect_messages->message || broken(!expect_messages_broken->message),
@@ -6931,9 +6972,13 @@ static void test_swapchain_window_messages(IUnknown *device, BOOL is_d3d12)
     ok(!expect_messages->message, "Expected message %#x.\n", expect_messages->message);
     expect_messages = NULL;
 
-done:
+release_swapchain:
     refcount = IDXGISwapChain_Release(swapchain);
     ok(!refcount, "IDXGISwapChain has %lu references left.\n", refcount);
+
+done:
+    expect_messages = NULL;
+    expect_messages_broken = NULL;
     DestroyWindow(window);
 
     refcount = IDXGIFactory_Release(factory);
@@ -7664,6 +7709,8 @@ static void test_cursor_clipping(IUnknown *device, BOOL is_d3d12)
             ok(mode_idx < mode_count, "Failed to find a different mode than %ux%u.\n", width, height);
             if (mode_idx >= mode_count)
             {
+                free(modes);
+                IDXGIOutput_Release(output);
                 winetest_pop_context();
                 continue;
             }
@@ -7686,6 +7733,13 @@ static void test_cursor_clipping(IUnknown *device, BOOL is_d3d12)
             free(modes);
             hr = IDXGIFactory_CreateSwapChain(factory, device, &swapchain_desc, &swapchain);
             ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+            if (FAILED(hr))
+            {
+                IDXGIOutput_Release(output);
+                DestroyWindow(swapchain_desc.OutputWindow);
+                winetest_pop_context();
+                continue;
+            }
 
             flush_events();
             get_virtual_rect(&virtual_rect);
