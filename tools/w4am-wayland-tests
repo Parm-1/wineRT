@@ -1,0 +1,49 @@
+#!/bin/sh
+# Check that an older optional Wayland interface does not prevent window creation.
+# SPDX-License-Identifier: LGPL-2.1-or-later
+set -eu
+umask 077
+ulimit -c 0
+
+if [ "$#" != 1 ]; then
+    echo "Usage: $0 RUNTIME_DIRECTORY" >&2
+    exit 2
+fi
+runtime=$(realpath -e -- "$1")
+probe=$(realpath -e -- "$(dirname -- "$0")/w4am-wayland-compositor.cpp")
+test -f "$runtime/lib/wine/x86_64-unix/winewayland.so"
+
+timeout -k 5 150 bwrap --unshare-all --new-session --die-with-parent --clearenv \
+    --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib /lib64 \
+    --ro-bind /etc/passwd /etc/passwd --ro-bind /etc/group /etc/group --ro-bind /etc/fonts /etc/fonts \
+    --proc /proc --dev /dev --tmpfs /tmp --tmpfs /state --ro-bind "$runtime" /wine \
+    --ro-bind "$probe" /compositor.cpp --setenv HOME /state --setenv XDG_RUNTIME_DIR /state/run \
+    --setenv PATH /wine/bin:/usr/bin --setenv LC_ALL C.UTF-8 --setenv QT_QPA_PLATFORM offscreen \
+    --setenv WINEPREFIX /state/prefix --setenv WINEDEBUG -all \
+    --setenv WINEDLLOVERRIDES 'mscoree,mshtml,winemenubuilder.exe,winedbg.exe=d' \
+    --chdir /state sh -eu <<'TEST'
+mkdir -m700 run
+c++ -std=c++20 -fPIC /compositor.cpp -o compositor \
+    $(pkg-config --cflags --libs Qt6WaylandCompositorXdgShell Qt6WaylandCompositor)
+wine wineboot.exe -i
+timeout 15 wineserver -w
+
+QT_WAYLAND_CLIENT_BUFFER_INTEGRATION=shm ./compositor >events &
+server=$!
+trap 'kill "$server" 2>/dev/null || :; wait "$server" || :' EXIT
+export WAYLAND_DISPLAY=wayland-test
+for i in $(seq 1 50); do
+    test ! -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" || break
+    kill -0 "$server"
+    sleep .1
+done
+wayland-info >globals
+if ! grep -Eq "interface: 'wl_data_device_manager',[[:space:]]+version:[[:space:]]+1," globals; then
+    echo "This test needs a compositor advertising wl_data_device_manager version 1." >&2
+    exit 77
+fi
+timeout 30 wine notepad.exe
+timeout 15 wineserver -w
+kill -0 "$server"
+grep -Fx 'Toplevel received a buffer.' events
+TEST

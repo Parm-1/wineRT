@@ -72,3 +72,16 @@ with Bubblewrap and the x86-64 MinGW GCC toolchain installed.
 The check uses a disposable prefix without host fonts. It verifies that
 DirectWrite resolves a missing Segoe UI family to Wine's Tahoma and that
 a user replacement survives a prefix update.
+
+For Wayland startup changes, run the following check with Bubblewrap,
+`wayland-info`, a C++20 compiler, pkg-config and Qt 6 Wayland Compositor
+development files installed.
+
+```sh
+./tools/w4am-wayland-tests /absolute/path/to/new-build/stage/opt/wine-w4am
+```
+
+The test starts an offscreen Qt compositor in a private sandbox. It checks
+that Wine's Notepad submits a window buffer and closes normally when the
+compositor advertises version 1 of `wl_data_device_manager`. Exit status 77
+means the installed Qt version does not offer this protocol configuration.
