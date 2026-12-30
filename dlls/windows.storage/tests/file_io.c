@@ -207,6 +207,182 @@ static void test_file_io( IFileIOStatics *statics, IStorageFile *file, const WCH
     }
 }
 
+static HANDLE completed_event, released_event;
+static LONG handler_ref = 1;
+
+static HRESULT WINAPI completed_QueryInterface( IAsyncOperationCompletedHandler_HSTRING *iface, REFIID iid, void **out )
+{
+    *out = NULL;
+    if (!IsEqualIID( iid, &IID_IUnknown ) && !IsEqualIID( iid, &IID_IAsyncOperationCompletedHandler_HSTRING ))
+        return E_NOINTERFACE;
+    IAsyncOperationCompletedHandler_HSTRING_AddRef( iface );
+    *out = iface;
+    return S_OK;
+}
+
+static ULONG WINAPI completed_AddRef( IAsyncOperationCompletedHandler_HSTRING *iface )
+{
+    return InterlockedIncrement( &handler_ref );
+}
+
+static ULONG WINAPI completed_Release( IAsyncOperationCompletedHandler_HSTRING *iface )
+{
+    ULONG ref = InterlockedDecrement( &handler_ref );
+    if (!ref) SetEvent( released_event );
+    return ref;
+}
+
+static HRESULT WINAPI completed_Invoke( IAsyncOperationCompletedHandler_HSTRING *iface,
+                                        IAsyncOperation_HSTRING *operation, AsyncStatus status )
+{
+    static const WCHAR expected[] = {'a', 0, 0x20ac};
+    HSTRING result = NULL;
+    const WCHAR *buffer;
+    UINT32 length;
+    HRESULT hr;
+
+    ok( status == Completed, "Unexpected status %d.\n", status );
+    ok( !!operation, "Missing operation.\n" );
+    if (operation)
+    {
+        hr = IAsyncOperation_HSTRING_GetResults( operation, &result );
+        ok( hr == S_OK, "GetResults returned %#lx.\n", hr );
+        buffer = WindowsGetStringRawBuffer( result, &length );
+        ok( length == ARRAY_SIZE(expected) && !memcmp( buffer, expected, sizeof(expected) ),
+            "Unexpected result %s.\n", wine_dbgstr_wn(buffer, length) );
+        WindowsDeleteString( result );
+    }
+    SetEvent( completed_event );
+    return S_OK;
+}
+
+static const IAsyncOperationCompletedHandler_HSTRINGVtbl completed_vtbl =
+{
+    completed_QueryInterface,
+    completed_AddRef,
+    completed_Release,
+    completed_Invoke
+};
+
+static void test_remote_read( const char *id )
+{
+    static IAsyncOperationCompletedHandler_HSTRING handler = {&completed_vtbl};
+    IAsyncOperation_HSTRING *operation = NULL;
+    IInspectable *inspectable;
+    IAsyncInfo *info;
+    HSTRING name = NULL;
+    WCHAR str[39];
+    CLSID clsid;
+    HRESULT hr;
+
+    if (!MultiByteToWideChar( CP_ACP, 0, id, -1, str, ARRAY_SIZE(str) ))
+    {
+        ok( 0, "Invalid class identifier.\n" );
+        return;
+    }
+    hr = CLSIDFromString( str, &clsid );
+    ok( hr == S_OK, "CLSIDFromString returned %#lx.\n", hr );
+    if (FAILED(hr)) return;
+
+    hr = CoGetClassObject( &clsid, CLSCTX_LOCAL_SERVER, NULL, &IID_IAsyncOperation_HSTRING, (void **)&operation );
+    ok( hr == S_OK && !!operation, "CoGetClassObject returned %#lx, operation %p.\n", hr, operation );
+    if (!operation) return;
+    hr = IAsyncOperation_HSTRING_QueryInterface( operation, &IID_IInspectable, (void **)&inspectable );
+    ok( hr == S_OK, "IInspectable query returned %#lx.\n", hr );
+    if (SUCCEEDED(hr))
+    {
+        hr = IInspectable_GetRuntimeClassName( inspectable, &name );
+        ok( hr == S_OK && WindowsGetStringLen( name ), "GetRuntimeClassName returned %#lx, name %p.\n", hr, name );
+        WindowsDeleteString( name );
+        IInspectable_Release( inspectable );
+    }
+    hr = await_operation( (IUnknown *)operation );
+    ok( hr == S_OK, "Remote read failed, hr %#lx.\n", hr );
+
+    completed_event = CreateEventW( NULL, FALSE, FALSE, NULL );
+    released_event = CreateEventW( NULL, FALSE, FALSE, NULL );
+    ok( completed_event && released_event, "CreateEvent failed, error %lu.\n", GetLastError() );
+    if (completed_event && released_event)
+    {
+        hr = IAsyncOperation_HSTRING_put_Completed( operation, &handler );
+        ok( hr == S_OK, "put_Completed returned %#lx.\n", hr );
+        if (SUCCEEDED(hr))
+            ok( WaitForSingleObject( completed_event, 5000 ) == WAIT_OBJECT_0, "Missing completion callback.\n" );
+    }
+    hr = IAsyncOperation_HSTRING_QueryInterface( operation, &IID_IAsyncInfo, (void **)&info );
+    ok( hr == S_OK, "IAsyncInfo query returned %#lx.\n", hr );
+    if (SUCCEEDED(hr))
+    {
+        hr = IAsyncInfo_Close( info );
+        ok( hr == S_OK, "Close returned %#lx.\n", hr );
+        IAsyncInfo_Release( info );
+    }
+    IAsyncOperation_HSTRING_Release( operation );
+    IAsyncOperationCompletedHandler_HSTRING_Release( &handler );
+    if (released_event)
+    {
+        ok( WaitForSingleObject( released_event, 5000 ) == WAIT_OBJECT_0,
+            "Handler still has %ld references.\n", handler_ref );
+        CloseHandle( released_event );
+    }
+    if (completed_event) CloseHandle( completed_event );
+}
+
+static void test_read_text( IFileIOStatics *statics, IStorageFile *file, const WCHAR *path )
+{
+    static const BYTE text[] = {'a', 0, 0xe2, 0x82, 0xac};
+    IAsyncOperation_HSTRING *operation = NULL;
+    WCHAR module[MAX_PATH], command[MAX_PATH + 64], id[39];
+    STARTUPINFOW startup = {sizeof(startup)};
+    PROCESS_INFORMATION process;
+    DWORD written, cookie, length;
+    HANDLE handle;
+    CLSID clsid;
+    HRESULT hr;
+    BOOL ret;
+
+    handle = CreateFileW( path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL );
+    ok( handle != INVALID_HANDLE_VALUE, "Open failed, error %lu.\n", GetLastError() );
+    if (handle == INVALID_HANDLE_VALUE) return;
+    ret = WriteFile( handle, text, sizeof(text), &written, NULL );
+    ok( ret && written == sizeof(text), "Write failed, error %lu.\n", GetLastError() );
+    CloseHandle( handle );
+    if (!ret || written != sizeof(text)) return;
+
+    hr = IFileIOStatics_ReadTextAsync( statics, file, &operation );
+    ok( hr == S_OK && !!operation, "ReadTextAsync returned %#lx, operation %p.\n", hr, operation );
+    if (!operation) return;
+    hr = await_operation( (IUnknown *)operation );
+    ok( hr == S_OK, "Read failed, hr %#lx.\n", hr );
+    if (FAILED(hr)) goto done;
+
+    /* Publish the completed operation itself. A second process forces COM to
+     * marshal even an agile object, including the callback in the other direction. */
+    hr = CoCreateGuid( &clsid );
+    ok( hr == S_OK, "CoCreateGuid returned %#lx.\n", hr );
+    if (FAILED(hr)) goto done;
+    length = GetModuleFileNameW( NULL, module, ARRAY_SIZE(module) );
+    ok( length && length < ARRAY_SIZE(module), "GetModuleFileName returned %lu.\n", length );
+    if (!length || length >= ARRAY_SIZE(module)) goto done;
+    hr = CoRegisterClassObject( &clsid, (IUnknown *)operation, CLSCTX_LOCAL_SERVER, REGCLS_MULTIPLEUSE, &cookie );
+    ok( hr == S_OK, "CoRegisterClassObject returned %#lx.\n", hr );
+    if (FAILED(hr)) goto done;
+    StringFromGUID2( &clsid, id, ARRAY_SIZE(id) );
+    swprintf( command, ARRAY_SIZE(command), L"\"%s\" file_io read %s", module, id );
+    ret = CreateProcessW( module, command, NULL, NULL, FALSE, 0, NULL, NULL, &startup, &process );
+    ok( ret, "CreateProcess failed, error %lu.\n", GetLastError() );
+    if (ret)
+    {
+        wait_child_process( &process );
+        CloseHandle( process.hThread );
+        CloseHandle( process.hProcess );
+    }
+    hr = CoRevokeClassObject( cookie );
+    ok( hr == S_OK, "CoRevokeClassObject returned %#lx.\n", hr );
+done:
+    IAsyncOperation_HSTRING_Release( operation );
+}
+
 static HRESULT rename_item( IStorageItem *item, const WCHAR *name, int option )
 {
     IAsyncAction *action;
@@ -271,6 +447,8 @@ static void test_rename( IStorageFile *file, const WCHAR *temp, const WCHAR *pat
 START_TEST(file_io)
 {
     WCHAR temp[MAX_PATH], path[MAX_PATH];
+    char **argv;
+    int argc = winetest_get_mainargs( &argv );
     IFileIOStatics *statics;
     IStorageFile *file;
     HSTRING name;
@@ -279,6 +457,12 @@ START_TEST(file_io)
     hr = RoInitialize( RO_INIT_MULTITHREADED );
     ok( hr == S_OK, "RoInitialize returned %#lx.\n", hr );
     if (FAILED(hr)) return;
+    if (argc == 4 && !strcmp( argv[2], "read" ))
+    {
+        test_remote_read( argv[3] );
+        RoUninitialize();
+        return;
+    }
     WindowsCreateString( RuntimeClass_Windows_Storage_FileIO, ARRAY_SIZE(RuntimeClass_Windows_Storage_FileIO) - 1, &name );
     hr = RoGetActivationFactory( name, &IID_IFileIOStatics, (void **)&statics );
     WindowsDeleteString( name );
@@ -291,6 +475,7 @@ START_TEST(file_io)
             {
                 test_properties( file, path );
                 test_file_io( statics, file, path );
+                test_read_text( statics, file, path );
                 test_rename( file, temp, path );
                 IStorageFile_Release( file );
             }
