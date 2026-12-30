@@ -1179,7 +1179,7 @@ static void test_proxy_marshal_and_unmarshal_weak(void)
 }
 
 /* tests success case of an interthread marshal and then table-strong-marshaling the proxy */
-static void test_proxy_marshal_and_unmarshal_strong(void)
+static void test_proxy_marshal_and_unmarshal_strong(BOOL release)
 {
     HRESULT hr;
     IStream *pStream = NULL;
@@ -1229,13 +1229,20 @@ static void test_proxy_marshal_and_unmarshal_strong(void)
     ok_more_than_one_lock();
     ok_non_zero_external_conn();
 
+    if (release)
+    {
+        IStream_Seek(pStream, ullZero, STREAM_SEEK_SET, NULL);
+        hr = CoReleaseMarshalData(pStream);
+        ok_ole_success(hr, CoReleaseMarshalData);
+        ok_zero_external_conn();
+    }
     IStream_Release(pStream);
 
     end_host_object(tid, thread);
 
     ok_no_locks();
     ok_zero_external_conn();
-    ok_last_release_closes(FALSE);
+    ok_last_release_closes(release);
 }
 
 /* tests that stubs are released when the containing apartment is destroyed */
@@ -4657,6 +4664,7 @@ done:
 static void test_local_server(void)
 {
     PROCESS_INFORMATION process_info;
+    IStream *stream;
     DWORD cookie;
     HRESULT hr;
     IClassFactory * cf;
@@ -4730,7 +4738,26 @@ static void test_local_server(void)
     hr = CoCreateInstance(&CLSID_WineOOPTest, NULL, CLSCTX_LOCAL_SERVER, &IID_IPersist, (void **)&persist);
     ok_ole_success(hr, CoCreateInstance);
 
+    /* A strong table entry must outlive the proxy that created it. */
+    hr = CreateStreamOnHGlobal(NULL, TRUE, &stream);
+    ok_ole_success(hr, CreateStreamOnHGlobal);
+    if (SUCCEEDED(hr))
+    {
+        hr = CoMarshalInterface(stream, &IID_IPersist, (IUnknown *)persist, MSHCTX_INPROC, NULL, MSHLFLAGS_TABLESTRONG);
+        ok_ole_success(hr, CoMarshalInterface);
+    }
     IPersist_Release(persist);
+    if (SUCCEEDED(hr))
+    {
+        IStream_Seek(stream, ullZero, STREAM_SEEK_SET, NULL);
+        hr = CoUnmarshalInterface(stream, &IID_IPersist, (void **)&persist);
+        ok_ole_success(hr, CoUnmarshalInterface);
+        if (SUCCEEDED(hr)) IPersist_Release(persist);
+        IStream_Seek(stream, ullZero, STREAM_SEEK_SET, NULL);
+        hr = CoReleaseMarshalData(stream);
+        ok_ole_success(hr, CoReleaseMarshalData);
+    }
+    if (stream) IStream_Release(stream);
 
     hr = CoCreateInstance(&CLSID_WineOOPTest, NULL, CLSCTX_LOCAL_SERVER, &IID_IPersist, (void **)&persist);
     ok(hr == REGDB_E_CLASSNOTREG, "Second CoCreateInstance on REGCLS_SINGLEUSE object should have failed\n");
@@ -5654,7 +5681,8 @@ START_TEST(marshal)
         test_proxy_marshal_and_unmarshal();
         test_proxy_marshal_and_unmarshal2();
         test_proxy_marshal_and_unmarshal_weak();
-        test_proxy_marshal_and_unmarshal_strong();
+        test_proxy_marshal_and_unmarshal_strong(FALSE);
+        test_proxy_marshal_and_unmarshal_strong(TRUE);
         test_marshal_stub_apartment_shutdown();
         test_marshal_proxy_apartment_shutdown();
         test_marshal_proxy_mta_apartment_shutdown();

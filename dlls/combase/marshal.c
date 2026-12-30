@@ -46,6 +46,8 @@ HRESULT WINAPI RPC_CreateClientChannel(const OXID *oxid, const IPID *ipid,
 
 /* private flag indicating that the object was marshaled as table-weak */
 #define SORFP_TABLEWEAK SORF_OXRES1
+/* A remarshaled proxy acquired one public reference for the table itself. */
+#define SORFP_PROXY_TABLESTRONG SORF_OXRES3
 
 /* imported interface proxy */
 struct ifproxy
@@ -672,6 +674,44 @@ static HRESULT read_std_objref(IStream *stream, struct OR_STANDARD *obj)
     return hr;
 }
 
+static HRESULT unmarshal_remunknown(struct apartment *apt, OXID oxid, const OXID_INFO *info,
+        MSHCTX context, void *context_data, IRemUnknown **remunk)
+{
+    STDOBJREF std;
+
+    /* IRemUnknown must not recursively request public references for itself. */
+    std.flags = SORFP_NOLIFETIMEMGMT | SORF_NOPING;
+    std.cPublicRefs = 1;
+    std.oxid = oxid;
+    std.oid = (OID)-1;
+    std.ipid = info->ipidRemUnknown;
+    return unmarshal_object(&std, apt, context, context_data, &IID_IRundown, info, (void **)remunk);
+}
+
+static HRESULT release_proxy_table_ref(const STDOBJREF *std)
+{
+    REMINTERFACEREF ref = {std->ipid, 1, 0};
+    struct apartment *apt;
+    IRemUnknown *remunk;
+    OXID_INFO info;
+    HRESULT hr;
+
+    /* The original proxy may already have been destroyed. */
+    if (!(apt = apartment_get_current_or_mta())) return CO_E_NOTINITIALIZED;
+    if (SUCCEEDED(hr = rpc_resolve_oxid(std->oxid, &info)))
+    {
+        hr = unmarshal_remunknown(apt, std->oxid, &info, MSHCTX_LOCAL, NULL, &remunk);
+        CoTaskMemFree(info.psa);
+        if (hr == S_OK)
+        {
+            hr = IRemUnknown_RemRelease(remunk, 1, &ref);
+            IRemUnknown_Release(remunk);
+        }
+    }
+    apartment_release(apt);
+    return hr;
+}
+
 static HRESULT std_release_marshal_data(IStream *stream, struct apartment *owner)
 {
     struct stub_manager *stubmgr = NULL;
@@ -681,6 +721,10 @@ static HRESULT std_release_marshal_data(IStream *stream, struct apartment *owner
     HRESULT hr;
 
     if ((hr = read_std_objref(stream, &obj)) != S_OK) return hr;
+
+    if ((obj.std.flags & SORFP_PROXY_TABLESTRONG) &&
+        (obj.std.cPublicRefs || (obj.std.flags & (SORFP_TABLEWEAK | SORFP_NOLIFETIMEMGMT))))
+        return RPC_E_INVALID_OBJREF;
 
     if (obj.saResAddr.wNumEntries)
     {
@@ -703,12 +747,17 @@ static HRESULT std_release_marshal_data(IStream *stream, struct apartment *owner
     if (!stubmgr) stubmgr = get_retired_stub_manager(&obj.std);
     if (!apt && !stubmgr)
     {
+        if (obj.std.flags & SORFP_PROXY_TABLESTRONG)
+            return release_proxy_table_ref(&obj.std);
         WARN("Could not map OXID %s to apartment object\n", wine_dbgstr_longlong(obj.std.oxid));
         return RPC_E_INVALID_OBJREF;
     }
     if (stubmgr)
     {
-        stub_manager_release_marshal_data(stubmgr, obj.std.cPublicRefs, &obj.std.ipid, obj.std.flags & SORFP_TABLEWEAK);
+        if (obj.std.flags & SORFP_PROXY_TABLESTRONG)
+            stub_manager_ext_release(stubmgr, 1, MSHLFLAGS_NORMAL, TRUE);
+        else
+            stub_manager_release_marshal_data(stubmgr, obj.std.cPublicRefs, &obj.std.ipid, obj.std.flags & SORFP_TABLEWEAK);
         stub_manager_int_release(stubmgr);
     }
     if (release_apartment) apartment_release(apt);
@@ -1277,11 +1326,15 @@ static HRESULT WINAPI Proxy_MarshalInterface(
     if (SUCCEEDED(hr))
     {
         STDOBJREF stdobjref = ifproxy->stdobjref;
+        IRemUnknown *remunk = NULL;
+        REMINTERFACEREF rif;
 
+        /* The new packet owns its own references, independent of the packet
+         * used to create this proxy. */
+        stdobjref.flags &= ~(SORFP_PROXY_TABLESTRONG | SORFP_TABLEWEAK);
         stdobjref.cPublicRefs = 0;
 
-        if ((mshlflags != MSHLFLAGS_TABLEWEAK) &&
-            (mshlflags != MSHLFLAGS_TABLESTRONG))
+        if (!(mshlflags & (MSHLFLAGS_TABLEWEAK | MSHLFLAGS_TABLESTRONG)))
         {
             ULONG cPublicRefs = ifproxy->refs;
             ULONG cPublicRefsOld;
@@ -1299,29 +1352,32 @@ static HRESULT WINAPI Proxy_MarshalInterface(
         }
 
         /* normal and table-strong marshaling need at least one reference */
-        if (!stdobjref.cPublicRefs && (mshlflags != MSHLFLAGS_TABLEWEAK))
+        if (!stdobjref.cPublicRefs && !(mshlflags & MSHLFLAGS_TABLEWEAK))
         {
-            IRemUnknown *remunk;
             hr = proxy_manager_get_remunknown(This, &remunk);
             if (hr == S_OK)
             {
                 HRESULT hrref = S_OK;
-                REMINTERFACEREF rif;
+
                 rif.ipid = ifproxy->stdobjref.ipid;
-                rif.cPublicRefs = (mshlflags == MSHLFLAGS_TABLESTRONG) ? 1 : NORMALEXTREFS;
+                rif.cPublicRefs = (mshlflags & MSHLFLAGS_TABLESTRONG) ? 1 : NORMALEXTREFS;
                 rif.cPrivateRefs = 0;
                 hr = IRemUnknown_RemAddRef(remunk, 1, &rif, &hrref);
-                IRemUnknown_Release(remunk);
-                if (hr == S_OK && hrref == S_OK)
+                if (hr != S_OK || hrref != S_OK)
                 {
-                    /* table-strong marshaling doesn't give the refs to the
-                     * client that unmarshals the STDOBJREF */
-                    if (mshlflags != MSHLFLAGS_TABLESTRONG)
-                        stdobjref.cPublicRefs = rif.cPublicRefs;
+                    IRemUnknown_Release(remunk);
+                    if (FAILED(hr)) return hr;
+                    return FAILED(hrref) ? hrref : CO_E_OBJNOTCONNECTED;
                 }
+                /* A table reference belongs to the stream, not to any of
+                 * the proxies obtained by unmarshaling it. */
+                if (mshlflags & MSHLFLAGS_TABLESTRONG)
+                    stdobjref.flags |= SORFP_PROXY_TABLESTRONG;
                 else
-                    ERR("IRemUnknown_RemAddRef returned with %#lx, hrref = %#lx\n", hr, hrref);
+                    stdobjref.cPublicRefs = rif.cPublicRefs;
             }
+            else if (mshlflags & MSHLFLAGS_TABLESTRONG)
+                return FAILED(hr) ? hr : CO_E_OBJNOTCONNECTED;
         }
 
         if (SUCCEEDED(hr))
@@ -1336,7 +1392,13 @@ static HRESULT WINAPI Proxy_MarshalInterface(
             fill_std_objref(&objref, riid, &stdobjref);
             hr = IStream_Write(pStm, &objref, FIELD_OFFSET(OBJREF,
                         u_objref.u_standard.saResAddr.aStringArray), NULL);
+            if (FAILED(hr))
+            {
+                if (remunk) IRemUnknown_RemRelease(remunk, 1, &rif);
+                else InterlockedExchangeAdd((LONG *)&ifproxy->refs, stdobjref.cPublicRefs);
+            }
         }
+        if (remunk) IRemUnknown_Release(remunk);
     }
     else
     {
@@ -1972,21 +2034,8 @@ static HRESULT proxy_manager_get_remunknown(struct proxy_manager * This, IRemUnk
     }
     else
     {
-        STDOBJREF stdobjref;
-        /* Don't want IRemUnknown lifetime management as this is IRemUnknown!
-         * We also don't care about whether or not the stub is still alive */
-        stdobjref.flags = SORFP_NOLIFETIMEMGMT | SORF_NOPING;
-        stdobjref.cPublicRefs = 1;
-        /* oxid of destination object */
-        stdobjref.oxid = This->oxid;
-        /* FIXME: what should be used for the oid? The DCOM draft doesn't say */
-        stdobjref.oid = (OID)-1;
-        stdobjref.ipid = This->oxid_info.ipidRemUnknown;
-
-        /* do the unmarshal */
-        hr = unmarshal_object(&stdobjref, apt, This->dest_context,
-                              This->dest_context_data, &IID_IRundown,
-                              &This->oxid_info, (void**)remunk);
+        hr = unmarshal_remunknown(apt, This->oxid, &This->oxid_info, This->dest_context,
+                                 This->dest_context_data, remunk);
         if (hr == S_OK && called_in_original_apt)
         {
             This->remunk = *remunk;
