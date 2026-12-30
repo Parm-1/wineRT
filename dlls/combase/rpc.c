@@ -110,6 +110,7 @@ struct dispatch_params
     BOOL               bypass_rpcrt; /* bypass RPC runtime? */
     RPC_STATUS         status; /* status (out) */
     HRESULT            hr; /* hresult (out) */
+    struct call_error  error; /* in-process STA reply only */
 };
 
 struct message_state
@@ -1537,6 +1538,11 @@ static HRESULT WINAPI ClientRpcChannelBuffer_SendReceive(LPRPCCHANNELBUFFER ifac
     if (hr == S_OK)
         hr = hrFault;
 
+    /* The method result lives in the reply. Even an empty error slot
+     * replaces the caller's previous error after a successful dispatch. */
+    if (message_state->params.bypass_rpcrt && hr == S_OK)
+        finish_call_error(&message_state->params.error, TRUE);
+
     TRACE("-- %#lx\n", hr);
 
     apartment_release(apt);
@@ -1589,6 +1595,7 @@ static HRESULT WINAPI ClientRpcChannelBuffer_FreeBuffer(LPRPCCHANNELBUFFER iface
 
     if (message_state->params.bypass_rpcrt)
     {
+        finish_call_error(&message_state->params.error, FALSE);
         free(msg->Buffer);
         status = RPC_S_OK;
     }
@@ -2000,7 +2007,9 @@ void rpc_execute_call(struct dispatch_params *params)
     old_causality_id = tlsdata->causality_id;
     tlsdata->causality_id = orpcthis.cid;
     tlsdata->pending_call_count_server++;
+    if (params->bypass_rpcrt) set_error_info(NULL);
     params->hr = IRpcStubBuffer_Invoke(params->stub, params->msg, params->chan);
+    if (params->bypass_rpcrt) take_call_error(&params->error);
     tlsdata->pending_call_count_server--;
     tlsdata->causality_id = old_causality_id;
 

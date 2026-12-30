@@ -969,6 +969,121 @@ static HRESULT restricted_error_info_create(HRESULT code, ULONG len_msg, const W
     return S_OK;
 }
 
+/* Only the in-process apartment dispatch path can pass a private error copy.
+ * Language objects still have to cross the apartment boundary through COM. */
+struct error_copy
+{
+    struct error_copy *next;
+    struct restricted_error_info *source, *dest;
+    IStream *stream;
+};
+
+static struct error_copy *copy_error_node(struct restricted_error_info *source)
+{
+    struct error_copy *copy;
+    IErrorInfo *info;
+
+    if (!(copy = calloc(1, sizeof(*copy)))) return NULL;
+    if (FAILED(restricted_error_info_create(source->code, SysStringLen(source->restricted_description),
+            source->restricted_description, SysStringLen(source->description), source->description, NULL, &info)))
+    {
+        free(copy);
+        return NULL;
+    }
+    copy->source = source;
+    copy->dest = impl_from_IErrorInfo(info);
+    return copy;
+}
+
+static BOOL prepare_error_history(struct call_error *error, struct restricted_error_info *source)
+{
+    struct error_copy *tail, *copy;
+    struct restricted_error_info *head;
+
+    if (!(tail = copy_error_node(source))) return FALSE;
+    error->entries = tail;
+    error->info = &tail->dest->IErrorInfo_iface;
+
+    /* The source root keeps all previous entries alive. Capturing a new
+     * head only prepends to the list, so no external call needs the lock. */
+    for (copy = tail; copy; copy = copy->next)
+    {
+        source = copy->source;
+        copy->source = NULL;
+        AcquireSRWLockShared(&source->context_lock);
+        copy->dest->context = source->context;
+        head = source->head;
+        ReleaseSRWLockShared(&source->context_lock);
+
+        if (source->language_exception)
+        {
+            if (object_has_interface(source->language_exception, &IID_INoMarshal)) return FALSE;
+            if (CoMarshalInterThreadInterfaceInStream(&IID_IUnknown, source->language_exception,
+                    &copy->stream) != S_OK) return FALSE;
+        }
+        if (source->previous)
+        {
+            if (!(tail->next = copy_error_node(source->previous))) return FALSE;
+            tail = tail->next;
+            copy->dest->previous = tail->dest;
+        }
+        if (head)
+        {
+            if (!(tail->next = copy_error_node(head))) return FALSE;
+            tail = tail->next;
+            copy->dest->head = tail->dest;
+        }
+    }
+    return TRUE;
+}
+
+void finish_call_error(struct call_error *error, BOOL deliver)
+{
+    struct error_copy *copy;
+    BOOL valid = deliver;
+
+    while ((copy = error->entries))
+    {
+        error->entries = copy->next;
+        if (copy->stream)
+        {
+            if (valid)
+            {
+                IUnknown *object = NULL;
+
+                if (CoGetInterfaceAndReleaseStream(copy->stream, &IID_IUnknown, (void **)&object) == S_OK && object)
+                    copy->dest->language_exception = object;
+                else
+                    valid = FALSE;
+            }
+            else
+            {
+                CoReleaseMarshalData(copy->stream);
+                IStream_Release(copy->stream);
+            }
+        }
+        free(copy);
+    }
+    if (deliver) set_error_info(valid ? error->info : NULL);
+    if (error->info) IErrorInfo_Release(error->info);
+    error->info = NULL;
+}
+
+void take_call_error(struct call_error *error)
+{
+    IErrorInfo *info;
+
+    if (get_error_info(&info) != S_OK) return;
+    if (info->lpVtbl != &error_info_vtbl)
+        error->info = copy_classic_error(info);
+    else if (!prepare_error_history(error, impl_from_IErrorInfo(info)))
+        finish_call_error(error, FALSE);
+
+    IErrorInfo_Release(info);
+    /* A custom marshaler may have supplied an error of its own. */
+    set_error_info(NULL);
+}
+
 static HRESULT WINAPI language_error_CapturePropagationContext(ILanguageExceptionErrorInfo2 *iface, IUnknown *exception)
 {
     struct restricted_error_info *impl = impl_from_ILanguageExceptionErrorInfo2(iface), *entry;

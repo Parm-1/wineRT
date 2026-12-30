@@ -29,6 +29,7 @@
 #include "winstring.h"
 #include "winternl.h"
 
+#include "objbase.h"
 #include "roapi.h"
 #include "roerrorapi.h"
 
@@ -1383,6 +1384,227 @@ static void test_transform_history(void)
     if (info) IRestrictedErrorInfo_Release(info);
 }
 
+static HRESULT WINAPI local_exception_QueryInterface(IUnknown *iface, REFIID iid, void **out)
+{
+    *out = NULL;
+    if (!IsEqualIID(iid, &IID_IUnknown) && !IsEqualIID(iid, &IID_INoMarshal)) return E_NOINTERFACE;
+    *out = iface;
+    IUnknown_AddRef(iface);
+    return S_OK;
+}
+
+static const IUnknownVtbl local_exception_vtbl =
+{
+    local_exception_QueryInterface,
+    exception_AddRef,
+    exception_Release,
+};
+
+static LONG stream_refs = 1;
+
+static HRESULT WINAPI stream_QueryInterface(IStream *iface, REFIID iid, void **out)
+{
+    *out = NULL;
+    if (!IsEqualIID(iid, &IID_IUnknown) && !IsEqualIID(iid, &IID_IStream)) return E_NOINTERFACE;
+    *out = iface;
+    IStream_AddRef(iface);
+    return S_OK;
+}
+
+static ULONG WINAPI stream_AddRef(IStream *iface)
+{
+    return InterlockedIncrement(&stream_refs);
+}
+
+static ULONG WINAPI stream_Release(IStream *iface)
+{
+    return InterlockedDecrement(&stream_refs);
+}
+
+static void check_empty_error(void)
+{
+    IErrorInfo *info;
+    HRESULT hr = GetErrorInfo(0, &info);
+
+    ok(hr == S_FALSE && !info, "Got hr %#lx, info %p.\n", hr, info);
+    if (info) IErrorInfo_Release(info);
+}
+
+enum { CALL_EMPTY, CALL_CLASSIC, CALL_RESTRICTED, CALL_LANGUAGE, CALL_REFUSED };
+
+static HRESULT WINAPI stream_Commit(IStream *iface, DWORD flags)
+{
+    static IUnknown local = {&local_exception_vtbl};
+    WCHAR description[] = L"server";
+    ILanguageExceptionErrorInfo2 *language;
+    IRestrictedErrorInfo *restricted;
+    ICreateErrorInfo *create;
+    IErrorInfo *info;
+    HRESULT hr;
+
+    check_empty_error();
+    switch (flags)
+    {
+    case CALL_CLASSIC:
+        hr = CreateErrorInfo(&create);
+        ok(hr == S_OK, "CreateErrorInfo returned %#lx.\n", hr);
+        if (FAILED(hr)) return hr;
+        hr = ICreateErrorInfo_SetDescription(create, description);
+        ok(hr == S_OK, "SetDescription returned %#lx.\n", hr);
+        hr = ICreateErrorInfo_QueryInterface(create, &IID_IErrorInfo, (void **)&info);
+        ICreateErrorInfo_Release(create);
+        ok(hr == S_OK, "QueryInterface returned %#lx.\n", hr);
+        if (FAILED(hr)) return hr;
+        hr = SetErrorInfo(0, info);
+        ok(hr == S_OK, "SetErrorInfo returned %#lx.\n", hr);
+        IErrorInfo_Release(info);
+        break;
+    case CALL_RESTRICTED:
+        ok(RoOriginateErrorW(E_ACCESSDENIED, 0, L"restricted"), "RoOriginateErrorW failed.\n");
+        return S_OK;
+    case CALL_LANGUAGE:
+    case CALL_REFUSED:
+        ok(RoOriginateLanguageException(E_INVALIDARG, NULL, (IUnknown *)iface), "Origination failed.\n");
+        hr = GetRestrictedErrorInfo(&restricted);
+        ok(hr == S_OK, "GetRestrictedErrorInfo returned %#lx.\n", hr);
+        if (hr != S_OK) return hr;
+        if ((language = get_language_error(restricted)))
+        {
+            hr = ILanguageExceptionErrorInfo2_CapturePropagationContext(language,
+                    flags == CALL_REFUSED ? &local : NULL);
+            ok(hr == S_OK, "CapturePropagationContext returned %#lx.\n", hr);
+            ILanguageExceptionErrorInfo2_Release(language);
+        }
+        hr = SetRestrictedErrorInfo(restricted);
+        ok(hr == S_OK, "SetRestrictedErrorInfo returned %#lx.\n", hr);
+        IRestrictedErrorInfo_Release(restricted);
+        break;
+    }
+    return E_FAIL;
+}
+
+static const IStreamVtbl stream_vtbl =
+{
+    stream_QueryInterface,
+    stream_AddRef,
+    stream_Release,
+    NULL, NULL, NULL, NULL, NULL,
+    stream_Commit,
+};
+
+static DWORD WINAPI call_stream(void *arg)
+{
+    IRestrictedErrorInfo *restricted;
+    ILanguageExceptionErrorInfo2 *language, *head = NULL;
+    IUnknown *exception = NULL;
+    BSTR description = NULL;
+    IErrorInfo *info;
+    IStream *stream;
+    HRESULT hr;
+
+    hr = RoInitialize(RO_INIT_MULTITHREADED);
+    ok(hr == S_OK, "RoInitialize returned %#lx.\n", hr);
+    if (FAILED(hr)) return 1;
+    hr = CoGetInterfaceAndReleaseStream(arg, &IID_IStream, (void **)&stream);
+    ok(hr == S_OK, "CoGetInterfaceAndReleaseStream returned %#lx.\n", hr);
+    if (hr == S_OK)
+    {
+        ok(RoOriginateError(E_ABORT, NULL), "RoOriginateError failed.\n");
+        hr = IStream_Commit(stream, CALL_EMPTY);
+        ok(hr == E_FAIL, "Commit returned %#lx.\n", hr);
+        check_empty_error();
+
+        hr = IStream_Commit(stream, CALL_CLASSIC);
+        ok(hr == E_FAIL, "Commit returned %#lx.\n", hr);
+        hr = GetErrorInfo(0, &info);
+        ok(hr == S_OK, "GetErrorInfo returned %#lx.\n", hr);
+        if (hr == S_OK)
+        {
+            hr = IErrorInfo_GetDescription(info, &description);
+            ok(hr == S_OK && description && !wcscmp(description, L"server"),
+                    "Got hr %#lx, description %s.\n", hr, debugstr_w(description));
+            SysFreeString(description);
+            IErrorInfo_Release(info);
+        }
+
+        /* The method result and the error record are independent. */
+        hr = IStream_Commit(stream, CALL_RESTRICTED);
+        ok(hr == S_OK, "Commit returned %#lx.\n", hr);
+        hr = GetRestrictedErrorInfo(&restricted);
+        ok(hr == S_OK, "GetRestrictedErrorInfo returned %#lx.\n", hr);
+        if (hr == S_OK)
+        {
+            check_matching_error(restricted, E_ACCESSDENIED, L"restricted");
+            IRestrictedErrorInfo_Release(restricted);
+        }
+        check_empty_error();
+
+        hr = IStream_Commit(stream, CALL_LANGUAGE);
+        ok(hr == E_FAIL, "Commit returned %#lx.\n", hr);
+        hr = GetRestrictedErrorInfo(&restricted);
+        ok(hr == S_OK, "GetRestrictedErrorInfo returned %#lx.\n", hr);
+        if (hr == S_OK)
+        {
+            if ((language = get_language_error(restricted)))
+            {
+                hr = ILanguageExceptionErrorInfo2_GetLanguageException(language, &exception);
+                ok(hr == S_OK && !!exception, "Got hr %#lx, exception %p.\n", hr, exception);
+                if (exception) IUnknown_Release(exception);
+                hr = ILanguageExceptionErrorInfo2_GetPropagationContextHead(language, &head);
+                ok(hr == S_OK && !!head, "Got hr %#lx, head %p.\n", hr, head);
+                if (head) ILanguageExceptionErrorInfo2_Release(head);
+                ILanguageExceptionErrorInfo2_Release(language);
+            }
+            IRestrictedErrorInfo_Release(restricted);
+        }
+
+        /* One local-only history entry prevents delivery of the whole record. */
+        hr = IStream_Commit(stream, CALL_REFUSED);
+        ok(hr == E_FAIL, "Commit returned %#lx.\n", hr);
+        check_empty_error();
+        IStream_Release(stream);
+    }
+    RoUninitialize();
+    return 0;
+}
+
+static void test_call_error(void)
+{
+    static IStream stream = {&stream_vtbl};
+    IStream *packet;
+    HANDLE thread;
+    DWORD index;
+    HRESULT hr;
+
+    hr = RoInitialize(RO_INIT_SINGLETHREADED);
+    ok(hr == S_OK, "RoInitialize returned %#lx.\n", hr);
+    if (FAILED(hr)) return;
+    hr = CoMarshalInterThreadInterfaceInStream(&IID_IStream, (IUnknown *)&stream, &packet);
+    ok(hr == S_OK, "CoMarshalInterThreadInterfaceInStream returned %#lx.\n", hr);
+    if (SUCCEEDED(hr))
+    {
+        ok(RoOriginateError(E_PENDING, NULL), "RoOriginateError failed.\n");
+        thread = CreateThread(NULL, 0, call_stream, packet, 0, NULL);
+        ok(!!thread, "CreateThread failed, error %lu.\n", GetLastError());
+        if (thread)
+        {
+            hr = CoWaitForMultipleHandles(0, 10000, 1, &thread, &index);
+            ok(hr == S_OK, "CoWaitForMultipleHandles returned %#lx.\n", hr);
+            if (FAILED(hr)) ExitProcess(1);
+            CloseHandle(thread);
+            check_empty_error();
+        }
+        else
+        {
+            CoReleaseMarshalData(packet);
+            IStream_Release(packet);
+        }
+    }
+    RoUninitialize();
+    EXPECT_REF(&stream, 1);
+    ok(exception_refs == 1, "Unexpected exception refcount %ld.\n", exception_refs);
+}
+
 START_TEST(roerror)
 {
     UINT32 original_flags;
@@ -1413,6 +1635,8 @@ START_TEST(roerror)
 
     hr = SetErrorInfo(0, NULL);
     ok(hr == S_OK, "SetErrorInfo returned %#lx.\n", hr);
-    set_error_reporting_flags(original_flags);
     RoUninitialize();
+
+    test_call_error();
+    set_error_reporting_flags(original_flags);
 }

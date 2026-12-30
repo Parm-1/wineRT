@@ -307,3 +307,13 @@ HRESULT start_apartment_remote_unknown(struct apartment *apt);
 void get_process_secret(GUID *process_secret);
 HRESULT set_error_info(IErrorInfo *error_info);
 HRESULT get_error_info(IErrorInfo **error_info);
+
+struct call_error
+{
+    IErrorInfo *info;
+    struct error_copy *entries;
+};
+
+IErrorInfo *copy_classic_error(IErrorInfo *info);
+void take_call_error(struct call_error *error);
+void finish_call_error(struct call_error *error, BOOL deliver);

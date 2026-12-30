@@ -324,21 +324,38 @@ HRESULT WINAPI CreateErrorInfo(ICreateErrorInfo **ret)
 
     if (!ret) return E_INVALIDARG;
 
-    if (!(error_info = malloc(sizeof(*error_info))))
+    if (!(error_info = calloc(1, sizeof(*error_info))))
         return E_OUTOFMEMORY;
 
     error_info->IErrorInfo_iface.lpVtbl = &errorinfo_vtbl;
     error_info->ICreateErrorInfo_iface.lpVtbl = &create_errorinfo_vtbl;
     error_info->ISupportErrorInfo_iface.lpVtbl = &support_errorinfo_vtbl;
     error_info->refcount = 1;
-    error_info->source = NULL;
-    error_info->description = NULL;
-    error_info->help_file = NULL;
-    error_info->help_context = 0;
 
     *ret = &error_info->ICreateErrorInfo_iface;
 
     return S_OK;
+}
+
+IErrorInfo *copy_classic_error(IErrorInfo *info)
+{
+    struct error_info *src, *dst;
+    ICreateErrorInfo *create;
+
+    if (info->lpVtbl != &errorinfo_vtbl) return NULL;
+    src = impl_from_IErrorInfo(info);
+    if (FAILED(CreateErrorInfo(&create))) return NULL;
+    dst = impl_from_ICreateErrorInfo(create);
+    dst->guid = src->guid;
+    dst->help_context = src->help_context;
+    if ((src->source && !(dst->source = wcsdup(src->source))) ||
+        (src->description && !(dst->description = wcsdup(src->description))) ||
+        (src->help_file && !(dst->help_file = wcsdup(src->help_file))))
+    {
+        ICreateErrorInfo_Release(create);
+        return NULL;
+    }
+    return &dst->IErrorInfo_iface;
 }
 
 HRESULT get_error_info(IErrorInfo **error_info)
