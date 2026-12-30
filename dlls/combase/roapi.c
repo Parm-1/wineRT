@@ -769,7 +769,7 @@ static inline struct restricted_error_info *impl_from_IErrorInfo(IErrorInfo *ifa
     return CONTAINING_RECORD(iface, struct restricted_error_info, IErrorInfo_iface);
 }
 
-static void copy_restricted_error_context(IErrorInfo *dst_iface,
+static void link_restricted_error(IErrorInfo *dst_iface,
         IRestrictedErrorInfo *src_iface)
 {
     struct restricted_error_info *dst, *src;
@@ -780,7 +780,9 @@ static void copy_restricted_error_context(IErrorInfo *dst_iface,
     dst = impl_from_IErrorInfo(dst_iface);
     src = impl_from_IRestrictedErrorInfo(src_iface);
 
-    /* The destination is still private to its constructor's caller. */
+    /* Preserve the original record, including its own propagation history. */
+    IRestrictedErrorInfo_AddRef(src_iface);
+    dst->previous = src;
     AcquireSRWLockShared(&src->context_lock);
     dst->context = src->context;
     ReleaseSRWLockShared(&src->context_lock);
@@ -1300,7 +1302,9 @@ BOOL WINAPI RoTransformErrorW(HRESULT old_error, HRESULT new_error,
                     L"Error code '%#lx'.\r\n", new_error);
     }
 
-    if (set_error)
+    if (set_error && SUCCEEDED(new_error))
+        RoClearError();
+    else if (set_error)
     {
         hr = GetRestrictedErrorInfo(&old_info);
         if (hr == S_OK)
@@ -1326,7 +1330,7 @@ BOOL WINAPI RoTransformErrorW(HRESULT old_error, HRESULT new_error,
         else
         {
             if (old_info)
-                copy_restricted_error_context(new_info, old_info);
+                link_restricted_error(new_info, old_info);
 
             if (FAILED(hr = set_error_info(new_info)))
             {

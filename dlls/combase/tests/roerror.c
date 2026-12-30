@@ -1283,6 +1283,55 @@ static void test_propagation_context(void)
     ok(hr == S_FALSE && !info, "Got hr %#lx, info %p.\n", hr, info);
 }
 
+static void test_transform_history(void)
+{
+    ILanguageExceptionErrorInfo2 *root, *current, *previous = NULL;
+    IRestrictedErrorInfo *info;
+    HRESULT hr;
+
+    set_error_reporting_flags(RO_ERROR_REPORTING_USESETERRORINFO | RO_ERROR_REPORTING_SUPPRESSEXCEPTIONS);
+    ok(RoOriginateErrorW(E_FAIL, 0, L"origin"), "RoOriginateErrorW failed.\n");
+    hr = GetRestrictedErrorInfo(&info);
+    ok(hr == S_OK, "GetRestrictedErrorInfo returned %#lx.\n", hr);
+    if (hr != S_OK) return;
+    root = get_language_error(info);
+    if (!root)
+    {
+        IRestrictedErrorInfo_Release(info);
+        return;
+    }
+    hr = ILanguageExceptionErrorInfo2_CapturePropagationContext(root, NULL);
+    ok(hr == S_OK, "CapturePropagationContext returned %#lx.\n", hr);
+    hr = SetRestrictedErrorInfo(info);
+    ok(hr == S_OK, "SetRestrictedErrorInfo returned %#lx.\n", hr);
+    IRestrictedErrorInfo_Release(info);
+
+    /* Transform links the original error itself, even if it has a capture. */
+    ok(RoTransformErrorW(E_FAIL, E_ABORT, 0, NULL), "RoTransformErrorW failed.\n");
+    hr = GetRestrictedErrorInfo(&info);
+    ok(hr == S_OK, "GetRestrictedErrorInfo returned %#lx.\n", hr);
+    if (hr == S_OK)
+    {
+        current = get_language_error(info);
+        if (current)
+        {
+            hr = ILanguageExceptionErrorInfo2_GetPreviousLanguageExceptionErrorInfo(current, &previous);
+            ok(hr == S_OK && previous == root, "Got hr %#lx, previous %p, expected %p.\n", hr, previous, root);
+            if (previous) ILanguageExceptionErrorInfo2_Release(previous);
+            ILanguageExceptionErrorInfo2_Release(current);
+        }
+        hr = SetRestrictedErrorInfo(info);
+        ok(hr == S_OK, "SetRestrictedErrorInfo returned %#lx.\n", hr);
+        IRestrictedErrorInfo_Release(info);
+    }
+    ILanguageExceptionErrorInfo2_Release(root);
+
+    ok(RoTransformErrorW(E_ABORT, S_FALSE, 0, NULL), "RoTransformErrorW failed.\n");
+    hr = GetRestrictedErrorInfo(&info);
+    ok(hr == S_FALSE && !info, "Got hr %#lx, info %p.\n", hr, info);
+    if (info) IRestrictedErrorInfo_Release(info);
+}
+
 START_TEST(roerror)
 {
     UINT32 original_flags;
@@ -1308,6 +1357,7 @@ START_TEST(roerror)
     test_error_reporting();
     test_language_exception();
     test_propagation_context();
+    test_transform_history();
 
     hr = SetErrorInfo(0, NULL);
     ok(hr == S_OK, "SetErrorInfo returned %#lx.\n", hr);
