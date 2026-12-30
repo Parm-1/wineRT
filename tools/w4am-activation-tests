@@ -42,17 +42,37 @@ timeout -k 5 120 bwrap --unshare-all --new-session --die-with-parent --clearenv 
     --setenv WINEDLLOVERRIDES 'mscoree,mshtml,winemenubuilder.exe,winedbg.exe=d' \
     --chdir /state sh -eu <<'TEST'
 trap 'wineserver -k || :; timeout 10 wineserver -w' EXIT
+
+# This PID namespace contains only the test shell and its supervisor before
+# Wine starts. A successful wineserver wait alone cannot exclude live helpers.
+set -- /proc/[0-9]*
+initial_processes=$*
+wait_for_session_exit()
+{
+    timeout 15 wineserver -w
+    for attempt in 1 2 3 4 5; do
+        set -- /proc/[0-9]*
+        if [ "$*" = "$initial_processes" ]; then return 0; fi
+        sleep 1
+    done
+    echo 'Wine session left processes running after shutdown' >&2
+    return 1
+}
+
 wine wineboot.exe -i
 cmp prefix/drive_c/windows/system32/w4amactivate.exe /wine/lib/wine/x86_64-windows/w4amactivate.exe
 wine w4amregister.exe register file:///C:/probe/AppxManifest.xml
-timeout 15 wineserver -w
+wait_for_session_exit
 app='WineTest.Metadata_1dd93kt3jvn14!Probe'
-# A receipt check alone does not instantiate IApplicationActivationManager.
-wine w4amactivate.exe "$app" > /state/activation.log
-grep -E '^Application activation returned process [1-9][0-9]*\.' /state/activation.log
+for launch in first reopen; do
+    wine w4amactivate.exe "$app" > "/state/$launch.log"
+    grep -E '^Application activation returned process [1-9][0-9]*\.' "/state/$launch.log"
+    wait_for_session_exit
+done
 if wine w4amactivate.exe malformed 2> /state/invalid.log; then
     echo 'Unexpected activation of an invalid application ID' >&2
     exit 1
 fi
 grep -F 'Application activation failed (0x80070057).' /state/invalid.log
+wait_for_session_exit
 TEST
