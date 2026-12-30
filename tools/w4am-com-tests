@@ -1,0 +1,113 @@
+#!/bin/sh
+# Exercise loose package COM selection with an ordinary out-of-process control.
+# Requires x86_64-w64-mingw32-gcc, bubblewrap and Btrfs or ext4 scratch.
+# SPDX-License-Identifier: LGPL-2.1-or-later
+set -eu
+umask 077
+ulimit -c 0
+
+if [ "$#" -ne 1 ]; then
+    echo "Usage: $0 RUNTIME_DIRECTORY" >&2
+    exit 2
+fi
+runtime=$(realpath -e -- "$1")
+tools=$(realpath -e -- "$(dirname -- "$0")")
+fixture="$tools/../dlls/windows.applicationmodel/tests"
+parent=$(realpath -e -- "${TMPDIR:-/tmp}")
+case "$(stat -f -c %T "$parent")" in
+    btrfs|ext2/ext3) ;;
+    *) echo 'Set TMPDIR to a Btrfs or ext4 directory for package registration.' >&2; exit 2;;
+esac
+scratch=$(mktemp -d -- "$parent/w4am-com.XXXXXXXX")
+trap 'rm -rf -- "$scratch"' EXIT
+mkdir "$scratch/windows" "$scratch/probe"
+cp "$fixture/metadata_logo44.png" "$scratch/probe/logo44.png"
+cp "$fixture/metadata_logo150.png" "$scratch/probe/logo150.png"
+cp "$runtime/lib/wine/x86_64-windows/whoami.exe" "$scratch/probe/decoy.exe"
+cp "$runtime/lib/wine/x86_64-windows/hostname.exe" "$scratch/probe/owner.exe"
+x86_64-w64-mingw32-gcc -Wall -Werror -municode -o "$scratch/client.exe" \
+    "$fixture/packaged_com.c" -lole32 -luuid
+cp "$scratch/client.exe" "$scratch/probe/server.exe"
+cat > "$scratch/probe/AppxManifest.xml" <<'XML'
+<Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+         xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+         xmlns:com="http://schemas.microsoft.com/appx/manifest/com/windows10"
+         xmlns:uap3="http://schemas.microsoft.com/appx/manifest/uap/windows10/3"
+         xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+         IgnorableNamespaces="uap uap3 com rescap">
+  <Identity Name="WineTest.Metadata" Publisher="CN=Wine, O=The Wine Project, C=US" Version="1.2.3.4" ProcessorArchitecture="x64"/>
+  <Properties><DisplayName>Wine COM test</DisplayName><PublisherDisplayName>Wine</PublisherDisplayName><Logo>logo150.png</Logo></Properties>
+  <Resources><Resource Language="en-us"/></Resources>
+  <Dependencies><TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.0.0" MaxVersionTested="10.0.65535.0"/></Dependencies>
+  <Capabilities><rescap:Capability Name="runFullTrust"/></Capabilities>
+  <Applications>
+    <Application Id="Decoy" Executable="decoy.exe" EntryPoint="Windows.FullTrustApplication">
+      <uap:VisualElements DisplayName="Decoy" Description="Decoy" BackgroundColor="transparent" Square150x150Logo="logo150.png" Square44x44Logo="logo44.png"/>
+      <Extensions><uap:Extension Category="windows.protocol"><uap3:Protocol Name="winetestcom"/></uap:Extension></Extensions>
+    </Application>
+    <Application Id="Owner" Executable="owner.exe" EntryPoint="Windows.FullTrustApplication">
+      <uap:VisualElements DisplayName="Owner" Description="Owner" BackgroundColor="transparent" Square150x150Logo="logo150.png" Square44x44Logo="logo44.png"/>
+      <Extensions>
+        <com:Extension Category="windows.comServer">
+          <com:ComServer>
+            <com:ExeServer Executable="server.exe" DisplayName="Wine test server">
+              <com:Class Id="8d83609e-2149-48d7-9ba3-5dcd5caa9630"/>
+            </com:ExeServer>
+          </com:ComServer>
+        </com:Extension>
+      </Extensions>
+    </Application>
+  </Applications>
+</Package>
+XML
+
+timeout -k 5 180 bwrap --unshare-all --new-session --die-with-parent --clearenv \
+    --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib /lib64 \
+    --ro-bind /etc/passwd /etc/passwd --ro-bind /etc/group /etc/group --ro-bind /etc/fonts /etc/fonts \
+    --proc /proc --dev /dev --tmpfs /tmp --tmpfs /state --ro-bind "$runtime" /wine \
+    --bind "$scratch" /state/prefix/drive_c --tmpfs /state/prefix/drive_c/windows \
+    --dir /state/prefix/drive_c/windows/system32 \
+    --setenv PATH /wine/bin:/usr/bin --setenv HOME /state --setenv XDG_RUNTIME_DIR /state \
+    --setenv WINEPREFIX /state/prefix --setenv WINEDEBUG -all \
+    --setenv WINEDLLOVERRIDES 'mscoree,mshtml,winemenubuilder.exe,winedbg.exe=d' \
+    --chdir /state sh -eu <<'TEST'
+trap 'wineserver -k || :; timeout 10 wineserver -w' EXIT
+wine wineboot.exe -i
+timeout 25 wineserver -w
+client=prefix/drive_c/client.exe
+wine "$client" absent
+wine "$client" control &
+control=$!
+wine "$client" ready
+wine "$client" client
+wait "$control"
+echo 'Prestarted COM control passed.'
+probe=prefix/drive_c/probe
+for declaration in mixed standalone; do
+    if [ "$declaration" = standalone ]; then
+        sed -i '/Category="windows.protocol"/d' "$probe/AppxManifest.xml"
+    fi
+    echo "Registering $declaration manifest."
+    wine w4amregister.exe register file:///C:/probe/AppxManifest.xml
+    timeout 15 wineserver -w
+    wine "$client" unknown
+    timeout 15 wineserver -w
+    echo 'Testing cold COM activation.'
+    wine "$client" client
+    timeout 15 wineserver -w
+    test -f prefix/drive_c/server-closed
+    rm prefix/drive_c/server-closed
+    # Even a byte-identical copy is not the registered file.
+    mv "$probe/server.exe" "$probe/original.exe"
+    cp "$probe/original.exe" "$probe/server.exe"
+    wine "$client" replaced
+    timeout 15 wineserver -w
+    test ! -e prefix/drive_c/server-closed
+    mv -f "$probe/original.exe" "$probe/server.exe"
+    wine w4amregister.exe remove-preserve WineTest.Metadata_1.2.3.4_x64__1dd93kt3jvn14
+    timeout 15 wineserver -w
+    wine "$client" absent
+    timeout 15 wineserver -w
+done
+echo 'Packaged COM activation and removal passed.'
+TEST
