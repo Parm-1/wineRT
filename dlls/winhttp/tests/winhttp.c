@@ -2509,6 +2509,18 @@ static DWORD CALLBACK server_thread(LPVOID param)
     {
         if (c == -1) c = accept(s, NULL, NULL);
         server_receive_request(c, buffer, sizeof(buffer));
+        if (strstr(buffer, "GET /timeout-"))
+        {
+            static const char body[] = "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\n";
+            struct timeval timeout = {5, 0};
+            fd_set readable;
+
+            if (strstr(buffer, "/timeout-body")) send(c, body, sizeof(body) - 1, 0);
+            /* Leave the response unfinished until the client closes the connection. */
+            FD_ZERO(&readable);
+            FD_SET(c, &readable);
+            select(0, &readable, NULL, NULL, &timeout);
+        }
         if (strstr(buffer, "GET /length-"))
         {
             const char *response;
@@ -2793,6 +2805,44 @@ static DWORD CALLBACK server_thread(LPVOID param)
 
     closesocket(s);
     return 0;
+}
+
+static void test_receive_timeout(int port)
+{
+    static const WCHAR *paths[] = {L"/timeout-headers", L"/timeout-body"};
+    HINTERNET session, connect, request;
+    DWORD timeout = 250, count, error;
+    unsigned int i;
+    BOOL ret;
+    char byte;
+
+    session = WinHttpOpen(L"winetest", WINHTTP_ACCESS_TYPE_NO_PROXY, NULL, NULL, 0);
+    ok(!!session, "Got error %lu.\n", GetLastError());
+    connect = WinHttpConnect(session, L"127.0.0.1", port, 0);
+    ok(!!connect, "Got error %lu.\n", GetLastError());
+    for (i = 0; i < ARRAY_SIZE(paths); ++i)
+    {
+        winetest_push_context("%s", debugstr_w(paths[i]));
+        request = WinHttpOpenRequest(connect, NULL, paths[i], NULL, NULL, NULL, 0);
+        ok(!!request, "Got error %lu.\n", GetLastError());
+        ret = WinHttpSetOption(request, i ? WINHTTP_OPTION_RECEIVE_TIMEOUT : WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT,
+                               &timeout, sizeof(timeout));
+        ok(ret, "Got error %lu.\n", GetLastError());
+        ret = WinHttpSendRequest(request, NULL, 0, NULL, 0, 0, 0);
+        ok(ret, "Got error %lu.\n", GetLastError());
+        ret = WinHttpReceiveResponse(request, NULL);
+        if (i)
+        {
+            ok(ret, "Failed to receive headers, error %lu.\n", GetLastError());
+            ret = WinHttpReadData(request, &byte, 1, &count);
+        }
+        error = GetLastError();
+        ok(!ret && error == ERROR_WINHTTP_TIMEOUT, "Got ret %d, error %lu.\n", ret, error);
+        WinHttpCloseHandle(request);
+        winetest_pop_context();
+    }
+    WinHttpCloseHandle(connect);
+    WinHttpCloseHandle(session);
 }
 
 static void test_response_length(int port)
@@ -6733,6 +6783,7 @@ START_TEST (winhttp)
     test_basic_request(si.port, L"PUT", L"/test");
     test_chunked_request(si.port);
     test_chunked_gzip(si.port);
+    test_receive_timeout(si.port);
     test_response_length(si.port);
     test_no_headers(si.port);
     test_no_content(si.port);
