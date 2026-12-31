@@ -62,6 +62,22 @@ covers the pinned SDK and package format. Report source tests and
 installed-package checks separately. Review [known limitations](documentation/w4am-verified-fixes.md)
 before making compatibility claims.
 
+For packaged activation changes, run the following checks with Bubblewrap.
+Set `TMPDIR` to a private directory on Btrfs or ext4 so Wine can track
+the test package's file identity. The window check also needs Xvfb and
+the x86-64 MinGW GCC toolchain.
+
+```sh
+./tools/w4am-activation-tests /absolute/path/to/new-build/stage/opt/wine-w4am
+./tools/w4am-activation-tests /absolute/path/to/new-build/stage/opt/wine-w4am --window
+```
+
+The default check activates Wine's Whoami. The window check packages
+Wine's Notepad and verifies that the returned process owns a visible
+foreground window with the expected package identity. It checks message
+delivery and client-area hit testing before requesting a normal close.
+Both checks wait for Wine to stop and repeat activation in the same prefix.
+
 For UI font changes, run the following check on the staged Arch runtime
 with Bubblewrap and the x86-64 MinGW GCC toolchain installed.
 

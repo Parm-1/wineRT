@@ -5,8 +5,12 @@ set -eu
 umask 077
 ulimit -c 0
 
-if [ "$#" != 1 ]; then
-    echo "Usage: $0 RUNTIME_DIRECTORY" >&2
+if [ "$#" = 1 ]; then
+    application=whoami
+elif [ "$#" = 2 ] && [ "$2" = --window ]; then
+    application=notepad
+else
+    echo "Usage: $0 RUNTIME_DIRECTORY [--window]" >&2
     exit 2
 fi
 runtime=$(realpath -e -- "$1")
@@ -29,7 +33,10 @@ mkdir "$scratch/windows" "$scratch/probe"
 cp "$fixture/metadata.xml" "$scratch/probe/AppxManifest.xml"
 cp "$fixture/metadata_logo44.png" "$scratch/probe/logo44.png"
 cp "$fixture/metadata_logo150.png" "$scratch/probe/logo150.png"
-cp "$runtime/lib/wine/x86_64-windows/whoami.exe" "$scratch/probe/application.exe"
+if [ "$application" = notepad ]; then
+    cp "$(dirname -- "$0")/w4am-activation-window.c" "$scratch/window.c"
+fi
+cp "$runtime/lib/wine/x86_64-windows/$application.exe" "$scratch/probe/application.exe"
 
 timeout -k 5 120 bwrap --unshare-all --new-session --die-with-parent --clearenv \
     --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib /lib64 \
@@ -40,11 +47,36 @@ timeout -k 5 120 bwrap --unshare-all --new-session --die-with-parent --clearenv 
     --setenv PATH /wine/bin:/usr/bin --setenv HOME /state --setenv XDG_RUNTIME_DIR /state \
     --setenv WINEPREFIX /state/prefix --setenv WINEDEBUG -all \
     --setenv WINEDLLOVERRIDES 'mscoree,mshtml,winemenubuilder.exe,winedbg.exe=d' \
-    --chdir /state sh -eu <<'TEST'
-trap 'wineserver -k || :; timeout 10 wineserver -w' EXIT
+    --chdir /state sh -eu -s -- "$application" <<'TEST'
+application=$1
+cleanup()
+{
+    wineserver -k || :
+    timeout 10 wineserver -w
+    if [ -n "${server:-}" ]; then
+        kill "$server" || :
+        wait "$server" || :
+    fi
+}
+trap cleanup EXIT
 
-# This PID namespace contains only the test shell and its supervisor before
-# Wine starts. A successful wineserver wait alone cannot exclude live helpers.
+if [ "$application" = notepad ]; then
+    x86_64-w64-mingw32-gcc -Wall -Werror -O2 prefix/drive_c/window.c -o window.exe -luser32
+    # This test uses GDI. Keep GLX from loading host graphics drivers.
+    mkdir -m 1777 /tmp/.X11-unix
+    Xvfb -displayfd 3 -nolisten tcp -extension GLX -screen 0 1024x768x24 3>display &
+    server=$!
+    for i in $(seq 1 50); do
+        test ! -s display || break
+        kill -0 "$server"
+        sleep .1
+    done
+    test -s display
+    export DISPLAY=":$(cat display)"
+fi
+
+# Record sandbox helpers before starting Wine. A successful wineserver
+# wait alone cannot exclude live helpers.
 set -- /proc/[0-9]*
 initial_processes=$*
 wait_for_session_exit()
@@ -67,6 +99,10 @@ app='WineTest.Metadata_1dd93kt3jvn14!Probe'
 for launch in first reopen; do
     wine w4amactivate.exe "$app" > "/state/$launch.log"
     grep -E '^Application activation returned process [1-9][0-9]*\.' "/state/$launch.log"
+    if [ "$application" = notepad ]; then
+        pid=$(sed -n 's/^Application activation returned process \([0-9]*\)\..*/\1/p' "/state/$launch.log")
+        wine window.exe "$pid"
+    fi
     wait_for_session_exit
 done
 if wine w4amactivate.exe malformed 2> /state/invalid.log; then
