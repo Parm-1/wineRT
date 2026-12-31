@@ -559,11 +559,13 @@ enum reply_type
     REPLY_NO_HEADERS,
     REPLY_HEADERS,
     REPLY_SHORT_BODY,
+    REPLY_CHUNKED,
 };
 
 static SOCKET send_response( SOCKET listener, enum reply_type reply )
 {
     static const char headers[] = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n";
+    static const char chunked[] = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
     static const char short_reply[] = "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n"
                                       "Cache-Control: no-store\r\nConnection: close\r\n\r\na\0c";
     const char *response = reply == REPLY_SHORT_BODY ? short_reply : headers;
@@ -588,9 +590,14 @@ static SOCKET send_response( SOCKET listener, enum reply_type reply )
         request[size] = 0;
         if (!strstr( request, "\r\n\r\n" )) continue;
         if (reply == REPLY_NO_HEADERS) return client;
+        if (reply == REPLY_CHUNKED)
+        {
+            response = chunked;
+            length = sizeof(chunked) - 1;
+        }
         if (send( client, response, length, 0 ) != length) break;
         /* With headers alone the test controls when the body is sent. */
-        if (reply == REPLY_HEADERS || !shutdown( client, SD_SEND )) return client;
+        if (reply != REPLY_SHORT_BODY || !shutdown( client, SD_SEND )) return client;
         break;
     }
     closesocket( client );
@@ -1004,7 +1011,7 @@ done:
     IInputStream_Release( stream );
 }
 
-static void test_short_body( IHttpContent *content, SOCKET client )
+static void test_buffered_content( IHttpContent *content, SOCKET client )
 {
     IAsyncOperationWithProgress_IBuffer_UINT64 *operation;
     IBuffer *buffer = NULL;
@@ -1024,6 +1031,16 @@ static void test_short_body( IHttpContent *content, SOCKET client )
         }
     }
     operation->lpVtbl->Release( operation );
+}
+
+static void test_chunked_body( IHttpContent *content, SOCKET client )
+{
+    static const char body[] = "3\r\na\0c\r\n0\r\n\r\n";
+
+    /* The first chunk arrives only after the response headers were delivered. */
+    ok( send( client, body, sizeof(body) - 1, 0 ) == sizeof(body) - 1, "Failed to send chunk.\n" );
+    shutdown( client, SD_SEND );
+    test_buffered_content( content, client );
 }
 
 static void test_response_close( IHttpResponseMessage *response, IHttpContent *content )
@@ -1290,8 +1307,9 @@ START_TEST(http)
     test_response( HttpCompletionOption_ResponseHeadersRead, REPLY_HEADERS, test_buffer_body );
     test_response( HttpCompletionOption_ResponseHeadersRead, REPLY_HEADERS, test_input_stream );
     test_response( HttpCompletionOption_ResponseHeadersRead, REPLY_HEADERS, test_stream_cancel );
-    test_response( HttpCompletionOption_ResponseContentRead, REPLY_SHORT_BODY, test_short_body );
-    test_response( HttpCompletionOption_ResponseHeadersRead, REPLY_SHORT_BODY, test_short_body );
+    test_response( HttpCompletionOption_ResponseContentRead, REPLY_SHORT_BODY, test_buffered_content );
+    test_response( HttpCompletionOption_ResponseHeadersRead, REPLY_SHORT_BODY, test_buffered_content );
+    test_response( HttpCompletionOption_ResponseHeadersRead, REPLY_CHUNKED, test_chunked_body );
     test_response( HttpCompletionOption_ResponseHeadersRead, REPLY_NO_HEADERS, NULL );
     test_response( HttpCompletionOption_ResponseContentRead, REPLY_HEADERS, NULL );
     RoUninitialize();

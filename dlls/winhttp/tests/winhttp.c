@@ -2512,10 +2512,16 @@ static DWORD CALLBACK server_thread(LPVOID param)
         if (strstr(buffer, "GET /timeout-"))
         {
             static const char body[] = "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\n";
+            static const char chunk[] = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
             struct timeval timeout = {5, 0};
             fd_set readable;
 
             if (strstr(buffer, "/timeout-body")) send(c, body, sizeof(body) - 1, 0);
+            if (strstr(buffer, "/timeout-chunk"))
+            {
+                send(c, chunk, sizeof(chunk) - 1, 0);
+                if (strstr(buffer, "/timeout-chunk-data")) send(c, "1\r\n", 3, 0);
+            }
             /* Leave the response unfinished until the client closes the connection. */
             FD_ZERO(&readable);
             FD_SET(c, &readable);
@@ -2809,7 +2815,10 @@ static DWORD CALLBACK server_thread(LPVOID param)
 
 static void test_receive_timeout(int port)
 {
-    static const WCHAR *paths[] = {L"/timeout-headers", L"/timeout-body"};
+    static const WCHAR *paths[] =
+    {
+        L"/timeout-headers", L"/timeout-body", L"/timeout-chunk-size", L"/timeout-chunk-data"
+    };
     HINTERNET session, connect, request;
     DWORD timeout = 250, count, error;
     unsigned int i;

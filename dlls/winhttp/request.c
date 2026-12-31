@@ -53,7 +53,7 @@ static DWORD query_data_stream( struct request *request, DWORD *size )
     if (!request->read.size)
         ret = request->data_stream->vtbl->fill_buffer( request->data_stream, request, &request->read );
 
-    if (size) *size = request->read.size;
+    *size = request->read.size;
     return ret;
 }
 
@@ -2874,7 +2874,6 @@ static DWORD set_content_length( struct request *request, DWORD status )
             }
             request->data_stream = &chunked_stream->data_stream;
             request->content_length = ~0ull;
-            query_data_stream( request, NULL ); /* start first chunk */
         }
 
         if (request->hdr.decompression)
