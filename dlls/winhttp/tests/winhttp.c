@@ -2520,6 +2520,7 @@ static DWORD CALLBACK server_thread(LPVOID param)
             if (strstr(buffer, "/timeout-chunk"))
             {
                 send(c, chunk, sizeof(chunk) - 1, 0);
+                if (strstr(buffer, "/timeout-chunk-partial")) send(c, "4\r\na", 4, 0);
                 if (strstr(buffer, "/timeout-chunk-data")) send(c, "1\r\n", 3, 0);
             }
             /* Leave the response unfinished until the client closes the connection. */
@@ -2817,7 +2818,8 @@ static void test_receive_timeout(int port)
 {
     static const WCHAR *paths[] =
     {
-        L"/timeout-headers", L"/timeout-body", L"/timeout-chunk-size", L"/timeout-chunk-data"
+        L"/timeout-headers", L"/timeout-body", L"/timeout-chunk-size", L"/timeout-chunk-data",
+        L"/timeout-chunk-partial"
     };
     HINTERNET session, connect, request;
     DWORD timeout = 250, count, error;
@@ -2843,6 +2845,15 @@ static void test_receive_timeout(int port)
         if (i)
         {
             ok(ret, "Failed to receive headers, error %lu.\n", GetLastError());
+            if (!wcscmp(paths[i], L"/timeout-chunk-partial"))
+            {
+                /* Only the read after the first byte should time out. */
+                count = 0;
+                ret = WinHttpQueryDataAvailable(request, &count);
+                ok(ret && count == 1, "Got ret %d, count %lu, error %lu.\n", ret, count, GetLastError());
+                ret = WinHttpReadData(request, &byte, 1, &count);
+                ok(ret && count == 1 && byte == 'a', "Failed to read the available byte, error %lu.\n", GetLastError());
+            }
             ret = WinHttpReadData(request, &byte, 1, &count);
         }
         error = GetLastError();

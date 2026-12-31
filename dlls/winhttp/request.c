@@ -225,9 +225,9 @@ static DWORD chunked_fill_buffer( struct data_stream *stream, struct request *re
         /* ensure that we have data in the buffer for states that need it */
         if (!chunked_stream->buf.size)
         {
-            /* A decoder can finish on the last byte of the payload. Consume
-             * buffered framing, but never wait for more before returning it. */
-            if (chunk_done) break;
+            /* Consume buffered framing, but don't wait for the rest of a
+             * chunk once we have payload bytes to return. */
+            if (buf->size) break;
             switch (chunked_stream->state)
             {
             case CHUNKED_STREAM_STATE_DISCARD_EOL_AT_END:
