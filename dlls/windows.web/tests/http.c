@@ -662,28 +662,29 @@ static void check_buffer( IBuffer *result, const char *part, UINT32 expected )
     IBufferByteAccess_Release( access );
 }
 
-static void check_read( IInputStream *stream, IBuffer *buffer, SOCKET client, const char *part,
+static void check_read( IInputStream *stream, IBuffer *buffer, SOCKET client, const char *wire, const char *part,
                         InputStreamOptions options )
 {
     IAsyncOperationWithProgress_IBuffer_UINT32 *read;
-    UINT32 expected = strlen( part );
     IBuffer *result = NULL;
     HRESULT hr;
 
     hr = IInputStream_ReadAsync( stream, buffer, 4, options, &read );
     ok( hr == S_OK, "ReadAsync returned %#lx.\n", hr );
     if (FAILED(hr)) return;
-    if (expected)
+    if (wire)
     {
+        int length = strlen( wire );
+
         check_status( read, Started );
-        ok( send( client, part, expected, 0 ) == expected, "Failed to send body.\n" );
+        ok( send( client, wire, length, 0 ) == length, "Failed to send body.\n" );
         if (options == InputStreamOptions_None) shutdown( client, SD_SEND );
     }
     if (!check_status( read, Completed )) goto done;
     hr = read->lpVtbl->GetResults( read, &result );
     ok( hr == S_OK && result, "GetResults returned %#lx.\n", hr );
     if (FAILED(hr) || !result) goto done;
-    check_buffer( result, part, expected );
+    check_buffer( result, part, strlen( part ) );
 
 done:
     if (result) IBuffer_Release( result );
@@ -993,7 +994,7 @@ done:
     IRandomAccessStream_Release( memory );
 }
 
-static void test_input_stream( IHttpContent *content, SOCKET client )
+static void check_input_stream( IHttpContent *content, SOCKET client, const char *first, const char *rest )
 {
     IInputStream *stream = read_input( content );
     IBuffer *buffer;
@@ -1002,13 +1003,24 @@ static void test_input_stream( IHttpContent *content, SOCKET client )
     if (!(buffer = create_buffer( 4 ))) goto done;
 
     /* A partial read must not wait for the remaining three bytes. */
-    check_read( stream, buffer, client, "a", InputStreamOptions_Partial );
-    check_read( stream, buffer, client, "bcd", InputStreamOptions_None );
-    check_read( stream, buffer, client, "", InputStreamOptions_Partial );
+    check_read( stream, buffer, client, first, "a", InputStreamOptions_Partial );
+    check_read( stream, buffer, client, rest, "bcd", InputStreamOptions_None );
+    check_read( stream, buffer, client, NULL, "", InputStreamOptions_Partial );
     IBuffer_Release( buffer );
 
 done:
     IInputStream_Release( stream );
+}
+
+static void test_input_stream( IHttpContent *content, SOCKET client )
+{
+    check_input_stream( content, client, "a", "bcd" );
+}
+
+static void test_chunked_input_stream( IHttpContent *content, SOCKET client )
+{
+    /* Split the payload of a single chunk across two reads. */
+    check_input_stream( content, client, "4\r\na", "bcd\r\n0\r\n\r\n" );
 }
 
 static void test_buffered_content( IHttpContent *content, SOCKET client )
@@ -1310,6 +1322,7 @@ START_TEST(http)
     test_response( HttpCompletionOption_ResponseContentRead, REPLY_SHORT_BODY, test_buffered_content );
     test_response( HttpCompletionOption_ResponseHeadersRead, REPLY_SHORT_BODY, test_buffered_content );
     test_response( HttpCompletionOption_ResponseHeadersRead, REPLY_CHUNKED, test_chunked_body );
+    test_response( HttpCompletionOption_ResponseHeadersRead, REPLY_CHUNKED, test_chunked_input_stream );
     test_response( HttpCompletionOption_ResponseHeadersRead, REPLY_NO_HEADERS, NULL );
     test_response( HttpCompletionOption_ResponseContentRead, REPLY_HEADERS, NULL );
     RoUninitialize();
