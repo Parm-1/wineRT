@@ -539,13 +539,35 @@ static BOOL check_status( void *operation, AsyncStatus expected )
     return SUCCEEDED(hr) && status == expected;
 }
 
-static SOCKET send_response( SOCKET listener, BOOL short_body )
+static void check_cancel( void *operation )
+{
+    IAsyncInfo *info;
+    HRESULT hr;
+
+    check_status( operation, Started );
+    hr = IUnknown_QueryInterface( (IUnknown *)operation, &IID_IAsyncInfo, (void **)&info );
+    ok( hr == S_OK, "IAsyncInfo returned %#lx.\n", hr );
+    if (FAILED(hr)) return;
+    hr = IAsyncInfo_Cancel( info );
+    ok( hr == S_OK, "Cancel returned %#lx.\n", hr );
+    IAsyncInfo_Release( info );
+    check_status( operation, Canceled );
+}
+
+enum reply_type
+{
+    REPLY_NO_HEADERS,
+    REPLY_HEADERS,
+    REPLY_SHORT_BODY,
+};
+
+static SOCKET send_response( SOCKET listener, enum reply_type reply )
 {
     static const char headers[] = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n";
     static const char short_reply[] = "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n"
                                       "Cache-Control: no-store\r\nConnection: close\r\n\r\na\0c";
-    const char *response = short_body ? short_reply : headers;
-    int length = short_body ? sizeof(short_reply) - 1 : sizeof(headers) - 1;
+    const char *response = reply == REPLY_SHORT_BODY ? short_reply : headers;
+    int length = reply == REPLY_SHORT_BODY ? sizeof(short_reply) - 1 : sizeof(headers) - 1;
     struct timeval timeout = {5, 0};
     char request[4096];
     DWORD wait = 5000;
@@ -565,9 +587,10 @@ static SOCKET send_response( SOCKET listener, BOOL short_body )
         size += len;
         request[size] = 0;
         if (!strstr( request, "\r\n\r\n" )) continue;
+        if (reply == REPLY_NO_HEADERS) return client;
         if (send( client, response, length, 0 ) != length) break;
         /* With headers alone the test controls when the body is sent. */
-        if (!short_body || !shutdown( client, SD_SEND )) return client;
+        if (reply == REPLY_HEADERS || !shutdown( client, SD_SEND )) return client;
         break;
     }
     closesocket( client );
@@ -699,7 +722,6 @@ static void test_stream_cancel( IHttpContent *body, SOCKET client )
     IAsyncOperationWithProgress_IBuffer_UINT64 *operation;
     IInputStream *input = read_input( body );
     IHttpContent *content;
-    IAsyncInfo *info;
     boolean known;
     UINT64 size;
     HRESULT hr;
@@ -716,16 +738,7 @@ static void test_stream_cancel( IHttpContent *body, SOCKET client )
     ok( hr == S_OK, "ReadAsBufferAsync returned %#lx.\n", hr );
     if (SUCCEEDED(hr))
     {
-        check_status( operation, Started );
-        hr = operation->lpVtbl->QueryInterface( operation, &IID_IAsyncInfo, (void **)&info );
-        ok( hr == S_OK, "IAsyncInfo returned %#lx.\n", hr );
-        if (SUCCEEDED(hr))
-        {
-            hr = IAsyncInfo_Cancel( info );
-            ok( hr == S_OK, "Cancel returned %#lx.\n", hr );
-            IAsyncInfo_Release( info );
-            check_status( operation, Canceled );
-        }
+        check_cancel( operation );
         operation->lpVtbl->Release( operation );
     }
     IHttpContent_Release( content );
@@ -1036,7 +1049,7 @@ static void test_response_close( IHttpResponseMessage *response, IHttpContent *c
     ok( hr == S_OK, "put_Content after Close returned %#lx.\n", hr );
 }
 
-static void test_response( HttpCompletionOption option, BOOL short_body, void (*test)(IHttpContent *, SOCKET) )
+static void test_response( HttpCompletionOption option, enum reply_type reply, void (*test)(IHttpContent *, SOCKET) )
 {
     IAsyncOperationWithProgress_HttpRequestResult_HttpProgress *operation = NULL;
     SOCKET listener = INVALID_SOCKET, client = INVALID_SOCKET;
@@ -1078,9 +1091,19 @@ static void test_response( HttpCompletionOption option, BOOL short_body, void (*
     hr = IHttpClient2_TrySendRequestAsync2( http, request, option, &operation );
     ok( hr == S_OK, "TrySendRequestAsync2 returned %#lx.\n", hr );
     if (FAILED(hr)) goto done;
-    client = send_response( listener, short_body );
-    ok( client != INVALID_SOCKET, "Failed to send response headers.\n" );
-    if (client == INVALID_SOCKET || !check_status( operation, Completed )) goto done;
+    client = send_response( listener, reply );
+    ok( client != INVALID_SOCKET, "Failed to handle request.\n" );
+    if (client == INVALID_SOCKET) goto done;
+    if (!test)
+    {
+        /* Keep the connection open until cancellation completes, without
+         * sending the headers or body needed by the selected option. */
+        winetest_push_context( "cancel waiting for %s", reply == REPLY_NO_HEADERS ? "headers" : "body" );
+        check_cancel( operation );
+        winetest_pop_context();
+        goto done;
+    }
+    if (!check_status( operation, Completed )) goto done;
     hr = operation->lpVtbl->GetResults( operation, &result );
     ok( hr == S_OK && result, "GetResults returned %#lx.\n", hr );
     if (FAILED(hr) || !result) goto done;
@@ -1094,7 +1117,7 @@ static void test_response( HttpCompletionOption option, BOOL short_body, void (*
     if (SUCCEEDED(hr) && content)
     {
         test( content, client );
-        if (!short_body) test_response_close( response, content );
+        if (reply == REPLY_HEADERS) test_response_close( response, content );
     }
 
 done:
@@ -1264,10 +1287,12 @@ START_TEST(http)
     test_stream_content();
     test_cookie();
     test_cookie_manager();
-    test_response( HttpCompletionOption_ResponseHeadersRead, FALSE, test_buffer_body );
-    test_response( HttpCompletionOption_ResponseHeadersRead, FALSE, test_input_stream );
-    test_response( HttpCompletionOption_ResponseHeadersRead, FALSE, test_stream_cancel );
-    test_response( HttpCompletionOption_ResponseContentRead, TRUE, test_short_body );
-    test_response( HttpCompletionOption_ResponseHeadersRead, TRUE, test_short_body );
+    test_response( HttpCompletionOption_ResponseHeadersRead, REPLY_HEADERS, test_buffer_body );
+    test_response( HttpCompletionOption_ResponseHeadersRead, REPLY_HEADERS, test_input_stream );
+    test_response( HttpCompletionOption_ResponseHeadersRead, REPLY_HEADERS, test_stream_cancel );
+    test_response( HttpCompletionOption_ResponseContentRead, REPLY_SHORT_BODY, test_short_body );
+    test_response( HttpCompletionOption_ResponseHeadersRead, REPLY_SHORT_BODY, test_short_body );
+    test_response( HttpCompletionOption_ResponseHeadersRead, REPLY_NO_HEADERS, NULL );
+    test_response( HttpCompletionOption_ResponseContentRead, REPLY_HEADERS, NULL );
     RoUninitialize();
 }
