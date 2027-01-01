@@ -18387,6 +18387,65 @@ static void test_path_rectangles(void)
     ID2D1Factory_Release(factory);
 }
 
+static void test_rectangle_bands(void)
+{
+    static const struct
+    {
+        D2D1_FILL_MODE mode;
+        float left, area;
+    }
+    tests[] =
+    {
+        {D2D1_FILL_MODE_ALTERNATE, 7, 44},
+        {D2D1_FILL_MODE_WINDING,   7, 44},
+        {D2D1_FILL_MODE_ALTERNATE, 5, 48},
+        {D2D1_FILL_MODE_WINDING,   5, 48},
+        {D2D1_FILL_MODE_ALTERNATE, 4, 46},
+        {D2D1_FILL_MODE_WINDING,   4, 48},
+    };
+    ID2D1PathGeometry *path;
+    ID2D1GeometrySink *sink;
+    ID2D1Factory *factory;
+    unsigned int i, j;
+    float area;
+    HRESULT hr;
+
+    hr = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, &IID_ID2D1Factory, NULL, (void **)&factory);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    if (FAILED(hr)) return;
+
+    for (i = 0; i < ARRAY_SIZE(tests); ++i)
+    {
+        winetest_push_context("Test %u", i);
+        hr = ID2D1Factory_CreatePathGeometry(factory, &path);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        hr = ID2D1PathGeometry_Open(path, &sink);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        ID2D1GeometrySink_SetFillMode(sink, tests[i].mode);
+
+        /* Alternate a full-width span with two spans that have a gap,
+         * touch, or overlap. Only the last case depends on the fill rule. */
+        for (j = 0; j < 16; ++j)
+        {
+            float y = 4 * j;
+
+            path_geometry_add_rectangle(sink, 0, y, 12, y + 2, TRUE);
+            path_geometry_add_rectangle(sink, 0, y + 2, 5, y + 4, TRUE);
+            path_geometry_add_rectangle(sink, tests[i].left, y + 2, 12, y + 4, TRUE);
+        }
+
+        hr = ID2D1GeometrySink_Close(sink);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        ID2D1GeometrySink_Release(sink);
+        hr = ID2D1PathGeometry_ComputeArea(path, NULL, 0.25f, &area);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        ok(area == 16 * tests[i].area, "Got unexpected area %f.\n", area);
+        ID2D1PathGeometry_Release(path);
+        winetest_pop_context();
+    }
+    ID2D1Factory_Release(factory);
+}
+
 static void test_band_outline(void)
 {
     static const struct
@@ -18562,6 +18621,7 @@ START_TEST(d2d1)
     }
 
     test_path_rectangles();
+    test_rectangle_bands();
     test_band_outline();
     test_ellipse_fill_contains_point();
     print_adapter_info();

@@ -2844,7 +2844,7 @@ static bool d2d_figure_is_rectangle(const struct d2d_figure *figure)
             || (v[0].y == v[1].y && v[1].x == v[2].x && v[2].y == v[3].y && v[3].x == v[0].x);
 }
 
-/* Touching rectangles need the general triangulation too. Splitting a
+/* Only independent rectangles can use two triangles each. Splitting a
  * shared edge on only one side can leave cracks after transformation. */
 static bool d2d_rect_is_separate(const D2D1_RECT_F *a, const D2D1_RECT_F *b)
 {
@@ -2877,16 +2877,98 @@ static bool d2d_path_geometry_has_disjoint_rectangles(const struct d2d_geometry 
     return true;
 }
 
-static HRESULT d2d_geometry_allocate_rectangles(struct d2d_geometry *geometry, size_t count)
+static HRESULT d2d_geometry_allocate_rectangles(struct d2d_geometry *geometry, size_t count, size_t face_count)
 {
     if (!d2d_array_reserve((void **)&geometry->fill.faces, &geometry->fill.faces_size,
-            2 * count, sizeof(*geometry->fill.faces)))
+            face_count, sizeof(*geometry->fill.faces)))
         return E_OUTOFMEMORY;
     if (!(geometry->fill.vertices = malloc(4 * count * sizeof(*geometry->fill.vertices))))
         return E_OUTOFMEMORY;
 
     geometry->fill.vertex_count = 4 * count;
-    geometry->fill.face_count = 2 * count;
+    geometry->fill.face_count = face_count;
+    return S_OK;
+}
+
+/* Region rectangles are ordered left to right within each horizontal band.
+ * Their interiors must be disjoint, so both fill rules give the same result. */
+static bool d2d_path_geometry_has_rectangle_bands(const struct d2d_geometry *geometry)
+{
+    const struct d2d_figure *figures = geometry->u.path.figures;
+    size_t count = geometry->u.path.figure_count, i;
+    const D2D1_POINT_2F *prev = NULL;
+
+    /* Keep small paths on the general path. Face indices are UINT16. */
+    if (count < 32 || count > 0x10000 / 4)
+        return false;
+
+    for (i = 0; i < count; ++i)
+    {
+        const D2D1_POINT_2F *v = figures[i].vertices;
+
+        /* Require top left, top right, bottom right, bottom left. */
+        if (!d2d_figure_is_rectangle(&figures[i]) || v[0].y != v[1].y
+                || v[0].x >= v[2].x || v[0].y >= v[2].y)
+            return false;
+        if (prev && v[0].y < prev[2].y
+                && (v[0].y != prev[0].y || v[2].y != prev[2].y || v[0].x < prev[2].x))
+            return false;
+        prev = v;
+    }
+    return true;
+}
+
+/* Split the horizontal edge at every endpoint of the adjacent band that
+ * falls inside it. Both sides of a seam then use the same transformed
+ * vertices. Top and bottom endpoints are each sorted by (y, x), so neither
+ * sweep has to revisit an endpoint. */
+static void d2d_geometry_add_band_faces(struct d2d_geometry *geometry, size_t base, bool top, size_t *cursor)
+{
+    const D2D1_POINT_2F *v = geometry->fill.vertices;
+    unsigned int left = base + (top ? 0 : 3), right = base + (top ? 1 : 2);
+    unsigned int apex = base + (top ? 2 : 0);
+    struct d2d_face *face;
+    size_t index;
+
+    while (*cursor < 2 * geometry->u.path.figure_count)
+    {
+        /* Scan bottom corners 3, 2 for a top edge and top corners 0, 1 for a bottom edge. */
+        index = 4 * (*cursor / 2) + (top ? 3 - *cursor % 2 : *cursor % 2);
+        if (v[index].y > v[left].y || (v[index].y == v[left].y && v[index].x >= v[right].x))
+            break;
+        ++*cursor;
+        if (v[index].y != v[left].y || v[index].x <= v[left].x)
+            continue;
+
+        face = &geometry->fill.faces[geometry->fill.face_count++];
+        d2d_face_set(face, apex, top ? index : left, top ? left : index);
+        left = index;
+    }
+
+    face = &geometry->fill.faces[geometry->fill.face_count++];
+    d2d_face_set(face, apex, top ? right : left, top ? left : right);
+}
+
+static HRESULT d2d_path_geometry_triangulate_bands(struct d2d_geometry *geometry)
+{
+    size_t count = geometry->u.path.figure_count, above = 0, below = 0, i;
+    HRESULT hr;
+
+    /* Two triangles per rectangle, plus at most one split per endpoint
+     * in each sweep, for a total of at most six triangles per rectangle. */
+    if (FAILED(hr = d2d_geometry_allocate_rectangles(geometry, count, 6 * count)))
+        return hr;
+
+    for (i = 0; i < count; ++i)
+        memcpy(&geometry->fill.vertices[4 * i], geometry->u.path.figures[i].vertices,
+                4 * sizeof(*geometry->fill.vertices));
+
+    geometry->fill.face_count = 0;
+    for (i = 0; i < count; ++i)
+    {
+        d2d_geometry_add_band_faces(geometry, 4 * i, true, &above);
+        d2d_geometry_add_band_faces(geometry, 4 * i, false, &below);
+    }
     return S_OK;
 }
 
@@ -3819,12 +3901,18 @@ static HRESULT STDMETHODCALLTYPE d2d_geometry_sink_Close(ID2D1GeometrySink *ifac
 
     if (d2d_path_geometry_has_disjoint_rectangles(geometry))
     {
-        size_t i;
+        size_t i, count = geometry->u.path.figure_count;
 
-        if (FAILED(hr = d2d_geometry_allocate_rectangles(geometry, geometry->u.path.figure_count)))
+        if (FAILED(hr = d2d_geometry_allocate_rectangles(geometry, count, 2 * count)))
             goto done;
         for (i = 0; i < geometry->u.path.figure_count; ++i)
             d2d_geometry_set_rectangle(geometry, i, &geometry->u.path.figures[i].bounds);
+        goto done;
+    }
+
+    if (d2d_path_geometry_has_rectangle_bands(geometry))
+    {
+        hr = d2d_path_geometry_triangulate_bands(geometry);
         goto done;
     }
 
@@ -5965,7 +6053,7 @@ HRESULT d2d_rectangle_geometry_init(struct d2d_geometry *geometry, ID2D1Factory 
             &d2d_rectangle_geometry_ops);
     geometry->u.rectangle.rect = *rect;
 
-    if (FAILED(d2d_geometry_allocate_rectangles(geometry, 1)))
+    if (FAILED(d2d_geometry_allocate_rectangles(geometry, 1, 2)))
         goto fail;
     d2d_geometry_set_rectangle(geometry, 0, rect);
     v = geometry->fill.vertices;
