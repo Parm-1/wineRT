@@ -2042,6 +2042,11 @@ static struct netconn *detach_connection( struct request *request )
     return netconn;
 }
 
+static BOOL request_is_closing( struct request *request )
+{
+    return InterlockedCompareExchange( &request->closing, 0, 0 );
+}
+
 static DWORD open_connection( struct request *request )
 {
     BOOL is_secure = request->hdr.flags & WINHTTP_FLAG_SECURE;
@@ -2052,7 +2057,7 @@ static DWORD open_connection( struct request *request )
     INTERNET_PORT port;
     DWORD ret, len;
 
-    if (InterlockedCompareExchange( &request->closing, 0, 0 )) return ERROR_WINHTTP_OPERATION_CANCELLED;
+    if (request_is_closing( request )) return ERROR_WINHTTP_OPERATION_CANCELLED;
     if (request->netconn) goto done;
 
     connect = request->connect;
@@ -2151,7 +2156,11 @@ static DWORD open_connection( struct request *request )
         len = lstrlenW( addressW ) + 1;
         send_callback( &request->hdr, WINHTTP_CALLBACK_STATUS_CONNECTING_TO_SERVER, addressW, len );
 
-        if ((ret = netconn_create( host, &connect->sockaddr, request->connect_timeout, &netconn )))
+        /* The application may have closed the request during a status callback. */
+        ret = ERROR_WINHTTP_OPERATION_CANCELLED;
+        if (!request_is_closing( request ))
+            ret = netconn_create( host, &connect->sockaddr, request->connect_timeout, &netconn );
+        if (ret)
         {
             free( addressW );
             release_host( host );
@@ -2284,7 +2293,7 @@ static void finished_reading( struct request *request )
 
     if (!netconn) return;
 
-    if (netconn->socket == -1 || InterlockedCompareExchange( &request->closing, 0, 0 )) close = TRUE;
+    if (netconn->socket == -1 || request_is_closing( request )) close = TRUE;
     else if (request->hdr.disable_flags & WINHTTP_DISABLE_KEEP_ALIVE) close = TRUE;
     else if (chunked_response_pending( request->data_stream )) close = TRUE;
     else if (!query_headers( request, WINHTTP_QUERY_CONNECTION, NULL, connection, &size, NULL ) ||

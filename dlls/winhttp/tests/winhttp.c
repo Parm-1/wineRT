@@ -6673,6 +6673,111 @@ static void test_decompression(void)
     WinHttpCloseHandle( ses );
 }
 
+struct connect_context
+{
+    DWORD pause_at, status;
+    HANDLE entered, resume, closed;
+    DWORD error;
+};
+
+static void CALLBACK connect_callback( HINTERNET request, DWORD_PTR context, DWORD status, void *info, DWORD size )
+{
+    struct connect_context *ctx = (struct connect_context *)context;
+
+    if (!ctx) return;
+    if (status == ctx->pause_at || status == WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE)
+    {
+        ctx->status = status;
+        SetEvent( ctx->entered );
+        if (status != WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE)
+            ok( !WaitForSingleObject( ctx->resume, 5000 ), "Timed out waiting for request close.\n" );
+    }
+    else if (status == WINHTTP_CALLBACK_STATUS_REQUEST_ERROR)
+        ctx->error = ((WINHTTP_ASYNC_RESULT *)info)->dwError;
+    else if (status == WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING)
+        SetEvent( ctx->closed );
+}
+
+static void test_close_before_connect(void)
+{
+    static struct connect_context tests[] =
+    {
+        { WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE },
+        { WINHTTP_CALLBACK_STATUS_NAME_RESOLVED },
+        { WINHTTP_CALLBACK_STATUS_CONNECTING_TO_SERVER },
+    };
+    WINHTTP_STATUS_CALLBACK callback;
+    struct sockaddr_in addr = {0};
+    int len = sizeof(addr), ret;
+    HINTERNET session, connect, request;
+    struct timeval timeout = {0};
+    unsigned int i;
+    SOCKET listener;
+    fd_set set;
+    DWORD wait;
+
+    for (i = 0; i < ARRAY_SIZE(tests); ++i)
+    {
+        struct connect_context *ctx = &tests[i];
+
+        winetest_push_context( "status %#lx", ctx->pause_at );
+        listener = socket( AF_INET, SOCK_STREAM, IPPROTO_TCP );
+        ok( listener != INVALID_SOCKET, "socket failed %d\n", WSAGetLastError() );
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl( INADDR_LOOPBACK );
+        addr.sin_port = 0;
+        ret = bind( listener, (struct sockaddr *)&addr, sizeof(addr) );
+        ok( !ret, "bind failed %d\n", WSAGetLastError() );
+        ret = getsockname( listener, (struct sockaddr *)&addr, &len );
+        ok( !ret, "getsockname failed %d\n", WSAGetLastError() );
+        ret = listen( listener, 1 );
+        ok( !ret, "listen failed %d\n", WSAGetLastError() );
+
+        ctx->entered = CreateEventW( NULL, FALSE, FALSE, NULL );
+        ctx->resume = CreateEventW( NULL, FALSE, FALSE, NULL );
+        ctx->closed = CreateEventW( NULL, FALSE, FALSE, NULL );
+        session = WinHttpOpen( NULL, WINHTTP_ACCESS_TYPE_NO_PROXY, NULL, NULL, WINHTTP_FLAG_ASYNC );
+        connect = WinHttpConnect( session, L"127.0.0.1", ntohs(addr.sin_port), 0 );
+        request = WinHttpOpenRequest( connect, NULL, NULL, NULL, NULL, NULL, 0 );
+        ok( !!request, "WinHttpOpenRequest failed %lu\n", GetLastError() );
+        callback = WinHttpSetStatusCallback( request, connect_callback, WINHTTP_CALLBACK_FLAG_ALL_NOTIFICATIONS, 0 );
+        ok( callback != WINHTTP_INVALID_STATUS_CALLBACK, "WinHttpSetStatusCallback failed %lu\n", GetLastError() );
+        ret = WinHttpSendRequest( request, NULL, 0, NULL, 0, 0, (DWORD_PTR)ctx );
+        ok( ret, "WinHttpSendRequest failed %lu\n", GetLastError() );
+        wait = WaitForSingleObject( ctx->entered, 5000 );
+        ok( !wait, "Waiting for callback returned %lu\n", wait );
+        ret = WinHttpCloseHandle( request );
+        ok( ret, "WinHttpCloseHandle failed %lu\n", GetLastError() );
+        SetEvent( ctx->resume );
+        wait = WaitForSingleObject( ctx->closed, 5000 );
+        ok( !wait, "Waiting for handle closing returned %lu\n", wait );
+
+        /* A cancelled send can still have left a connection in the listen queue. */
+        FD_ZERO( &set );
+        FD_SET( listener, &set );
+        ret = select( 0, &set, NULL, NULL, &timeout );
+        if (ctx->status != ctx->pause_at)
+            win_skip( "Did not receive status %#lx before send completion.\n", ctx->pause_at );
+        else if (ctx->status == WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE)
+            ok( ret == 1, "Expected a connection, select returned %d\n", ret );
+        else
+        {
+            ok( ctx->error == ERROR_WINHTTP_OPERATION_CANCELLED, "Got error %lu\n", ctx->error );
+            ok( !ret, "Unexpected connection after cancellation, select returned %d\n", ret );
+        }
+        closesocket( listener );
+        WinHttpCloseHandle( connect );
+        WinHttpCloseHandle( session );
+        if (!wait)
+        {
+            CloseHandle( ctx->closed );
+            CloseHandle( ctx->resume );
+            CloseHandle( ctx->entered );
+        }
+        winetest_pop_context();
+    }
+}
+
 static void CALLBACK status_callback( HINTERNET req, DWORD_PTR ctx, DWORD status, void *buf, DWORD buflen )
 {
     HANDLE wait = (HANDLE)ctx;
@@ -6797,6 +6902,7 @@ START_TEST (winhttp)
         return;
     }
 
+    test_close_before_connect();
     test_IWinHttpRequest(si.port);
     test_connection_info(si.port);
     test_basic_request(si.port, NULL, L"/basic");
