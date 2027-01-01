@@ -579,6 +579,22 @@ static HRESULT WINAPI surface_BeginDraw(IDCompositionSurface *iface, const RECT 
     AcquireSRWLockExclusive(&dcomp_graph_lock);
     full = (RECT){0, 0, surface->width, surface->height};
     rect = rectangle ? *rectangle : full;
+    /* A second request for the same DXGI draw on a newer device returns
+     * the existing update. Keep it alive across QueryInterface without
+     * calling into the graphics device under the graph lock. */
+    if (surface->device->allow_repeated_draw && surface->state == DRAW_ACTIVE
+            && IsEqualGUID(iid, &IID_IDXGISurface) && !surface->drawing->context
+            && EqualRect(&rect, &surface->drawing->rect))
+    {
+        update = surface->drawing;
+        InterlockedIncrement(&update->refs);
+        ReleaseSRWLockExclusive(&dcomp_graph_lock);
+        hr = ID3D11Texture2D_QueryInterface(update->texture, iid, out);
+        if (SUCCEEDED(hr)) *offset = update->source;
+        update_release(update);
+        return hr;
+    }
+
     if (rect.left < 0 || rect.top < 0 || rect.right > full.right || rect.bottom > full.bottom
             || rect.left >= rect.right || rect.top >= rect.bottom) hr = E_INVALIDARG;
     else if (surface->state != DRAW_IDLE || surface->device->active) hr = DCOMPOSITION_ERROR_SURFACE_BEING_RENDERED;
@@ -799,12 +815,13 @@ static const struct surface_partner_vtbl surface_vtbl =
     surface_HasValidPixels, surface_Resize,
 };
 
-void dcomp_surfaces_init(struct dcomp_surface_device *device)
+void dcomp_surfaces_init(struct dcomp_surface_device *device, BOOL allow_repeated_draw)
 {
     list_init(&device->surfaces);
     list_init(&device->atlases);
     device->active = NULL;
     device->resize_serial = 0;
+    device->allow_repeated_draw = allow_repeated_draw;
 }
 
 HRESULT dcomp_surface_create(IDCompositionDevice *owner, struct dcomp_rendering_device *device,

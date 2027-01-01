@@ -2952,7 +2952,7 @@ static HRESULT create_device(IUnknown *rendering_device, unsigned int version, R
 #endif
             ))) return E_NOINTERFACE;
     if (!(device = calloc(1, sizeof(*device)))) return E_OUTOFMEMORY;
-    dcomp_surfaces_init(&device->surfaces);
+    dcomp_surfaces_init(&device->surfaces, version >= 2);
     if (rendering_device)
     {
         if (FAILED(hr = dcomp_rendering_device_create(rendering_device, version >= 2, &device->rendering))) goto failed;

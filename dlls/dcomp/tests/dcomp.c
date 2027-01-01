@@ -667,6 +667,34 @@ static void test_surface_resize(IDCompositionDevice *device, ID3D11Device *d3d_d
 }
 #endif
 
+static void check_repeated_draw(IDCompositionSurface *surface, BOOL supported)
+{
+    IDXGISurface *first = NULL, *second = NULL;
+    POINT offset, repeated;
+    HRESULT hr;
+
+    hr = IDCompositionSurface_BeginDraw(surface, NULL, &IID_IDXGISurface, (void **)&first, &offset);
+    ok(hr == S_OK && first, "BeginDraw returned %#lx, %p.\n", hr, first);
+    if (FAILED(hr)) return;
+    hr = IDCompositionSurface_BeginDraw(surface, NULL, &IID_IDXGISurface, (void **)&second, &repeated);
+    if (supported)
+    {
+        ok(hr == S_OK && second, "Repeated BeginDraw returned %#lx, %p.\n", hr, second);
+        if (SUCCEEDED(hr))
+            ok(offset.x == repeated.x && offset.y == repeated.y, "Got offsets %s and %s.\n",
+                    wine_dbgstr_point(&offset), wine_dbgstr_point(&repeated));
+    }
+    else
+        ok(hr == DCOMPOSITION_ERROR_SURFACE_BEING_RENDERED && !second,
+                "Repeated BeginDraw returned %#lx, %p.\n", hr, second);
+    if (second) IDXGISurface_Release(second);
+    if (first) IDXGISurface_Release(first);
+    hr = IDCompositionSurface_EndDraw(surface);
+    ok(hr == S_OK, "EndDraw returned %#lx.\n", hr);
+    hr = IDCompositionSurface_EndDraw(surface);
+    ok(hr == DCOMPOSITION_ERROR_SURFACE_NOT_BEING_RENDERED, "Repeated EndDraw returned %#lx.\n", hr);
+}
+
 static void test_surfaces(IDCompositionDevice *device, IDCompositionDevice *other,
         ID3D11Device *d3d_device, IDXGIDevice *dxgi_device)
 {
@@ -745,6 +773,7 @@ static void test_surfaces(IDCompositionDevice *device, IDCompositionDevice *othe
     if (!(update = begin_surface_draw(surface, d3d_device, dxgi_device, &partial, 0))) goto done;
     hr = IDCompositionSurface_EndDraw(surface);
     ok(hr == S_OK, "Partial EndDraw returned %#lx.\n", hr);
+    check_repeated_draw(surface, FALSE);
     IDCompositionSurface_Release(surface);
     surface = NULL;
     /* The returned interface still has its caller-owned reference. This does
@@ -992,6 +1021,7 @@ static void test_device2(IDXGIDevice *dxgi_device)
         ok(hr == E_INVALIDARG, "DXGI factory accepted a D2D update, hr %#lx.\n", hr);
         if (SUCCEEDED(hr)) IDCompositionSurface_EndDraw(dxgi_surface);
         if (context) ID2D1DeviceContext_Release(context);
+        check_repeated_draw(dxgi_surface, TRUE);
     }
 
     hr = pDCompositionCreateDevice2(NULL, &IID_IDCompositionDevice, (void **)&empty);

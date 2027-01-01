@@ -42,6 +42,7 @@ struct dcomp_surface_device
     struct list surfaces, atlases;
     struct dcomp_surface *active;
     UINT64 resize_serial;
+    BOOL allow_repeated_draw;
 };
 
 struct dcomp_surface_capture
@@ -60,7 +61,7 @@ struct dcomp_surface_snapshot
     struct dcomp_surface_frame *frame;
 };
 
-void dcomp_surfaces_init(struct dcomp_surface_device *device);
+void dcomp_surfaces_init(struct dcomp_surface_device *device, BOOL allow_repeated_draw);
 HRESULT dcomp_rendering_device_create(IUnknown *device, BOOL allow_d2d, struct dcomp_rendering_device **out);
 void dcomp_rendering_device_addref(struct dcomp_rendering_device *device);
 void dcomp_rendering_device_release(struct dcomp_rendering_device *device);
