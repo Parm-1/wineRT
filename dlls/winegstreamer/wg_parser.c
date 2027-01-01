@@ -999,6 +999,15 @@ static bool stream_create_post_processing_elements(GstPad *pad, struct wg_parser
                 || !append_element(parser->container, element, &first, &last))
             return false;
 
+        /* Before the stream is enabled there are no desired caps. Negotiate a
+         * layout wg_format can describe even when the decoder outputs e.g.
+         * S24_32LE, which audioconvert would otherwise pass through. */
+        if (!(element = create_element("capsfilter", "core"))
+                || !append_element(parser->container, element, &first, &last))
+            return false;
+        gst_util_set_object_arg(G_OBJECT(element), "caps",
+                "audio/x-raw,layout=interleaved,format={ U8, S16LE, S24LE, S32LE, F32LE, F64LE }");
+
         if (!link_src_to_element(pad, first) || !link_element_to_sink(last, stream->my_sink))
             return false;
     }

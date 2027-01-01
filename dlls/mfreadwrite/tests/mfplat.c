@@ -668,12 +668,29 @@ static IMFMediaSource *create_test_source(IMFStreamDescriptor **streams, UINT st
     return &source->IMFMediaSource_iface;
 }
 
-static IMFByteStream *get_resource_stream(const char *name)
+static IMFByteStream *create_memory_stream(const void *data, DWORD size)
 {
     IMFByteStream *bytestream;
     IStream *stream;
     DWORD written;
     HRESULT hr;
+
+    hr = CreateStreamOnHGlobal(NULL, TRUE, &stream);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+
+    hr = IStream_Write(stream, data, size, &written);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(written == size, "Wrote %lu of %lu bytes.\n", written, size);
+
+    hr = pMFCreateMFByteStreamOnStream(stream, &bytestream);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    IStream_Release(stream);
+
+    return bytestream;
+}
+
+static IMFByteStream *get_resource_stream(const char *name)
+{
     HRSRC res;
     void *ptr;
 
@@ -682,17 +699,7 @@ static IMFByteStream *get_resource_stream(const char *name)
 
     ptr = LockResource(LoadResource(GetModuleHandleA(NULL), res));
 
-    hr = CreateStreamOnHGlobal(NULL, TRUE, &stream);
-    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
-
-    hr = IStream_Write(stream, ptr, SizeofResource(GetModuleHandleA(NULL), res), &written);
-    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
-
-    hr = pMFCreateMFByteStreamOnStream(stream, &bytestream);
-    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
-    IStream_Release(stream);
-
-    return bytestream;
+    return create_memory_stream(ptr, SizeofResource(GetModuleHandleA(NULL), res));
 }
 
 static void test_factory(void)
@@ -812,6 +819,97 @@ static struct async_callback *create_async_callback(void)
     callback->event = CreateEventW(NULL, FALSE, FALSE, NULL);
 
     return callback;
+}
+
+static HRESULT create_flac_reader(const BYTE *data, DWORD size, IMFSourceReader **reader)
+{
+    IMFAttributes *attributes;
+    IMFByteStream *stream;
+    HRESULT hr;
+
+    stream = create_memory_stream(data, size);
+    hr = IMFByteStream_QueryInterface(stream, &IID_IMFAttributes, (void **)&attributes);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    if (SUCCEEDED(hr))
+    {
+        hr = IMFAttributes_SetString(attributes, &MF_BYTESTREAM_CONTENT_TYPE, L"audio/flac");
+        ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+        IMFAttributes_Release(attributes);
+    }
+    hr = MFCreateSourceReaderFromByteStream(stream, NULL, reader);
+    IMFByteStream_Release(stream);
+    return hr;
+}
+
+static void test_source_reader_flac(void)
+{
+    /* One constant FLAC frame of 4096 mono samples at 48 kHz, with values
+     * 0x1234 and 0x123456 respectively. Only the STREAMINFO block is kept. */
+    static const BYTE flac16[] =
+    {
+        0x66, 0x4c, 0x61, 0x43, 0x80, 0x00, 0x00, 0x22, 0x10, 0x00, 0x10, 0x00,
+        0x00, 0x00, 0x0b, 0x00, 0x00, 0x0b, 0x0b, 0xb8, 0x00, 0xf0, 0x00, 0x00,
+        0x10, 0x00, 0x09, 0x5a, 0xa1, 0x57, 0x22, 0x00, 0x46, 0x5c, 0x19, 0x21,
+        0xa2, 0x71, 0xe5, 0x32, 0xb8, 0x96, 0xff, 0xf8, 0xca, 0x08, 0x00, 0x28,
+        0x01, 0x44, 0x8d, 0x9d, 0x87,
+    };
+    static const BYTE flac24[] =
+    {
+        0x66, 0x4c, 0x61, 0x43, 0x80, 0x00, 0x00, 0x22, 0x10, 0x00, 0x10, 0x00,
+        0x00, 0x00, 0x0c, 0x00, 0x00, 0x0c, 0x0b, 0xb8, 0x01, 0x70, 0x00, 0x00,
+        0x10, 0x00, 0x45, 0x6a, 0xb2, 0x29, 0x51, 0x93, 0xd2, 0xe4, 0xea, 0x29,
+        0xaf, 0x35, 0xfc, 0x65, 0xe8, 0x22, 0xff, 0xf8, 0xca, 0x0c, 0x00, 0x7c,
+        0x01, 0x89, 0x1a, 0x2b, 0x65, 0x79,
+    };
+    IMFSourceReader *reader;
+    IMFMediaType *type;
+    IMFSample *sample;
+    DWORD flags = 0, length = 0;
+    HRESULT hr;
+
+    if (!pMFCreateMFByteStreamOnStream)
+        return;
+
+    hr = create_flac_reader(flac16, sizeof(flac16), &reader);
+    if (FAILED(hr))
+    {
+        skip("FLAC source reader unavailable, hr %#lx.\n", hr);
+        return;
+    }
+    IMFSourceReader_Release(reader);
+
+    hr = create_flac_reader(flac24, sizeof(flac24), &reader);
+    ok(hr == S_OK, "Failed to open 24-bit FLAC, hr %#lx.\n", hr);
+    if (FAILED(hr))
+        return;
+
+    hr = MFCreateMediaType(&type);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = IMFMediaType_SetGUID(type, &MF_MT_MAJOR_TYPE, &MFMediaType_Audio);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = IMFMediaType_SetGUID(type, &MF_MT_SUBTYPE, &MFAudioFormat_PCM);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = IMFSourceReader_SetCurrentMediaType(reader, MF_SOURCE_READER_FIRST_AUDIO_STREAM, NULL, type);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    IMFMediaType_Release(type);
+    if (FAILED(hr))
+    {
+        IMFSourceReader_Release(reader);
+        return;
+    }
+
+    sample = NULL;
+    hr = IMFSourceReader_ReadSample(reader, MF_SOURCE_READER_FIRST_AUDIO_STREAM, 0, NULL, &flags, NULL, &sample);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!!sample, "Expected a PCM sample, flags %#lx.\n", flags);
+    if (sample)
+    {
+        hr = IMFSample_GetTotalLength(sample, &length);
+        ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+        ok(length, "Empty PCM sample.\n");
+        IMFSample_Release(sample);
+    }
+    IMFSourceReader_Release(reader);
 }
 
 static void test_source_reader(const char *filename, bool video)
@@ -4408,6 +4506,7 @@ START_TEST(mfplat)
     test_interfaces();
     test_source_reader("test.wav", false);
     test_source_reader("test.mp4", true);
+    test_source_reader_flac();
     test_source_reader_from_media_source();
     test_source_reader_transforms(FALSE, FALSE);
     test_source_reader_transforms(TRUE, FALSE);
