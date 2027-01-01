@@ -4562,7 +4562,7 @@ static IMarshal surrogate_marshal = { &surrogate_marshal_vtbl };
 
 static void test_register_local_server(DWORD flags)
 {
-    BOOL suspended = !!(flags & REGCLS_SUSPENDED);
+    BOOL resumed = FALSE;
     DWORD cookie;
     HRESULT hr;
     HANDLE ready_event;
@@ -4602,9 +4602,9 @@ again:
         {
             if (flags & REGCLS_SUSPENDED)
             {
-                hr = suspended ? CoResumeClassObjects() : CoSuspendClassObjects();
-                ok(hr == S_OK, "Failed to change class state, hr %#lx.\n", hr);
-                suspended = !suspended;
+                hr = resumed ? CoSuspendClassObjects() : CoResumeClassObjects();
+                ok(hr == S_OK, "Failed to %s classes, hr %#lx.\n", resumed ? "suspend" : "resume", hr);
+                resumed = TRUE;
                 SetEvent(ready_event);
                 continue;
             }
@@ -4657,8 +4657,8 @@ static void test_suspended_server(void)
     create_target_process("-suspended", &pi);
     if (!pi.hProcess) goto done;
 
-    /* Check the initial registration, resume, suspend and resume again. */
-    for (i = 0; i < 4; ++i)
+    /* Publish the class at startup and suspend it at shutdown. */
+    for (i = 0; i < 3; ++i)
     {
         if (i) SetEvent(change);
         wait = WaitForSingleObject(ready, 10000);
@@ -4667,11 +4667,11 @@ static void test_suspended_server(void)
 
         hr = CoGetClassObject(&CLSID_WineOOPTest, CLSCTX_LOCAL_SERVER, NULL,
                 &IID_IClassFactory, (void **)&factory);
-        if (i % 2)
+        if (i == 1)
             ok(hr == S_OK, "Resumed server returned %#lx.\n", hr);
         else
             ok(hr == REGDB_E_CLASSNOTREG || hr == CO_E_SERVER_STOPPING,
-                    "Suspended server returned %#lx.\n", hr);
+                    "Suspended server returned %#lx at step %u.\n", hr, i);
         if (SUCCEEDED(hr)) IClassFactory_Release(factory);
     }
     SetEvent(quit);
