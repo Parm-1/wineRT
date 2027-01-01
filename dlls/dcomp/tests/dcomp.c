@@ -480,21 +480,44 @@ static COLORREF get_screen_color(POINT point)
     return color;
 }
 
+static COLORREF wait_for_color(POINT point, COLORREF expected)
+{
+    DWORD start = GetTickCount();
+    COLORREF color;
+    MSG msg;
+
+    do
+    {
+        while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) DispatchMessageA(&msg);
+        if ((color = get_screen_color(point)) == expected) break;
+        MsgWaitForMultipleObjects(0, NULL, FALSE, 20, QS_ALLINPUT);
+    } while (GetTickCount() - start < 1000);
+    return color;
+}
+
+static void check_target_color(HWND window, POINT point, COLORREF expected)
+{
+    DWORD start = GetTickCount();
+    COLORREF color;
+    MSG msg;
+
+    do
+    {
+        while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) DispatchMessageA(&msg);
+        MsgWaitForMultipleObjects(0, NULL, FALSE, 20, QS_ALLINPUT);
+    } while (GetTickCount() - start < 200);
+    color = get_screen_color(point);
+    if (WindowFromPoint(point) != window) skip("Test window is obscured.\n");
+    else ok(color == expected, "Expected committed color %#lx, got %#lx.\n", expected, color);
+}
+
 static void check_target_repaint(HWND window)
 {
     POINT point = {8, 8};
     COLORREF color;
-    DWORD start;
-    MSG msg;
 
     ClientToScreen(window, &point);
-    start = GetTickCount();
-    do
-    {
-        while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) DispatchMessageA(&msg);
-        if ((color = get_screen_color(point)) == RGB(0, 255, 0)) break;
-        MsgWaitForMultipleObjects(0, NULL, FALSE, 20, QS_ALLINPUT);
-    } while (GetTickCount() - start < 1000);
+    color = wait_for_color(point, RGB(0, 255, 0));
     if (color != RGB(0, 255, 0) || WindowFromPoint(point) != window)
     {
         skip("Cannot observe the committed surface, color %#lx.\n", color);
@@ -505,15 +528,7 @@ static void check_target_repaint(HWND window)
     ok(RedrawWindow(window, NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW),
             "RedrawWindow failed, error %lu.\n", GetLastError());
     GdiFlush();
-    start = GetTickCount();
-    do
-    {
-        while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) DispatchMessageA(&msg);
-        MsgWaitForMultipleObjects(0, NULL, FALSE, 20, QS_ALLINPUT);
-    } while (GetTickCount() - start < 200);
-    color = get_screen_color(point);
-    if (WindowFromPoint(point) != window) skip("Test window is obscured.\n");
-    else ok(color == RGB(0, 255, 0), "Repaint changed the composition surface to %#lx.\n", color);
+    check_target_color(window, point, RGB(0, 255, 0));
 }
 
 static void test_target_release(IDCompositionDevice *device, ID3D11Device *d3d_device,
@@ -586,18 +601,82 @@ done:
 }
 
 #ifdef __x86_64__
+struct surface_partner_vtbl
+{
+    IDCompositionSurfaceVtbl base;
+    void *unimplemented[2];
+    HRESULT (WINAPI *HasValidPixels)(IDCompositionSurface *, BOOL *);
+    HRESULT (WINAPI *Resize)(IDCompositionSurface *, UINT, UINT);
+};
+
+/* The last committed image is green and 8x8. Returning to that client
+ * size after a new commit must not bring back the earlier image. */
+static void check_target_resize(IDCompositionDevice *device, ID3D11Device *d3d_device,
+        IDXGIDevice *dxgi_device, IDCompositionSurface *surface)
+{
+    const struct surface_partner_vtbl *vtbl = (const struct surface_partner_vtbl *)surface->lpVtbl;
+    IDCompositionTarget *target = NULL;
+    IDCompositionVisual *visual;
+    IDXGISurface *update;
+    POINT point = {4, 4};
+    COLORREF color;
+    HWND window;
+    HRESULT hr;
+
+    window = CreateWindowExA(WS_EX_NOREDIRECTIONBITMAP, "static", "", WS_POPUP | WS_VISIBLE | SS_NOTIFY,
+            32, 32, 8, 8, NULL, NULL, NULL, NULL);
+    ok(!!window, "Failed to create window, error %lu.\n", GetLastError());
+    if (!window) return;
+    if (!(visual = create_visual(device))) goto done;
+    hr = IDCompositionDevice_CreateTargetForHwnd(device, window, TRUE, &target);
+    ok(hr == S_OK, "CreateTargetForHwnd returned %#lx.\n", hr);
+    if (FAILED(hr)) goto done;
+    hr = IDCompositionVisual_SetContent(visual, (IUnknown *)surface);
+    ok(hr == S_OK, "SetContent returned %#lx.\n", hr);
+    hr = IDCompositionTarget_SetRoot(target, visual);
+    ok(hr == S_OK, "SetRoot returned %#lx.\n", hr);
+    commit(device);
+    ClientToScreen(window, &point);
+    color = wait_for_color(point, RGB(0, 255, 0));
+    if (color != RGB(0, 255, 0) || WindowFromPoint(point) != window)
+    {
+        skip("Cannot observe the original surface, color %#lx.\n", color);
+        goto done;
+    }
+
+    ok(SetWindowPos(window, NULL, 0, 0, 16, 16, SWP_NOMOVE | SWP_NOZORDER), "Failed to enlarge window.\n");
+    commit(device);
+    hr = vtbl->Resize(surface, 16, 16);
+    ok(hr == S_OK, "Resize returned %#lx.\n", hr);
+    if (FAILED(hr)) goto done;
+    if (!(update = begin_surface_draw(surface, d3d_device, dxgi_device, NULL, 0xffff0000))) goto done;
+    IDXGISurface_Release(update);
+    hr = IDCompositionSurface_EndDraw(surface);
+    ok(hr == S_OK, "EndDraw returned %#lx.\n", hr);
+    commit(device);
+    color = wait_for_color(point, RGB(255, 0, 0));
+    if (WindowFromPoint(point) != window)
+    {
+        skip("Test window is obscured.\n");
+        goto done;
+    }
+    ok(color == RGB(255, 0, 0), "Expected red after resize, got %#lx.\n", color);
+
+    /* Shrink only the window. The surface and visual are unchanged. */
+    ok(SetWindowPos(window, NULL, 0, 0, 8, 8, SWP_NOMOVE | SWP_NOZORDER), "Failed to shrink window.\n");
+    check_target_color(window, point, RGB(255, 0, 0));
+
+done:
+    if (target) IDCompositionTarget_Release(target);
+    if (visual) IDCompositionVisual_Release(visual);
+    DestroyWindow(window);
+}
+
 static void test_surface_resize(IDCompositionDevice *device, ID3D11Device *d3d_device, IDXGIDevice *dxgi_device)
 {
     static const GUID iid_surface_partner =
             {0x5680c979, 0x14c8, 0x48b5, {0x8b, 0x92, 0x32, 0x47, 0x37, 0x9f, 0xd9, 0x07}};
     static const RECT sizes[] = {{0, 0, 16, 16}, {0, 0, 16, 16}, {0, 0, 8, 8}};
-    struct surface_partner_vtbl
-    {
-        IDCompositionSurfaceVtbl base;
-        void *unimplemented[2];
-        HRESULT (WINAPI *HasValidPixels)(IDCompositionSurface *, BOOL *);
-        HRESULT (WINAPI *Resize)(IDCompositionSurface *, UINT, UINT);
-    };
     const struct surface_partner_vtbl *vtbl;
     IDCompositionSurface *surface, *partner = NULL;
     RECT partial = {0, 0, 4, 4};
@@ -663,6 +742,7 @@ static void test_surface_resize(IDCompositionDevice *device, ID3D11Device *d3d_d
         }
         winetest_pop_context();
     }
+    check_target_resize(device, d3d_device, dxgi_device, partner);
     IDCompositionSurface_Release(partner);
 }
 #endif
