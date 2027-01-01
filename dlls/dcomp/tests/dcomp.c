@@ -1361,6 +1361,7 @@ static void test_surface_handle(HMODULE module)
 
 START_TEST(dcomp)
 {
+    IDCompositionDesktopDevice *desktop = NULL;
     ID3D11Device *d3d_device = NULL;
     IDXGIDevice *dxgi_device = NULL;
     IDCompositionDevice *device = NULL, *other = NULL;
@@ -1381,6 +1382,9 @@ START_TEST(dcomp)
         return;
     }
     init = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    hr = pDCompositionCreateDevice(NULL, &IID_IDCompositionDesktopDevice, (void **)&desktop);
+    ok(hr == E_NOINTERFACE && !desktop, "Desktop device returned %#lx, %p.\n", hr, desktop);
+    if (desktop) IDCompositionDesktopDevice_Release(desktop);
     test_surface_handle(module);
     hr = D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
             NULL, 0, D3D11_SDK_VERSION, &d3d_device, NULL, NULL);

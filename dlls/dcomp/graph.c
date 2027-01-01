@@ -2941,7 +2941,7 @@ static HRESULT create_device(IUnknown *rendering_device, unsigned int version, R
 
     if (!out) return E_POINTER;
     *out = NULL;
-    if (!iid || (version == 1 && !rendering_device)) return E_INVALIDARG;
+    if (!iid) return E_INVALIDARG;
     if (!IsEqualGUID(iid, &IID_IUnknown) && !IsEqualGUID(iid, &IID_IDCompositionDevice)
             && !(version >= 2 && (IsEqualGUID(iid, &IID_IDCompositionDevice2)
             || IsEqualGUID(iid, &IID_IDCompositionDesktopDevice)
@@ -2951,6 +2951,7 @@ static HRESULT create_device(IUnknown *rendering_device, unsigned int version, R
             || IsEqualGUID(iid, &IID_IDCompositionBatchDevice)
 #endif
             ))) return E_NOINTERFACE;
+    if (version == 1 && !rendering_device) return E_INVALIDARG;
     if (!(device = calloc(1, sizeof(*device)))) return E_OUTOFMEMORY;
     dcomp_surfaces_init(&device->surfaces, version >= 2);
     if (rendering_device)
