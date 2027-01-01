@@ -376,6 +376,13 @@ HRESULT rpc_revoke_local_server(unsigned int cookie)
     RPCSS_CALL_END
 }
 
+HRESULT rpc_set_class_objects_suspended(BOOL suspend)
+{
+    RPCSS_CALL_START
+    hr = irpcss_set_class_objects_suspended(get_irpcss_handle(), suspend);
+    RPCSS_CALL_END
+}
+
 static HRESULT rpcss_get_class_object(REFCLSID rclsid, PMInterfacePointer *objref)
 {
     RPCSS_CALL_START

@@ -139,8 +139,15 @@ static CRITICAL_SECTION_DEBUG registered_classes_cs_debug =
 };
 static CRITICAL_SECTION registered_classes_cs = { &registered_classes_cs_debug, -1, 0, 0, 0, 0 };
 
+enum class_lookup
+{
+    LOOKUP_ACTIVATION,
+    LOOKUP_PREFER_INPROC,
+    LOOKUP_REGISTRATION,
+};
+
 static IUnknown *get_registered_class_object(const struct apartment *apt, REFCLSID rclsid, DWORD clscontext,
-        BOOL prefer_inproc, DWORD *matched_context)
+        enum class_lookup lookup, DWORD *matched_context)
 {
     struct registered_class *cur, *selected = NULL;
     DWORD context, selected_context = 0;
@@ -154,6 +161,9 @@ static IUnknown *get_registered_class_object(const struct apartment *apt, REFCLS
                 !IsEqualGUID(&cur->clsid, rclsid))
             continue;
 
+        /* A suspended class is still registered, but cannot serve activation requests. */
+        if ((cur->flags & REGCLS_SUSPENDED) && lookup != LOOKUP_REGISTRATION) continue;
+
         if (!selected || (context & CLSCTX_INPROC_SERVER))
         {
             selected = cur;
@@ -161,7 +171,7 @@ static IUnknown *get_registered_class_object(const struct apartment *apt, REFCLS
         }
 
         /* Keep a matching local registration as the fallback in a mixed-context lookup. */
-        if (!prefer_inproc || selected_context != CLSCTX_LOCAL_SERVER)
+        if (lookup != LOOKUP_PREFER_INPROC || selected_context != CLSCTX_LOCAL_SERVER)
             break;
     }
 
@@ -179,7 +189,7 @@ static IUnknown *get_registered_class_object(const struct apartment *apt, REFCLS
 
 IUnknown *com_get_registered_class_object(const struct apartment *apt, REFCLSID rclsid, DWORD clscontext)
 {
-    return get_registered_class_object(apt, rclsid, clscontext, FALSE, NULL);
+    return get_registered_class_object(apt, rclsid, clscontext, LOOKUP_ACTIVATION, NULL);
 }
 
 static struct init_spy *get_spy_entry(struct tlsdata *tlsdata, unsigned int id)
@@ -1822,7 +1832,8 @@ static HRESULT com_get_class_object(REFCLSID rclsid, DWORD clscontext,
      * registered classes.
      */
     if (!(clscontext & CLSCTX_APPCONTAINER) &&
-            (registered_obj = get_registered_class_object(apt, rclsid, clscontext, prefer_inproc, &matched_context)))
+            (registered_obj = get_registered_class_object(apt, rclsid, clscontext,
+            prefer_inproc ? LOOKUP_PREFER_INPROC : LOOKUP_ACTIVATION, &matched_context)))
     {
         hr = IUnknown_QueryInterface(registered_obj, riid, obj);
         IUnknown_Release(registered_obj);
@@ -3212,6 +3223,7 @@ HRESULT WINAPI CoRegisterClassObject(REFCLSID rclsid, IUnknown *object, DWORD cl
     static LONG next_cookie;
 
     struct registered_class *newclass;
+    IStream *marshal_stream = NULL;
     IUnknown *found_object;
     struct apartment *apt;
     HRESULT hr = S_OK;
@@ -3238,7 +3250,7 @@ HRESULT WINAPI CoRegisterClassObject(REFCLSID rclsid, IUnknown *object, DWORD cl
      * First, check if the class is already registered.
      * If it is, this should cause an error.
      */
-    if ((found_object = com_get_registered_class_object(apt, rclsid, clscontext)))
+    if ((found_object = get_registered_class_object(apt, rclsid, clscontext, LOOKUP_REGISTRATION, NULL)))
     {
         if (flags & REGCLS_MULTIPLEUSE)
         {
@@ -3273,29 +3285,32 @@ HRESULT WINAPI CoRegisterClassObject(REFCLSID rclsid, IUnknown *object, DWORD cl
     newclass->object = object;
     IUnknown_AddRef(newclass->object);
 
-    EnterCriticalSection(&registered_classes_cs);
-    list_add_tail(&registered_classes, &newclass->entry);
-    LeaveCriticalSection(&registered_classes_cs);
-
-    *cookie = newclass->cookie;
-
     if (clscontext & CLSCTX_LOCAL_SERVER)
-    {
-        IStream *marshal_stream;
-
         hr = apartment_get_local_server_stream(apt, &marshal_stream);
-        if(FAILED(hr))
-        {
-            apartment_release(apt);
-            return hr;
-        }
 
-        hr = rpc_register_local_server(&newclass->clsid, marshal_stream, flags, &newclass->rpcss_cookie);
-        IStream_Release(marshal_stream);
+    if (SUCCEEDED(hr))
+    {
+        /* Serialize both registrations with process-wide suspension and resumption. */
+        EnterCriticalSection(&registered_classes_cs);
+        if (marshal_stream)
+            hr = rpc_register_local_server(&newclass->clsid, marshal_stream, flags, &newclass->rpcss_cookie);
+        if (SUCCEEDED(hr))
+        {
+            list_add_tail(&registered_classes, &newclass->entry);
+            *cookie = newclass->cookie;
+        }
+        LeaveCriticalSection(&registered_classes_cs);
+        if (marshal_stream) IStream_Release(marshal_stream);
+    }
+
+    if (FAILED(hr))
+    {
+        IUnknown_Release(newclass->object);
+        free(newclass);
     }
 
     apartment_release(apt);
-    return S_OK;
+    return hr;
 }
 
 static void com_revoke_class_object(struct registered_class *entry)
@@ -3393,19 +3408,45 @@ ULONG WINAPI CoAddRefServerProcess(void)
     return refs;
 }
 
+/* Caller holds registered_classes_cs. */
+static HRESULT set_class_objects_suspended(BOOL suspend)
+{
+    struct registered_class *entry;
+    HRESULT hr;
+
+    LIST_FOR_EACH_ENTRY(entry, &registered_classes, struct registered_class, entry)
+    {
+        if (!(entry->clscontext & CLSCTX_LOCAL_SERVER)) continue;
+        if (!!(entry->flags & REGCLS_SUSPENDED) == suspend) continue;
+        if (FAILED(hr = rpc_set_class_objects_suspended(suspend))) return hr;
+        break;
+    }
+
+    LIST_FOR_EACH_ENTRY(entry, &registered_classes, struct registered_class, entry)
+    {
+        if (!suspend)
+            entry->flags &= ~REGCLS_SUSPENDED;
+        else if (entry->clscontext & CLSCTX_LOCAL_SERVER)
+            entry->flags |= REGCLS_SUSPENDED;
+    }
+    return S_OK;
+}
+
 /***********************************************************************
  *           CoReleaseServerProcess [OLE32.@]
  */
 ULONG WINAPI CoReleaseServerProcess(void)
 {
     ULONG refs;
+    HRESULT hr;
 
     TRACE("\n");
 
     EnterCriticalSection(&registered_classes_cs);
 
     refs = --com_server_process_refcount;
-    /* FIXME: suspend objects */
+    if (!refs && FAILED(hr = set_class_objects_suspended(TRUE)))
+        WARN("Failed to suspend class objects, hr %#lx.\n", hr);
 
     LeaveCriticalSection(&registered_classes_cs);
 
@@ -3563,9 +3604,13 @@ BOOL WINAPI CoIsHandlerConnected(IUnknown *object)
  */
 HRESULT WINAPI CoSuspendClassObjects(void)
 {
-    FIXME("\n");
+    HRESULT hr;
 
-    return S_OK;
+    TRACE("\n");
+    EnterCriticalSection(&registered_classes_cs);
+    hr = set_class_objects_suspended(TRUE);
+    LeaveCriticalSection(&registered_classes_cs);
+    return hr;
 }
 
 /***********************************************************************
@@ -3573,9 +3618,13 @@ HRESULT WINAPI CoSuspendClassObjects(void)
  */
 HRESULT WINAPI CoResumeClassObjects(void)
 {
-    FIXME("stub\n");
+    HRESULT hr;
 
-    return S_OK;
+    TRACE("\n");
+    EnterCriticalSection(&registered_classes_cs);
+    hr = set_class_objects_suspended(FALSE);
+    LeaveCriticalSection(&registered_classes_cs);
+    return hr;
 }
 
 /***********************************************************************

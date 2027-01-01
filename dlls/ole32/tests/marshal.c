@@ -4562,6 +4562,7 @@ static IMarshal surrogate_marshal = { &surrogate_marshal_vtbl };
 
 static void test_register_local_server(DWORD flags)
 {
+    BOOL suspended = !!(flags & REGCLS_SUSPENDED);
     DWORD cookie;
     HRESULT hr;
     HANDLE ready_event;
@@ -4573,6 +4574,9 @@ static void test_register_local_server(DWORD flags)
     handles[0] = CreateEventA(NULL, FALSE, FALSE, "Wine COM Test Quit Event");
     handles[1] = CreateEventA(NULL, FALSE, FALSE, "Wine COM Test Repeat Event");
 
+    /* Keep the final proxy release from suspending the server between requests. */
+    if (flags & REGCLS_SUSPENDED) CoAddRefServerProcess();
+
 again:
     hr = CoRegisterClassObject(&CLSID_WineOOPTest,
             (IUnknown *)(flags == REGCLS_SURROGATE ? &surrogate_factory : &TestOOP_ClassFactory),
@@ -4581,7 +4585,7 @@ again:
 
     SetEvent(ready_event);
 
-    do
+    for (;;)
     {
         wait = MsgWaitForMultipleObjects(2, handles, FALSE, 30000, QS_ALLINPUT);
         if (wait == WAIT_OBJECT_0+2)
@@ -4596,16 +4600,27 @@ again:
         }
         else if (wait == WAIT_OBJECT_0+1)
         {
+            if (flags & REGCLS_SUSPENDED)
+            {
+                hr = suspended ? CoResumeClassObjects() : CoSuspendClassObjects();
+                ok(hr == S_OK, "Failed to change class state, hr %#lx.\n", hr);
+                suspended = !suspended;
+                SetEvent(ready_event);
+                continue;
+            }
             hr = CoRevokeClassObject(cookie);
             ok_ole_success(hr, CoRevokeClassObject);
             goto again;
         }
+        else break;
     }
-    while (wait == WAIT_OBJECT_0+2);
 
     ok( wait == WAIT_OBJECT_0, "quit event wait timed out\n" );
     hr = CoRevokeClassObject(cookie);
     ok_ole_success(hr, CoRevokeClassObject);
+    if (flags & REGCLS_SUSPENDED) CoReleaseServerProcess();
+    CloseHandle(ready_event);
+    CloseHandle(heventShutdown);
     CloseHandle(handles[0]);
     CloseHandle(handles[1]);
 }
@@ -4622,6 +4637,49 @@ static void create_target_process(const char *arg, PROCESS_INFORMATION *pi)
     sprintf(cmdline, "\"%s\" %s %s", argv[0], argv[1], arg);
     ret = CreateProcessA(argv[0], cmdline, NULL, NULL, FALSE, 0, NULL, NULL, &si, pi);
     ok(ret, "CreateProcess failed with error: %lu\n", GetLastError());
+}
+
+static void test_suspended_server(void)
+{
+    PROCESS_INFORMATION pi = {0};
+    HANDLE ready, quit, change;
+    IClassFactory *factory;
+    unsigned int i;
+    DWORD wait;
+    HRESULT hr;
+
+    ready = CreateEventA(NULL, FALSE, FALSE, "Wine COM Test Ready Event");
+    quit = CreateEventA(NULL, FALSE, FALSE, "Wine COM Test Quit Event");
+    change = CreateEventA(NULL, FALSE, FALSE, "Wine COM Test Repeat Event");
+    ok(ready && quit && change, "Failed to create server events, error %lu.\n", GetLastError());
+    if (!ready || !quit || !change) goto done;
+
+    create_target_process("-suspended", &pi);
+    if (!pi.hProcess) goto done;
+
+    /* Check the initial registration, resume, suspend and resume again. */
+    for (i = 0; i < 4; ++i)
+    {
+        if (i) SetEvent(change);
+        wait = WaitForSingleObject(ready, 10000);
+        ok(wait == WAIT_OBJECT_0, "Server wait %u returned %#lx.\n", i, wait);
+        if (wait != WAIT_OBJECT_0) break;
+
+        hr = CoGetClassObject(&CLSID_WineOOPTest, CLSCTX_LOCAL_SERVER, NULL,
+                &IID_IClassFactory, (void **)&factory);
+        if (i % 2)
+            ok(hr == S_OK, "Resumed server returned %#lx.\n", hr);
+        else
+            ok(hr == REGDB_E_CLASSNOTREG || hr == CO_E_SERVER_STOPPING,
+                    "Suspended server returned %#lx.\n", hr);
+        if (SUCCEEDED(hr)) IClassFactory_Release(factory);
+    }
+    SetEvent(quit);
+    wait_child_process(&pi);
+done:
+    if (change) CloseHandle(change);
+    if (quit) CloseHandle(quit);
+    if (ready) CloseHandle(ready);
 }
 
 static void test_surrogate_server(void)
@@ -4688,7 +4746,8 @@ static void test_local_server(void)
      * class in the registry */
     hr = CoGetClassObject(&CLSID_WineOOPTest, CLSCTX_INPROC_SERVER,
         NULL, &IID_IClassFactory, (LPVOID*)&cf);
-    todo_wine ok(hr == REGDB_E_CLASSNOTREG, "Got hr %#lx.\n", hr);
+    ok(hr == REGDB_E_CLASSNOTREG, "Got hr %#lx.\n", hr);
+    if (SUCCEEDED(hr)) IClassFactory_Release(cf);
 
     /* Resume the object suspended above ... */
     hr = CoResumeClassObjects();
@@ -4723,7 +4782,8 @@ static void test_local_server(void)
     /* try to connect again after SCM has suspended registered class objects */
     hr = CoGetClassObject(&CLSID_WineOOPTest, CLSCTX_INPROC_SERVER | CLSCTX_LOCAL_SERVER, NULL,
         &IID_IClassFactory, (LPVOID*)&cf);
-    todo_wine ok(hr == CO_E_SERVER_STOPPING || hr == REGDB_E_CLASSNOTREG /* Win10 1709+ */, "Got hr %#lx.\n", hr);
+    ok(hr == CO_E_SERVER_STOPPING || hr == REGDB_E_CLASSNOTREG /* Win10 1709+ */, "Got hr %#lx.\n", hr);
+    if (SUCCEEDED(hr)) IClassFactory_Release(cf);
 
     hr = CoRevokeClassObject(cookie);
     ok_ole_success(hr, CoRevokeClassObject);
@@ -5637,10 +5697,14 @@ START_TEST(marshal)
     pCoGetApartmentType = (void*)GetProcAddress(hOle32, "CoGetApartmentType");
 
     argc = winetest_get_mainargs( &argv );
-    if (argc > 2 && (!strcmp(argv[2], "-Embedding") || !strcmp(argv[2], "-surrogate")))
+    if (argc > 2 && (!strcmp(argv[2], "-Embedding") || !strcmp(argv[2], "-surrogate") ||
+            !strcmp(argv[2], "-suspended")))
     {
         CoInitializeEx(NULL, COINIT_MULTITHREADED);
-        test_register_local_server(!strcmp(argv[2], "-surrogate") ? REGCLS_SURROGATE : REGCLS_SINGLEUSE);
+        if (!strcmp(argv[2], "-suspended"))
+            test_register_local_server(REGCLS_MULTIPLEUSE | REGCLS_SUSPENDED);
+        else
+            test_register_local_server(!strcmp(argv[2], "-surrogate") ? REGCLS_SURROGATE : REGCLS_SINGLEUSE);
         CoUninitialize();
 
         return;
@@ -5650,6 +5714,7 @@ START_TEST(marshal)
     {
         CoInitializeEx(NULL, COINIT_MULTITHREADED);
         test_local_server();
+        test_suspended_server();
         test_surrogate_server();
         CoUninitialize();
         return;
@@ -5723,6 +5788,7 @@ START_TEST(marshal)
     test_client_security();
 
     test_local_server();
+    test_suspended_server();
     test_surrogate_server();
 
     test_globalinterfacetable();

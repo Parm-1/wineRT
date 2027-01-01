@@ -43,9 +43,11 @@ struct registered_class
 {
     struct list entry;
     GUID clsid;
+    ULONG process_id;
     unsigned int cookie;
     PMInterfacePointer object;
     unsigned int single_use : 1;
+    unsigned int suspended : 1;
 };
 
 static CRITICAL_SECTION registered_classes_cs = { NULL, -1, 0, 0, 0, 0 };
@@ -56,11 +58,18 @@ HRESULT __cdecl irpcss_server_register(handle_t h, const GUID *clsid, unsigned i
 {
     struct registered_class *entry;
     static LONG next_cookie;
+    ULONG process_id;
+    RPC_STATUS status;
+
+    if ((status = I_RpcBindingInqLocalClientPID(h, &process_id)))
+        return HRESULT_FROM_WIN32(status);
 
     if (!(entry = calloc(1, sizeof(*entry))))
         return E_OUTOFMEMORY;
 
     entry->clsid = *clsid;
+    entry->process_id = process_id;
+    entry->suspended = !!(flags & REGCLS_SUSPENDED);
     entry->single_use = !(flags & (REGCLS_MULTIPLEUSE | REGCLS_MULTI_SEPARATE | REGCLS_SURROGATE));
     if (!(entry->object = malloc(FIELD_OFFSET(MInterfacePointer, abData[object->ulCntData]))))
     {
@@ -116,7 +125,7 @@ HRESULT __cdecl irpcss_get_class_object(handle_t h, const GUID *clsid,
 
     LIST_FOR_EACH_ENTRY(cur, &registered_classes, struct registered_class, entry)
     {
-        if (!memcmp(clsid, &cur->clsid, sizeof(*clsid)))
+        if (!cur->suspended && !memcmp(clsid, &cur->clsid, sizeof(*clsid)))
         {
             *object = MIDL_user_allocate(FIELD_OFFSET(MInterfacePointer, abData[cur->object->ulCntData]));
             if (*object)
@@ -135,6 +144,26 @@ HRESULT __cdecl irpcss_get_class_object(handle_t h, const GUID *clsid,
     LeaveCriticalSection(&registered_classes_cs);
 
     return *object ? S_OK : E_NOINTERFACE;
+}
+
+HRESULT __cdecl irpcss_set_class_objects_suspended(handle_t h, BOOL suspend)
+{
+    struct registered_class *entry;
+    ULONG process_id;
+    RPC_STATUS status;
+
+    if ((status = I_RpcBindingInqLocalClientPID(h, &process_id)))
+        return HRESULT_FROM_WIN32(status);
+
+    /* Publish all the server's factories together, including those in other apartments. */
+    EnterCriticalSection(&registered_classes_cs);
+    LIST_FOR_EACH_ENTRY(entry, &registered_classes, struct registered_class, entry)
+    {
+        if (entry->process_id == process_id)
+            entry->suspended = !!suspend;
+    }
+    LeaveCriticalSection(&registered_classes_cs);
+    return S_OK;
 }
 
 HRESULT __cdecl irpcss_get_thread_seq_id(handle_t h, DWORD *id)
