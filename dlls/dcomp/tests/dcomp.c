@@ -585,6 +585,88 @@ done:
     IDCompositionSurface_Release(surface);
 }
 
+#ifdef __x86_64__
+static void test_surface_resize(IDCompositionDevice *device, ID3D11Device *d3d_device, IDXGIDevice *dxgi_device)
+{
+    static const GUID iid_surface_partner =
+            {0x5680c979, 0x14c8, 0x48b5, {0x8b, 0x92, 0x32, 0x47, 0x37, 0x9f, 0xd9, 0x07}};
+    static const RECT sizes[] = {{0, 0, 16, 16}, {0, 0, 16, 16}, {0, 0, 8, 8}};
+    struct surface_partner_vtbl
+    {
+        IDCompositionSurfaceVtbl base;
+        void *unimplemented[2];
+        HRESULT (WINAPI *HasValidPixels)(IDCompositionSurface *, BOOL *);
+        HRESULT (WINAPI *Resize)(IDCompositionSurface *, UINT, UINT);
+    };
+    const struct surface_partner_vtbl *vtbl;
+    IDCompositionSurface *surface, *partner = NULL;
+    RECT partial = {0, 0, 4, 4};
+    IDXGISurface *update;
+    unsigned int i;
+    POINT offset;
+    BOOL valid;
+    HRESULT hr;
+
+    hr = IDCompositionDevice_CreateSurface(device, 8, 8, DXGI_FORMAT_B8G8R8A8_UNORM,
+            DXGI_ALPHA_MODE_PREMULTIPLIED, &surface);
+    ok(hr == S_OK, "CreateSurface returned %#lx.\n", hr);
+    if (FAILED(hr)) return;
+    hr = IDCompositionSurface_QueryInterface(surface, &iid_surface_partner, (void **)&partner);
+    if (hr == E_NOINTERFACE)
+    {
+        win_skip("Surface partner not supported.\n");
+        IDCompositionSurface_Release(surface);
+        return;
+    }
+    ok(hr == S_OK && partner == surface, "QueryInterface returned %#lx, %p, expected %p.\n", hr, partner, surface);
+    IDCompositionSurface_Release(surface);
+    if (!partner) return;
+
+    vtbl = (const struct surface_partner_vtbl *)partner->lpVtbl;
+    hr = vtbl->Resize(partner, 0, 8);
+    ok(hr == E_INVALIDARG, "Resize returned %#lx.\n", hr);
+    hr = vtbl->Resize(partner, 8, 0);
+    ok(hr == E_INVALIDARG, "Resize returned %#lx.\n", hr);
+    for (i = 0; i < ARRAY_SIZE(sizes); ++i)
+    {
+        winetest_push_context("Resize %u", i);
+        hr = vtbl->Resize(partner, sizes[i].right, sizes[i].bottom);
+        ok(hr == S_OK, "Resize returned %#lx.\n", hr);
+        valid = TRUE;
+        hr = vtbl->HasValidPixels(partner, &valid);
+        ok(hr == S_OK && !valid, "HasValidPixels returned %#lx, %d.\n", hr, valid);
+
+        /* Leave the first update queued across the same-size resize.
+         * Commit the final reset before redrawing the smaller surface. */
+        if (i == 2) commit(device);
+        update = NULL;
+        hr = IDCompositionSurface_BeginDraw(partner, &partial, &IID_IDXGISurface, (void **)&update, &offset);
+        ok(hr == E_INVALIDARG && !update, "Partial draw returned %#lx, %p.\n", hr, update);
+        if (SUCCEEDED(hr)) IDCompositionSurface_EndDraw(partner);
+        if (update) IDXGISurface_Release(update);
+        if ((update = begin_surface_draw(partner, d3d_device, dxgi_device, &sizes[i], 0xff00ff00)))
+        {
+            hr = vtbl->Resize(partner, 8, 8);
+            ok(hr == DCOMPOSITION_ERROR_SURFACE_BEING_RENDERED, "Resize during draw returned %#lx.\n", hr);
+            IDXGISurface_Release(update);
+            hr = IDCompositionSurface_EndDraw(partner);
+            ok(hr == S_OK, "EndDraw returned %#lx.\n", hr);
+        }
+        if (i) commit(device);
+        if (i == 2)
+        {
+            update = NULL;
+            hr = IDCompositionSurface_BeginDraw(partner, &sizes[1], &IID_IDXGISurface, (void **)&update, &offset);
+            ok(hr == E_INVALIDARG && !update, "Draw outside new bounds returned %#lx, %p.\n", hr, update);
+            if (SUCCEEDED(hr)) IDCompositionSurface_EndDraw(partner);
+            if (update) IDXGISurface_Release(update);
+        }
+        winetest_pop_context();
+    }
+    IDCompositionSurface_Release(partner);
+}
+#endif
+
 static void test_surfaces(IDCompositionDevice *device, IDCompositionDevice *other,
         ID3D11Device *d3d_device, IDXGIDevice *dxgi_device)
 {
@@ -1297,6 +1379,7 @@ START_TEST(dcomp)
     test_target_release(device, d3d_device, dxgi_device);
     test_device2(dxgi_device);
 #ifdef __x86_64__
+    test_surface_resize(device, d3d_device, dxgi_device);
     test_device_internal2(dxgi_device);
     test_input_transform(device);
 #endif

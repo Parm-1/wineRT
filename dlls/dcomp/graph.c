@@ -224,7 +224,7 @@ struct root_snapshot { struct dcomp_target *target; struct dcomp_visual *root; B
 struct transaction
 {
     struct list entry;
-    UINT64 epoch;
+    UINT64 epoch, resize_serial;
     unsigned int visual_count, target_count;
     struct visual_snapshot *visuals;
     struct root_snapshot *targets;
@@ -1144,7 +1144,6 @@ static HRESULT create_content(struct dcomp_device *owner, IUnknown *object, stru
         content->refs = 1;
         content->surface = impl;
         content->alpha = dcomp_surface_alpha(impl);
-        dcomp_surface_get_size(impl, &content->width, &content->height);
         *out = content;
         return S_OK;
     }
@@ -1780,8 +1779,15 @@ static HRESULT capture_input_regions(struct scene_input *scene, const struct wal
                 || matrices[i][0] < 0.0 || matrices[i][3] < 0.0) goto done;
         width = state->content->width;
         height = state->content->height;
-        if (!state->content->surface && scene->nodes[i].layout_size[0] > 0.0f
-                && scene->nodes[i].layout_size[1] > 0.0f)
+        if (state->content->surface)
+        {
+            unsigned int w, h;
+
+            dcomp_surface_get_size(state->content->surface, &device->surfaces, &w, &h);
+            width = w;
+            height = h;
+        }
+        else if (scene->nodes[i].layout_size[0] > 0.0f && scene->nodes[i].layout_size[1] > 0.0f)
         {
             width = scene->nodes[i].layout_size[0];
             height = scene->nodes[i].layout_size[1];
@@ -1892,6 +1898,7 @@ static HRESULT capture_transaction(struct dcomp_device *device, struct transacti
     list_init(&tx->entry);
     memset(inputs, 0, sizeof(*inputs));
     tx->epoch = graph_epoch;
+    tx->resize_serial = device->surfaces.resize_serial;
     if (graph_epoch == ~(UINT64)0) return HRESULT_FROM_WIN32(ERROR_ARITHMETIC_OVERFLOW);
     LIST_FOR_EACH_ENTRY(target, &targets, struct dcomp_target, entry)
     {
@@ -2214,7 +2221,7 @@ static HRESULT WINAPI device_Commit(IDCompositionDevice *iface)
             input_locked = TRUE;
         }
         AcquireSRWLockExclusive(&dcomp_graph_lock);
-        retry = tx.epoch != graph_epoch;
+        retry = tx.epoch != graph_epoch || tx.resize_serial != device->surfaces.resize_serial;
         if (!retry && SUCCEEDED(hr))
         {
             hr = dcomp_compositor_publish(device->system->compositor, batch, &serial, &displaced);
@@ -2240,8 +2247,8 @@ static HRESULT WINAPI device_Commit(IDCompositionDevice *iface)
         free(tx.targets);
         garbage_destroy(&garbage);
         if (!retry) break;
-        /* A concurrent successful commit or target release changed the complete
-         * scene set during preparation. Recapture; never overwrite that state
+        /* A concurrent commit, target release or surface resize changed
+         * the scene during preparation. Recapture; never overwrite that state
          * with a stale batch. No external calls run under graph_lock. */
     }
     device_Release(iface);

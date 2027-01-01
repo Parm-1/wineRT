@@ -79,16 +79,31 @@ struct dcomp_surface
     struct dcomp_surface_device *device;
     ID3D11Device *graphics;
     IWineDXGICompositionDevice2 *backend;
-    unsigned int width, height, update_count, capture_index;
+    unsigned int width, height, limit, update_count, capture_index;
+    unsigned int committed_width, committed_height;
     DXGI_FORMAT format;
     DXGI_ALPHA_MODE alpha;
     enum { DRAW_IDLE, DRAW_BEGINNING, DRAW_ACTIVE, DRAW_SUSPENDED, DRAW_ENDING } state;
-    BOOL initialized, atlas_supported, detaching;
+    BOOL initialized, atlas_supported, detaching, reset;
     struct surface_update *drawing;
     struct dcomp_surface_frame *committed;
 };
 
-static const IDCompositionSurfaceVtbl surface_vtbl;
+#ifdef __x86_64__
+static const GUID IID_IDCompositionSurfacePartner =
+        {0x5680c979, 0x14c8, 0x48b5, {0x8b, 0x92, 0x32, 0x47, 0x37, 0x9f, 0xd9, 0x07}};
+#endif
+
+/* The partner shares the public surface pointer and its first eight slots. */
+struct surface_partner_vtbl
+{
+    IDCompositionSurfaceVtbl base;
+    HRESULT (WINAPI *unimplemented[2])(IDCompositionSurface *, ...);
+    HRESULT (WINAPI *HasValidPixels)(IDCompositionSurface *, BOOL *);
+    HRESULT (WINAPI *Resize)(IDCompositionSurface *, UINT, UINT);
+};
+C_ASSERT(FIELD_OFFSET(struct surface_partner_vtbl, Resize) == 11 * sizeof(void *));
+static const struct surface_partner_vtbl surface_vtbl;
 
 static struct dcomp_surface *impl_from_IDCompositionSurface(IDCompositionSurface *iface)
 {
@@ -97,7 +112,7 @@ static struct dcomp_surface *impl_from_IDCompositionSurface(IDCompositionSurface
 
 struct dcomp_surface *dcomp_surface_from_iface(IDCompositionSurface *iface)
 {
-    if (!iface || iface->lpVtbl != &surface_vtbl) return NULL;
+    if (!iface || iface->lpVtbl != &surface_vtbl.base) return NULL;
     return impl_from_IDCompositionSurface(iface);
 }
 
@@ -111,10 +126,12 @@ DXGI_ALPHA_MODE dcomp_surface_alpha(struct dcomp_surface *surface)
     return surface->alpha;
 }
 
-void dcomp_surface_get_size(struct dcomp_surface *surface, unsigned int *width, unsigned int *height)
+void dcomp_surface_get_size(struct dcomp_surface *surface, struct dcomp_surface_device *device,
+        unsigned int *width, unsigned int *height)
 {
-    *width = surface->width;
-    *height = surface->height;
+    /* Match dcomp_surface_select(): another device sees only published state. */
+    *width = surface->device == device ? surface->width : surface->committed_width;
+    *height = surface->device == device ? surface->height : surface->committed_height;
 }
 
 static HRESULT update_end_drawing(struct surface_update *update)
@@ -312,7 +329,11 @@ static HRESULT WINAPI surface_QueryInterface(IDCompositionSurface *iface, REFIID
     if (!out) return E_POINTER;
     *out = NULL;
     if (!iid) return E_INVALIDARG;
-    if (!IsEqualGUID(iid, &IID_IUnknown) && !IsEqualGUID(iid, &IID_IDCompositionSurface)) return E_NOINTERFACE;
+    if (!IsEqualGUID(iid, &IID_IUnknown) && !IsEqualGUID(iid, &IID_IDCompositionSurface)
+#ifdef __x86_64__
+            && !IsEqualGUID(iid, &IID_IDCompositionSurfacePartner)
+#endif
+            ) return E_NOINTERFACE;
     dcomp_surface_addref(impl_from_IDCompositionSurface(iface));
     *out = iface;
     return S_OK;
@@ -546,18 +567,21 @@ static HRESULT WINAPI surface_BeginDraw(IDCompositionSurface *iface, const RECT 
         REFIID iid, void **out, POINT *offset)
 {
     struct dcomp_surface *surface = impl_from_IDCompositionSurface(iface);
-    RECT full = {0, 0, surface->width, surface->height}, rect = rectangle ? *rectangle : full;
     struct surface_update *update = NULL;
+    RECT full, rect;
     HRESULT hr;
 
     if (out) *out = NULL;
     if (offset) *offset = (POINT){0, 0};
     if (!out || !offset) return E_POINTER;
-    if (!iid || rect.left < 0 || rect.top < 0 || rect.right > full.right || rect.bottom > full.bottom
-            || rect.left >= rect.right || rect.top >= rect.bottom) return E_INVALIDARG;
-    if (IsEqualGUID(iid, &IID_ID2D1DeviceContext) && !surface->rendering->d2d) return E_INVALIDARG;
+    if (!iid || (IsEqualGUID(iid, &IID_ID2D1DeviceContext) && !surface->rendering->d2d)) return E_INVALIDARG;
+
     AcquireSRWLockExclusive(&dcomp_graph_lock);
-    if (surface->state != DRAW_IDLE || surface->device->active) hr = DCOMPOSITION_ERROR_SURFACE_BEING_RENDERED;
+    full = (RECT){0, 0, surface->width, surface->height};
+    rect = rectangle ? *rectangle : full;
+    if (rect.left < 0 || rect.top < 0 || rect.right > full.right || rect.bottom > full.bottom
+            || rect.left >= rect.right || rect.top >= rect.bottom) hr = E_INVALIDARG;
+    else if (surface->state != DRAW_IDLE || surface->device->active) hr = DCOMPOSITION_ERROR_SURFACE_BEING_RENDERED;
     else if (!surface->initialized && (rect.left || rect.top || rect.right != full.right || rect.bottom != full.bottom))
         hr = E_INVALIDARG;
     else if (surface->update_count == UINT_MAX) hr = E_OUTOFMEMORY;
@@ -677,15 +701,21 @@ static HRESULT WINAPI surface_Scroll(IDCompositionSurface *iface, const RECT *re
         const RECT *clip_rectangle, int offset_x, int offset_y)
 {
     struct dcomp_surface *surface = impl_from_IDCompositionSurface(iface);
-    RECT full = {0, 0, surface->width, surface->height}, rect = rectangle ? *rectangle : full;
-    RECT clip = clip_rectangle ? *clip_rectangle : full;
+    RECT full, rect, clip;
     LONGLONG left, top, right, bottom;
     struct surface_update *update;
     HRESULT hr = S_OK;
 
+    AcquireSRWLockExclusive(&dcomp_graph_lock);
+    full = (RECT){0, 0, surface->width, surface->height};
+    rect = rectangle ? *rectangle : full;
+    clip = clip_rectangle ? *clip_rectangle : full;
     if (rect.left < 0 || rect.top < 0 || rect.right > full.right || rect.bottom > full.bottom
             || rect.left > rect.right || rect.top > rect.bottom || clip.left > clip.right || clip.top > clip.bottom)
+    {
+        ReleaseSRWLockExclusive(&dcomp_graph_lock);
         return E_INVALIDARG;
+    }
     /* Clip both the original and translated source. Wide intermediates avoid
      * overflow even for INT_MIN/INT_MAX offsets or clip coordinates. */
     clip.left = max(clip.left, 0); clip.top = max(clip.top, 0);
@@ -694,7 +724,6 @@ static HRESULT WINAPI surface_Scroll(IDCompositionSurface *iface, const RECT *re
     right = min(rect.right, clip.right); bottom = min(rect.bottom, clip.bottom);
     left = max(left, (LONGLONG)clip.left - offset_x); top = max(top, (LONGLONG)clip.top - offset_y);
     right = min(right, (LONGLONG)clip.right - offset_x); bottom = min(bottom, (LONGLONG)clip.bottom - offset_y);
-    AcquireSRWLockExclusive(&dcomp_graph_lock);
     if (surface->state != DRAW_IDLE) hr = DCOMPOSITION_ERROR_SURFACE_BEING_RENDERED;
     else if (surface->initialized && left < right && top < bottom && (offset_x || offset_y))
     {
@@ -712,10 +741,62 @@ static HRESULT WINAPI surface_Scroll(IDCompositionSurface *iface, const RECT *re
     return hr;
 }
 
-static const IDCompositionSurfaceVtbl surface_vtbl =
+static HRESULT WINAPI surface_partner_stub(IDCompositionSurface *iface, ...)
 {
-    surface_QueryInterface, surface_AddRef, surface_Release,
-    surface_BeginDraw, surface_EndDraw, surface_SuspendDraw, surface_ResumeDraw, surface_Scroll,
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI surface_HasValidPixels(IDCompositionSurface *iface, BOOL *valid)
+{
+    struct dcomp_surface *surface = impl_from_IDCompositionSurface(iface);
+
+    if (!valid) return E_POINTER;
+    AcquireSRWLockShared(&dcomp_graph_lock);
+    *valid = surface->initialized;
+    ReleaseSRWLockShared(&dcomp_graph_lock);
+    return S_OK;
+}
+
+static HRESULT WINAPI surface_Resize(IDCompositionSurface *iface, UINT width, UINT height)
+{
+    struct dcomp_surface *surface = impl_from_IDCompositionSurface(iface);
+    struct surface_update *update, *next;
+    struct list retired;
+    HRESULT hr = S_OK;
+
+    if (!width || !height || width > surface->limit || height > surface->limit) return E_INVALIDARG;
+    list_init(&retired);
+    AcquireSRWLockExclusive(&dcomp_graph_lock);
+    if (surface->state != DRAW_IDLE)
+        hr = DCOMPOSITION_ERROR_SURFACE_BEING_RENDERED;
+    else
+    {
+        /* Even a same-size resize discards outstanding draws. A transaction
+         * preparing the old updates owns references to them, but must retry
+         * before publishing. Leave the committed image intact until then. */
+        ++surface->device->resize_serial;
+        list_move_tail(&retired, &surface->updates);
+        surface->update_count = 0;
+        surface->width = width;
+        surface->height = height;
+        surface->initialized = FALSE;
+        surface->reset = TRUE;
+    }
+    ReleaseSRWLockExclusive(&dcomp_graph_lock);
+
+    LIST_FOR_EACH_ENTRY_SAFE(update, next, &retired, struct surface_update, entry)
+        update_release(update);
+    return hr;
+}
+
+static const struct surface_partner_vtbl surface_vtbl =
+{
+    {
+        surface_QueryInterface, surface_AddRef, surface_Release,
+        surface_BeginDraw, surface_EndDraw, surface_SuspendDraw, surface_ResumeDraw, surface_Scroll,
+    },
+    {surface_partner_stub, surface_partner_stub},
+    surface_HasValidPixels, surface_Resize,
 };
 
 void dcomp_surfaces_init(struct dcomp_surface_device *device)
@@ -723,6 +804,7 @@ void dcomp_surfaces_init(struct dcomp_surface_device *device)
     list_init(&device->surfaces);
     list_init(&device->atlases);
     device->active = NULL;
+    device->resize_serial = 0;
 }
 
 HRESULT dcomp_surface_create(IDCompositionDevice *owner, struct dcomp_rendering_device *device,
@@ -757,10 +839,12 @@ HRESULT dcomp_surface_create(IDCompositionDevice *owner, struct dcomp_rendering_
     if ((support & (D3D11_FORMAT_SUPPORT_TEXTURE2D | D3D11_FORMAT_SUPPORT_RENDER_TARGET | D3D11_FORMAT_SUPPORT_SHADER_SAMPLE))
             != (D3D11_FORMAT_SUPPORT_TEXTURE2D | D3D11_FORMAT_SUPPORT_RENDER_TARGET | D3D11_FORMAT_SUPPORT_SHADER_SAMPLE))
     { hr = DXGI_ERROR_UNSUPPORTED; goto failed; }
-    surface->IDCompositionSurface_iface.lpVtbl = &surface_vtbl;
+    surface->IDCompositionSurface_iface.lpVtbl = &surface_vtbl.base;
     surface->refs = 1;
     surface->device = state;
-    surface->width = width; surface->height = height;
+    surface->width = surface->committed_width = width;
+    surface->height = surface->committed_height = height;
+    surface->limit = limit;
     surface->format = format;
     surface->alpha = alpha;
     surface->atlas_supported = level >= D3D_FEATURE_LEVEL_10_0;
@@ -804,7 +888,11 @@ HRESULT dcomp_surfaces_capture(struct dcomp_surface_device *device,
         item = &capture[(*count)++];
         item->surface = surface;
         dcomp_surface_addref(surface);
-        if ((item->previous = surface->committed)) InterlockedIncrement(&item->previous->refs);
+        item->width = surface->width;
+        item->height = surface->height;
+        item->reset = surface->reset;
+        if (!item->reset && (item->previous = surface->committed))
+            InterlockedIncrement(&item->previous->refs);
         if (surface->update_count && !(item->updates = calloc(surface->update_count, sizeof(*item->updates))))
             return E_OUTOFMEMORY;
         LIST_FOR_EACH_ENTRY(update, &surface->updates, struct surface_update, entry)
@@ -840,7 +928,7 @@ static HRESULT prepare_surface(struct dcomp_surface_capture *capture)
     if (!(frame = calloc(1, sizeof(*frame)))) return E_OUTOFMEMORY;
     frame->refs = 1;
     ID3D11Device_GetImmediateContext(surface->graphics, &context);
-    if (FAILED(hr = create_texture(surface, surface->width, surface->height, FALSE, &frame->texture))) goto done;
+    if (FAILED(hr = create_texture(surface, capture->width, capture->height, FALSE, &frame->texture))) goto done;
     for (i = 0; i < capture->update_count; ++i)
     {
         update = capture->updates[i];
@@ -917,11 +1005,14 @@ void dcomp_surfaces_adopt(struct dcomp_surface_capture *capture, unsigned int co
     for (i = 0; i < count; ++i)
     {
         item = &capture[i];
-        if (!item->update_count) continue;
+        if (!item->update_count && !item->reset) continue;
         surface = item->surface;
+        surface->committed_width = item->width;
+        surface->committed_height = item->height;
+        surface->reset = FALSE;
         item->displaced = surface->committed;
         surface->committed = item->prepared;
-        InterlockedIncrement(&item->prepared->refs);
+        if (item->prepared) InterlockedIncrement(&item->prepared->refs);
         for (j = 0; j < item->update_count; ++j) list_remove(&item->updates[j]->entry);
         surface->update_count -= item->update_count;
         item->adopted = TRUE;
